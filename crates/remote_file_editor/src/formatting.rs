@@ -24,14 +24,6 @@ impl DocumentFormat {
             _ => None,
         }
     }
-
-    /// 展示用的语言名，用于状态提示。
-    pub fn language_name(self) -> &'static str {
-        match self {
-            Self::Json => "JSON",
-            Self::Yaml => "YAML",
-        }
-    }
 }
 
 /// 格式化结果。
