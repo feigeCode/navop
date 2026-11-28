@@ -162,7 +162,7 @@ fn keyboard_hook_choice_creates_settings_and_keeps_other_fields() {
     let mut settings = None;
     apply_keyboard_hook_mode(&mut settings, true, RdpKeyboardHookMode::Local);
 
-    let mut settings = settings.expect("应补出一份设置");
+    let settings = settings.expect("应补出一份设置");
     assert_eq!(RdpKeyboardHookMode::Local, settings.input.keyboard_hook);
     // 旧连接没有设置时按当前音频开关补默认值，音频不能被这次写入改掉。
     assert_eq!(RdpAudioMode::Local, settings.audio.mode);

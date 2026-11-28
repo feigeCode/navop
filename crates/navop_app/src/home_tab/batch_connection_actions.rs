@@ -502,7 +502,7 @@ mod tests {
         select_editable_ssh_connections, set_ssh_password, unique_manageable_connection_ids,
     };
     use one_core::storage::SSH_ICON_IDS;
-    use one_core::storage::{ConnectionType, SshAuthMethod, StoredConnection};
+    use one_core::storage::{SshAuthMethod, StoredConnection};
 
     #[test]
     fn manageable_connection_ids_are_filtered_deduplicated_and_sorted() {
