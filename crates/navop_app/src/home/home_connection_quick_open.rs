@@ -15,7 +15,6 @@ use gpui_component::{
     list::{ListDelegate, ListItem, ListState},
 };
 use one_assets::IconName;
-#[cfg(feature = "shell")]
 use one_core::settings::AppSettings;
 use one_core::storage::{SshAuthMethod, SshParams, StoredConnection, StoredTerminalEncoding};
 use one_ui::{IconButton, IconButtonRole, IconSize};
