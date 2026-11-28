@@ -120,7 +120,7 @@ impl TerminalView {
                 clipboard_image.is_some(),
             ) {
                 window.push_notification(
-                    Notification::info(t!("Terminal.clipboard_image_upload_disabled"))
+                    Notification::info(t!("TerminalView.clipboard_image_upload_disabled"))
                         .autohide(true),
                     cx,
                 );

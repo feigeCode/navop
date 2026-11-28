@@ -58,6 +58,7 @@ RemoteFileEditor:
       en: Launch
       zh-CN: 启动
       zh-HK: 啟動
+  status:
     format_unsupported:
       en: Formatting is not available for this file type (JSONC keeps its comments)
       zh-CN: 这个文件类型暂不支持格式化（JSONC 为保留注释不做重排）
@@ -78,7 +79,6 @@ RemoteFileEditor:
       en: "Format failed at line %{line}, column %{column}: %{message}"
       zh-CN: "格式化失败于第 %{line} 行第 %{column} 列：%{message}"
       zh-HK: "格式化失敗於第 %{line} 行第 %{column} 欄：%{message}"
-  status:
     loading:
       en: Loading...
       zh-CN: 加载中...
