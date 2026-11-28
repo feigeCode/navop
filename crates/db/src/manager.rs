@@ -4555,93 +4555,6 @@ impl Default for GlobalDbState {
 impl Global for GlobalDbState {}
 
 #[cfg(test)]
-#[cfg(test)]
-mod credential_prompt_tests {
-    use super::*;
-    use one_core::storage::{
-        DatabaseType, DbCredentialPrompt, DbSessionCredentials, PROMPT_CREDENTIALS_PARAM,
-    };
-    use std::collections::HashMap;
-
-    fn config() -> DbConnectionConfig {
-        let mut extra_params = HashMap::new();
-        extra_params.insert(
-            PROMPT_CREDENTIALS_PARAM.to_string(),
-            DbCredentialPrompt::Password.as_param().to_string(),
-        );
-        DbConnectionConfig {
-            id: "1".to_string(),
-            database_type: DatabaseType::MySQL,
-            name: "local".to_string(),
-            host: "127.0.0.1".to_string(),
-            port: 3306,
-            username: "saved-user".to_string(),
-            password: String::new(),
-            credential_reference: None,
-            database: None,
-            service_name: None,
-            sid: None,
-            workspace_id: None,
-            proxy: None,
-            extra_params,
-        }
-    }
-
-    #[test]
-    fn prompting_connection_waits_for_credentials_and_merges_them() {
-        let mut state = GlobalDbState::new();
-        state.register_connection(config());
-
-        // 需要提示，且还没有输入过。
-        assert_eq!(
-            Some(DbCredentialPrompt::Password),
-            state.pending_credential_prompt("1")
-        );
-        // 未输入时 get_config 保持连接里保存的（空）密码。
-        assert_eq!("", state.get_config("1").expect("config").password);
-
-        state.set_session_credentials(
-            "1",
-            DbSessionCredentials {
-                username: Some("ignored-user".to_string()),
-                password: Some("typed-password".to_string()),
-            },
-        );
-
-        assert_eq!(None, state.pending_credential_prompt("1"));
-        let merged = state.get_config("1").expect("config");
-        assert_eq!("typed-password", merged.password);
-        // 只提示密码时，用户名仍用保存值。
-        assert_eq!("saved-user", merged.username);
-
-        state.clear_session_credentials("1");
-        assert_eq!(
-            Some(DbCredentialPrompt::Password),
-            state.pending_credential_prompt("1")
-        );
-        assert_eq!("", state.get_config("1").expect("config").password);
-    }
-
-    #[test]
-    fn connections_without_prompt_never_need_credentials() {
-        let mut state = GlobalDbState::new();
-        let mut plain = config();
-        plain.extra_params.clear();
-        state.register_connection(plain);
-
-        assert_eq!(None, state.pending_credential_prompt("1"));
-        state.set_session_credentials(
-            "1",
-            DbSessionCredentials {
-                username: Some("ignored".to_string()),
-                password: Some("ignored".to_string()),
-            },
-        );
-        let config = state.get_config("1").expect("config");
-        assert_eq!("saved-user", config.username);
-        assert_eq!("", config.password);
-    }
-}
 
 mod tests {
     use super::*;
@@ -7441,3 +7354,91 @@ mod tests {
 #[cfg(test)]
 #[path = "manager_runtime_contract_tests.rs"]
 mod runtime_contract_tests;
+
+#[cfg(test)]
+mod credential_prompt_tests {
+    use super::*;
+    use one_core::storage::{
+        DatabaseType, DbCredentialPrompt, DbSessionCredentials, PROMPT_CREDENTIALS_PARAM,
+    };
+    use std::collections::HashMap;
+
+    fn config() -> DbConnectionConfig {
+        let mut extra_params = HashMap::new();
+        extra_params.insert(
+            PROMPT_CREDENTIALS_PARAM.to_string(),
+            DbCredentialPrompt::Password.as_param().to_string(),
+        );
+        DbConnectionConfig {
+            id: "1".to_string(),
+            database_type: DatabaseType::MySQL,
+            name: "local".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 3306,
+            username: "saved-user".to_string(),
+            password: String::new(),
+            credential_reference: None,
+            database: None,
+            service_name: None,
+            sid: None,
+            workspace_id: None,
+            proxy: None,
+            extra_params,
+        }
+    }
+
+    #[test]
+    fn prompting_connection_waits_for_credentials_and_merges_them() {
+        let mut state = GlobalDbState::new();
+        state.register_connection(config());
+
+        // 需要提示，且还没有输入过。
+        assert_eq!(
+            Some(DbCredentialPrompt::Password),
+            state.pending_credential_prompt("1")
+        );
+        // 未输入时 get_config 保持连接里保存的（空）密码。
+        assert_eq!("", state.get_config("1").expect("config").password);
+
+        state.set_session_credentials(
+            "1",
+            DbSessionCredentials {
+                username: Some("ignored-user".to_string()),
+                password: Some("typed-password".to_string()),
+            },
+        );
+
+        assert_eq!(None, state.pending_credential_prompt("1"));
+        let merged = state.get_config("1").expect("config");
+        assert_eq!("typed-password", merged.password);
+        // 只提示密码时，用户名仍用保存值。
+        assert_eq!("saved-user", merged.username);
+
+        state.clear_session_credentials("1");
+        assert_eq!(
+            Some(DbCredentialPrompt::Password),
+            state.pending_credential_prompt("1")
+        );
+        assert_eq!("", state.get_config("1").expect("config").password);
+    }
+
+    #[test]
+    fn connections_without_prompt_never_need_credentials() {
+        let mut state = GlobalDbState::new();
+        let mut plain = config();
+        plain.extra_params.clear();
+        state.register_connection(plain);
+
+        assert_eq!(None, state.pending_credential_prompt("1"));
+        state.set_session_credentials(
+            "1",
+            DbSessionCredentials {
+                username: Some("ignored".to_string()),
+                password: Some("ignored".to_string()),
+            },
+        );
+        let config = state.get_config("1").expect("config");
+        assert_eq!("saved-user", config.username);
+        assert_eq!("", config.password);
+    }
+}
