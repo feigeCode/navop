@@ -707,7 +707,7 @@ impl TableDesigner {
         designer.update_previews(window, cx);
 
         if designer.config.table_name.is_some() {
-            designer.load_table_structure(StructureLoadReason::InitialOpen, cx);
+            designer.load_table_structure(StructureLoadReason::InitialOpen, window, cx);
         }
 
         designer
@@ -1216,6 +1216,7 @@ impl TableDesigner {
                                         }
                                         designer.load_table_structure(
                                             StructureLoadReason::AfterSave,
+                                            window,
                                             cx,
                                         );
                                     }
@@ -1444,7 +1445,7 @@ impl TableDesigner {
             return;
         }
 
-        self.load_table_structure(StructureLoadReason::ManualRefresh, cx);
+        self.load_table_structure(StructureLoadReason::ManualRefresh, window, cx);
     }
 
     fn confirm_refresh_structure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1465,7 +1466,11 @@ impl TableDesigner {
                     .on_click(move |_, window, cx| {
                         window.close_dialog(cx);
                         refresh_entity.update(cx, |designer, cx| {
-                            designer.load_table_structure(StructureLoadReason::ManualRefresh, cx);
+                            designer.load_table_structure(
+                                StructureLoadReason::ManualRefresh,
+                                window,
+                                cx,
+                            );
                         });
                     })
                     .into_any_element(),
@@ -1480,11 +1485,17 @@ impl TableDesigner {
         });
     }
 
-    fn load_table_structure(&mut self, reason: StructureLoadReason, cx: &mut Context<Self>) {
+    fn load_table_structure(
+        &mut self,
+        reason: StructureLoadReason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(table_name) = self.config.table_name.clone() else {
             return;
         };
 
+        let window_handle = window.window_handle();
         self.metadata_load_seq += 1;
         let load_seq = self.metadata_load_seq;
         self.structure_load.begin(reason);
@@ -1556,12 +1567,10 @@ impl TableDesigner {
                         let message = t!("Table.load_structure_failed", error = error.to_string())
                             .to_string();
                         let _ = cx.update(|cx| {
-                            if let Some(window_id) = cx.active_window() {
-                                cx.update_window(window_id, |_entity, window, cx| {
-                                    window.push_notification(message.clone(), cx);
-                                })
-                                .ok();
-                            }
+                            cx.update_window(window_handle, |_entity, window, cx| {
+                                window.push_notification(message.clone(), cx);
+                            })
+                            .ok();
                         });
                         let _ = this.update(cx, |designer, cx| {
                             designer.finish_structure_load(cx);
@@ -1583,79 +1592,82 @@ impl TableDesigner {
             );
 
             let _ = cx.update(|cx| {
-                if let Some(window_id) = cx.active_window() {
-                    cx.update_window(window_id, |_entity, window, cx| {
-                        // 元数据读取失败时必须可见：否则设计器只剩表头，
-                        // 用户看到空网格却不知道发生了错误。
-                        let mut failures: Vec<String> = Vec::new();
-                        let columns = match columns_result {
-                            Ok(columns) => Some(columns),
-                            Err(error) => {
-                                failures.push(error.to_string());
-                                None
-                            }
-                        };
-                        let indexes = match indexes_result {
-                            Ok(indexes) => Some(indexes),
-                            Err(error) => {
-                                failures.push(error.to_string());
-                                None
-                            }
-                        };
-                        if !failures.is_empty() {
-                            window.push_notification(
-                                t!("Table.load_structure_failed", error = failures.join("; "))
-                                    .to_string(),
-                                cx,
-                            );
+                cx.update_window(window_handle, |_entity, window, cx| {
+                    // 元数据读取失败时必须可见：否则设计器只剩表头，
+                    // 用户看到空网格却不知道发生了错误。
+                    let mut failures: Vec<String> = Vec::new();
+                    let columns = match columns_result {
+                        Ok(columns) => Some(columns),
+                        Err(error) => {
+                            failures.push(error.to_string());
+                            None
                         }
-                        let table_info = tables_result.ok().and_then(|tables| {
-                            find_loaded_table_info(tables, &table_name, schema_name.as_deref())
-                        });
+                    };
+                    let indexes = match indexes_result {
+                        Ok(indexes) => Some(indexes),
+                        Err(error) => {
+                            failures.push(error.to_string());
+                            None
+                        }
+                    };
+                    if !failures.is_empty() {
+                        window.push_notification(
+                            t!("Table.load_structure_failed", error = failures.join("; "))
+                                .to_string(),
+                            cx,
+                        );
+                    }
+                    let table_info = tables_result.ok().and_then(|tables| {
+                        find_loaded_table_info(tables, &table_name, schema_name.as_deref())
+                    });
 
-                        if let Some(ref cols) = columns {
-                            columns_editor.update(cx, |editor, cx| {
-                                editor.load_columns(cols.clone(), window, cx);
+                    if let Some(ref cols) = columns {
+                        columns_editor.update(cx, |editor, cx| {
+                            editor.load_columns(cols.clone(), window, cx);
+                        });
+                        tracing::warn!(
+                            target: "table_designer_diag",
+                            requested_columns = cols.len(),
+                            "[table_designer_diag] columns editor update completed"
+                        );
+                    }
+
+                    if let Some(ref idxs) = indexes {
+                        indexes_editor.update(cx, |editor, cx| {
+                            editor.load_indexes(idxs.clone(), window, cx);
+                        });
+                        tracing::warn!(
+                            target: "table_designer_diag",
+                            requested_indexes = idxs.len(),
+                            "[table_designer_diag] indexes editor update completed"
+                        );
+                    }
+
+                    if let Some(ref info) = table_info {
+                        if let Some(comment) = &info.comment {
+                            table_comment_input.update(cx, |input, cx| {
+                                input.set_value(comment.clone(), window, cx);
                             });
                         }
+                    }
 
-                        if let Some(ref idxs) = indexes {
-                            indexes_editor.update(cx, |editor, cx| {
-                                editor.load_indexes(idxs.clone(), window, cx);
-                            });
-                        }
-
-                        if let Some(ref info) = table_info {
-                            if let Some(comment) = &info.comment {
-                                table_comment_input.update(cx, |input, cx| {
-                                    input.set_value(comment.clone(), window, cx);
-                                });
-                            }
-                        }
-
-                        let _ = this.update(cx, |designer, cx| {
-                            let original_design = designer.build_original_design(
-                                columns.unwrap_or_default(),
-                                indexes.unwrap_or_default(),
-                                table_info.as_ref(),
-                                cx,
-                            );
-                            // issue #586：表自己的引擎/字符集/排序规则要回填到
-                            // 选项栏，新增列也默认继承它们；否则编辑既有表时只
-                            // 能看到设计器的默认值。
-                            let loaded_options = original_design.options.clone();
-                            designer.original_design = Some(original_design);
-                            designer.apply_loaded_table_options(&loaded_options, window, cx);
-                            designer.update_previews(window, cx);
-                            designer.finish_structure_load(cx);
-                        });
-                    })
-                } else {
                     let _ = this.update(cx, |designer, cx| {
+                        let original_design = designer.build_original_design(
+                            columns.unwrap_or_default(),
+                            indexes.unwrap_or_default(),
+                            table_info.as_ref(),
+                            cx,
+                        );
+                        // issue #586：表自己的引擎/字符集/排序规则要回填到
+                        // 选项栏，新增列也默认继承它们；否则编辑既有表时只
+                        // 能看到设计器的默认值。
+                        let loaded_options = original_design.options.clone();
+                        designer.original_design = Some(original_design);
+                        designer.apply_loaded_table_options(&loaded_options, window, cx);
+                        designer.update_previews(window, cx);
                         designer.finish_structure_load(cx);
                     });
-                    Err(anyhow::anyhow!("No active window"))
-                }
+                })
             });
         })
         .detach();
@@ -2567,6 +2579,12 @@ impl ColumnsEditor {
             let designer_ok = designer.clone();
             dialog
                 .title(t!("Table.batch_add_columns").to_string())
+                .confirm()
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text(t!("Common.confirm").to_string())
+                        .cancel_text(t!("Common.cancel").to_string()),
+                )
                 .overlay_closable(false)
                 .child(
                     v_flex().gap_2().child(Textarea::new(&names_input)).child(
@@ -3263,6 +3281,16 @@ impl ColumnsEditor {
         }
 
         self.update_filtered_indices(cx);
+        if !self.filtered_indices.is_empty() {
+            self.scroll_handle
+                .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        }
+        tracing::warn!(
+            target: "table_designer_diag",
+            loaded_columns = self.columns.len(),
+            filtered_columns = self.filtered_indices.len(),
+            "[table_designer_diag] columns editor loaded"
+        );
         cx.emit(ColumnsEditorEvent::Changed);
         cx.notify();
     }
@@ -4915,6 +4943,40 @@ mod tests {
         // 否则会一次性加出重复列，提交到数据库时才报错。
         let names = parse_batch_column_names("  name \n\nemail\nName\n  \ncreated_at\n");
         assert_eq!(vec!["name", "email", "created_at"], names);
+    }
+
+    #[test]
+    fn batch_add_columns_dialog_exposes_confirm_and_cancel_actions() {
+        let dialog = function_body(
+            include_str!("table_designer_tab.rs"),
+            "open_batch_add_columns_dialog",
+        );
+
+        assert!(dialog.contains(".confirm()"));
+        assert!(dialog.contains("DialogButtonProps::default()"));
+        assert!(dialog.contains("t!(\"Common.confirm\")"));
+        assert!(dialog.contains("t!(\"Common.cancel\")"));
+    }
+
+    #[test]
+    fn loading_columns_scrolls_the_list_back_to_the_first_row() {
+        let load_columns = function_body(include_str!("table_designer_tab.rs"), "load_columns");
+
+        assert!(load_columns.contains(".scroll_to_item(0, gpui::ScrollStrategy::Top)"));
+    }
+
+    #[test]
+    fn structure_load_updates_the_column_editor_from_loaded_metadata() {
+        let load_table_structure = function_body(
+            include_str!("table_designer_tab.rs"),
+            "load_table_structure",
+        );
+
+        assert!(load_table_structure.contains("editor.load_columns(cols.clone(), window, cx)"));
+        assert!(load_table_structure.contains("columns editor update completed"));
+        assert!(load_table_structure.contains("let window_handle = window.window_handle();"));
+        assert!(load_table_structure.contains("cx.update_window(window_handle"));
+        assert!(!load_table_structure.contains("cx.active_window()"));
     }
 
     #[test]
