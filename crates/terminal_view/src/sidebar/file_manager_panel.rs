@@ -8653,7 +8653,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn file_manager_asks_for_missing_credentials_instead_of_failing() {
         let source = include_str!("file_manager_panel.rs");
         assert!(source.contains("fn credential_prompt_required"));
@@ -8663,6 +8662,7 @@ mod tests {
         assert!(source.contains("FileManager.connect_credentials_title"));
     }
 
+    #[test]
     fn dragging_onto_the_same_directory_has_no_effect() {
         assert!(super::drag_move_has_no_effect(
             "/srv/app/a.txt",
