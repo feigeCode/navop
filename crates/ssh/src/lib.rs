@@ -6,6 +6,7 @@ mod dynamic_socks;
 mod host_key;
 mod interactive;
 mod mfa;
+mod ppk;
 mod remote_forwarding;
 mod session_manager;
 mod session_registry;

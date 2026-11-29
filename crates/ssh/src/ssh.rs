@@ -17,10 +17,7 @@ use x11_forwarding::{
     ForwardRequest, X11ForwardingStatus, X11Proxy, X11ProxyHandle, X11Resolution,
 };
 
-use crate::connection_error::{
-    add_jump_channel_rejected_hint, add_private_key_load_hint, is_ppk_key_file, looks_like_ppk_key,
-    ppk_unsupported_error,
-};
+use crate::connection_error::{add_jump_channel_rejected_hint, add_private_key_load_hint};
 use crate::remote_forwarding::RemoteForwardTarget;
 use crate::{
     HostKeyAcceptance, HostKeyDetails, HostKeyIdentity, HostKeyProxyType, HostKeyRoute,
@@ -1174,20 +1171,29 @@ fn private_key_for_auth(auth: &SshAuth) -> Result<PrivateKey> {
     }
 }
 
-/// 从文件加载私钥；先识别 PuTTY `.ppk` 并给出明确的转换引导。
+/// 从文件加载私钥；PuTTY `.ppk` 先转成 OpenSSH 再交给 russh 解析。
 fn load_private_key_file(path: PathBuf, passphrase: Option<&str>) -> Result<PrivateKey> {
-    if is_ppk_key_file(&path) {
-        return Err(ppk_unsupported_error());
+    if let Ok(content) = std::fs::read_to_string(&path) {
+        if crate::ppk::looks_like_ppk(&content) {
+            let converted = crate::ppk::convert_to_openssh(&content, passphrase)
+                .map_err(|error| add_private_key_load_hint(error))?;
+            return decode_secret_key(&converted, None)
+                .map_err(|error| add_private_key_load_hint(error.into()));
+        }
     }
     load_secret_key(path, passphrase).map_err(|error| add_private_key_load_hint(error.into()))
 }
 
-/// 从粘贴的文本解码私钥；先识别 PuTTY `.ppk` 并给出明确的转换引导。
+/// 从粘贴的文本解码私钥；PuTTY `.ppk` 先转成 OpenSSH 再交给 russh 解析。
 fn decode_private_key_content(content: &str, passphrase: Option<&str>) -> Result<PrivateKey> {
-    if looks_like_ppk_key(content) {
-        return Err(ppk_unsupported_error());
+    if crate::ppk::looks_like_ppk(content) {
+        let converted = crate::ppk::convert_to_openssh(content, passphrase)
+            .map_err(|error| add_private_key_load_hint(error))?;
+        return decode_secret_key(&converted, None)
+            .map_err(|error| add_private_key_load_hint(error.into()));
     }
-    decode_secret_key(content, passphrase).map_err(|error| add_private_key_load_hint(error.into()))
+    decode_secret_key(content, passphrase)
+        .map_err(|error| add_private_key_load_hint(error.into()))
 }
 
 /// 密码认证，并在连接启用了 MFA 回调时优先把认证交给 keyboard-interactive。
@@ -2309,19 +2315,16 @@ mod tests {
     }
 
     #[test]
-    fn ppk_private_key_content_has_a_conversion_hint() {
-        let error = private_key_for_auth(&SshAuth::PrivateKeyContent {
-            private_key: "PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\n".to_string(),
+    fn ppk_private_key_content_is_accepted_without_conversion_hint() {
+        // issue #558：带口令的 .ppk 应能直接用，不再要求用户装 PuTTYgen。
+        let ppk = include_str!("ppk_fixtures/ed25519_v3_plain.ppk");
+        let key = private_key_for_auth(&SshAuth::PrivateKeyContent {
+            private_key: ppk.to_string(),
             passphrase: None,
             certificate_path: None,
         })
-        .expect_err("PuTTY .ppk 私钥应被拒绝并给出转换提示");
-        let message = error.to_string();
-
-        assert!(
-            message.contains(".ppk") && message.contains("PuTTYgen"),
-            "错误信息应引导用 PuTTYgen 转换，实际: {message}"
-        );
+        .expect("PPK 私钥应能解析成功");
+        assert_eq!(key.algorithm(), russh::keys::Algorithm::Ed25519);
     }
 
     #[test]
