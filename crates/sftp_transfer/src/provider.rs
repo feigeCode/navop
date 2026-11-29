@@ -52,6 +52,9 @@ pub(crate) async fn connect_remote(
         SftpUploadConnection::Config(config) => {
             Ok(Box::new(RusshSftpClient::connect(config).await?))
         }
+        SftpUploadConnection::Scp(session_manager) => Ok(Box::new(
+            scp::ScpClient::connect_with_manager((*session_manager).clone()).await?,
+        )),
         SftpUploadConnection::Ftp(config) => Ok(Box::new(FtpClient::connect(config).await?)),
     }
 }

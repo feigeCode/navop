@@ -129,10 +129,12 @@ impl SftpView {
             endpoint.state = LeftRemoteConnectionState::Connecting;
             endpoint.loading = false;
         }
+        let is_scp = crate::ssh_config::remote_file_is_scp(&connection);
         let window_handle = self.window_handle.clone();
         let task = Tokio::spawn(cx, async move {
             let mut client: Box<dyn RemoteFileClient> = match ftp_config {
                 Some(ftp_config) => Box::new(FtpClient::connect(ftp_config).await?),
+                None if is_scp => Box::new(scp::ScpClient::connect(config).await?),
                 None => Box::new(RusshSftpClient::connect(config).await?),
             };
             // 优先使用配置的初始目录，解析失败时回退到服务器登录目录

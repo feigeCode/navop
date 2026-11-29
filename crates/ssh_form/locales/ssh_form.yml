@@ -748,6 +748,14 @@ SSH:
     en: SFTP
     zh-CN: SFTP
     zh-HK: SFTP
+  scp:
+    en: SCP
+    zh-CN: SCP
+    zh-HK: SCP
+  scp_desc:
+    en: SCP transfers files over the same SSH connection. Directory browsing relies on the remote ls command, and the server needs a working scp binary.
+    zh-CN: SCP 复用当前 SSH 连接传输文件；目录浏览依赖远端的 ls 命令，服务器需要安装可用的 scp。
+    zh-HK: SCP 重用目前 SSH 連線傳輸檔案；目錄瀏覽依賴遠端的 ls 命令，伺服器需要安裝可用的 scp。
   ftp:
     en: FTP / FTPS
     zh-CN: FTP / FTPS

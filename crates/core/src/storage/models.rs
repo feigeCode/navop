@@ -1783,17 +1783,23 @@ impl FtpParams {
 /// SSH/SFTP 连接记录上远程文件面板使用的协议。
 ///
 /// 一条 `ConnectionType::SshSftp` 连接记录的 SSH terminal 始终走 SSH，
-/// 远程文件面板可以在 SFTP 与 FTP/FTPS 之间选择；旧配置缺少该字段时默认 SFTP。
+/// 远程文件面板可以在 SFTP、SCP 与 FTP/FTPS 之间选择；旧配置缺少该字段时默认 SFTP。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemoteFileProtocol {
     #[default]
     Sftp,
+    /// SCP（rcp 协议）：复用 SSH 连接传文件，目录浏览靠远端 shell 命令。
+    Scp,
     Ftp,
 }
 
 impl RemoteFileProtocol {
     pub fn is_sftp(self) -> bool {
         matches!(self, Self::Sftp)
+    }
+
+    pub fn is_scp(self) -> bool {
+        matches!(self, Self::Scp)
     }
 
     pub fn is_ftp(self) -> bool {
@@ -5410,6 +5416,35 @@ mod serial_tests {
         let envelope = connection.remote_file_params().expect("params");
         assert_eq!(envelope.protocol, RemoteFileProtocol::Ftp);
         assert!(envelope.ftp.is_some());
+    }
+
+    #[test]
+    fn scp_remote_file_params_roundtrip() {
+        let mut params = ssh_params_for_remote_file_tests();
+        params.remote_file = Some(RemoteFileParams {
+            protocol: RemoteFileProtocol::Scp,
+            ftp: None,
+        });
+
+        let json = serde_json::to_string(&params).expect("serialize SshParams");
+        assert!(
+            json.contains("\"protocol\":\"Scp\""),
+            "SCP 协议必须以 Scp 字符串落库：{json}"
+        );
+        let parsed: SshParams = serde_json::from_str(&json).expect("deserialize SshParams");
+        assert_eq!(parsed.remote_file_protocol(), RemoteFileProtocol::Scp);
+        assert!(parsed.remote_file_protocol().is_scp());
+        assert!(!parsed.remote_file_protocol().is_ftp());
+        assert!(parsed.ftp_params().is_none());
+
+        let connection = StoredConnection::new_ssh("scp-host".to_string(), parsed, None);
+        assert_eq!(
+            connection.remote_file_protocol().expect("protocol"),
+            RemoteFileProtocol::Scp
+        );
+        let envelope = connection.remote_file_params().expect("params");
+        assert_eq!(envelope.protocol, RemoteFileProtocol::Scp);
+        assert!(envelope.ftp.is_none());
     }
 
     #[test]

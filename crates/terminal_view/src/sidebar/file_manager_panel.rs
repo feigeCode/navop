@@ -1760,9 +1760,24 @@ impl FileManagerPanel {
 
     // ── 连接管理 ──────────────────────────────────────────────
 
-    /// 传输请求的连接来源：FTP 协议走独立 FTP 连接，否则借共享 SSH 会话。
+    /// 传输请求的连接来源：FTP 走独立 FTP 连接，SCP 复用共享 SSH 会话，
+    /// 其余借共享 SSH 会话走 SFTP。
     fn upload_connection_source(&self) -> SftpUploadConnection {
-        SftpUploadConnection::for_endpoint(self.ftp_config.as_ref(), self.session_manager.clone())
+        if let Some(ftp) = self.ftp_config.as_ref() {
+            return SftpUploadConnection::Ftp(ftp.clone());
+        }
+        if self.remote_file_is_scp() {
+            return SftpUploadConnection::Scp(self.session_manager.clone());
+        }
+        SftpUploadConnection::for_endpoint(None, self.session_manager.clone())
+    }
+
+    /// 连接记录的远程文件协议是否为 SCP。
+    fn remote_file_is_scp(&self) -> bool {
+        self.stored_connection
+            .remote_file_protocol()
+            .map(|protocol| protocol.is_scp())
+            .unwrap_or(false)
     }
 
     /// 建立远程文件连接
@@ -1942,6 +1957,7 @@ impl FileManagerPanel {
         let initial_dir = self.working_dir_hint.clone();
         let session_manager = self.session_manager.clone();
         let ftp_config = self.ftp_config.clone();
+        let is_scp = self.remote_file_is_scp();
         let task = Tokio::spawn(cx, async move {
             // FTP 独立建连：终端工作目录（working_dir_hint 来自 SSH 会话）对 FTP 无意义，
             // 初始路径使用服务器登录目录。
@@ -1953,6 +1969,21 @@ impl FileManagerPanel {
                         .realpath(".")
                         .await
                         .unwrap_or_else(|_| "/".to_string());
+                    (client, real_path)
+                }
+                None if is_scp => {
+                    // SCP 复用共享 SSH 会话：认证与终端一致，不额外建连。
+                    let manager: SshSessionManager = (*session_manager).clone();
+                    let mut client: Box<dyn RemoteFileClient> =
+                        Box::new(scp::ScpClient::connect_with_manager(manager).await?);
+                    let real_path = if let Some(dir) = initial_dir {
+                        dir
+                    } else {
+                        client
+                            .realpath(".")
+                            .await
+                            .unwrap_or_else(|_| "/".to_string())
+                    };
                     (client, real_path)
                 }
                 None => {

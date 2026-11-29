@@ -230,10 +230,11 @@ struct TransferClientPool {
     state: Mutex<TransferClientPoolState<SharedRemoteFileClient>>,
 }
 
-/// 传输连接池的建连来源：SFTP 走 SSH，FTP 走独立 FTP 连接。
+/// 传输连接池的建连来源：SFTP/SCP 走 SSH，FTP 走独立 FTP 连接。
 #[derive(Clone)]
 enum TransferClientSource {
     Ssh(SshConnectConfig),
+    Scp(SshConnectConfig),
     Ftp(FtpConnectConfig),
 }
 
@@ -246,6 +247,10 @@ impl TransferClientSource {
             match source {
                 TransferClientSource::Ssh(config) => {
                     Ok(Box::new(RusshSftpClient::connect(config).await?)
+                        as Box<dyn RemoteFileClient>)
+                }
+                TransferClientSource::Scp(config) => {
+                    Ok(Box::new(scp::ScpClient::connect(config).await?)
                         as Box<dyn RemoteFileClient>)
                 }
                 TransferClientSource::Ftp(config) => {
@@ -681,6 +686,11 @@ pub async fn connect_remote_file_client(
         ))));
     }
     let config = ssh_config::ssh_config_for(connection)?;
+    if ssh_config::remote_file_is_scp(connection) {
+        return Ok(Arc::new(Mutex::new(Box::new(
+            scp::ScpClient::connect(config).await?,
+        ))));
+    }
     Ok(Arc::new(Mutex::new(Box::new(
         RusshSftpClient::connect(config).await?,
     ))))
@@ -2149,6 +2159,7 @@ impl SftpView {
         self.set_connection_state(ConnectionState::Connecting, cx);
         let mut config = self.sftp_config.clone();
         let ftp_config = self.remote_file_ftp.clone();
+        let is_scp = ssh_config::remote_file_is_scp(&self.stored_connection);
         config.keyboard_interactive_responder = self
             .sftp_mfa_responder_for(
                 &self.stored_connection,
@@ -2168,6 +2179,12 @@ impl SftpView {
                 ftp_config.as_ref().expect("checked").host,
                 ftp_config.as_ref().expect("checked").port
             );
+        } else if is_scp {
+            tracing::info!(
+                "Connecting to SCP server: {}@{}",
+                config.username,
+                config.host
+            );
         } else {
             tracing::info!(
                 "Connecting to SFTP server: {}@{}",
@@ -2179,6 +2196,7 @@ impl SftpView {
         let task = Tokio::spawn(cx, async move {
             let mut client: Box<dyn RemoteFileClient> = match ftp_config {
                 Some(ftp_config) => Box::new(FtpClient::connect(ftp_config).await?),
+                None if is_scp => Box::new(scp::ScpClient::connect(config).await?),
                 None => Box::new(RusshSftpClient::connect(config).await?),
             };
             // 连接成功后确定远端工作目录：优先使用配置的初始目录，否则使用服务器登录目录
@@ -2347,11 +2365,13 @@ impl SftpView {
     }
 
     fn replace_transfer_client_pool(&mut self, cx: &mut Context<Self>) {
-        let source = self
-            .remote_file_ftp
-            .clone()
-            .map(TransferClientSource::Ftp)
-            .unwrap_or_else(|| TransferClientSource::Ssh(self.sftp_config.clone()));
+        let source = if let Some(ftp) = self.remote_file_ftp.clone() {
+            TransferClientSource::Ftp(ftp)
+        } else if ssh_config::remote_file_is_scp(&self.stored_connection) {
+            TransferClientSource::Scp(self.sftp_config.clone())
+        } else {
+            TransferClientSource::Ssh(self.sftp_config.clone())
+        };
         let retired_pool = std::mem::replace(
             &mut self.transfer_client_pool,
             Arc::new(TransferClientPool::new(source, MAX_CONCURRENT_TRANSFERS)),
@@ -3736,12 +3756,17 @@ impl SftpView {
             .detach();
     }
 
-    /// 传输队列的连接来源：FTP 协议走独立 FTP 连接，SFTP 走 SSH 配置。
+    /// 传输队列的连接来源：FTP 协议走独立 FTP 连接，SCP/SFTP 走 SSH 配置。
     fn remote_file_connection_source(&self) -> SftpUploadConnection {
-        match self.remote_file_ftp.as_ref() {
-            Some(ftp) => SftpUploadConnection::Ftp(ftp.clone()),
-            None => SftpUploadConnection::Config(self.sftp_config.clone()),
+        if let Some(ftp) = self.remote_file_ftp.as_ref() {
+            return SftpUploadConnection::Ftp(ftp.clone());
         }
+        if ssh_config::remote_file_is_scp(&self.stored_connection) {
+            return SftpUploadConnection::Scp(Arc::new(SshSessionManager::new(
+                self.sftp_config.clone(),
+            )));
+        }
+        SftpUploadConnection::Config(self.sftp_config.clone())
     }
 
     /// 将指定的本地路径上传到远程目录

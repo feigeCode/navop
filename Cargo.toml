@@ -59,6 +59,7 @@ members = [
     "crates/x11_forwarding",
     "crates/x11_component",
     "crates/sftp",
+    "crates/scp",
     "crates/ftp",
     "crates/sftp_transfer",
     "crates/sftp_view",
@@ -192,6 +193,7 @@ libloading = "0.8.9"
 libc = "0.2"
 zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
 sftp = { path = "crates/sftp" }
+scp = { path = "crates/scp" }
 ftp = { path = "crates/ftp" }
 sftp_transfer = { path = "crates/sftp_transfer" }
 terminal = { path = "crates/terminal" }

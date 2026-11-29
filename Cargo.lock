@@ -12762,6 +12762,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "scp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "rand 0.10.3",
+ "russh",
+ "sftp",
+ "ssh",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "screencapturekit"
 version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13135,6 +13150,7 @@ dependencies = [
  "ftp",
  "gpui-fast",
  "one-core",
+ "scp",
  "serde_json",
  "sftp",
  "ssh",
@@ -13161,6 +13177,7 @@ dependencies = [
  "remote_file_editor",
  "remote_image_preview",
  "rust-i18n",
+ "scp",
  "serde",
  "serde_json",
  "sftp",
@@ -14318,6 +14335,7 @@ dependencies = [
  "remote_file_editor",
  "remote_image_preview",
  "rust-i18n",
+ "scp",
  "serde",
  "serde_json",
  "serialport",

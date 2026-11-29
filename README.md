@@ -33,6 +33,7 @@
     <img src="https://img.shields.io/badge/MQTT-660066?logo=mqtt&logoColor=white" alt="MQTT" />
     <img src="https://img.shields.io/badge/SSH-111827?logo=gnubash&logoColor=white" alt="SSH" />
     <img src="https://img.shields.io/badge/SFTP-2563EB?logo=filezilla&logoColor=white" alt="SFTP" />
+    <img src="https://img.shields.io/badge/SCP-0EA5E9" alt="SCP" />
     <img src="https://img.shields.io/badge/FTP%2FFTPS-3B82F6" alt="FTP/FTPS" />
     <img src="https://img.shields.io/badge/Port%20Forwarding-0F766E" alt="Port Forwarding" />
     <img src="https://img.shields.io/badge/RDP-0078D4" alt="RDP" />
@@ -102,7 +103,7 @@ Why it is built this way:
 - **Databases** — MySQL, PostgreSQL, MariaDB, SQLite, DuckDB, SQL Server, Oracle, ClickHouse, TDengine; Dameng, KingbaseES, GBase, OceanBase, openGauss, IoTDB, and Oscar via extension drivers. SQL editor with plans, import/export, schema and data compare, ER diagrams.
 - **Redis, MongoDB, MQTT** — key/value and document browsing plus MQTT pub/sub through an extension.
 - **SSH and terminals** — local and remote shells, split panes, quick commands, broadcast input, session recording, and searchable logs.
-- **Files and remote access** — SFTP/FTP/FTPS with remote editing, port forwarding, X11, RDP/VNC, Telnet, and serial.
+- **Files and remote access** — SFTP/SCP/FTP/FTPS with remote editing, port forwarding, X11, RDP/VNC, Telnet, and serial.
 - **AI and automation** — SQL generation and analysis, charts, terminal help, ACP agents (Codex, Claude Code, OpenCode), Agent Hub, and Public MCP.
 - **Desktop and teams** — native themes, English/简体中文/繁體中文, encrypted sync, shared connections, extension marketplace, and Markdown notes.
 

@@ -173,10 +173,12 @@ impl SelectItem for TerminalEncodingSelectItem {
     }
 }
 
-/// 远程文件协议选择（同一连接记录内切换 SFTP / FTP）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 远程文件协议选择（同一连接记录内切换 SFTP / SCP / FTP）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RemoteFileProtocolSelection {
+    #[default]
     Sftp,
+    Scp,
     Ftp,
 }
 
@@ -191,6 +193,7 @@ impl SelectItem for RemoteFileProtocolSelectItem {
     fn title(&self) -> SharedString {
         match self.protocol {
             RemoteFileProtocolSelection::Sftp => t!("SSH.sftp").to_string().into(),
+            RemoteFileProtocolSelection::Scp => t!("SSH.scp").to_string().into(),
             RemoteFileProtocolSelection::Ftp => t!("SSH.ftp").to_string().into(),
         }
     }
@@ -1098,6 +1101,7 @@ impl SshFormWindow {
 
         let remote_file_protocol_items = [
             RemoteFileProtocolSelection::Sftp,
+            RemoteFileProtocolSelection::Scp,
             RemoteFileProtocolSelection::Ftp,
         ]
         .iter()
@@ -1347,6 +1351,16 @@ impl SshFormWindow {
                             ftp_use_tls = ftp.use_tls;
                             ftp_credential_reference = ftp.credential_reference.clone();
                         }
+                    } else if remote_file.protocol
+                        == one_core::storage::models::RemoteFileProtocol::Scp
+                    {
+                        remote_file_protocol_select.update(cx, |select, cx| {
+                            select.set_selected_value(
+                                &RemoteFileProtocolSelection::Scp,
+                                window,
+                                cx,
+                            );
+                        });
                     }
                 }
 
@@ -1962,6 +1976,11 @@ impl SshFormWindow {
                 .unwrap_or(RemoteFileProtocolSelection::Sftp);
             match protocol {
                 RemoteFileProtocolSelection::Sftp => None,
+                // SCP 复用 SSH 连接的认证信息，不需要额外的连接参数。
+                RemoteFileProtocolSelection::Scp => Some(RemoteFileParams {
+                    protocol: StoredRemoteFileProtocol::Scp,
+                    ftp: None,
+                }),
                 RemoteFileProtocolSelection::Ftp => {
                     let ftp_host = self
                         .ftp_host_input
@@ -3894,12 +3913,14 @@ impl SshFormWindow {
     ///
     /// SFTP 与 FTP 两个分支互斥渲染；切换协议只改变可见性，不会清空另一侧已填内容。
     fn render_remote_files_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_ftp = self
+        let protocol = self
             .remote_file_protocol_select
             .read(cx)
             .selected_value()
             .copied()
-            .is_some_and(|protocol| protocol == RemoteFileProtocolSelection::Ftp);
+            .unwrap_or_default();
+        let is_scp = protocol == RemoteFileProtocolSelection::Scp;
+        let is_ftp = protocol == RemoteFileProtocolSelection::Ftp;
         let use_custom = self.sftp_account_use_custom;
 
         let sftp_branch = v_flex()
@@ -3955,6 +3976,27 @@ impl SshFormWindow {
                     ),
                 )
             });
+
+        // SCP 复用 SSH 连接的认证信息，只需说明它的能力边界。
+        let scp_branch = v_flex()
+            .debug_selector(|| "ssh-remote-files-scp-branch".to_string())
+            .w_full()
+            .gap_2()
+            .child(
+                self.render_form_row(
+                    &t!("SSH.sftp_default_directory"),
+                    self.render_form_input(&self.sftp_default_directory_input),
+                )
+                .debug_selector(|| "ssh-scp-default-directory-row".to_string()),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("SSH.scp_desc").to_string()),
+            );
 
         let ftp_username_referenced = self
             .ftp_credential_picker
@@ -4073,7 +4115,10 @@ impl SshFormWindow {
                 )
                 .debug_selector(|| "ssh-open-mode-row".to_string()),
             )
-            .when(!is_ftp, move |this| this.child(sftp_branch))
+            .when(protocol == RemoteFileProtocolSelection::Sftp, move |this| {
+                this.child(sftp_branch)
+            })
+            .when(is_scp, move |this| this.child(scp_branch))
             .when(is_ftp, move |this| this.child(ftp_branch))
     }
 
@@ -6473,6 +6518,47 @@ mod tests {
         assert_eq!(ftp.username, "deploy");
 
         // 仍保存为 SshSftp 连接类型，不产生独立的 FTP 连接类型。
+        let conn = StoredConnection::new_ssh("same-record".to_string(), built, None);
+        assert_eq!(conn.connection_type, ConnectionType::SshSftp);
+    }
+
+    #[gpui::test]
+    fn ssh_form_saves_scp_protocol_without_extra_params(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let mut params = sample_params();
+        params.remote_file = Some(RemoteFileParams {
+            protocol: StoredRemoteFileProtocol::Scp,
+            ftp: None,
+        });
+        let initial_connection = StoredConnection::new_ssh("scp-file".to_string(), params, None);
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            super::SshFormWindow::new(
+                super::SshFormWindowConfig {
+                    initial_workspace_id: None,
+                    editing_connection: Some(initial_connection.clone()),
+                    initial_connection: None,
+                    on_saved: None,
+                    workspaces: Vec::new(),
+                    teams: Vec::new(),
+                },
+                window,
+                cx,
+            )
+        });
+
+        // 编辑已有 SCP 连接：回填后原样保存，且不写入 FTP 参数。
+        let built = form
+            .read_with(cx, |form, cx| form.build_ssh_params(cx))
+            .expect("SCP 连接应能构建参数");
+        assert_eq!(built.remote_file_protocol(), StoredRemoteFileProtocol::Scp);
+        assert!(built.ftp_params().is_none());
+        let envelope = built.remote_file.as_ref().expect("SCP 协议应写入 envelope");
+        assert_eq!(envelope.protocol, StoredRemoteFileProtocol::Scp);
+        assert!(envelope.ftp.is_none());
+
         let conn = StoredConnection::new_ssh("same-record".to_string(), built, None);
         assert_eq!(conn.connection_type, ConnectionType::SshSftp);
     }
