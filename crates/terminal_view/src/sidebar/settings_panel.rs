@@ -11,7 +11,7 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme, Colorize, Icon, Sizable, Size, WindowExt,
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     color_picker::{ColorPicker, ColorPickerState},
     dialog::DialogButtonProps,
     h_flex,
@@ -754,7 +754,10 @@ impl SettingsPanel {
             t!("CustomHighlight.add_rule_title").to_string()
         };
 
+        let dialog_colors = self.colors();
         window.open_dialog(cx, move |dialog, window, _cx| {
+            let dialog_button_style =
+                dialog_colors.icon_button_variant(dialog_colors.foreground, _cx);
             let view_ok = view.clone();
             let pattern_ok = pattern_state.clone();
             let foreground_ok = foreground_state.clone();
@@ -799,6 +802,7 @@ impl SettingsPanel {
                                                     )
                                                     .label(t!("Common.none").to_string())
                                                     .ghost()
+                                                    .custom(dialog_button_style.clone())
                                                     .xsmall()
                                                     .on_click(window.listener_for(
                                                         &foreground_clear,
@@ -829,6 +833,7 @@ impl SettingsPanel {
                                                     )
                                                     .label(t!("Common.none").to_string())
                                                     .ghost()
+                                                    .custom(dialog_button_style.clone())
                                                     .xsmall()
                                                     .on_click(window.listener_for(
                                                         &background_clear,
@@ -934,6 +939,14 @@ impl SettingsPanel {
 
     fn colors(&self) -> TerminalColors {
         self.current_theme.colors()
+    }
+
+    /// 侧边栏内联按钮的变体：ghost 变体读全局应用主题前景色，
+    /// 浅色应用主题 + 深色终端主题时按钮文字会变成近背景的暗字，
+    /// 所以这里显式用终端前景色（与 `TerminalColors::icon_button_variant` 同一套用法）。
+    fn inline_ghost_variant(&self, cx: &App) -> ButtonCustomVariant {
+        self.colors()
+            .icon_button_variant(self.colors().foreground, cx)
     }
 
     /// 渲染主题项
@@ -1053,6 +1066,8 @@ impl SettingsPanel {
                     .child(
                         NumberInput::new(&self.font_size_input_state)
                             .small()
+                            .appearance(false)
+                            .text_color(fg)
                             .suffix(div().text_xs().text_color(muted_fg).child("px")),
                     ),
             )
@@ -1070,6 +1085,7 @@ impl SettingsPanel {
                     .child(
                         Select::new(&self.font_select_state)
                             .small()
+                            .appearance(false)
                             .text_color(fg)
                             .placeholder(t!("Settings.font_family_placeholder")),
                     ),
@@ -1099,6 +1115,8 @@ impl SettingsPanel {
                     .child(
                         NumberInput::new(&self.scrollback_lines_input_state)
                             .small()
+                            .appearance(false)
+                            .text_color(colors.foreground)
                             .suffix(
                                 div()
                                     .text_xs()
@@ -1161,7 +1179,13 @@ impl SettingsPanel {
                                     .text_color(muted_fg)
                                     .child(t!("Settings.tmux_socket")),
                             )
-                            .child(Input::new(&self.tmux_socket_input_state).small().w_full())
+                            .child(
+                                Input::new(&self.tmux_socket_input_state)
+                                    .small()
+                                    .appearance(false)
+                                    .text_color(colors.foreground)
+                                    .w_full(),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -1631,6 +1655,7 @@ impl SettingsPanel {
                                 )))
                                 .label(t!("CustomHighlight.actions.edit").to_string())
                                 .ghost()
+                                .custom(self.inline_ghost_variant(cx))
                                 .xsmall()
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
@@ -1644,6 +1669,7 @@ impl SettingsPanel {
                                 )))
                                 .label(t!("CustomHighlight.actions.delete").to_string())
                                 .ghost()
+                                .custom(self.inline_ghost_variant(cx))
                                 .xsmall()
                                 .on_click(cx.listener(
                                     move |this, _, _window, cx| {
@@ -1737,6 +1763,7 @@ impl SettingsPanel {
                         Button::new("custom-highlight-add")
                             .label(t!("CustomHighlight.add_rule").to_string())
                             .ghost()
+                            .custom(self.inline_ghost_variant(cx))
                             .xsmall()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_rule_editor(None, window, cx);

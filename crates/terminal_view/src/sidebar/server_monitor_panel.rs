@@ -1047,7 +1047,7 @@ impl ServerMonitorPanel {
         }
     }
 
-    fn render_preparing(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_preparing(&self) -> impl IntoElement {
         v_flex()
             .size_full()
             .items_center()
@@ -1057,7 +1057,7 @@ impl ServerMonitorPanel {
             .child(
                 div()
                     .text_sm()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(self.colors.muted_foreground)
                     .child(t!("ServerMonitor.preparing")),
             )
     }
@@ -1234,7 +1234,7 @@ impl ServerMonitorPanel {
             .unwrap_or_default();
 
         if devices.is_empty() {
-            return placeholder(t!("ServerMonitor.unavailable"), cx);
+            return placeholder(t!("ServerMonitor.unavailable"), &self.colors);
         }
 
         v_flex()
@@ -1376,7 +1376,7 @@ impl ServerMonitorPanel {
             .into_any_element()
     }
 
-    fn render_cpu_chart(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_cpu_chart(&self, _cx: &mut Context<Self>) -> AnyElement {
         let cpu_usage = self
             .current_stats
             .as_ref()
@@ -1385,8 +1385,8 @@ impl ServerMonitorPanel {
         if self.cpu_history.is_empty() {
             return cpu_usage
                 .filter(|usage| !usage.cores.is_empty())
-                .map(|usage| render_cpu_core_grid(&usage.cores, cx))
-                .unwrap_or_else(|| placeholder(t!("ServerMonitor.awaiting_data"), cx));
+                .map(|usage| render_cpu_core_grid(&usage.cores, &self.colors))
+                .unwrap_or_else(|| placeholder(t!("ServerMonitor.awaiting_data"), &self.colors));
         }
 
         cpu_usage
@@ -1394,11 +1394,11 @@ impl ServerMonitorPanel {
             .map(|usage| {
                 v_flex()
                     .gap_3()
-                    .child(render_cpu_history_chart(&self.cpu_history, cx))
-                    .child(render_cpu_core_grid(&usage.cores, cx))
+                    .child(render_cpu_history_chart(&self.cpu_history, &self.colors))
+                    .child(render_cpu_core_grid(&usage.cores, &self.colors))
                     .into_any_element()
             })
-            .unwrap_or_else(|| render_cpu_history_chart(&self.cpu_history, cx))
+            .unwrap_or_else(|| render_cpu_history_chart(&self.cpu_history, &self.colors))
     }
 
     fn render_memory_chart(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1407,7 +1407,7 @@ impl ServerMonitorPanel {
             .as_ref()
             .and_then(|stats| stats.memory.as_ref())
         else {
-            return placeholder(t!("ServerMonitor.unavailable"), cx);
+            return placeholder(t!("ServerMonitor.unavailable"), &self.colors);
         };
 
         let segments = vec![
@@ -1439,7 +1439,7 @@ impl ServerMonitorPanel {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_color(self.colors.muted_foreground)
                                     .child(format!(
                                         "{} {}",
                                         segment.label,
@@ -1451,7 +1451,7 @@ impl ServerMonitorPanel {
             .into_any_element()
     }
 
-    fn render_disk_list(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_disk_list(&self, _cx: &mut Context<Self>) -> AnyElement {
         let disks = self
             .current_stats
             .as_ref()
@@ -1459,7 +1459,7 @@ impl ServerMonitorPanel {
             .unwrap_or_default();
 
         if disks.is_empty() {
-            return placeholder(t!("ServerMonitor.unavailable"), cx);
+            return placeholder(t!("ServerMonitor.unavailable"), &self.colors);
         }
 
         v_flex()
@@ -1475,7 +1475,7 @@ impl ServerMonitorPanel {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_color(self.colors.muted_foreground)
                                     .child(format!(
                                         "{:.0}% · {}",
                                         disk.percent,
@@ -1485,7 +1485,7 @@ impl ServerMonitorPanel {
                     )
                     .child(
                         Progress::new(SharedString::from(format!("disk-{mount}")))
-                            .color(cx.theme().chart_1)
+                            .color(self.colors.accent)
                             .value(disk.percent as f32),
                     )
             }))
@@ -1494,7 +1494,7 @@ impl ServerMonitorPanel {
 
     fn render_network_chart(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.rx_history.is_empty() || self.tx_history.is_empty() {
-            return placeholder(t!("ServerMonitor.awaiting_data"), cx);
+            return placeholder(t!("ServerMonitor.awaiting_data"), &self.colors);
         }
 
         let points = network_history_points(&self.rx_history, &self.tx_history);
@@ -1513,13 +1513,13 @@ impl ServerMonitorPanel {
             .into_any_element()
     }
 
-    fn render_process_lists(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_process_lists(&self, _cx: &mut Context<Self>) -> AnyElement {
         let Some(process) = self
             .current_stats
             .as_ref()
             .and_then(|stats| stats.process.as_ref())
         else {
-            return placeholder(t!("ServerMonitor.unavailable"), cx);
+            return placeholder(t!("ServerMonitor.unavailable"), &self.colors);
         };
 
         h_flex()
@@ -1573,7 +1573,7 @@ impl Render for ServerMonitorPanel {
                             .p_3()
                             .gap_3()
                             .child(if self.preparing {
-                                self.render_preparing(cx).into_any_element()
+                                self.render_preparing().into_any_element()
                             } else if self.monitor_enabled {
                                 self.render_active_monitor_tab(cx)
                             } else {
@@ -1693,16 +1693,13 @@ fn accelerator_environment_text(device: &AcceleratorStats) -> String {
     values.join(" · ")
 }
 
-fn render_cpu_core_grid(
-    cores: &[CpuUsageCore],
-    cx: &mut Context<ServerMonitorPanel>,
-) -> AnyElement {
+fn render_cpu_core_grid(cores: &[CpuUsageCore], colors: &TerminalColors) -> AnyElement {
     v_flex()
         .gap_2()
         .child(
             div()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(colors.muted_foreground)
                 .child(t!("ServerMonitor.per_core").to_string()),
         )
         .child(
@@ -1723,13 +1720,13 @@ fn render_cpu_core_grid(
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .text_color(colors.muted_foreground)
                                         .child(format!("{value:.1}%")),
                                 ),
                         )
                         .child(
                             Progress::new(SharedString::from(format!("cpu-core-{label}")))
-                                .color(cx.theme().chart_1)
+                                .color(colors.accent)
                                 .value(value as f32),
                         )
                 })),
@@ -1737,30 +1734,31 @@ fn render_cpu_core_grid(
         .into_any_element()
 }
 
-fn render_cpu_history_chart(values: &[f64], cx: &App) -> AnyElement {
+fn render_cpu_history_chart(values: &[f64], colors: &TerminalColors) -> AnyElement {
     let points = history_points(values);
+    let stroke = colors.accent;
     div()
         .h(px(120.0))
         .child(
             AreaChart::new(points)
                 .x(|point| point.label.clone())
                 .y(|point| point.value)
-                .stroke(cx.theme().chart_1)
+                .stroke(stroke)
                 .fill(linear_gradient(
                     0.0,
-                    linear_color_stop(cx.theme().chart_1.opacity(0.35), 1.0),
-                    linear_color_stop(cx.theme().background.opacity(0.1), 0.0),
+                    linear_color_stop(stroke.opacity(0.35), 1.0),
+                    linear_color_stop(colors.background.opacity(0.1), 0.0),
                 ))
                 // Keep the Y axis stable at 0..100 so idle CPUs still render a visible chart.
                 .y(|point| point.ceiling)
-                .stroke(cx.theme().chart_1.opacity(0.0))
-                .fill(cx.theme().chart_1.opacity(0.0))
+                .stroke(stroke.opacity(0.0))
+                .fill(stroke.opacity(0.0))
                 .tick_margin(history_tick_margin(values.len())),
         )
         .into_any_element()
 }
 
-fn placeholder(message: impl Into<SharedString>, cx: &App) -> AnyElement {
+fn placeholder(message: impl Into<SharedString>, colors: &TerminalColors) -> AnyElement {
     let message: SharedString = message.into();
     div()
         .h(px(72.0))
@@ -1768,7 +1766,7 @@ fn placeholder(message: impl Into<SharedString>, cx: &App) -> AnyElement {
         .items_center()
         .justify_center()
         .text_xs()
-        .text_color(cx.theme().muted_foreground)
+        .text_color(colors.muted_foreground)
         .child(message)
         .into_any_element()
 }
@@ -3432,5 +3430,32 @@ accelerators:
             "不得保留向远端部署 collect.sh 的写入逻辑"
         );
         assert!(source.contains("sh -s"), "采集必须走 sh -s 会话推送");
+    }
+
+    /// 监控面板是终端侧边栏的一部分，内联文字必须用终端配色：
+    /// 浅色应用主题 + 深色终端主题时，应用主题的 muted_foreground 会落在
+    /// 深色卡片上变成低对比度的灰字（用户反馈的「侧边栏主题色错乱」）。
+    #[test]
+    fn neutral_text_uses_terminal_colors() {
+        // 断言只看 UI 源码段，避免把测试里的字面量自身算成命中。
+        let source = include_str!("server_monitor_panel.rs");
+        let source = source.split("\nmod tests {").next().unwrap_or(source);
+        assert!(
+            !source.contains("text_color(cx.theme().muted_foreground)"),
+            "次要文字应使用 TerminalColors.muted_foreground"
+        );
+        assert!(
+            source.contains(
+                "fn placeholder(message: impl Into<SharedString>, colors: &TerminalColors)"
+            )
+        );
+        assert!(
+            source.contains(
+                "fn render_cpu_core_grid(cores: &[CpuUsageCore], colors: &TerminalColors)"
+            )
+        );
+        assert!(
+            source.contains("fn render_cpu_history_chart(values: &[f64], colors: &TerminalColors)")
+        );
     }
 }

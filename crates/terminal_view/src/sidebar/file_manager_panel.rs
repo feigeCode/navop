@@ -10,14 +10,13 @@ use crate::transfer_notice::{TransferAction, transfer_finish_notification};
 use chrono::{DateTime, Local};
 use ftp::{FtpClient, FtpConnectConfig};
 use gpui::{
-    Anchor, AnyWindowHandle, App, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths,
+    Anchor, AnyElement, AnyWindowHandle, App, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths,
     FocusHandle, Focusable, Hsla, IntoElement, KeyBinding, ListSizingBehavior, MouseButton,
     MouseDownEvent, ParentElement, PathPromptOptions, Render, SharedString, Styled,
     UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, InteractiveElementExt, Sizable, Size, WindowExt,
-    breadcrumb::{Breadcrumb, BreadcrumbItem},
     button::{Button, ButtonVariants},
     dialog::DialogButtonProps,
     h_flex,
@@ -1173,14 +1172,87 @@ fn is_valid_entry_name(name: &str) -> bool {
         && !name.contains('\0')
 }
 
-fn breadcrumb_item(label: impl Into<SharedString>) -> BreadcrumbItem {
-    const BREADCRUMB_ITEM_MAX_WIDTH: f32 = 180.;
+/// 单个面包屑段的最大宽度：再长就省略，避免挤占右侧收藏/关闭按钮。
+const PATH_BREADCRUMB_ITEM_MAX_WIDTH: f32 = 180.;
 
-    BreadcrumbItem::new(label)
-        .flex_shrink_1()
-        .min_w(px(0.))
-        .max_w(px(BREADCRUMB_ITEM_MAX_WIDTH))
-        .truncate()
+/// 路径面包屑中单个可见段。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PathBreadcrumbSegment {
+    /// 展示文本；`...` 表示被省略的中间段。
+    pub(crate) label: String,
+    /// 点击后跳转的目标路径；`None` 表示该段不可点击。
+    pub(crate) target: Option<String>,
+    /// 是否为当前目录（最后一段，用主前景色高亮）。
+    pub(crate) is_current: bool,
+}
+
+/// 把路径切成面包屑段。
+///
+/// 这里不复用 gpui-component 的 `Breadcrumb`：它把当前段画成**应用主题**的
+/// `foreground`、把分隔符和祖先段画成应用主题的 `muted_foreground`，而终端
+/// 侧边栏统一使用终端配色。浅色应用主题 + 深色终端主题时，当前目录会被画成
+/// 近背景色而完全不可见（issue #634 反馈的「路径栏主题色错乱」）。
+fn path_breadcrumb_segments(current_path: &str) -> Vec<PathBreadcrumbSegment> {
+    const MAX_VISIBLE: usize = 4;
+
+    if current_path == "." {
+        return vec![PathBreadcrumbSegment {
+            label: ".".to_string(),
+            target: None,
+            is_current: true,
+        }];
+    }
+
+    let parts: Vec<&str> = current_path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let starts_with_slash = current_path.starts_with('/');
+    let total = parts.len() + usize::from(starts_with_slash);
+
+    let mut segments = Vec::new();
+    if starts_with_slash {
+        segments.push(PathBreadcrumbSegment {
+            label: "/".to_string(),
+            target: Some("/".to_string()),
+            is_current: false,
+        });
+    }
+
+    let push_part = |segments: &mut Vec<PathBreadcrumbSegment>, index: usize| {
+        let target = if starts_with_slash {
+            format!("/{}", parts[..=index].join("/"))
+        } else {
+            parts[..=index].join("/")
+        };
+        segments.push(PathBreadcrumbSegment {
+            label: parts[index].to_string(),
+            target: Some(target),
+            is_current: false,
+        });
+    };
+
+    if total <= MAX_VISIBLE {
+        for index in 0..parts.len() {
+            push_part(&mut segments, index);
+        }
+    } else {
+        // 超出可见数量时保留根段，中间折叠成不可点击的省略号。
+        segments.push(PathBreadcrumbSegment {
+            label: "...".to_string(),
+            target: None,
+            is_current: false,
+        });
+        let visible_start = parts.len().saturating_sub(MAX_VISIBLE - 2);
+        for index in visible_start..parts.len() {
+            push_part(&mut segments, index);
+        }
+    }
+
+    if let Some(last) = segments.last_mut() {
+        last.is_current = true;
+    }
+    segments
 }
 
 /// 判断传输错误是否为取消
@@ -2667,77 +2739,72 @@ impl FileManagerPanel {
         }
     }
 
-    fn render_path_breadcrumb(&self, cx: &mut Context<Self>) -> Breadcrumb {
-        let mut breadcrumb = Breadcrumb::new();
-        const MAX_VISIBLE: usize = 4;
+    /// 路径面包屑：完全用终端配色自绘。
+    ///
+    /// 外部 `Breadcrumb` 固定读应用主题，浅色应用主题 + 深色终端主题时当前目录
+    /// 会被画成近背景色而不可见，所以这里按 `TerminalColors` 逐段绘制。
+    fn render_path_breadcrumb(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = &self.colors;
+        let foreground = colors.foreground;
+        let muted_foreground = colors.muted_foreground;
+        let hover = colors.border;
+        let segments = path_breadcrumb_segments(&self.current_path);
+        let total = segments.len();
 
-        if self.current_path == "." {
-            return breadcrumb.child(breadcrumb_item("."));
+        let mut row = h_flex()
+            .flex_1()
+            .min_w(px(0.))
+            .gap_0p5()
+            .items_center()
+            .overflow_hidden()
+            .text_sm();
+
+        for (index, segment) in segments.into_iter().enumerate() {
+            if index > 0 {
+                row = row.child(
+                    Icon::new(IconName::ChevronRight)
+                        .xsmall()
+                        .text_color(muted_foreground),
+                );
+            }
+
+            let PathBreadcrumbSegment { label, target, .. } = segment;
+            let text_color = if index + 1 == total {
+                foreground
+            } else {
+                muted_foreground
+            };
+            let mut item = div()
+                .id(SharedString::from(format!("fm-path-segment-{index}")))
+                .flex_shrink_1()
+                .min_w(px(0.))
+                .max_w(px(PATH_BREADCRUMB_ITEM_MAX_WIDTH))
+                .px_1()
+                .rounded_sm()
+                .truncate()
+                .text_color(text_color)
+                .child(label);
+
+            match target {
+                Some(target) => {
+                    item = item
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            cx.stop_propagation();
+                            this.navigate_to(target.clone(), cx);
+                        }));
+                }
+                None => {
+                    // 省略号等不可点击的段：用次要前景色弱化，把主前景色留给当前目录。
+                    item = item.text_color(muted_foreground);
+                }
+            }
+
+            row = row.child(item);
         }
 
-        let parts: Vec<&str> = self
-            .current_path
-            .split('/')
-            .filter(|segment| !segment.is_empty())
-            .collect();
-        let starts_with_slash = self.current_path.starts_with('/');
-        let total = parts.len() + if starts_with_slash { 1 } else { 0 };
-
-        if total <= MAX_VISIBLE {
-            if starts_with_slash {
-                breadcrumb = breadcrumb.child(breadcrumb_item("/").on_click(cx.listener(
-                    |this, _, _window, cx| {
-                        cx.stop_propagation();
-                        this.navigate_to("/".to_string(), cx);
-                    },
-                )));
-            }
-
-            for (idx, part) in parts.iter().enumerate() {
-                let path_so_far = if starts_with_slash {
-                    format!("/{}", parts[..=idx].join("/"))
-                } else {
-                    parts[..=idx].join("/")
-                };
-
-                breadcrumb = breadcrumb.child(breadcrumb_item(part.to_string()).on_click(
-                    cx.listener(move |this, _, _window, cx| {
-                        cx.stop_propagation();
-                        this.navigate_to(path_so_far.clone(), cx);
-                    }),
-                ));
-            }
-        } else {
-            if starts_with_slash {
-                breadcrumb = breadcrumb.child(breadcrumb_item("/").on_click(cx.listener(
-                    |this, _, _window, cx| {
-                        cx.stop_propagation();
-                        this.navigate_to("/".to_string(), cx);
-                    },
-                )));
-            }
-
-            breadcrumb = breadcrumb.child(breadcrumb_item("...").disabled(true));
-
-            let visible_count = MAX_VISIBLE - 2;
-            let visible_start = parts.len().saturating_sub(visible_count);
-            for idx in visible_start..parts.len() {
-                let path_so_far = if starts_with_slash {
-                    format!("/{}", parts[..=idx].join("/"))
-                } else {
-                    parts[..=idx].join("/")
-                };
-
-                breadcrumb = breadcrumb.child(breadcrumb_item(parts[idx].to_string()).on_click(
-                    cx.listener(move |this, _, _window, cx| {
-                        cx.stop_propagation();
-                        this.navigate_to(path_so_far.clone(), cx);
-                    }),
-                ));
-            }
-        }
-
-        breadcrumb
+        row.into_any_element()
     }
 
     // ── 目录浏览 ──────────────────────────────────────────────
@@ -5227,7 +5294,7 @@ impl FileManagerPanel {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_path_editing(window, cx);
                             }))
-                            .child(breadcrumb.flex_1().min_w(px(0.)).overflow_hidden())
+                            .child(breadcrumb)
                             .tooltip(move |window, cx| {
                                 Tooltip::new(t!("FileManager.edit_path").to_string())
                                     .build(window, cx)
@@ -9126,6 +9193,88 @@ mod default_open_wiring_tests {
             external.contains("ExternalEditorOpenRequest")
                 && external.contains("open_remote_file_external_editor("),
             "explicit Edit With route still opens the chosen external editor"
+        );
+    }
+
+    // ── 路径栏配色回归 ────────────────────────────────────────
+
+    #[test]
+    fn path_breadcrumb_collapses_long_paths_into_root_ellipsis_and_tail() {
+        let segments = super::path_breadcrumb_segments("/home/navop/projects/navop/crates");
+        let labels: Vec<&str> = segments
+            .iter()
+            .map(|segment| segment.label.as_str())
+            .collect();
+        assert_eq!(vec!["/", "...", "navop", "crates"], labels);
+        assert_eq!(Some("/"), segments[0].target.as_deref());
+        assert_eq!(None, segments[1].target, "省略号不可点击");
+        assert_eq!(
+            Some("/home/navop/projects/navop/crates"),
+            segments[3].target.as_deref()
+        );
+        assert!(segments[3].is_current, "最后一段是当前目录");
+        assert_eq!(
+            1,
+            segments.iter().filter(|segment| segment.is_current).count()
+        );
+    }
+
+    #[test]
+    fn path_breadcrumb_keeps_short_paths_clickable() {
+        let segments = super::path_breadcrumb_segments("/data");
+        let labels: Vec<&str> = segments
+            .iter()
+            .map(|segment| segment.label.as_str())
+            .collect();
+        assert_eq!(vec!["/", "data"], labels);
+        assert_eq!(Some("/"), segments[0].target.as_deref());
+        assert!(!segments[0].is_current);
+        assert_eq!(Some("/data"), segments[1].target.as_deref());
+        assert!(segments[1].is_current);
+    }
+
+    #[test]
+    fn path_breadcrumb_handles_relative_root_and_dot_paths() {
+        let root = super::path_breadcrumb_segments("/");
+        assert_eq!(1, root.len());
+        assert_eq!(Some("/"), root[0].target.as_deref());
+        assert!(root[0].is_current);
+
+        let relative = super::path_breadcrumb_segments("tmp/upload");
+        let labels: Vec<&str> = relative
+            .iter()
+            .map(|segment| segment.label.as_str())
+            .collect();
+        assert_eq!(vec!["tmp", "upload"], labels);
+        assert_eq!(Some("tmp"), relative[0].target.as_deref());
+        assert_eq!(Some("tmp/upload"), relative[1].target.as_deref());
+        assert!(relative[1].is_current);
+
+        let current = super::path_breadcrumb_segments(".");
+        assert_eq!(1, current.len());
+        assert_eq!(".", current[0].label);
+        assert_eq!(None, current[0].target);
+        assert!(current[0].is_current);
+    }
+
+    /// 路径面包屑必须自绘并只用终端配色：外部 `Breadcrumb` 固定读应用主题，
+    /// 浅色应用主题 + 深色终端主题时当前目录会变成近背景色而完全不可见。
+    #[test]
+    fn path_breadcrumb_uses_terminal_colors_only() {
+        let source = include_str!("file_manager_panel.rs");
+        let body = method_body(source, "render_path_breadcrumb");
+        assert!(!body.contains("cx.theme()"), "路径面包屑不应读取应用主题");
+        assert!(
+            body.contains("colors.foreground"),
+            "当前目录要用终端前景色"
+        );
+        assert!(
+            body.contains("colors.muted_foreground"),
+            "祖先段与分隔符要用终端次要前景色"
+        );
+        assert!(
+            !body.contains("Breadcrumb::new"),
+            "不应再使用 gpui-component 的 Breadcrumb"
         );
     }
 }
