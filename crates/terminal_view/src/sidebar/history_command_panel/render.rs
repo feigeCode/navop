@@ -40,6 +40,7 @@ impl HistoryCommandPanel {
                     Input::new(&self.search_input_state)
                         .xsmall()
                         .appearance(false)
+                        .text_color(self.colors.foreground)
                         .cleanable(has_query),
                 ),
             )
