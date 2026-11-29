@@ -79,13 +79,14 @@ impl ScpCommands {
         command.push(' ');
         command.push('-');
         command.push(direction);
-        command.push_str(" -- ");
+        command.push(' ');
         command.push_str(&scp_argument(target));
         command
     }
 }
 
-/// SCP 的目标参数：`scp` 没有普遍可靠的 `--` 支持，用 `./` 前缀规避 `-` 开头的路径。
+/// SCP 的目标参数：`scp` 没有普遍可靠的 `--` 支持（老版本会直接报 unknown option），
+/// 用 `./` 前缀规避 `-` 开头的路径。
 fn scp_argument(path: &str) -> String {
     let normalized = if path.starts_with('-') {
         format!("./{path}")
@@ -569,7 +570,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(channel.commands, vec!["scp -O -t -- /srv".to_string()]);
+        assert_eq!(channel.commands, vec!["scp -O -t /srv".to_string()]);
         let sent = channel.sent_text();
         assert!(
             sent.starts_with('C'),
@@ -636,7 +637,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(channel.commands, vec!["scp -f -- /srv/a.txt".to_string()]);
+        assert_eq!(channel.commands, vec!["scp -f /srv/a.txt".to_string()]);
         assert_eq!(std::fs::read(&local).unwrap(), b"hello");
         // 握手 ack + 记录 ack + 数据结束 ack；数据按 size 精确读取，无额外分隔。
         assert_eq!(channel.sent, vec![0u8, 0u8, 0u8]);
@@ -724,10 +725,7 @@ mod tests {
         .unwrap_err();
 
         let text = error.to_string();
-        assert!(
-            text.contains("scp -O -f -- /srv/a.txt"),
-            "unexpected: {text}"
-        );
+        assert!(text.contains("scp -O -f /srv/a.txt"), "unexpected: {text}");
         assert!(text.contains("没有收到退出码"), "unexpected: {text}");
         assert!(text.contains("已收到 20 字节"), "unexpected: {text}");
         assert!(text.contains("stderr 为空"), "unexpected: {text}");

@@ -638,11 +638,11 @@ mod tests {
         let modern = ScpCommands {
             force_legacy: false,
         };
-        assert_eq!(modern.sink("/srv/a b"), "scp -O -t -- '/srv/a b'");
-        assert_eq!(modern.source("/srv/x"), "scp -O -f -- /srv/x");
+        assert_eq!(modern.sink("/srv/a b"), "scp -O -t '/srv/a b'");
+        assert_eq!(modern.source("/srv/x"), "scp -O -f /srv/x");
         let legacy = ScpCommands { force_legacy: true };
-        assert_eq!(legacy.sink("/srv"), "scp -t -- /srv");
-        assert_eq!(legacy.source("-weird"), "scp -f -- ./-weird");
+        assert_eq!(legacy.sink("/srv"), "scp -t /srv");
+        assert_eq!(legacy.source("-weird"), "scp -f ./-weird");
     }
 
     #[test]

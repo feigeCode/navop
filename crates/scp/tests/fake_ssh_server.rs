@@ -279,7 +279,7 @@ impl russh::server::Handler for FakeScpHandler {
     }
 }
 
-/// 从 `scp -O -t -- <目标>` 里取出方向字符和目标路径。
+/// 从 `scp -O -t <目标>` 里取出方向字符和目标路径。
 ///
 /// 只认真正以 `scp` 开头的命令，避免把 `mv -f` 之类的参数误判成 scp 方向。
 fn scp_target(command: &str, direction: char) -> Option<String> {
@@ -708,7 +708,7 @@ async fn scp_client_falls_back_to_legacy_syntax_when_modern_scp_silently_fails()
     assert!(
         commands
             .iter()
-            .any(|command| command.starts_with("scp -f") || command.contains("scp -f --")),
+            .any(|command| command.starts_with("scp -f") || command.contains("scp -f ")),
         "回退应使用旧语法：{commands:?}"
     );
 
