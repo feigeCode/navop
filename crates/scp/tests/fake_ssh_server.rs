@@ -1,3 +1,7 @@
+// 这个端到端测试内置一个跑 `sh -c` 的假 sshd，并用 Unix 权限位还原远端文件模式，
+// 因此只在 Unix 上编译；Windows 上由 `crates/scp/src` 的单元测试覆盖协议解析。
+#![cfg(unix)]
+
 //! SCP 客户端对真实 SSH 通道的端到端测试。
 //!
 //! 测试内置一个 in-process fake sshd：
