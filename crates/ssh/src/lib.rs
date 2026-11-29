@@ -47,8 +47,8 @@ pub use ssh::{
     X11RequestRejected, authenticate_session, authenticate_session_with_fallbacks,
     authenticate_with_strategy, authenticate_with_strategy_for_target,
     build_client_preferred_algorithms, build_client_preferred_algorithms_with_legacy,
-    connect_via_proxy, defaults, expand_auto_publickey_auth, start_local_port_forward,
-    start_local_port_forward_with_config,
+    connect_via_proxy, defaults, expand_auto_publickey_auth, public_key_line_for_file,
+    start_local_port_forward, start_local_port_forward_with_config,
 };
 pub use x11_forwarding::{
     ForwardRequest, MagicCookie, ServerEndpoint, X11ForwardingStatus, X11Proxy, X11Resolution,

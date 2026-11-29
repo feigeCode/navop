@@ -253,6 +253,22 @@ SSH:
     en: Key Path
     zh-CN: 密钥路径
     zh-HK: 密鑰路徑
+  export_public_key:
+    en: Copy public key
+    zh-CN: 复制公钥
+    zh-HK: 複製公鑰
+  export_public_key_need_path:
+    en: Pick a private key file first.
+    zh-CN: 请先选择私钥文件。
+    zh-HK: 請先選擇私鑰檔案。
+  export_public_key_copied:
+    en: Public key copied to the clipboard.
+    zh-CN: 公钥已复制到剪贴板。
+    zh-HK: 公鑰已複製到剪貼簿。
+  export_public_key_failed:
+    en: "Failed to read the public key: %{error}"
+    zh-CN: "读取公钥失败：%{error}"
+    zh-HK: "讀取公鑰失敗：%{error}"
   key_path_select_file:
     en: Select a local private key file
     zh-CN: 选择本地私钥文件

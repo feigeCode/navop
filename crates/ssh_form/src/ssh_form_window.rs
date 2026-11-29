@@ -10,11 +10,10 @@ use connection_form::team::{
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, AsyncApp, ClickEvent, ClipboardEntry, Context, Div, Entity, ExternalPaths,
-    FocusHandle,
-    Focusable, InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, img,
-    px, relative,
+    App, AppContext, AsyncApp, ClickEvent, ClipboardEntry, ClipboardItem, Context, Div, Entity,
+    ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    WeakEntity, Window, div, img, px, relative,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, Sizable, Size, WindowExt,
@@ -33,9 +32,9 @@ use gpui_component::{
 };
 use one_assets::IconName;
 use one_core::cloud_sync::TeamOption;
-use one_core::settings::AppSettings;
 use one_core::connection_notifier::{ConnectionDataEvent, get_notifier};
 use one_core::gpui_tokio::Tokio;
+use one_core::settings::AppSettings;
 use one_core::storage::traits::Repository;
 use one_core::storage::{
     BastionTarget, FtpParams, JumpMode as StorageJumpMode, JumpServerConfig, PreferredOpenMode,
@@ -881,6 +880,13 @@ impl KeyPathTarget {
         }
     }
 
+    fn copy_button_id(self) -> &'static str {
+        match self {
+            Self::Primary => "copy-public-key",
+            Self::Jump => "copy-jump-public-key",
+        }
+    }
+
     /// 拖放目标 id：同一行既是输入框容器也是私钥文件落点。
     fn drop_id(self) -> &'static str {
         match self {
@@ -893,6 +899,14 @@ impl KeyPathTarget {
         match self {
             Self::Primary => &form.key_path_input,
             Self::Jump => &form.jump_key_path_input,
+        }
+    }
+
+    /// 与私钥配套的口令输入框：`.ppk` 的公钥不需要口令，但 OpenSSH 私钥需要。
+    fn passphrase_input(self, form: &SshFormWindow) -> &Entity<InputState> {
+        match self {
+            Self::Primary => &form.passphrase_input,
+            Self::Jump => &form.jump_passphrase_input,
         }
     }
 }
@@ -3006,8 +3020,66 @@ impl SshFormWindow {
                             form.browse_key_path(target, window, cx);
                         }))
                         .tooltip(t!("SSH.key_path_select_file").to_string()),
+                )
+                .child(
+                    Button::new(target.copy_button_id())
+                        .icon(IconName::Copy)
+                        .ghost()
+                        .on_click(cx.listener(move |form, _, window, cx| {
+                            form.copy_public_key_line(target, window, cx);
+                        }))
+                        .tooltip(t!("SSH.export_public_key").to_string()),
                 ),
         )
+    }
+
+    /// 把当前私钥文件对应的公钥写进剪贴板，方便粘贴到服务器的 `authorized_keys`。
+    fn copy_public_key_line(
+        &mut self,
+        target: KeyPathTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = target.input(self).read(cx).text().to_string();
+        if path.trim().is_empty() {
+            window.push_notification(
+                Notification::warning(t!("SSH.export_public_key_need_path").to_string()),
+                cx,
+            );
+            return;
+        }
+        let passphrase = {
+            let text = target.passphrase_input(self).read(cx).text().to_string();
+            (!text.is_empty()).then_some(text)
+        };
+        let path = path.trim().to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    ssh::public_key_line_for_file(
+                        std::path::Path::new(&path),
+                        passphrase.as_deref(),
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |_, window, cx| match result {
+                Ok(public_key) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(public_key));
+                    window.push_notification(
+                        Notification::info(t!("SSH.export_public_key_copied").to_string()),
+                        cx,
+                    );
+                }
+                Err(error) => window.push_notification(
+                    Notification::error(
+                        t!("SSH.export_public_key_failed", error = format!("{error:#}"))
+                            .to_string(),
+                    ),
+                    cx,
+                ),
+            });
+        })
+        .detach();
     }
 
     /// 打开系统文件选择器挑一个本机私钥文件，选中后写回对应输入框。

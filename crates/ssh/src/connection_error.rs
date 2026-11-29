@@ -274,9 +274,6 @@ mod tests {
         assert!(error.to_string().contains("jump server"));
     }
 
-
-
-
     #[test]
     fn jump_channel_hint_covers_connect_failed_rejections() {
         let error = add_jump_channel_rejected_hint(connect_failed(), "");

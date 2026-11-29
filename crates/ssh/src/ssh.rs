@@ -1184,6 +1184,23 @@ fn load_private_key_file(path: PathBuf, passphrase: Option<&str>) -> Result<Priv
     load_secret_key(path, passphrase).map_err(|error| add_private_key_load_hint(error.into()))
 }
 
+/// 从私钥文件导出可粘贴进 `authorized_keys` 的公钥行。
+///
+/// `.ppk` 直接读文件里的公钥段（无需口令）；OpenSSH 私钥交给 russh 解析后
+/// 用其公钥重新编码成一行的 `<算法> <base64> <注释>`。
+pub fn public_key_line_for_file(
+    path: &std::path::Path,
+    passphrase: Option<&str>,
+) -> anyhow::Result<String> {
+    if let Ok(content) = std::fs::read_to_string(path) {
+        if crate::ppk::looks_like_ppk(&content) {
+            return crate::ppk::public_key_line(&content);
+        }
+    }
+    let key = load_secret_key(path.to_path_buf(), passphrase)?;
+    Ok(key.public_key().to_openssh()?)
+}
+
 /// 从粘贴的文本解码私钥；PuTTY `.ppk` 先转成 OpenSSH 再交给 russh 解析。
 fn decode_private_key_content(content: &str, passphrase: Option<&str>) -> Result<PrivateKey> {
     if crate::ppk::looks_like_ppk(content) {
@@ -1192,8 +1209,7 @@ fn decode_private_key_content(content: &str, passphrase: Option<&str>) -> Result
         return decode_secret_key(&converted, None)
             .map_err(|error| add_private_key_load_hint(error.into()));
     }
-    decode_secret_key(content, passphrase)
-        .map_err(|error| add_private_key_load_hint(error.into()))
+    decode_secret_key(content, passphrase).map_err(|error| add_private_key_load_hint(error.into()))
 }
 
 /// 密码认证，并在连接启用了 MFA 回调时优先把认证交给 keyboard-interactive。
@@ -2312,6 +2328,15 @@ mod tests {
             !message.contains("No such file") && !message.contains("os error 2"),
             "inline private key content should not be treated as a file path: {message}"
         );
+    }
+
+    #[test]
+    fn public_key_line_for_ppk_file_reads_the_public_section_without_a_passphrase() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/ppk_fixtures/ed25519_v3_aes.ppk");
+        let line = public_key_line_for_file(&path, None).expect("读取公钥");
+        assert!(line.starts_with("ssh-ed25519 AAAA"), "unexpected: {line}");
+        assert!(line.ends_with("navop-ed25519-aes"), "unexpected: {line}");
     }
 
     #[test]
