@@ -4,6 +4,94 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 
 <!-- NAVOP_RELEASES -->
 
+## [v0.24.4] - 2026-11-29
+
+#### 更新内容
+
+- 远程文件协议新增 SCP，复用 SSH 连接传文件：上传、下载、目录浏览、改名、权限与文件读写均可用，连接表单可在 SFTP / SCP 之间选择（issue #634）。
+- SSH 直接支持 PuTTY `.ppk` 私钥（v2 / v3，含口令加密），私钥行新增「复制公钥」，一键得到可粘贴进 `authorized_keys` 的公钥行（issue #558）。
+- SSH 支持 ProxyCommand 连接方式，`%h` / `%p` / `%%` 按 OpenSSH 习惯替换，优先级高于跳板机与 HTTP/SOCKS 代理（issue #540）。
+- 批量操作支持修改选中 SSH 连接的用户名、密码与图标；导入预览支持全选与 Shift 区间选择（issue #62）。
+- 新增工具箱，支持右键菜单与自定义快捷键。
+- 终端命令历史：没有 shell 集成的设备可选「记录键入命令到历史」，靠回显确认、不记录密码；shell 历史文件会导入命令历史库，兼容 `$HISTFILE`、`.sh_history`、`.history` 等常见文件（issue #570）。
+- 新增默认终端编码设置（UTF-8 / GBK / GB18030 / Big5 / Shift_JIS 等），新建 SSH 与快速连接直接使用；快捷指令横条按分组常驻展示，本地终端粘贴图片时保存到临时目录并粘贴路径（issue #345、issue #486）。
+- 文件传输支持互拖：远端文件可拖到本地面板指定目录下载，也可「下载到…」选定本地目录；本地文件可拖出窗口交给系统文件管理器；拖到远端目录行即上传或服务端搬运；终端侧边栏文件管理器支持拖拽移动文件（issue #608、issue #320）。
+- 远程文件编辑器支持格式化 JSON / YAML、保存时定位语法错误、容忍 JSONC 注释与尾逗号，并新增「格式化文档」快捷键（issue #621）。
+- 数据库表设计器支持批量添加列，兼容「列名 类型(长度)」写法，批量加列对话框补齐确认与取消（issue #30 #7）。
+- 数据库连接表单支持标记环境，生产库在 SQL 工具栏常驻提示；并支持「连接时询问凭据」，打开页签时再补录用户名与密码（issue #30 #5、issue #39）。
+- SQL 编辑器补齐 Navicat 风格快捷键：F7 运行光标处语句、运行全部 / 当前语句、`ctrl-h` 打开最近执行的 SQL、大小写转换、删行 / 复制行 / 上移交换行（issue #594）。
+- 查询支持「另存为文件…」选择目录与文件名，并可自定义 SQL 查询目录（issue #112）。
+- 列筛选支持手动输入结果集之外的值，重开筛选面板时保留已生效的自定义筛选（issue #305）。
+- 笔记新增纯文本 `.txt` 格式；修改默认视图后，已打开的页签会出现「跟随默认视图」按钮。
+- 重启后恢复上次的标签页（issue #112）。
+- RDP 表单支持「兼容旧版服务端」安全策略与键盘接管策略（仅本地 / 聚焦时 / 仅全屏）（issue #364、issue #390）。
+- `jms://` 接管在 macOS / Linux 真正生效，可接管 JumpServer 的 RDP 资产并在打开前补录密码；单条记录改为在内置编辑器里以 JSON 查看（#604）。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.24.4) 下载桌面端安装包。
+
+---
+
+#### 修复与优化
+
+- PostgreSQL 例程列表不再逐条取定义，大 schema 上打开「函数」节点不再长时间无响应，架构比较仍按需补齐完整定义（issue #33）。
+- 修复 macOS / Linux 上 `jms://` 默认处理器被其他应用占用后开关无效的问题，设置页现在显示当前由谁接管，覆写系统默认处理器前会先弹确认。
+- 修复 AI 对话里正文之后才到达的推理被渲染到正文上方、轮次一直显示「进行中」的问题。
+- 修复首页分组概览跟随连接管理的分组筛选，返回首页后只剩被点开的那一组。
+- 修复手动重连 SSH 时旧画面与回滚内容残留，重连后从干净屏幕开始。
+- 修复测试连接无法应答 keyboard-interactive 密码提示的主机（#598）。
+- 修复 SSH 终端关闭图片上传后没有任何提示，剪贴板图片不会悄悄丢失（issue #529）。
+- 修复后台任务「打开目录」只打开父目录，现在默认选中刚下载的文件（issue #628）。
+- 修复全量产品缺少「导入连接」入口，三产品统一走迁移包导入；修复广播输入面板在浅色应用配深色终端主题下对比度不足。
+- 修复 i18n 文案层级与多余插值参数，界面不再显示原始 key，RDP 密码对话框与接管状态文案一并修正。
+- 修复表设计器批量加列后列数据丢失，列加载完成后回到列表首行。
+- 修复远程文件编辑器保存时「保存成功」与「语法错误」两条通知重叠。
+- 内置 Agent 澄清 `ssh.exec` 的机器边界：它运行在终端所连的跳板机上，无法触达终端里再次登录的主机（#137）。
+- 修复快速打开在 Navop Data 构建下缺少类型导入导致编译失败，并清理测试构建在 `-D warnings` 下的告警。
+
+---
+
+#### What's New
+
+- The remote file protocol now supports SCP over the existing SSH connection: upload, download, directory browsing, rename, permissions and file reads/writes all work, and the connection form lets you pick SFTP or SCP (issue #634).
+- SSH accepts PuTTY `.ppk` private keys directly (v2 / v3, including passphrase-encrypted ones), and the key row gains a "Copy public key" action that yields an `authorized_keys`-ready line (issue #558).
+- SSH supports ProxyCommand with OpenSSH-style `%h` / `%p` / `%%` substitution; it takes precedence over jump hosts and HTTP/SOCKS proxies (issue #540).
+- Batch actions can now change the username, password and icon of selected SSH connections, and the import preview supports select-all plus Shift range selection (issue #62).
+- A new toolbox offers a right-click menu and custom shortcuts.
+- Terminal command history: devices without shell integration can opt into "record typed commands", which confirms a command through echo and never records passwords. Shell history files are imported into the command history library, with `$HISTFILE`, `.sh_history`, `.history` and friends supported (issue #570).
+- A default terminal encoding setting (UTF-8 / GBK / GB18030 / Big5 / Shift_JIS, ...) is applied to new SSH connections and quick connects. The quick-command bar stays visible grouped by category, and pasting an image into a local terminal saves it to a temp directory and pastes the path (issue #345, issue #486).
+- Two-way file dragging: remote files can be dragged onto a local panel to download, or "Download to..." picks a local directory; local files can be dragged out of the window to the system file manager; dropping onto a remote directory row uploads or moves server-side; the terminal sidebar file manager supports drag-to-move (issue #608, issue #320).
+- The remote file editor formats JSON / YAML, points at the syntax error location on save, tolerates JSONC comments and trailing commas, and adds a "Format document" shortcut (issue #621).
+- The table designer supports adding columns in bulk, accepts "name type(length)" lines, and the dialog gains proper confirm/cancel buttons (issue #30 #7).
+- Connection forms can mark an environment, so production databases show a persistent hint in the SQL toolbar; "ask for credentials on connect" collects the username and password when the tab opens (issue #30 #5, issue #39).
+- The SQL editor gains Navicat-style shortcuts: F7 runs the statement at the cursor, run-all / run-current, `ctrl-h` for recently executed SQL, case conversion, and delete / duplicate / swap line (issue #594).
+- Queries can be saved as a file with a chosen directory and name, and the SQL query directory is configurable (issue #112).
+- Column filters accept manually typed values outside the result set, and effective custom filters survive closing and reopening the panel (issue #305).
+- Notes gain a plain-text `.txt` format; after changing the default view, open tabs offer a "Follow default view" button.
+- Tabs from the previous session are restored after a restart (issue #112).
+- The RDP form offers a "legacy server compatible" security policy and a keyboard-grab policy (local only / when focused / fullscreen only) (issue #364, issue #390).
+- `jms://` takeover now actually works on macOS / Linux, handles JumpServer RDP assets with a password prompt, and single records open as JSON in the built-in editor (#604).
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.24.4) 下载桌面端安装包。
+
+---
+
+#### Fixes and Improvements
+
+- PostgreSQL routine lists no longer fetch each definition, so opening the "Functions" node on a large schema no longer hangs; schema comparison still pulls full definitions on demand (issue #33).
+- Fixed the `jms://` toggle doing nothing on macOS / Linux once another app owned the default handler; settings now show who currently handles each scheme and ask for confirmation before overwriting system defaults.
+- Fixed reasoning that arrives after an answer being rendered above it, and the turn being stuck in "in progress".
+- Fixed the home group overview following the connection manager's group filter, which left only the clicked group visible after returning home.
+- Fixed stale screen content and scrollback surviving a manual SSH reconnect; reconnects now start from a clean screen.
+- Fixed test-connection failing on hosts that put the password behind a keyboard-interactive prompt (#598).
+- Fixed disabling image upload in an SSH terminal giving no feedback, so clipboard images no longer vanish silently (issue #529).
+- Fixed "Open directory" on a background task opening only the parent folder; the downloaded file is now selected (issue #628).
+- Fixed the full product missing the "Import connections" entry so all three products share the migration-package flow, and fixed low contrast in the broadcast input panel with a light app and dark terminal theme.
+- Fixed i18n keys and stray interpolation parameters that surfaced raw keys, including the RDP password dialog and takeover status text.
+- Fixed column data loss after bulk-adding columns in the table designer, which now returns to the first row once loading finishes.
+- Fixed overlapping "saved" and "syntax error" notifications in the remote file editor.
+- The built-in Agent now explains the `ssh.exec` boundary: it runs on the host the terminal is connected to, not on a host logged into from inside that terminal (#137).
+- Fixed a missing type import that broke the Navop Data build in quick open, and cleaned up test-build warnings under `-D warnings`.
+
 ## [v0.24.3] - 2026-11-27
 
 #### 更新内容
