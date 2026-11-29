@@ -76,31 +76,25 @@ impl Render for SettingsDialog {
 
 fn general_page(cx: &App) -> SettingPage {
     let mut groups = vec![appearance_group(cx), mcp_group(cx), security_group()];
-    if let Some(group) = migration_group() {
-        groups.push(group);
-    }
+    groups.push(migration_group());
     groups.push(about_group());
     SettingPage::new("通用").groups(groups)
 }
 
-/// 迁移：从全量产品导入连接。
+/// 迁移：所有产品共用同一个导入入口。
 ///
-/// 只对独立产品展示：全量产品自己就是来源，没有可导入的对象。默认按全量产品自己
-/// 的目录规则自动找库，便携版才需要手动选文件。导入走同一份迁移包规划逻辑
-/// （判重、重命名、工作区匹配），导入后通过连接事件刷新列表。
-fn migration_group() -> Option<SettingGroup> {
-    let identity = crate::identity()?;
-    if identity.app_id == domain_api::AppIdentity::FULL.app_id {
-        return None;
-    }
-    Some(SettingGroup::new().title("迁移").items([button_item(
-        "import-from-full-product",
-        "从全量产品导入连接",
-        "默认自动找到全量产品的 one-hub.db；便携版可手动选择，也可以改用迁移包文件",
+/// 支持导入任意产品导出的迁移包，也可以直接读取全量产品的 `one-hub.db`。
+/// 导入走同一份迁移包规划逻辑（判重、重命名、工作区匹配），导入后通过连接
+/// 事件刷新列表。
+fn migration_group() -> SettingGroup {
+    SettingGroup::new().title("迁移").items([button_item(
+        "import-connections",
+        "导入连接",
+        "从迁移包或全量 Navop 数据库导入连接；重复连接会自动追加后缀",
         |window, cx| {
             crate::import::open_import_dialog(window, cx);
         },
-    )]))
+    )])
 }
 
 /// 安全与凭据：主密钥修改/重置与凭据库入口。

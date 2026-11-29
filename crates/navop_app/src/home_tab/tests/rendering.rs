@@ -33,6 +33,14 @@ fn home_toolbar_exports_a_connection_bundle() {
 }
 
 #[test]
+fn home_toolbar_imports_connection_bundles_in_every_product() {
+    let toolbar = include_str!("../toolbar.rs");
+    assert!(toolbar.contains("Home.import_connections"));
+    assert!(toolbar.contains("app_kit::import::open_import_dialog(window, cx)"));
+    assert!(!toolbar.contains("crate::product::is_full_product()"));
+}
+
+#[test]
 fn connection_team_badge_uses_cached_team_name() {
     let teams = vec![TeamOption {
         id: "team-1".to_string(),

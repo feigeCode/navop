@@ -259,22 +259,19 @@ impl HomePage {
                             prompt_export_connections(window, cx);
                         }),
                 )
+                // 所有产品共用同一个导入入口：迁移包或全量产品数据库。
+                .item(
+                    PopupMenuItem::new(t!("Home.import_connections").to_string())
+                        .icon(IconName::Inbox)
+                        .on_click(move |_, window, cx| {
+                            app_kit::import::open_import_dialog(window, cx)
+                        }),
+                )
                 .item(
                     PopupMenuItem::new(t!("Home.other_app_import").to_string())
                         .icon(IconName::Upload)
                         .on_click(move |_, window, cx| show_connection_import_window(window, cx)),
                 )
-                // 独立产品的数据目录里没有旧版本连接，只能从全量产品（或迁移包）
-                // 导入；全量产品自己就是来源，不展示这个入口。
-                .when(!crate::product::is_full_product(), |menu| {
-                    menu.item(
-                        PopupMenuItem::new(t!("Home.import_from_full_product").to_string())
-                            .icon(IconName::Inbox)
-                            .on_click(move |_, window, cx| {
-                                app_kit::import::open_import_dialog(window, cx)
-                            }),
-                    )
-                })
             })
             .into_any_element()
     }

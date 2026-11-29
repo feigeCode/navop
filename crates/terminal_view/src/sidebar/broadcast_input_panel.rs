@@ -68,11 +68,18 @@ impl BroadcastInputPanel {
         h_flex()
             .items_center()
             .justify_between()
-            .child(div().text_sm().child(t!("BroadcastInput.enabled")))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(self.colors.foreground)
+                    .child(t!("BroadcastInput.enabled")),
+            )
             .child(
                 Switch::new("broadcast-input-switch")
                     .checked(snapshot.enabled)
                     .small()
+                    // 默认读全局主题 primary，会和其他终端侧边栏颜色不一致。
+                    .color(self.colors.accent)
                     .on_click(move |checked: &bool, _, cx| {
                         registry.update(cx, |registry, cx| {
                             registry.set_enabled(*checked, cx);
@@ -81,7 +88,7 @@ impl BroadcastInputPanel {
             )
     }
 
-    fn render_enabled_body(&self, snapshot: &BroadcastInputSnapshot) -> impl IntoElement {
+    fn render_enabled_body(&self, snapshot: &BroadcastInputSnapshot, cx: &App) -> impl IntoElement {
         let selected = snapshot
             .targets
             .iter()
@@ -114,16 +121,22 @@ impl BroadcastInputPanel {
                     .rounded_md()
                     .child(List::new(&self.list_state).size_full()),
             )
-            .child(self.render_selection_button(snapshot))
+            .child(self.render_selection_button(snapshot, cx))
     }
 
-    fn render_selection_button(&self, snapshot: &BroadcastInputSnapshot) -> impl IntoElement {
+    fn render_selection_button(
+        &self,
+        snapshot: &BroadcastInputSnapshot,
+        cx: &App,
+    ) -> impl IntoElement {
         let all_selected =
             !snapshot.targets.is_empty() && snapshot.targets.iter().all(|target| target.selected);
         let registry = self.registry.clone();
         Button::new("broadcast-input-select-all")
             .ghost()
             .small()
+            // ghost 变体默认读全局应用主题前景色，在终端深色背景下会变成暗字。
+            .custom(self.colors.icon_button_variant(self.colors.foreground, cx))
             .disabled(snapshot.targets.is_empty())
             .label(if all_selected {
                 t!("BroadcastInput.deselect_all").to_string()
@@ -145,6 +158,10 @@ impl Render for BroadcastInputPanel {
             .size_full()
             .min_h_0()
             .bg(self.colors.background)
+            // 面板背景来自终端主题，文字必须显式使用终端前景色，
+            // 否则会继承应用主题文本色，在浅色应用 + 深色终端主题下形成
+            // “深色文字压深色背景”的低对比度问题。
+            .text_color(self.colors.foreground)
             .child(
                 v_flex()
                     .gap_2()
@@ -158,7 +175,7 @@ impl Render for BroadcastInputPanel {
                     ),
             )
             .when(snapshot.enabled, |this| {
-                this.child(self.render_enabled_body(&snapshot))
+                this.child(self.render_enabled_body(&snapshot, cx))
             })
     }
 }
@@ -202,6 +219,8 @@ impl ListDelegate for BroadcastTargetListDelegate {
         Some(
             ListItem::new(format!("broadcast-target-row-{target_id}"))
                 .h(px(TARGET_ROW_HEIGHT))
+                // ListItem 内部固定用 cx.theme().foreground，需要在此覆盖为终端前景色。
+                .text_color(self.colors.foreground)
                 .when(selected, |item| item.bg(self.colors.muted))
                 .child(
                     h_flex()
@@ -219,6 +238,7 @@ impl ListDelegate for BroadcastTargetListDelegate {
                                 .min_w_0()
                                 .truncate()
                                 .text_sm()
+                                .text_color(self.colors.foreground)
                                 .child(target.label),
                         ),
                 )
@@ -263,5 +283,41 @@ mod tests {
         assert!(panel.contains("List::new(&self.list_state)"));
         assert!(panel.contains("cx.observe(&registry"));
         assert!(!settings.contains("broadcast-input-switch"));
+    }
+
+    /// 面板背景取自终端主题，但 `ListItem` 等组件默认用全局应用主题文字色，
+    /// 在浅色应用 + 深色终端主题下会出现“深色文字压深色背景”的低对比度问题。
+    /// 这里用结构测试保证面板根节点、列表行与开关都显式使用终端配色。
+    #[test]
+    fn broadcast_panel_uses_terminal_theme_text_colors() {
+        let panel = include_str!("broadcast_input_panel.rs");
+
+        fn region<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
+            let after = src.split_once(start).expect("start marker").1;
+            &after[..after.find(end).expect("end marker")]
+        }
+
+        // 根节点必须把终端前景色下发到整棵子树。
+        let root = region(panel, ".bg(self.colors.background)", ".child(");
+        assert!(
+            root.contains(".text_color(self.colors.foreground)"),
+            "broadcast panel root must set terminal foreground text color"
+        );
+        // ListItem 内部固定读全局主题文字色，必须在构造时覆盖。
+        let row = region(panel, "ListItem::new(", ".child(");
+        assert!(
+            row.contains(".text_color(self.colors.foreground)"),
+            "broadcast target ListItem must override text color with terminal foreground"
+        );
+        // 开关默认读全局主题 primary，应跟随终端 accent。
+        assert!(
+            panel.contains(".color(self.colors.accent)"),
+            "broadcast switch should use terminal accent color"
+        );
+        // ghost 按钮默认读全局主题前景色，需显式提供终端配色。
+        assert!(
+            panel.contains(".icon_button_variant(self.colors.foreground, cx)"),
+            "broadcast select-all ghost button must use terminal foreground"
+        );
     }
 }
