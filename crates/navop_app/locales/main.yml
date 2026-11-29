@@ -714,6 +714,10 @@ Home:
     en: Import from Navop
     zh-CN: 从全量 Navop 导入连接
     zh-HK: 從全量 Navop 匯入連線
+  import_connections:
+    en: Import connections…
+    zh-CN: 导入连接…
+    zh-HK: 匯入連線…
   more_connection_types:
     en: More Connection Types
     zh-CN: 更多连接类型

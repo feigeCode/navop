@@ -102,8 +102,9 @@ impl ImportDialog {
         focus_handle.focus(window, cx);
         Self {
             focus_handle,
-            // 始终落在「从全量产品迁移」页：即使没探测到，这一页现在也能选文件。
-            tab: ImportTab::FullProduct,
+            // 迁移包是所有产品共用的导入方式，默认落在这一页；需要直接读取
+            // 全量产品数据库时再切到另一个页签。
+            tab: ImportTab::Bundle,
             detected,
             db_input,
             source_key_input,
@@ -474,8 +475,8 @@ impl Render for ImportDialog {
             );
         let tabs = h_flex()
             .gap_1()
-            .child(self.render_tab(ImportTab::FullProduct, "从全量产品迁移", cx))
-            .child(self.render_tab(ImportTab::Bundle, "迁移包", cx));
+            .child(self.render_tab(ImportTab::Bundle, "迁移包", cx))
+            .child(self.render_tab(ImportTab::FullProduct, "从全量产品迁移", cx));
         let body = match self.tab {
             ImportTab::FullProduct => self.render_full_product(cx).into_any_element(),
             ImportTab::Bundle => self.render_bundle(cx).into_any_element(),
@@ -492,7 +493,7 @@ impl Render for ImportDialog {
             None => div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child("支持从全量 Navop 直接迁移，或导入其它产品导出的迁移包。"),
+                .child("支持导入任意产品导出的迁移包，或从全量 Navop 数据库直接迁移。"),
         };
         v_flex()
             .size_full()
