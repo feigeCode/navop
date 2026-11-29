@@ -1197,7 +1197,7 @@ pub fn public_key_line_for_file(
             return crate::ppk::public_key_line(&content);
         }
     }
-    let key = load_secret_key(path.to_path_buf(), passphrase)?;
+    let key = load_secret_key(path, passphrase)?;
     Ok(key.public_key().to_openssh()?)
 }
 

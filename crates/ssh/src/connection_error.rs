@@ -136,8 +136,6 @@ fn matches_kind(kind: &russh::AlgorithmKind, theirs: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::{
         LegacyAlgorithmRequired, add_jump_channel_rejected_hint, add_legacy_algorithm_hint,
     };
