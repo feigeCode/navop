@@ -113,7 +113,7 @@ impl HomePage {
         let query = self.search_query.read(cx).trim().to_lowercase();
         let sessions = self.visible_navigation_sessions(&query, cx);
         let matching = self
-            .home_groups(&query, cx)
+            .home_groups_overview(&query, cx)
             .into_iter()
             .flat_map(|(_, _, connections)| connections)
             .collect::<Vec<_>>();
@@ -459,7 +459,7 @@ impl HomePage {
 
     /// 有名字的分组才值得占首屏；「未分组」由最近连接兜底，不做成卡片。
     fn has_named_groups(&self, cx: &App) -> bool {
-        self.home_groups("", cx)
+        self.home_groups_overview("", cx)
             .iter()
             .any(|(id, _, _)| id.is_some())
     }
@@ -467,7 +467,7 @@ impl HomePage {
     /// 分组概览：一眼看到有哪几组、每组多少条，点一下就进连接管理并只显示这一组。
     fn render_navigation_groups(&self, cx: &mut Context<Self>) -> AnyElement {
         let groups = self
-            .home_groups("", cx)
+            .home_groups_overview("", cx)
             .into_iter()
             .filter_map(|(id, name, connections)| id.map(|id| (id, name, connections.len())))
             .take(6)
@@ -527,7 +527,7 @@ impl HomePage {
             .gap_2()
             .child(navigation_section_heading(
                 t!("Home.groups_section").to_string(),
-                self.home_groups("", cx)
+                self.home_groups_overview("", cx)
                     .iter()
                     .filter(|(id, _, _)| id.is_some())
                     .count(),
@@ -700,22 +700,43 @@ impl HomePage {
             .into_any_element()
     }
 
+    /// 首页（卡片 / 列表布局）的分组：跟随工具栏里的分组筛选。
     pub(super) fn home_groups(
         &self,
         query: &str,
         cx: &App,
     ) -> Vec<(Option<i64>, String, Vec<StoredConnection>)> {
+        self.home_groups_with(query, Some(&self.filtered_workspace_ids), cx)
+    }
+
+    /// 首屏概览的分组：分组筛选只是「连接管理」视图里的临时收窄，概览一律按全部分组汇总。
+    ///
+    /// 否则从某个分组卡片点进连接管理、再返回首屏，概览就只剩那一组，看起来像其它分组
+    /// 被删了——首屏根本没有能看见或清掉 `filtered_workspace_ids` 的入口。
+    pub(super) fn home_groups_overview(
+        &self,
+        query: &str,
+        cx: &App,
+    ) -> Vec<(Option<i64>, String, Vec<StoredConnection>)> {
+        self.home_groups_with(query, None, cx)
+    }
+
+    /// `workspace_filter` 为 `None` 表示不跟随分组筛选（首屏概览）。
+    fn home_groups_with(
+        &self,
+        query: &str,
+        workspace_filter: Option<&HashSet<i64>>,
+        cx: &App,
+    ) -> Vec<(Option<i64>, String, Vec<StoredConnection>)> {
+        let no_filter = HashSet::new();
+        // 概览走空集合：连接落桶与「是否处于筛选状态」都按未筛选处理。
+        let filtered_workspace_ids = workspace_filter.unwrap_or(&no_filter);
         let known_workspace_ids: HashSet<i64> =
             self.workspaces.iter().filter_map(|ws| ws.id).collect();
         let mut groups: Vec<_> = self
             .workspaces
             .iter()
-            .filter(|ws| {
-                self.filtered_workspace_ids.is_empty()
-                    || ws
-                        .id
-                        .is_some_and(|id| self.filtered_workspace_ids.contains(&id))
-            })
+            .filter(|ws| workspace_passes_group_filter(ws.id, filtered_workspace_ids))
             .map(|ws| (ws.id, ws.name.clone(), Vec::new()))
             .collect();
         // 「未分组」不受分组过滤影响：它不对应任何分组，过滤掉它就等于让没有分组的
@@ -733,7 +754,7 @@ impl HomePage {
             let Some(bucket) = crate::home_tab::connection_grouping::connection_bucket(
                 connection.workspace_id,
                 &known_workspace_ids,
-                &self.filtered_workspace_ids,
+                filtered_workspace_ids,
             ) else {
                 continue;
             };
@@ -751,7 +772,7 @@ impl HomePage {
         // 误判「创建分组没生效」。一旦有搜索、类型或分组筛选，空分组就不再占位，
         // 否则每个分组都会顶着一个 0 结果的标题。
         let filtered =
-            connections_are_filtered(query, &self.selected_filter, &self.filtered_workspace_ids);
+            connections_are_filtered(query, &self.selected_filter, filtered_workspace_ids);
         groups
             .retain(|(id, _, connections)| keep_group_row(*id, !connections.is_empty(), filtered));
         groups
@@ -1124,6 +1145,13 @@ impl HomePage {
         }
         grid.into_any_element()
     }
+}
+
+/// 某个分组是否参与渲染：没有分组筛选时全部参与，有筛选时只留下被选中的分组。
+///
+/// 首屏概览传空集合进来，因此永远走「全部参与」这一支。
+pub(super) fn workspace_passes_group_filter(id: Option<i64>, filter: &HashSet<i64>) -> bool {
+    filter.is_empty() || id.is_some_and(|id| filter.contains(&id))
 }
 
 /// 当前首页视图是否处于搜索、连接类型或分组筛选状态。
