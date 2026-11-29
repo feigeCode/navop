@@ -15,12 +15,7 @@
 
 use serde_json::{Value, json};
 /// 主线程上弹通知：复用 `navop.app.open` 的窗口解析（活动窗口 → 窗口栈）。
-pub(crate) fn notify_on_main(
-    level: &str,
-    title: &str,
-    message: &str,
-    cx: &mut gpui::App,
-) -> Result<Value, String> {
+pub(crate) fn notify_on_main(level: &str, title: &str, message: &str, cx: &mut gpui::App) -> Result<Value, String> {
     let level = level.to_string();
     let title = title.to_string();
     let message = message.to_string();

@@ -185,9 +185,13 @@ impl App {
         let tabs = api.tabs.as_ref().and_then(|tabs| tabs.upgrade());
         api.dispatcher
             .run(move |cx| match tabs {
-                Some(tabs) => {
-                    super::abi::open_app_in_container(tabs, &extension_id, route, context, cx)
-                }
+                Some(tabs) => super::abi::open_app_in_container(
+                    tabs,
+                    &extension_id,
+                    route,
+                    context,
+                    cx,
+                ),
                 None => super::abi::open_app_on_main(&extension_id, route, context, cx),
             })
             .await?;
@@ -248,8 +252,8 @@ impl Db {
     pub(crate) async fn list_connections() -> Result<Value, String> {
         let api = SurfaceApi::current()?;
         api.require("navop.db")?;
-        let db_state =
-            super::abi_db::current_db_state().ok_or_else(|| "数据库状态未初始化".to_string())?;
+        let db_state = super::abi_db::current_db_state()
+            .ok_or_else(|| "数据库状态未初始化".to_string())?;
         super::abi_db::gateway(&api.abi, db_state)
             .list_connections()
             .map(super::abi_db::connections_json)
@@ -265,8 +269,8 @@ impl Db {
             .get("database")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let db_state =
-            super::abi_db::current_db_state().ok_or_else(|| "数据库状态未初始化".to_string())?;
+        let db_state = super::abi_db::current_db_state()
+            .ok_or_else(|| "数据库状态未初始化".to_string())?;
         let resource = super::abi_db::gateway(&api.abi, db_state)
             .open_session(extension_component::protocol::OpenSessionRequest {
                 connection_id,
@@ -295,8 +299,8 @@ impl Db {
             .ok_or_else(|| "会话不存在或已关闭".to_string())?;
         let connection_id = resource.connection_id().to_string();
         let session_id_for_event = resource.session_id().to_string();
-        let db_state =
-            super::abi_db::current_db_state().ok_or_else(|| "数据库状态未初始化".to_string())?;
+        let db_state = super::abi_db::current_db_state()
+            .ok_or_else(|| "数据库状态未初始化".to_string())?;
         let request = extension_component::protocol::ExecuteSqlRequest {
             session_id: resource.session_id().to_string(),
             connection_id: resource.connection_id().to_string(),
@@ -336,8 +340,8 @@ impl Db {
         api.require("navop.db")?;
         let opts = opts.unwrap_or(Value::Null);
         let (connection_id, _) = metadata_source(&api, &opts, "Db.listDatabases")?;
-        let db_state =
-            super::abi_db::current_db_state().ok_or_else(|| "数据库状态未初始化".to_string())?;
+        let db_state = super::abi_db::current_db_state()
+            .ok_or_else(|| "数据库状态未初始化".to_string())?;
         let databases = super::abi_db::gateway(&api.abi, db_state)
             .list_databases(connection_id)
             .await
@@ -350,10 +354,9 @@ impl Db {
         let api = SurfaceApi::current()?;
         api.require("navop.db")?;
         let (connection_id, database) = metadata_source(&api, &opts, "Db.listSchemas")?;
-        let database =
-            database.ok_or_else(|| "INVALID_ARGUMENT: Db.listSchemas 需要 database".to_string())?;
-        let db_state =
-            super::abi_db::current_db_state().ok_or_else(|| "数据库状态未初始化".to_string())?;
+        let database = database.ok_or_else(|| "INVALID_ARGUMENT: Db.listSchemas 需要 database".to_string())?;
+        let db_state = super::abi_db::current_db_state()
+            .ok_or_else(|| "数据库状态未初始化".to_string())?;
         let schemas = super::abi_db::gateway(&api.abi, db_state)
             .list_schemas(connection_id, database)
             .await
@@ -368,8 +371,8 @@ impl Db {
         let opts = opts.unwrap_or(Value::Null);
         let (connection_id, database) = metadata_source(&api, &opts, "Db.listTables")?;
         let schema = optional_str(&opts, "schema");
-        let db_state =
-            super::abi_db::current_db_state().ok_or_else(|| "数据库状态未初始化".to_string())?;
+        let db_state = super::abi_db::current_db_state()
+            .ok_or_else(|| "数据库状态未初始化".to_string())?;
         let tables = super::abi_db::gateway(&api.abi, db_state)
             .list_tables(connection_id, database, schema)
             .await
@@ -387,8 +390,8 @@ impl Db {
         let (connection_id, database) = metadata_source(&api, &opts, "Db.describeTable")?;
         let schema = optional_str(&opts, "schema");
         let table = required_str(&opts, "table", "Db.describeTable")?;
-        let db_state =
-            super::abi_db::current_db_state().ok_or_else(|| "数据库状态未初始化".to_string())?;
+        let db_state = super::abi_db::current_db_state()
+            .ok_or_else(|| "数据库状态未初始化".to_string())?;
         let metadata = super::abi_db::gateway(&api.abi, db_state)
             .describe_table(connection_id, database, schema, table)
             .await
@@ -407,8 +410,8 @@ impl Db {
         let opts = opts.unwrap_or(Value::Null);
         let (connection_id, database) = metadata_source(&api, &opts, "Db.listFunctions")?;
         let schema = optional_str(&opts, "schema");
-        let db_state =
-            super::abi_db::current_db_state().ok_or_else(|| "数据库状态未初始化".to_string())?;
+        let db_state = super::abi_db::current_db_state()
+            .ok_or_else(|| "数据库状态未初始化".to_string())?;
         let functions = super::abi_db::gateway(&api.abi, db_state)
             .list_functions(connection_id, database, schema)
             .await
@@ -427,8 +430,8 @@ impl Db {
             .db_plane
             .take(&session_id)
             .ok_or_else(|| "会话不存在或已关闭".to_string())?;
-        let db_state =
-            super::abi_db::current_db_state().ok_or_else(|| "数据库状态未初始化".to_string())?;
+        let db_state = super::abi_db::current_db_state()
+            .ok_or_else(|| "数据库状态未初始化".to_string())?;
         super::abi_db::gateway(&api.abi, db_state)
             .close_session(&mut resource)
             .await
@@ -620,16 +623,16 @@ impl Terminal {
         let registry = terminal_registry(&api).await?;
 
         // 不给会话时挑第一个已连接的：页面上最常见的是「往当前终端跑一条」。
-        let target =
-            match optional_str(&opts, "sessionId").or_else(|| optional_str(&opts, "target")) {
-                Some(target) => target,
-                None => registry
-                    .list_sessions()
-                    .into_iter()
-                    .find(|session| session.connected)
-                    .map(|session| session.session_id)
-                    .ok_or_else(|| "没有已连接的终端会话".to_string())?,
-            };
+        let target = match optional_str(&opts, "sessionId").or_else(|| optional_str(&opts, "target"))
+        {
+            Some(target) => target,
+            None => registry
+                .list_sessions()
+                .into_iter()
+                .find(|session| session.connected)
+                .map(|session| session.session_id)
+                .ok_or_else(|| "没有已连接的终端会话".to_string())?,
+        };
 
         let request = public_mcp::terminal_exec::TerminalExecRequest {
             target: target.clone(),
@@ -694,12 +697,10 @@ impl Terminal {
             None | Some(Value::Null) => std::collections::BTreeMap::new(),
             Some(Value::Object(map)) => map
                 .iter()
-                .filter_map(|(key, value)| {
-                    value.as_str().map(|value| (key.clone(), value.to_string()))
-                })
+                .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string())))
                 .collect(),
             Some(_) => {
-                return Err("INVALID_ARGUMENT: Terminal.sshExec 的 env 必须是字符串对象".to_string());
+                return Err("INVALID_ARGUMENT: Terminal.sshExec 的 env 必须是字符串对象".to_string())
             }
         };
         let mode = match opts.get("mode").and_then(Value::as_str) {
@@ -708,7 +709,7 @@ impl Terminal {
             Some(other) => {
                 return Err(format!(
                     "INVALID_ARGUMENT: Terminal.sshExec 的 mode 只能是 foreground/background（收到 {other}）"
-                ));
+                ))
             }
         };
         let request = public_mcp::remote_ops::RemoteExecRequest {

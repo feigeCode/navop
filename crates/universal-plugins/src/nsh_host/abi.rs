@@ -391,7 +391,9 @@ impl DevOp {
 /// - `navop.ai.open` / `navop.ai.ask`：保留名字，但宿主没有可展开的侧栏，
 /// 宿主不再内置 AI 侧栏：页面要自己挂 `nativeComponent("navop.ai")`。
 fn ai_unavailable() -> HostFailure {
-    invalid_argument("宿主不再内置 AI 侧栏；请在页面里用 nativeComponent(\"navop.ai\") 自己挂一个")
+    invalid_argument(
+        "宿主不再内置 AI 侧栏；请在页面里用 nativeComponent(\"navop.ai\") 自己挂一个",
+    )
 }
 
 fn register_ai_plane(

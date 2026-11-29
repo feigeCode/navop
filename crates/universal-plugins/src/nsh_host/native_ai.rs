@@ -121,7 +121,12 @@ impl NativeComponent for AiChatComponent {
     fn render(&mut self, window: &mut Window, cx: &mut App) -> Option<gpui::AnyElement> {
         self.ensure_started(window, cx);
         if let Some(chat) = &self.chat {
-            return Some(div().size_full().child(chat.clone()).into_any_element());
+            return Some(
+                div()
+                    .size_full()
+                    .child(chat.clone())
+                    .into_any_element(),
+            );
         }
         let message = self
             .error
@@ -136,7 +141,13 @@ impl NativeComponent for AiChatComponent {
         )
     }
 
-    fn set_prop(&mut self, name: &str, value: Option<&Value>, _window: &mut Window, cx: &mut App) {
+    fn set_prop(
+        &mut self,
+        name: &str,
+        value: Option<&Value>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
         if name != "context" {
             return;
         }

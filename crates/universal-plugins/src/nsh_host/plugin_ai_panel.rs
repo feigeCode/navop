@@ -106,11 +106,7 @@ impl PluginAiPanel {
         let (scope, resource_catalog, mentions) = build_resource_state(connection.as_ref(), cx);
         let chat = cx.new(|cx| {
             DefaultAgentChatPanel::new_sidebar_with_scope_and_catalog(
-                scope,
-                resource_catalog,
-                mentions,
-                window,
-                cx,
+                scope, resource_catalog, mentions, window, cx,
             )
         });
         // 面板标题栏的关闭按钮：宿主模式收起成浮钮；组件模式没有浮钮，
@@ -193,7 +189,11 @@ impl PluginAiPanel {
     }
 
     /// 页面上报上下文（组件的 `context` prop，覆盖式；超 2KB 丢弃）。
-    pub(crate) fn set_page_context(&mut self, context: serde_json::Value, cx: &mut Context<Self>) {
+    pub(crate) fn set_page_context(
+        &mut self,
+        context: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
         let size = serde_json::to_string(&context)
             .map(|serialized| serialized.len())
             .unwrap_or(usize::MAX);
@@ -215,9 +215,8 @@ impl PluginAiPanel {
             self.tools.as_ref(),
             self.page_context.as_ref(),
         );
-        self.chat.update(cx, |chat, cx| {
-            chat.set_system_instruction(Some(instruction), cx)
-        });
+        self.chat
+            .update(cx, |chat, cx| chat.set_system_instruction(Some(instruction), cx));
     }
 }
 
@@ -291,7 +290,13 @@ impl Render for PluginAiPanel {
                         }),
                     ),
             )
-            .child(div().flex_1().min_w_0().h_full().child(self.chat.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(self.chat.clone()),
+            )
             .into_any_element()
     }
 }
