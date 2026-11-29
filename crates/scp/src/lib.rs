@@ -92,6 +92,11 @@ impl ScpClient {
                 output.stderr.trim()
             );
         };
+        tracing::debug!(
+            force_legacy = capability.force_legacy,
+            available = capability.available,
+            "远端 scp 能力探测完成"
+        );
         Ok(Self {
             manager,
             capability,
@@ -110,6 +115,66 @@ impl ScpClient {
     fn commands(&self) -> ScpCommands {
         ScpCommands {
             force_legacy: self.capability.force_legacy,
+        }
+    }
+
+    /// 单次下载尝试（不处理协议版本回退）。
+    async fn download_once(
+        &self,
+        commands: ScpCommands,
+        remote_path: &str,
+        local_path: &str,
+        cancelled: &Arc<AtomicBool>,
+        progress: &ProgressCallback,
+    ) -> Result<()> {
+        let mut channel = exec::open_channel(&self.manager, cancelled).await?;
+        let result = rcp::download_file_on_channel(
+            &mut channel,
+            commands,
+            remote_path,
+            local_path,
+            progress,
+            cancelled,
+        )
+        .await;
+        exec::close_quietly(&mut channel).await;
+        result
+    }
+
+    /// 单次上传尝试（不处理协议版本回退）。
+    async fn upload_once(
+        &self,
+        commands: ScpCommands,
+        local_path: &str,
+        remote_parent: &str,
+        remote_name: &str,
+        cancelled: &Arc<AtomicBool>,
+        progress: &ProgressCallback,
+    ) -> Result<()> {
+        let mut channel = exec::open_channel(&self.manager, cancelled).await?;
+        let result = rcp::upload_file_on_channel(
+            &mut channel,
+            commands,
+            local_path,
+            remote_parent,
+            remote_name,
+            progress,
+            cancelled,
+        )
+        .await;
+        exec::close_quietly(&mut channel).await;
+        result
+    }
+
+    /// 只有「带 `-O` 却连协议数据都没收到」才值得换旧语法再试一次。
+    fn should_retry_legacy(&self, commands: ScpCommands, error: &anyhow::Error) -> bool {
+        !commands.force_legacy && self.capability.available && rcp::is_channel_closed_early(error)
+    }
+
+    /// 旧语法重试成功后把结论固化，后续传输不再试错。
+    fn remember_legacy(&mut self, commands: ScpCommands) {
+        if commands.force_legacy {
+            self.capability.force_legacy = true;
         }
     }
 
@@ -208,18 +273,28 @@ impl RemoteFileClient for ScpClient {
         progress: ProgressCallback,
     ) -> Result<()> {
         self.ensure_transferable()?;
-        let mut channel = exec::open_channel(&self.manager, &cancelled).await?;
-        let result = rcp::download_file_on_channel(
-            &mut channel,
-            self.commands(),
-            remote_path,
-            local_path,
-            &progress,
-            &cancelled,
-        )
-        .await;
-        exec::close_quietly(&mut channel).await;
-        result
+        let mut commands = self.commands();
+        let mut retried = false;
+        loop {
+            let result = self
+                .download_once(commands, remote_path, local_path, &cancelled, &progress)
+                .await;
+            match result {
+                Ok(()) => break,
+                Err(error) if !retried && self.should_retry_legacy(commands, &error) => {
+                    tracing::warn!(
+                        command = commands.source(remote_path),
+                        %error,
+                        "远端 scp 在 -O 模式下没有启动，改用旧版 rcp 语法重试"
+                    );
+                    commands = ScpCommands { force_legacy: true };
+                    retried = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.remember_legacy(commands);
+        Ok(())
     }
 
     async fn upload_with_progress(
@@ -232,19 +307,28 @@ impl RemoteFileClient for ScpClient {
         self.ensure_transferable()?;
         let name = command::remote_file_name(remote_path).to_string();
         let parent = command::remote_parent(remote_path).to_string();
-        let mut channel = exec::open_channel(&self.manager, &cancelled).await?;
-        let result = rcp::upload_file_on_channel(
-            &mut channel,
-            self.commands(),
-            local_path,
-            &parent,
-            &name,
-            &progress,
-            &cancelled,
-        )
-        .await;
-        exec::close_quietly(&mut channel).await;
-        result
+        let mut commands = self.commands();
+        let mut retried = false;
+        loop {
+            let result = self
+                .upload_once(commands, local_path, &parent, &name, &cancelled, &progress)
+                .await;
+            match result {
+                Ok(()) => break,
+                Err(error) if !retried && self.should_retry_legacy(commands, &error) => {
+                    tracing::warn!(
+                        command = commands.sink(&parent),
+                        %error,
+                        "远端 scp 在 -O 模式下没有启动，改用旧版 rcp 语法重试"
+                    );
+                    commands = ScpCommands { force_legacy: true };
+                    retried = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.remember_legacy(commands);
+        Ok(())
     }
 
     async fn delete(&mut self, path: &str, is_dir: bool) -> Result<()> {

@@ -42,6 +42,8 @@ struct ServerLog {
 struct FakeScpServer {
     root: PathBuf,
     log: Arc<Mutex<ServerLog>>,
+    /// 模拟「探测认为支持 `-O`、实际带 `-O` 却什么都不打印就退出」的 scp。
+    reject_modern: bool,
 }
 
 impl FakeScpServer {
@@ -57,6 +59,7 @@ impl russh::server::Server for FakeScpServer {
         FakeScpHandler {
             root: self.root.clone(),
             log: self.log.clone(),
+            reject_modern: self.reject_modern,
             channels: HashMap::new(),
         }
     }
@@ -114,6 +117,7 @@ enum Action {
 struct FakeScpHandler {
     root: PathBuf,
     log: Arc<Mutex<ServerLog>>,
+    reject_modern: bool,
     channels: HashMap<u32, ChannelState>,
 }
 
@@ -157,6 +161,11 @@ impl russh::server::Handler for FakeScpHandler {
             // 能力探测：固定回 modern，保证测试与测试机的 scp 版本无关。
             session.data(channel, format!("{SCP_MARKER_MODERN}\n").into_bytes())?;
             finish_channel(session, channel, 0)?;
+            return Ok(());
+        }
+        if self.reject_modern && command.starts_with("scp") && command.contains(" -O ") {
+            // 静默失败：不写 stdout、不写 stderr，直接以非零退出码关通道。
+            finish_channel(session, channel, 1)?;
             return Ok(());
         }
         if let Some(target) = scp_target(&command, 't') {
@@ -474,6 +483,7 @@ fn connect_config(address: std::net::SocketAddr) -> SshConnectConfig {
 
 async fn start_server(
     root: PathBuf,
+    reject_modern: bool,
 ) -> (
     std::net::SocketAddr,
     FakeScpServer,
@@ -486,6 +496,7 @@ async fn start_server(
     let server = FakeScpServer {
         root,
         log: Arc::new(Mutex::new(ServerLog::default())),
+        reject_modern,
     };
     let config = Arc::new(russh::server::Config {
         auth_rejection_time: Duration::ZERO,
@@ -515,7 +526,7 @@ async fn scp_client_round_trips_over_real_ssh_channel() {
     let local_file = root.join("upload.txt");
     std::fs::write(&local_file, b"uploaded through scp").expect("local file");
 
-    let (address, server, task) = start_server(root.clone()).await;
+    let (address, server, task) = start_server(root.clone(), false).await;
     let mut client = ScpClient::connect(connect_config(address))
         .await
         .expect("SCP 客户端应能连接 fake sshd");
@@ -649,6 +660,56 @@ async fn scp_client_round_trips_over_real_ssh_channel() {
     assert!(
         commands.iter().any(|command| command.contains("-O -f")),
         "下载应使用 scp -O -f：{commands:?}"
+    );
+
+    client.disconnect().await.expect("disconnect");
+    task.abort();
+}
+
+/// 远端 scp 被探测成「支持 -O」，但真正带 -O 传输时静默退出：
+/// 客户端应当自动退回旧语法重试，并把探测结论修正过来。
+#[tokio::test(flavor = "multi_thread")]
+async fn scp_client_falls_back_to_legacy_syntax_when_modern_scp_silently_fails() {
+    let workspace = tempfile::tempdir().expect("temp dir");
+    let root = workspace.path().to_path_buf();
+    let remote = root.join("remote");
+    std::fs::create_dir_all(&remote).expect("remote dir");
+    std::fs::write(remote.join("payload.txt"), b"legacy fallback").expect("seed file");
+    let download_target = root.join("payload-downloaded.txt");
+
+    let (address, server, task) = start_server(root.clone(), true).await;
+    let mut client = ScpClient::connect(connect_config(address))
+        .await
+        .expect("SCP 客户端应能连接 fake sshd");
+    // 探测阶段只跑了 `scp -O`，所以此刻仍认为远端支持 -O。
+    assert!(!client.capability().force_legacy);
+
+    client
+        .download_with_progress(
+            &format!("{}/remote/payload.txt", root.display()),
+            download_target.to_string_lossy().as_ref(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Box::new(|_| {}),
+        )
+        .await
+        .expect("下载应在旧语法回退后成功");
+    assert_eq!(
+        std::fs::read(&download_target).expect("downloaded file"),
+        b"legacy fallback"
+    );
+    // 回退成功之后客户端记住结论，后续不再先用 -O 试错。
+    assert!(client.capability().force_legacy);
+
+    let commands = server.commands();
+    assert!(
+        commands.iter().any(|command| command.contains("scp -O -f")),
+        "首次尝试应带 -O：{commands:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|command| command.starts_with("scp -f") || command.contains("scp -f --")),
+        "回退应使用旧语法：{commands:?}"
     );
 
     client.disconnect().await.expect("disconnect");
