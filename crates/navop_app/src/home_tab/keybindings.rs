@@ -57,6 +57,7 @@ fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             }),
         );
     }
+    keybindings.extend(crate::toolbox_tab::shortcuts::keybindings(cx, false));
     keybindings
 }
 
@@ -85,6 +86,7 @@ fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
             OpenLocalTerminalShortcut,
         ));
     }
+    keybindings.extend(crate::toolbox_tab::shortcuts::keybindings(cx, true));
     keybindings
 }
 

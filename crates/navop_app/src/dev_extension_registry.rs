@@ -156,6 +156,7 @@ impl DevExtensionRegistry {
                 }
             }
         }
+        extension_runtime::notify_extension_catalog_refreshed(cx);
     }
 }
 

@@ -681,16 +681,20 @@ fn home_groups_keep_the_unassigned_bucket_under_a_workspace_filter() {
         "连接落桶必须走 connection_bucket，才能把孤儿连接兜回未分组"
     );
     let home_groups = production
-        .split("fn home_groups(")
+        .split("fn home_groups_with(")
         .nth(1)
         .and_then(|rest| rest.split("\n    fn ").next())
-        .expect("home_groups 实现");
+        .expect("home_groups_with 实现");
     assert_eq!(
         1,
         home_groups
-            .matches("filtered_workspace_ids.is_empty()")
+            .matches("workspace_passes_group_filter(")
             .count(),
         "只剩「哪些分组参与渲染」这一处过滤；未分组桶不能再被过滤条件包住"
+    );
+    assert!(
+        !home_groups.contains("filtered_workspace_ids.is_empty()"),
+        "渲染哪一组由 workspace_passes_group_filter 统一判定，别再内联一份过滤条件"
     );
 }
 
@@ -721,13 +725,69 @@ fn home_groups_keep_empty_named_workspaces_visible() {
 
     let content = include_str!("../content.rs");
     let home_groups = content
-        .split("fn home_groups(")
+        .split("fn home_groups_with(")
         .nth(1)
         .and_then(|rest| rest.split("\n    fn ").next())
-        .expect("home_groups 实现");
+        .expect("home_groups_with 实现");
     assert!(
         home_groups.contains("keep_group_row("),
         "home_groups 必须用 keep_group_row 判定分组可见性，否则空分组又会被丢掉"
+    );
+}
+
+/// 从分组卡片进连接管理、再按返回回到首屏，概览不能只剩被点的那一组。
+///
+/// 用户反馈「选了分组再出来，就看不到其它分组了」：分组卡片的点击把
+/// `filtered_workspace_ids` 收成了单组，而首屏「分组」概览当时也读同一份状态，
+/// 首屏却没有任何能看见或清掉它的入口，于是其余分组像被删了一样消失。
+/// 分组筛选只属于连接管理视图，首屏概览必须按全部分组汇总。
+#[test]
+fn navigation_overview_ignores_the_connection_manager_group_filter() {
+    use super::super::content::workspace_passes_group_filter;
+    use std::collections::HashSet;
+
+    let filter = [7_i64].into_iter().collect::<HashSet<_>>();
+    assert!(
+        workspace_passes_group_filter(Some(7), &filter),
+        "被选中的分组要留下"
+    );
+    assert!(
+        !workspace_passes_group_filter(Some(8), &filter),
+        "连接管理视图仍按分组筛选收窄"
+    );
+    assert!(
+        workspace_passes_group_filter(Some(8), &HashSet::new()),
+        "首屏概览传空集合，任何分组都要参与渲染"
+    );
+
+    let content = include_str!("../content.rs");
+    let production = content.split("#[cfg(test)]").next().expect("production");
+    let overview = production
+        .split("fn render_navigation_home_content(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    fn ").next())
+        .expect("首屏概览");
+    assert!(
+        overview.contains("home_groups_overview("),
+        "首屏概览的搜索结果与分组都必须走不带筛选的版本"
+    );
+    let groups = production
+        .split("fn render_navigation_groups(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    fn ").next())
+        .expect("分组概览");
+    assert!(
+        groups.contains("home_groups_overview("),
+        "分组概览必须列出全部分组，否则返回首屏后只剩点过的那一组"
+    );
+    let manager = production
+        .split("fn render_navigation_connection_manager(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    fn ").next())
+        .expect("连接管理视图");
+    assert!(
+        manager.contains("self.home_groups("),
+        "连接管理视图仍要跟随分组筛选，分组卡片的「只显示这一组」才成立"
     );
 }
 

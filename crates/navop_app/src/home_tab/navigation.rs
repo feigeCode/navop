@@ -46,4 +46,19 @@ impl HomePage {
             }
         }
     }
+
+    pub(crate) fn open_navigation_application_in_new_tab(
+        &mut self,
+        application: NavigationApplication,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match application {
+            NavigationApplication::JsonFormatter => {
+                self.add_json_formatter_new_tab(window, cx);
+            }
+            // 只有工具箱注册的应用会走这里；未来新增内置工具时应同时实现新页签语义。
+            _ => self.activate_navigation_application(application, window, cx),
+        }
+    }
 }

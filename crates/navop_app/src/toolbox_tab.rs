@@ -12,12 +12,18 @@ use gpui::{
 use gpui_component::{
     ActiveTheme, Sizable, h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{ContextMenuExt, PopupMenuItem},
     v_flex,
 };
 use one_assets::IconName;
 use one_core::tab_container::{TabContent, TabContentEvent};
 use rust_i18n::t;
 
+pub(crate) mod shortcuts;
+use shortcuts::ToolShortcutTarget;
+pub(crate) use shortcuts::open_from_shortcut;
+
+#[derive(Clone)]
 pub(crate) struct ToolEntry {
     pub id: &'static str,
     pub title: SharedString,
@@ -104,6 +110,7 @@ pub(crate) struct ToolboxTab {
     focus_handle: FocusHandle,
     search_input: Entity<InputState>,
     tool_search: String,
+    shortcut_capture: Entity<shortcuts::ToolShortcutCaptureState>,
 }
 impl ToolboxTab {
     pub(crate) fn new(home: Entity<HomePage>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -119,11 +126,15 @@ impl ToolboxTab {
             }
         })
         .detach();
+        let shortcut_capture = cx.new(|cx| shortcuts::ToolShortcutCaptureState::new(cx));
+        cx.observe(&shortcut_capture, |_, _, cx| cx.notify())
+            .detach();
         Self {
             home,
             focus_handle: cx.focus_handle(),
             search_input,
             tool_search: String::new(),
+            shortcut_capture,
         }
     }
 }
@@ -148,6 +159,12 @@ impl ToolboxTab {
     /// 内置工具卡片。
     fn render_tool_card(&self, tool: ToolEntry, cx: &Context<Self>) -> impl IntoElement {
         let home = self.home.clone();
+        let menu_home = self.home.clone();
+        let menu_tool = tool.clone();
+        let target = ToolShortcutTarget::Builtin(tool.id.to_string());
+        let shortcut_state = self.shortcut_capture.clone();
+        let shortcut_badges = shortcuts::render_current_shortcuts(cx, &target);
+        let has_shortcut = !shortcuts::current_shortcuts(cx, &target).is_empty();
         let accent = cx.theme().accent;
         let accent_soft = cx.theme().accent.opacity(0.12);
         v_flex()
@@ -190,11 +207,66 @@ impl ToolboxTab {
                     .text_color(cx.theme().muted_foreground)
                     .child(tool.description),
             )
+            .when_some(shortcut_badges, |this, badges| this.child(badges))
             .on_click(move |_, window, cx| {
                 let ToolLaunch::OpenTab(application) = tool.launch;
                 home.update(cx, |home, cx| {
                     home.activate_navigation_application(application, window, cx)
                 });
+            })
+            .context_menu(move |menu, _window, _cx| {
+                let mut menu = menu
+                    .item(
+                        PopupMenuItem::new(t!("Home.toolbox_open").to_string()).on_click({
+                            let home = menu_home.clone();
+                            let tool = menu_tool.clone();
+                            move |_, window, cx| {
+                                let ToolLaunch::OpenTab(application) = tool.launch;
+                                home.update(cx, |home, cx| {
+                                    home.activate_navigation_application(application, window, cx)
+                                });
+                            }
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t!("Home.toolbox_open_new_tab").to_string()).on_click({
+                            let home = menu_home.clone();
+                            let tool = menu_tool.clone();
+                            move |_, window, cx| {
+                                let ToolLaunch::OpenTab(application) = tool.launch;
+                                home.update(cx, |home, cx| {
+                                    home.open_navigation_application_in_new_tab(
+                                        application,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }
+                        }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(t!("Home.toolbox_bind_shortcut").to_string()).on_click(
+                            {
+                                let state = shortcut_state.clone();
+                                let target = target.clone();
+                                move |_, window, cx| {
+                                    shortcuts::begin_capture(&state, target.clone(), window, cx)
+                                }
+                            },
+                        ),
+                    );
+                if has_shortcut {
+                    menu = menu.item(
+                        PopupMenuItem::new(t!("Home.toolbox_clear_shortcut").to_string()).on_click(
+                            {
+                                let target = target.clone();
+                                move |_, _, cx| shortcuts::clear_shortcut(&target, cx)
+                            },
+                        ),
+                    );
+                }
+                menu
             })
     }
 
@@ -226,6 +298,11 @@ impl ToolboxTab {
         let accent = cx.theme().accent;
         let accent_soft = cx.theme().accent.opacity(0.12);
         let extension_id = tool.extension_id.clone();
+        let menu_extension_id = tool.extension_id.clone();
+        let target = ToolShortcutTarget::Extension(tool.extension_id.clone());
+        let shortcut_state = self.shortcut_capture.clone();
+        let shortcut_badges = shortcuts::render_current_shortcuts(cx, &target);
+        let has_shortcut = !shortcuts::current_shortcuts(cx, &target).is_empty();
         v_flex()
             .id(SharedString::from(format!(
                 "ext-tool-{}",
@@ -269,8 +346,51 @@ impl ToolboxTab {
                         tool.description.clone().unwrap_or_default()
                     )),
             )
+            .when_some(shortcut_badges, |this, badges| this.child(badges))
             .on_click(move |_, window, cx| {
                 extension_view::open_shell_app(&extension_id, None, window, cx);
+            })
+            .context_menu(move |menu, _window, _cx| {
+                let mut menu = menu
+                    .item(
+                        PopupMenuItem::new(t!("Home.toolbox_open").to_string()).on_click({
+                            let id = menu_extension_id.clone();
+                            move |_, window, cx| {
+                                extension_view::open_shell_app(&id, None, window, cx);
+                            }
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t!("Home.toolbox_open_new_tab").to_string()).on_click({
+                            let id = menu_extension_id.clone();
+                            move |_, window, cx| {
+                                extension_view::open_shell_app_in_new_tab(&id, None, window, cx);
+                            }
+                        }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(t!("Home.toolbox_bind_shortcut").to_string()).on_click(
+                            {
+                                let state = shortcut_state.clone();
+                                let target = target.clone();
+                                move |_, window, cx| {
+                                    shortcuts::begin_capture(&state, target.clone(), window, cx)
+                                }
+                            },
+                        ),
+                    );
+                if has_shortcut {
+                    menu = menu.item(
+                        PopupMenuItem::new(t!("Home.toolbox_clear_shortcut").to_string()).on_click(
+                            {
+                                let target = target.clone();
+                                move |_, _, cx| shortcuts::clear_shortcut(&target, cx)
+                            },
+                        ),
+                    );
+                }
+                menu
             })
     }
 
@@ -281,10 +401,12 @@ impl ToolboxTab {
             .collect()
     }
 
-    /// 「更多工具」占位卡（demo：虚线边框、无阴影、居中）。
+    /// 「更多工具」直接进入复合扩展市场。
     fn render_ghost_card(&self, cx: &Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+        let accent = cx.theme().accent;
         v_flex()
+            .id("toolbox-more-tools")
             .w(gpui::rems(18.0))
             .min_h(gpui::rems(7.5))
             .flex_shrink_0()
@@ -294,6 +416,8 @@ impl ToolboxTab {
             .border_1()
             .border_dashed()
             .border_color(cx.theme().border)
+            .cursor_pointer()
+            .hover(move |style| style.border_color(accent))
             .items_center()
             .justify_center()
             .child(
@@ -324,6 +448,9 @@ impl ToolboxTab {
                     .text_color(muted)
                     .child(t!("Home.toolbox_more_hint").to_string()),
             )
+            .on_click(|_, window, cx| {
+                crate::extension_panels::open_composite_marketplace(window, cx)
+            })
     }
 }
 
@@ -380,6 +507,10 @@ impl Render for ToolboxTab {
                     )
                     .child(Input::new(&self.search_input).w(gpui::rems(18.0)).small()),
             )
+            .when_some(
+                shortcuts::render_capture(&self.shortcut_capture, cx),
+                |container, capture| container.child(capture),
+            )
             .when(has_results || query.is_empty(), |container| {
                 container.child(tools)
             })
@@ -421,6 +552,50 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_action_ids_keep_builtin_and_extension_tools_separate() {
+        assert_eq!(
+            shortcuts::action_id(&shortcuts::ToolShortcutTarget::Builtin(
+                "json-formatter".into()
+            )),
+            "toolbox.open.builtin.json-formatter"
+        );
+        assert_eq!(
+            shortcuts::action_id(&shortcuts::ToolShortcutTarget::Extension(
+                "com.example.hosts".into()
+            )),
+            "toolbox.open.extension.com.example.hosts"
+        );
+    }
+
+    #[test]
+    fn shortcut_capture_keeps_modifiers_and_ignores_modifier_only_keys() {
+        let keystroke =
+            gpui::Keystroke::parse_with_os("cmd-shift-j", one_core::keybindings::current_os())
+                .unwrap();
+        assert_eq!(
+            shortcuts::shortcut_spec(&keystroke).as_deref(),
+            Some("shift-cmd-j")
+        );
+        for modifier in ["shift", "ctrl", "alt", "cmd", "fn"] {
+            let keystroke =
+                gpui::Keystroke::parse_with_os(modifier, one_core::keybindings::current_os())
+                    .unwrap();
+            assert_eq!(
+                shortcuts::shortcut_spec(&keystroke),
+                None,
+                "不能保存单独的修饰键 {modifier}"
+            );
+        }
+        let control =
+            gpui::Keystroke::parse_with_os("ctrl-alt-delete", one_core::keybindings::current_os())
+                .unwrap();
+        assert_eq!(
+            shortcuts::shortcut_spec(&control).as_deref(),
+            Some("ctrl-alt-delete")
+        );
+    }
+
+    #[test]
     fn extension_tool_matches_searches_title_description_and_keywords() {
         let tool = ExtensionTool {
             extension_id: "com.example".into(),
@@ -435,5 +610,42 @@ mod tests {
         assert!(tool.matches("etc"));
         assert!(tool.matches("DNS"));
         assert!(!tool.matches("docker"));
+    }
+
+    #[test]
+    fn extension_tool_shortcut_uses_unavailable_global_binding() {
+        let target = shortcuts::ToolShortcutTarget::Extension("com.example.hosts".into());
+        let keystroke = gpui::Keystroke::parse("ctrl-h").unwrap();
+        let mut settings = one_core::settings::AppSettings::default();
+        settings
+            .custom_keybindings
+            .insert("test.toggle".into(), vec!["ctrl-h".into()]);
+        assert!(!shortcuts::is_shortcut_available(
+            &settings, &target, &keystroke,
+        ));
+        settings.custom_keybindings.remove("test.toggle");
+        settings
+            .custom_keybindings
+            .insert(shortcuts::action_id(&target), vec!["ctrl-h".into()]);
+        assert!(shortcuts::is_shortcut_available(
+            &settings, &target, &keystroke,
+        ));
+    }
+
+    #[test]
+    fn tool_shortcut_rejects_reserved_window_shortcuts() {
+        let target = shortcuts::ToolShortcutTarget::Builtin("json-formatter".into());
+        let settings = one_core::settings::AppSettings::default();
+        for spec in if cfg!(target_os = "macos") {
+            vec!["shift-escape", "cmd-w", "cmd-shift-w"]
+        } else {
+            vec!["shift-escape", "ctrl-shift-w", "ctrl-f4", "alt-shift-w"]
+        } {
+            let keystroke =
+                gpui::Keystroke::parse_with_os(spec, one_core::keybindings::current_os()).unwrap();
+            assert!(!shortcuts::is_shortcut_available(
+                &settings, &target, &keystroke
+            ));
+        }
     }
 }

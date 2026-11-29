@@ -5,6 +5,24 @@ use super::credential_capture::{
 use super::*;
 
 impl TerminalView {
+    /// 回显确认（issue #570）：终端把同一行文本回显出来，才算这条命令真的被提交。
+    ///
+    /// 密码提示等 echo off 场景不会回显，因此键入的密码不会被写进历史；
+    /// 同时也能过滤掉按了回车但被本地编辑（行内补全）改写掉的内容。
+    fn confirm_typed_history_command(&mut self, cx: &mut Context<Self>) {
+        let Some(command) = self.typed_history_awaiting.clone() else {
+            return;
+        };
+        let snapshot = self.terminal.read(cx).scroll_proxy().recent_text(3);
+        if !snapshot.text.contains(&command) {
+            return;
+        }
+        self.typed_history_awaiting = None;
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.record_typed_history_command(&command, cx)
+        });
+    }
+
     pub(super) fn handle_terminal_event(
         &mut self,
         terminal: &Entity<Terminal>,
@@ -45,6 +63,7 @@ impl TerminalView {
                 self.sync_zmodem_background_task(None, cx);
                 self.focus_terminal_after_connect_if_ready(window, cx);
                 self.notify_x11_ready_once(window, cx);
+                self.confirm_typed_history_command(cx);
                 self.refresh_history_prompt_matches(cx);
                 cx.emit(TabContentEvent::ContentChanged);
                 cx.notify();
@@ -52,8 +71,17 @@ impl TerminalView {
             TerminalModelEvent::HostKeyVerificationRequired => {
                 self.show_host_key_verification_dialog(window, cx);
             }
+            TerminalModelEvent::ShellHistoryUnavailable => {
+                // issue #570：堡垒机等设备读不到历史时，让面板的空状态说明原因。
+                // 终端内的连接生命周期反馈必须保持内联，不能弹浮层通知。
+                self.sidebar.update(cx, |sidebar, cx| {
+                    sidebar.set_remote_history_unavailable(true, cx);
+                });
+            }
             TerminalModelEvent::CommandHistoryChanged => {
                 self.sidebar.update(cx, |sidebar, cx| {
+                    // 有历史写入就说明这次会话能拿到历史，复位空状态的原因提示。
+                    sidebar.set_remote_history_unavailable(false, cx);
                     sidebar.refresh_history_commands(cx);
                 });
                 self.refresh_history_prompt_matches(cx);

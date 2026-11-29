@@ -10,11 +10,10 @@ use connection_form::team::{
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, AsyncApp, ClickEvent, ClipboardEntry, Context, Div, Entity, ExternalPaths,
-    FocusHandle,
-    Focusable, InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, img,
-    px, relative,
+    App, AppContext, AsyncApp, ClickEvent, ClipboardEntry, ClipboardItem, Context, Div, Entity,
+    ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    WeakEntity, Window, div, img, px, relative,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, Sizable, Size, WindowExt,
@@ -35,6 +34,7 @@ use one_assets::IconName;
 use one_core::cloud_sync::TeamOption;
 use one_core::connection_notifier::{ConnectionDataEvent, get_notifier};
 use one_core::gpui_tokio::Tokio;
+use one_core::settings::AppSettings;
 use one_core::storage::traits::Repository;
 use one_core::storage::{
     BastionTarget, FtpParams, JumpMode as StorageJumpMode, JumpServerConfig, PreferredOpenMode,
@@ -63,7 +63,8 @@ use crate::host_key_dialog::{
 use crate::otp_qr::{OtpQrError, decode_otp_secret};
 use crate::ssh_form_mfa::{
     CapturedMfaRequest, FormMfaPrompt, FormMfaRequest, JumpServerMfaResponder,
-    OtpAutoAnswerResponder, form_mfa_request_from_keyboard_interactive, is_jump_mfa_required_error,
+    OtpAutoAnswerResponder, TestPasswordResponder, form_mfa_request_from_keyboard_interactive,
+    is_jump_mfa_required_error,
 };
 use crate::x11_status::{X11ConnectionState, probe_connection_x11};
 
@@ -172,10 +173,12 @@ impl SelectItem for TerminalEncodingSelectItem {
     }
 }
 
-/// 远程文件协议选择（同一连接记录内切换 SFTP / FTP）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 远程文件协议选择（同一连接记录内切换 SFTP / SCP / FTP）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RemoteFileProtocolSelection {
+    #[default]
     Sftp,
+    Scp,
     Ftp,
 }
 
@@ -190,6 +193,7 @@ impl SelectItem for RemoteFileProtocolSelectItem {
     fn title(&self) -> SharedString {
         match self.protocol {
             RemoteFileProtocolSelection::Sftp => t!("SSH.sftp").to_string().into(),
+            RemoteFileProtocolSelection::Scp => t!("SSH.scp").to_string().into(),
             RemoteFileProtocolSelection::Ftp => t!("SSH.ftp").to_string().into(),
         }
     }
@@ -357,6 +361,7 @@ pub struct SshFormWindow {
     proxy_username_input: Entity<InputState>,
     proxy_password_input: Entity<InputState>,
     proxy_credential_picker: Entity<CredentialReferencePicker>,
+    proxy_command_input: Entity<InputState>,
 
     // 高级设置
     connect_timeout_input: Entity<InputState>,
@@ -878,6 +883,13 @@ impl KeyPathTarget {
         }
     }
 
+    fn copy_button_id(self) -> &'static str {
+        match self {
+            Self::Primary => "copy-public-key",
+            Self::Jump => "copy-jump-public-key",
+        }
+    }
+
     /// 拖放目标 id：同一行既是输入框容器也是私钥文件落点。
     fn drop_id(self) -> &'static str {
         match self {
@@ -890,6 +902,14 @@ impl KeyPathTarget {
         match self {
             Self::Primary => &form.key_path_input,
             Self::Jump => &form.jump_key_path_input,
+        }
+    }
+
+    /// 与私钥配套的口令输入框：`.ppk` 的公钥不需要口令，但 OpenSSH 私钥需要。
+    fn passphrase_input(self, form: &SshFormWindow) -> &Entity<InputState> {
+        match self {
+            Self::Primary => &form.passphrase_input,
+            Self::Jump => &form.jump_passphrase_input,
         }
     }
 }
@@ -1006,6 +1026,8 @@ impl SshFormWindow {
                 .placeholder(t!("SSH.proxy_password"))
                 .masked(true)
         });
+        let proxy_command_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t!("SSH.proxy_command_placeholder")));
 
         // 高级设置
         let connect_timeout_input = cx.new(|cx| {
@@ -1058,10 +1080,12 @@ impl SshFormWindow {
             .copied()
             .map(|encoding| TerminalEncodingSelectItem { encoding })
             .collect::<Vec<_>>();
+        // 新连接默认用设置里的终端编码（issue #345），编辑已有连接时下面会回填真实值。
+        let default_terminal_encoding = AppSettings::global(cx).terminal_default_encoding;
         let terminal_encoding_select = cx.new(|cx| {
             let mut state = SelectState::new(terminal_encoding_items, None, window, cx);
             state = state.searchable(true);
-            state.set_selected_value(&StoredTerminalEncoding::Utf8, window, cx);
+            state.set_selected_value(&default_terminal_encoding, window, cx);
             state
         });
         let terminal_type_items = StoredTerminalType::all()
@@ -1077,6 +1101,7 @@ impl SshFormWindow {
 
         let remote_file_protocol_items = [
             RemoteFileProtocolSelection::Sftp,
+            RemoteFileProtocolSelection::Scp,
             RemoteFileProtocolSelection::Ftp,
         ]
         .iter()
@@ -1326,6 +1351,16 @@ impl SshFormWindow {
                             ftp_use_tls = ftp.use_tls;
                             ftp_credential_reference = ftp.credential_reference.clone();
                         }
+                    } else if remote_file.protocol
+                        == one_core::storage::models::RemoteFileProtocol::Scp
+                    {
+                        remote_file_protocol_select.update(cx, |select, cx| {
+                            select.set_selected_value(
+                                &RemoteFileProtocolSelection::Scp,
+                                window,
+                                cx,
+                            );
+                        });
                     }
                 }
 
@@ -1355,6 +1390,11 @@ impl SshFormWindow {
                     if let Some(ref password) = proxy.password {
                         proxy_password_input.update(cx, |s, cx| s.set_value(password, window, cx));
                     }
+                }
+
+                // 加载 ProxyCommand（issue #540）
+                if let Some(ref command) = params.proxy_command {
+                    proxy_command_input.update(cx, |s, cx| s.set_value(command, window, cx));
                 }
             }
             workspace_id = conn.workspace_id;
@@ -1551,6 +1591,7 @@ impl SshFormWindow {
             proxy_username_input,
             proxy_password_input,
             proxy_credential_picker,
+            proxy_command_input,
             connect_timeout_input,
             keepalive_interval_input,
             keepalive_max_input,
@@ -1935,6 +1976,11 @@ impl SshFormWindow {
                 .unwrap_or(RemoteFileProtocolSelection::Sftp);
             match protocol {
                 RemoteFileProtocolSelection::Sftp => None,
+                // SCP 复用 SSH 连接的认证信息，不需要额外的连接参数。
+                RemoteFileProtocolSelection::Scp => Some(RemoteFileParams {
+                    protocol: StoredRemoteFileProtocol::Scp,
+                    ftp: None,
+                }),
                 RemoteFileProtocolSelection::Ftp => {
                     let ftp_host = self
                         .ftp_host_input
@@ -2056,6 +2102,11 @@ impl SshFormWindow {
             jump_server,
             disabled_jump_server,
             proxy,
+            proxy_command: {
+                let command = self.proxy_command_input.read(cx).text().to_string();
+                let command = command.trim().to_string();
+                (!command.is_empty()).then_some(command)
+            },
             os_id: self.detected_os_id.clone(),
             icon: self.manual_icon.clone(),
             icon_file_path: self.custom_icon_file_path.clone(),
@@ -2094,6 +2145,7 @@ impl SshFormWindow {
             keepalive_max: params.keepalive_max,
             jump_server,
             proxy,
+            proxy_command: params.proxy_command.clone(),
             keyboard_interactive_responder: None,
             host_key_verifier: HostKeyVerifier::default(),
             x11_forwarding: params.x11_forwarding.unwrap_or(false),
@@ -2238,6 +2290,11 @@ impl SshFormWindow {
             )));
         } else if let Some(jump_fallback) = jump_fallback {
             config.keyboard_interactive_responder = Some(Arc::new(jump_fallback));
+        } else {
+            // 没有 TOTP 也没有跳板机时，仍有主机把密码放在 keyboard-interactive 里；
+            // 用当次表单里的密码应答，避免测试连接直接失败。
+            config.keyboard_interactive_responder =
+                Some(Arc::new(TestPasswordResponder::new(None, target_password)));
         }
         let window_handle = window.window_handle();
 
@@ -2982,8 +3039,66 @@ impl SshFormWindow {
                             form.browse_key_path(target, window, cx);
                         }))
                         .tooltip(t!("SSH.key_path_select_file").to_string()),
+                )
+                .child(
+                    Button::new(target.copy_button_id())
+                        .icon(IconName::Copy)
+                        .ghost()
+                        .on_click(cx.listener(move |form, _, window, cx| {
+                            form.copy_public_key_line(target, window, cx);
+                        }))
+                        .tooltip(t!("SSH.export_public_key").to_string()),
                 ),
         )
+    }
+
+    /// 把当前私钥文件对应的公钥写进剪贴板，方便粘贴到服务器的 `authorized_keys`。
+    fn copy_public_key_line(
+        &mut self,
+        target: KeyPathTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = target.input(self).read(cx).text().to_string();
+        if path.trim().is_empty() {
+            window.push_notification(
+                Notification::warning(t!("SSH.export_public_key_need_path").to_string()),
+                cx,
+            );
+            return;
+        }
+        let passphrase = {
+            let text = target.passphrase_input(self).read(cx).text().to_string();
+            (!text.is_empty()).then_some(text)
+        };
+        let path = path.trim().to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    ssh::public_key_line_for_file(
+                        std::path::Path::new(&path),
+                        passphrase.as_deref(),
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |_, window, cx| match result {
+                Ok(public_key) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(public_key));
+                    window.push_notification(
+                        Notification::info(t!("SSH.export_public_key_copied").to_string()),
+                        cx,
+                    );
+                }
+                Err(error) => window.push_notification(
+                    Notification::error(
+                        t!("SSH.export_public_key_failed", error = format!("{error:#}"))
+                            .to_string(),
+                    ),
+                    cx,
+                ),
+            });
+        })
+        .detach();
     }
 
     /// 打开系统文件选择器挑一个本机私钥文件，选中后写回对应输入框。
@@ -3798,12 +3913,14 @@ impl SshFormWindow {
     ///
     /// SFTP 与 FTP 两个分支互斥渲染；切换协议只改变可见性，不会清空另一侧已填内容。
     fn render_remote_files_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_ftp = self
+        let protocol = self
             .remote_file_protocol_select
             .read(cx)
             .selected_value()
             .copied()
-            .is_some_and(|protocol| protocol == RemoteFileProtocolSelection::Ftp);
+            .unwrap_or_default();
+        let is_scp = protocol == RemoteFileProtocolSelection::Scp;
+        let is_ftp = protocol == RemoteFileProtocolSelection::Ftp;
         let use_custom = self.sftp_account_use_custom;
 
         let sftp_branch = v_flex()
@@ -3859,6 +3976,27 @@ impl SshFormWindow {
                     ),
                 )
             });
+
+        // SCP 复用 SSH 连接的认证信息，只需说明它的能力边界。
+        let scp_branch = v_flex()
+            .debug_selector(|| "ssh-remote-files-scp-branch".to_string())
+            .w_full()
+            .gap_2()
+            .child(
+                self.render_form_row(
+                    &t!("SSH.sftp_default_directory"),
+                    self.render_form_input(&self.sftp_default_directory_input),
+                )
+                .debug_selector(|| "ssh-scp-default-directory-row".to_string()),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("SSH.scp_desc").to_string()),
+            );
 
         let ftp_username_referenced = self
             .ftp_credential_picker
@@ -3977,7 +4115,10 @@ impl SshFormWindow {
                 )
                 .debug_selector(|| "ssh-open-mode-row".to_string()),
             )
-            .when(!is_ftp, move |this| this.child(sftp_branch))
+            .when(protocol == RemoteFileProtocolSelection::Sftp, move |this| {
+                this.child(sftp_branch)
+            })
+            .when(is_scp, move |this| this.child(scp_branch))
             .when(is_ftp, move |this| this.child(ftp_branch))
     }
 
@@ -4004,6 +4145,17 @@ impl SshFormWindow {
                             cx.notify();
                         })),
                 ),
+            )
+            .child(self.render_form_row(
+                &t!("SSH.proxy_command"),
+                self.render_form_input(&self.proxy_command_input),
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("SSH.proxy_command_desc").to_string()),
             )
             .when(enable_proxy, |this| {
                 this.child(
@@ -4661,6 +4813,7 @@ mod tests {
             forward_agent: None,
             agent_forward_key: None,
             account_expect: Default::default(),
+            proxy_command: None,
         }
     }
 
@@ -6365,6 +6518,47 @@ mod tests {
         assert_eq!(ftp.username, "deploy");
 
         // 仍保存为 SshSftp 连接类型，不产生独立的 FTP 连接类型。
+        let conn = StoredConnection::new_ssh("same-record".to_string(), built, None);
+        assert_eq!(conn.connection_type, ConnectionType::SshSftp);
+    }
+
+    #[gpui::test]
+    fn ssh_form_saves_scp_protocol_without_extra_params(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let mut params = sample_params();
+        params.remote_file = Some(RemoteFileParams {
+            protocol: StoredRemoteFileProtocol::Scp,
+            ftp: None,
+        });
+        let initial_connection = StoredConnection::new_ssh("scp-file".to_string(), params, None);
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            super::SshFormWindow::new(
+                super::SshFormWindowConfig {
+                    initial_workspace_id: None,
+                    editing_connection: Some(initial_connection.clone()),
+                    initial_connection: None,
+                    on_saved: None,
+                    workspaces: Vec::new(),
+                    teams: Vec::new(),
+                },
+                window,
+                cx,
+            )
+        });
+
+        // 编辑已有 SCP 连接：回填后原样保存，且不写入 FTP 参数。
+        let built = form
+            .read_with(cx, |form, cx| form.build_ssh_params(cx))
+            .expect("SCP 连接应能构建参数");
+        assert_eq!(built.remote_file_protocol(), StoredRemoteFileProtocol::Scp);
+        assert!(built.ftp_params().is_none());
+        let envelope = built.remote_file.as_ref().expect("SCP 协议应写入 envelope");
+        assert_eq!(envelope.protocol, StoredRemoteFileProtocol::Scp);
+        assert!(envelope.ftp.is_none());
+
         let conn = StoredConnection::new_ssh("same-record".to_string(), built, None);
         assert_eq!(conn.connection_type, ConnectionType::SshSftp);
     }

@@ -102,6 +102,8 @@ impl SftpTransferId {
 pub enum SftpUploadConnection {
     SessionManager(Arc<SshSessionManager>),
     Config(SshConnectConfig),
+    /// SCP（rcp 协议）：复用 SSH 会话传文件，目录操作走远端 shell 命令。
+    Scp(Arc<SshSessionManager>),
     Ftp(FtpConnectConfig),
 }
 
@@ -451,6 +453,7 @@ mod tests {
             allow_legacy_algorithms: false,
             forward_agent: false,
             agent_identities: Vec::new(),
+            proxy_command: None,
         }
     }
 }

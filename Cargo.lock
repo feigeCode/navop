@@ -3130,7 +3130,6 @@ dependencies = [
  "gpui-pre-sum-tree",
  "image",
  "json5",
- "json_view",
  "lsp-types",
  "once_cell",
  "one-assets",
@@ -11876,6 +11875,8 @@ dependencies = [
  "process-util",
  "raw-window-handle",
  "rust-i18n",
+ "serde_json",
+ "serde_yaml",
  "sftp",
  "smol",
  "tokio",
@@ -12761,6 +12762,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "scp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "rand 0.10.3",
+ "russh",
+ "sftp",
+ "ssh",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "screencapturekit"
 version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13134,6 +13150,7 @@ dependencies = [
  "ftp",
  "gpui-fast",
  "one-core",
+ "scp",
  "serde_json",
  "sftp",
  "ssh",
@@ -13160,6 +13177,7 @@ dependencies = [
  "remote_file_editor",
  "remote_image_preview",
  "rust-i18n",
+ "scp",
  "serde",
  "serde_json",
  "sftp",
@@ -13647,10 +13665,14 @@ dependencies = [
 name = "ssh"
 version = "0.15.2"
 dependencies = [
+ "aes 0.8.4",
  "anyhow",
+ "argon2 0.5.3",
  "async-trait",
  "base64 0.22.1",
+ "cbc 0.1.2",
  "dirs 6.0.0",
+ "hex",
  "hmac 0.12.1",
  "otp",
  "rand 0.10.3",
@@ -13659,6 +13681,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.10.7",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-socks",
@@ -14312,6 +14335,7 @@ dependencies = [
  "remote_file_editor",
  "remote_image_preview",
  "rust-i18n",
+ "scp",
  "serde",
  "serde_json",
  "serialport",

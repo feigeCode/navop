@@ -8,6 +8,14 @@ use ssh::{HostKeyVerifier, SshAuth, SshConnectConfig};
 /// 代理、初始目录），避免两份实现漂移。
 pub(crate) use sftp_transfer::{sftp_initial_directory_of, ssh_config_for};
 
+/// 连接记录的远程文件协议是否为 SCP。
+pub(crate) fn remote_file_is_scp(connection: &one_core::storage::StoredConnection) -> bool {
+    connection
+        .remote_file_protocol()
+        .map(|protocol| protocol.is_scp())
+        .unwrap_or(false)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SshCredentialPromptPolicy {
     pub(crate) username: bool,
@@ -98,6 +106,7 @@ pub(crate) fn unused_ssh_config_placeholder() -> SshConnectConfig {
         allow_legacy_algorithms: false,
         forward_agent: false,
         agent_identities: Vec::new(),
+        proxy_command: None,
     }
 }
 
@@ -164,10 +173,11 @@ pub(crate) fn ssh_config_with_runtime_credentials(
 #[cfg(test)]
 mod tests {
     use super::{
-        resolve_ssh_connection, sftp_initial_directory_of, ssh_config_for,
+        remote_file_is_scp, resolve_ssh_connection, sftp_initial_directory_of, ssh_config_for,
         ssh_config_with_runtime_credentials,
     };
     use one_core::storage::models::FtpParams;
+    use one_core::storage::models::{RemoteFileParams, RemoteFileProtocol};
     use one_core::storage::{SftpAccount, SshAuthMethod, SshParams, StoredConnection};
     use sftp_transfer::sftp_initial_directory;
     use ssh::SshAuth;
@@ -207,6 +217,7 @@ mod tests {
                 icon: None,
                 icon_file_path: None,
                 account_expect: Default::default(),
+                proxy_command: None,
             },
             None,
         )
@@ -427,6 +438,43 @@ mod tests {
 
         connection.params = "not-json".to_string();
         assert_eq!(sftp_initial_directory_of(&connection), None);
+    }
+
+    fn connection_with_remote_file_protocol(protocol: RemoteFileProtocol) -> StoredConnection {
+        let mut connection = connection_with_auth(SshAuthMethod::Password {
+            password: "ssh-secret".to_string(),
+        });
+        let mut params = connection.to_ssh_params().expect("valid SSH params");
+        params.remote_file = Some(RemoteFileParams {
+            protocol,
+            ftp: None,
+        });
+        connection.params = serde_json::to_string(&params).expect("serialize SSH params");
+        connection
+    }
+
+    #[test]
+    fn remote_file_is_scp_only_for_scp_protocol() {
+        assert!(remote_file_is_scp(&connection_with_remote_file_protocol(
+            RemoteFileProtocol::Scp
+        )));
+        assert!(!remote_file_is_scp(&connection_with_remote_file_protocol(
+            RemoteFileProtocol::Sftp
+        )));
+        assert!(!remote_file_is_scp(&connection_with_remote_file_protocol(
+            RemoteFileProtocol::Ftp
+        )));
+
+        // 旧配置没有 remote_file 字段时默认 SFTP。
+        let legacy = connection_with_auth(SshAuthMethod::Password {
+            password: "ssh-secret".to_string(),
+        });
+        assert!(!remote_file_is_scp(&legacy));
+
+        // 参数损坏时按「不是 SCP」处理，让上层继续走 SFTP 报错路径。
+        let mut broken = connection_with_remote_file_protocol(RemoteFileProtocol::Scp);
+        broken.params = "not-json".to_string();
+        assert!(!remote_file_is_scp(&broken));
     }
 
     fn connection_with_ftp_params(ftp: FtpParams) -> StoredConnection {

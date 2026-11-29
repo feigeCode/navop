@@ -95,6 +95,22 @@ pub(crate) fn snapshot() -> EditorLifecycleSnapshot {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn wait_for_clean_editor_gauges() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let snapshot = snapshot();
+        if snapshot.is_torn_down() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "editor gauges did not settle: {snapshot:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Emits one low-frequency lifecycle line at a stable `stage`.
 pub(crate) fn log_snapshot(stage: &'static str) {
     let snapshot = snapshot();
@@ -235,12 +251,13 @@ mod tests {
     use super::{
         EditorLifecycleSnapshot, EditorTaskDetail, EditorTaskGuard, EditorTaskKind, GAUGE_LOCK,
         record_editor_tab_created, record_editor_view_created,
-        record_editor_view_released_with_tabs, snapshot,
+        record_editor_view_released_with_tabs, snapshot, wait_for_clean_editor_gauges,
     };
 
     #[test]
     fn task_guard_returns_every_gauge_to_its_baseline() {
         let _lock = GAUGE_LOCK.lock().unwrap();
+        wait_for_clean_editor_gauges();
         let baseline = snapshot();
 
         {
@@ -299,6 +316,7 @@ mod tests {
     #[test]
     fn releasing_a_view_with_open_tabs_returns_every_gauge_to_baseline() {
         let _lock = GAUGE_LOCK.lock().unwrap();
+        wait_for_clean_editor_gauges();
         let baseline = snapshot();
 
         record_editor_view_created();
@@ -320,6 +338,7 @@ mod tests {
     #[test]
     fn releasing_a_view_while_a_task_is_in_flight_is_reported_as_unclean() {
         let _lock = GAUGE_LOCK.lock().unwrap();
+        wait_for_clean_editor_gauges();
         let baseline = snapshot();
 
         let task = EditorTaskGuard::begin(EditorTaskKind::Save, 3, EditorTaskDetail::default());

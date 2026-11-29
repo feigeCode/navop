@@ -33,6 +33,7 @@
     <img src="https://img.shields.io/badge/MQTT-660066?logo=mqtt&logoColor=white" alt="MQTT" />
     <img src="https://img.shields.io/badge/SSH-111827?logo=gnubash&logoColor=white" alt="SSH" />
     <img src="https://img.shields.io/badge/SFTP-2563EB?logo=filezilla&logoColor=white" alt="SFTP" />
+    <img src="https://img.shields.io/badge/SCP-0EA5E9" alt="SCP" />
     <img src="https://img.shields.io/badge/FTP%2FFTPS-3B82F6" alt="FTP/FTPS" />
     <img src="https://img.shields.io/badge/Port%20Forwarding-0F766E" alt="端口转发" />
     <img src="https://img.shields.io/badge/RDP-0078D4" alt="RDP" />
@@ -97,7 +98,7 @@ Navop 是一个面向数据库、服务器与 AI 的原生桌面工作台。数�
 - **数据库** —— MySQL、PostgreSQL、MariaDB、SQLite、DuckDB、SQL Server、Oracle、ClickHouse、TDengine；达梦、金仓、GBase、OceanBase、openGauss、IoTDB、Oscar 通过扩展驱动接入。SQL 编辑器、执行计划、导入导出、结构与数据比较、ER 图。
 - **Redis / MongoDB / MQTT** —— Key 与文档浏览，以及通过扩展提供的 MQTT 订阅与发布。
 - **SSH 与终端** —— 本地/远程终端、分屏、快捷命令、广播输入、会话录制与可搜索日志。
-- **文件与远程访问** —— SFTP/FTP/FTPS 与远程编辑、端口转发、X11、RDP/VNC、Telnet、串口。
+- **文件与远程访问** —— SFTP/SCP/FTP/FTPS 与远程编辑、端口转发、X11、RDP/VNC、Telnet、串口。
 - **AI 与自动化** —— SQL 生成与分析、图表、终端协助、ACP Agent（Codex、Claude Code、OpenCode）、Agent Hub 与 Public MCP。
 - **桌面与团队** —— 原生主题、English/简体中文/繁體中文、加密同步、共享连接、扩展市场与 Markdown 笔记。
 

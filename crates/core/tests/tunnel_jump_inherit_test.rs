@@ -59,6 +59,7 @@ fn referenced_ssh_with_jump() -> StoredConnection {
             icon: None,
             icon_file_path: None,
             account_expect: Default::default(),
+            proxy_command: None,
         },
         Some(7),
     );
@@ -177,8 +178,6 @@ fn tunnel_jump_serializes_backward_compatibly() {
     let mut tunnel = SshTunnelConfig::default();
     one_core::storage::models::inherit_tunnel_jump_and_proxy(&mut tunnel, &params);
     let json = serde_json::to_value(&tunnel).expect("tunnel should serialize");
-    let parsed: SshTunnelConfig =
-        serde_json::from_value(json).expect("tunnel should round-trip");
+    let parsed: SshTunnelConfig = serde_json::from_value(json).expect("tunnel should round-trip");
     assert!(parsed.jump.is_some());
 }
-

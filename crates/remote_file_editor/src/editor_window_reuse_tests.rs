@@ -71,6 +71,7 @@ fn add_tab(view: &mut RemoteFileEditorWindow, client: SharedRemoteFileClient) ->
 #[test]
 fn hiding_releases_tab_connections_and_invalidates_close_state_without_reusing_ids() {
     let _guard = diagnostics::GAUGE_LOCK.lock().unwrap();
+    diagnostics::wait_for_clean_editor_gauges();
     let baseline = diagnostics::snapshot();
     let mut view = empty_editor();
     let old_client = client();
@@ -103,11 +104,13 @@ fn hiding_releases_tab_connections_and_invalidates_close_state_without_reusing_i
     );
     drop(view);
     assert_eq!(diagnostics::snapshot(), baseline);
+    diagnostics::wait_for_clean_editor_gauges();
 }
 
 #[gpui::test]
 fn old_io_completions_cannot_touch_reopened_same_path(cx: &mut gpui::TestAppContext) {
     let _guard = diagnostics::GAUGE_LOCK.lock().unwrap();
+    diagnostics::wait_for_clean_editor_gauges();
     let cx = cx.add_empty_window();
     let view = cx.new(|_| empty_editor());
     view.update_in(cx, |view, window, cx| {
@@ -159,6 +162,7 @@ fn old_io_completions_cannot_touch_reopened_same_path(cx: &mut gpui::TestAppCont
 #[gpui::test]
 fn close_prompt_targets_tab_identity_not_shifted_index(cx: &mut gpui::TestAppContext) {
     let _guard = diagnostics::GAUGE_LOCK.lock().unwrap();
+    diagnostics::wait_for_clean_editor_gauges();
     let cx = cx.add_empty_window();
     let view = cx.new(|_| empty_editor());
     view.update_in(cx, |view, window, cx| {
@@ -181,6 +185,7 @@ fn close_prompt_targets_tab_identity_not_shifted_index(cx: &mut gpui::TestAppCon
 #[gpui::test]
 fn same_path_on_different_connections_focuses_the_matching_tab(cx: &mut gpui::TestAppContext) {
     let _guard = diagnostics::GAUGE_LOCK.lock().unwrap();
+    diagnostics::wait_for_clean_editor_gauges();
     let cx = cx.add_empty_window();
     let view = cx.new(|_| empty_editor());
     view.update_in(cx, |view, window, cx| {
@@ -216,6 +221,7 @@ fn prompt_cancel_preserves_tabs_and_old_prompt_cannot_close_reused_session(
     cx: &mut gpui::TestAppContext,
 ) {
     let _guard = diagnostics::GAUGE_LOCK.lock().unwrap();
+    diagnostics::wait_for_clean_editor_gauges();
     let cx = cx.add_empty_window();
     let view = cx.new(|_| empty_editor());
     view.update_in(cx, |view, window, cx| {

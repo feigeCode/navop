@@ -253,6 +253,22 @@ SSH:
     en: Key Path
     zh-CN: 密钥路径
     zh-HK: 密鑰路徑
+  export_public_key:
+    en: Copy public key
+    zh-CN: 复制公钥
+    zh-HK: 複製公鑰
+  export_public_key_need_path:
+    en: Pick a private key file first.
+    zh-CN: 请先选择私钥文件。
+    zh-HK: 請先選擇私鑰檔案。
+  export_public_key_copied:
+    en: Public key copied to the clipboard.
+    zh-CN: 公钥已复制到剪贴板。
+    zh-HK: 公鑰已複製到剪貼簿。
+  export_public_key_failed:
+    en: "Failed to read the public key: %{error}"
+    zh-CN: "读取公钥失败：%{error}"
+    zh-HK: "讀取公鑰失敗：%{error}"
   key_path_select_file:
     en: Select a local private key file
     zh-CN: 选择本地私钥文件
@@ -658,6 +674,18 @@ SSH:
     en: Proxy Password
     zh-CN: 代理密码
     zh-HK: 代理密碼
+  proxy_command:
+    en: ProxyCommand
+    zh-CN: ProxyCommand
+    zh-HK: ProxyCommand
+  proxy_command_placeholder:
+    en: e.g. cloudflared access tcp -T %h:%p
+    zh-CN: 例如 cloudflared access tcp -T %h:%p
+    zh-HK: 例如 cloudflared access tcp -T %h:%p
+  proxy_command_desc:
+    en: Runs a local command and uses its stdin/stdout as the SSH transport. %h and %p expand to the target host and port; when set, jump server and proxy settings are ignored.
+    zh-CN: 通过本机命令的 stdin/stdout 建立 SSH 连接，%h、%p 会替换成目标主机与端口；配置后忽略跳板机与代理设置。
+    zh-HK: 透過本機命令的 stdin/stdout 建立 SSH 連線，%h、%p 會替換成目標主機與連接埠；設定後忽略跳板機與代理設定。
   # 高级设置
   connect_timeout:
     en: Connect Timeout (s)
@@ -720,6 +748,14 @@ SSH:
     en: SFTP
     zh-CN: SFTP
     zh-HK: SFTP
+  scp:
+    en: SCP
+    zh-CN: SCP
+    zh-HK: SCP
+  scp_desc:
+    en: SCP transfers files over the same SSH connection. Directory browsing relies on the remote ls command, and the server needs a working scp binary.
+    zh-CN: SCP 复用当前 SSH 连接传输文件；目录浏览依赖远端的 ls 命令，服务器需要安装可用的 scp。
+    zh-HK: SCP 重用目前 SSH 連線傳輸檔案；目錄瀏覽依賴遠端的 ls 命令，伺服器需要安裝可用的 scp。
   ftp:
     en: FTP / FTPS
     zh-CN: FTP / FTPS

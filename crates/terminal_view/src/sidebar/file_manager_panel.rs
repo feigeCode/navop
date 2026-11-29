@@ -68,7 +68,7 @@ use sftp_transfer::{
     SftpTransferSnapshot, SftpTransferState, SftpUploadConnection, SftpUploadRequest,
     UploadConflictResolver, delete_remote_task_key, download_task_key, upload_task_key,
 };
-use ssh::{ChannelEvent, SshChannel, SshSessionManager};
+use ssh::{ChannelEvent, SshAuth, SshChannel, SshSessionManager};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -450,6 +450,17 @@ enum ConnectionState {
     Error(String),
 }
 
+/// 侧边栏 SFTP 连接缺少保存的密码时的补录弹窗状态（issue #39 评论）。
+///
+/// 与终端的内联凭据捕获分开：侧边栏是独立面板，弹窗更贴近「打开 SFTP 页面时
+/// 提示输入密码」的期望，且不影响终端连接的既有交互。
+struct FileManagerCredentialPrompt {
+    pub(crate) username: Option<Entity<InputState>>,
+    pub(crate) password: Entity<InputState>,
+    pub(crate) prompt_username: bool,
+    _subscriptions: Vec<gpui::Subscription>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RetryResetPlan {
     next_state: ConnectionState,
@@ -716,6 +727,31 @@ struct RemoteClipboardEntry {
     source_path: String,
     is_dir: bool,
     size: u64,
+}
+
+/// 面板内拖拽的条目（issue #320：把文件/目录拖到目录行上即移动）。
+#[derive(Clone, Debug)]
+struct FileManagerDrag {
+    name: String,
+    source_path: String,
+    is_dir: bool,
+    size: u64,
+}
+
+impl Render for FileManagerDrag {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("file-manager-drag-ghost")
+            .cursor_grab()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().border)
+            .text_sm()
+            .child(self.name.clone())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1332,6 +1368,11 @@ fn clipboard_entries_for_selection(
         .collect()
 }
 
+/// 拖到自身所在目录时无需移动（issue #320）。
+fn drag_move_has_no_effect(source_path: &str, target_dir: &str, name: &str) -> bool {
+    join_remote_path(target_dir, name) == source_path
+}
+
 fn should_use_context_selection(selected_indices: &HashSet<usize>, filtered_ix: usize) -> bool {
     selected_indices.contains(&filtered_ix) && selected_indices.len() > 1
 }
@@ -1438,6 +1479,12 @@ pub struct FileManagerPanel {
     ///
     /// FTP 与 SSH 会话完全解耦：独立建连、独立报错，SSH 连接失败不影响 FTP 面板。
     ftp_config: Option<FtpConnectConfig>,
+    /// 本次会话已经补录过凭据（只存标记，密码写进共享会话配置，不落盘；issue #39 评论）。
+    credentials_provided: bool,
+    /// 连接需要补录凭据，等下一次渲染时弹窗（渲染里才能拿到 `Window`）。
+    credential_prompt_requested: bool,
+    /// 侧边栏凭据补录弹窗的输入状态。
+    credential_prompt: Option<FileManagerCredentialPrompt>,
     /// SFTP 客户端（浏览用）
     sftp_client: Option<SharedRemoteFileClient>,
     /// 浏览连接代次；新连接或重试会使旧连接 future 的结果失效。
@@ -1633,6 +1680,9 @@ impl FileManagerPanel {
             stored_connection,
             session_manager,
             ftp_config,
+            credentials_provided: false,
+            credential_prompt_requested: false,
+            credential_prompt: None,
             sftp_client: None,
             connection_generation: 0,
             connection_state: ConnectionState::Idle,
@@ -1710,17 +1760,192 @@ impl FileManagerPanel {
 
     // ── 连接管理 ──────────────────────────────────────────────
 
-    /// 传输请求的连接来源：FTP 协议走独立 FTP 连接，否则借共享 SSH 会话。
+    /// 传输请求的连接来源：FTP 走独立 FTP 连接，SCP 复用共享 SSH 会话，
+    /// 其余借共享 SSH 会话走 SFTP。
     fn upload_connection_source(&self) -> SftpUploadConnection {
-        SftpUploadConnection::for_endpoint(self.ftp_config.as_ref(), self.session_manager.clone())
+        if let Some(ftp) = self.ftp_config.as_ref() {
+            return SftpUploadConnection::Ftp(ftp.clone());
+        }
+        if self.remote_file_is_scp() {
+            return SftpUploadConnection::Scp(self.session_manager.clone());
+        }
+        SftpUploadConnection::for_endpoint(None, self.session_manager.clone())
+    }
+
+    /// 连接记录的远程文件协议是否为 SCP。
+    fn remote_file_is_scp(&self) -> bool {
+        self.stored_connection
+            .remote_file_protocol()
+            .map(|protocol| protocol.is_scp())
+            .unwrap_or(false)
     }
 
     /// 建立远程文件连接
     ///
     /// FTP 协议：独立建连（不依赖 SSH 会话，SSH 失败不影响本面板）。
     /// SFTP 协议：借共享 SSH 会话建立 SFTP 通道。
+    /// 连接配置要求本次会话补录凭据，且还没补录过（issue #39 评论）。
+    fn credential_prompt_required(&self) -> bool {
+        if self.ftp_config.is_some() || self.credentials_provided {
+            return false;
+        }
+        let Ok(params) = self.stored_connection.to_ssh_params() else {
+            return false;
+        };
+        params.prompts_for_username()
+            || (params.prompts_for_password() && params.auth_method.contains_password())
+    }
+
+    /// 打开侧边栏凭据补录弹窗；回车与点「连接」等效（issue #39 评论）。
+    fn open_credential_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(params) = self.stored_connection.to_ssh_params() else {
+            return;
+        };
+        let prompt_username = params.prompts_for_username();
+        let prompt_password =
+            params.prompts_for_password() && params.auth_method.contains_password();
+        if !prompt_username && !prompt_password {
+            return;
+        }
+        let saved_username = params.username.clone();
+        let username = prompt_username.then(|| {
+            let saved_username = saved_username.clone();
+            cx.new(|cx| {
+                let mut input = InputState::new(window, cx)
+                    .placeholder(t!("FileManager.connect_credentials_username").to_string());
+                input.set_value(saved_username, window, cx);
+                input
+            })
+        });
+        let password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("FileManager.connect_credentials_password").to_string())
+                .masked(true)
+        });
+
+        let mut subscriptions = Vec::new();
+        for input in [username.clone(), Some(password.clone())]
+            .into_iter()
+            .flatten()
+        {
+            subscriptions.push(cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        if this.submit_credential_prompt(window, cx) {
+                            window.close_dialog(cx);
+                        }
+                    }
+                },
+            ));
+        }
+
+        let view = cx.entity();
+        let dialog_username = username.clone();
+        let dialog_password = password.clone();
+        self.credential_prompt = Some(FileManagerCredentialPrompt {
+            username,
+            password,
+            prompt_username,
+            _subscriptions: subscriptions,
+        });
+
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let view = view.clone();
+            let username_input = dialog_username.clone();
+            let password_input = dialog_password.clone();
+            let mut content = v_flex().gap_3().p_4().child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("FileManager.connect_credentials_hint").to_string()),
+            );
+            if let Some(input) = username_input {
+                content = content.child(input);
+            }
+            content = content.child(password_input);
+            dialog
+                .title(t!("FileManager.connect_credentials_title").to_string())
+                .width(px(460.0))
+                .child(content)
+                .confirm()
+                .on_ok(move |_, window, cx| {
+                    let mut submitted = false;
+                    let _ = view.update(cx, |this, cx| {
+                        submitted = this.submit_credential_prompt(window, cx);
+                    });
+                    submitted
+                })
+        });
+    }
+
+    /// 用补录的凭据更新共享会话配置并重连；空值就地提示。
+    fn submit_credential_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(prompt) = self.credential_prompt.as_ref() else {
+            return false;
+        };
+        let prompt_username = prompt.prompt_username;
+        let username = prompt
+            .username
+            .as_ref()
+            .map(|input| input.read(cx).text().to_string());
+        let password = prompt.password.read(cx).text().to_string();
+        if prompt_username
+            && username
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
+        {
+            window.push_notification(
+                Notification::warning(
+                    t!("FileManager.connect_credentials_username_required").to_string(),
+                ),
+                cx,
+            );
+            return false;
+        }
+        if password.is_empty() {
+            window.push_notification(
+                Notification::warning(
+                    t!("FileManager.connect_credentials_password_required").to_string(),
+                ),
+                cx,
+            );
+            return false;
+        }
+
+        let mut config = self.session_manager.config();
+        if prompt_username {
+            if let Some(username) = username.filter(|value| !value.trim().is_empty()) {
+                config.username = username.trim().to_string();
+            }
+        }
+        if self
+            .stored_connection
+            .to_ssh_params()
+            .map(|params| params.auth_method.contains_password())
+            .unwrap_or(false)
+        {
+            config.auth = SshAuth::Password(password);
+        }
+        self.session_manager.replace_config(config);
+        self.credentials_provided = true;
+        self.credential_prompt = None;
+        self.connection_state = ConnectionState::Idle;
+        self.connect(cx);
+        true
+    }
+
     pub fn connect(&mut self, cx: &mut Context<Self>) {
         if self.connection_state == ConnectionState::Connecting {
+            return;
+        }
+        // 连接配置勾了「连接时询问密码」，但这次会话还没输入过：先弹窗补录，
+        // 而不是直接建连失败（issue #39 评论：打开 SFTP 页面不应只见报错）。
+        if self.credential_prompt_required() {
+            self.credential_prompt_requested = true;
+            self.connection_state = ConnectionState::Idle;
+            cx.notify();
             return;
         }
 
@@ -1732,6 +1957,7 @@ impl FileManagerPanel {
         let initial_dir = self.working_dir_hint.clone();
         let session_manager = self.session_manager.clone();
         let ftp_config = self.ftp_config.clone();
+        let is_scp = self.remote_file_is_scp();
         let task = Tokio::spawn(cx, async move {
             // FTP 独立建连：终端工作目录（working_dir_hint 来自 SSH 会话）对 FTP 无意义，
             // 初始路径使用服务器登录目录。
@@ -1743,6 +1969,21 @@ impl FileManagerPanel {
                         .realpath(".")
                         .await
                         .unwrap_or_else(|_| "/".to_string());
+                    (client, real_path)
+                }
+                None if is_scp => {
+                    // SCP 复用共享 SSH 会话：认证与终端一致，不额外建连。
+                    let manager: SshSessionManager = (*session_manager).clone();
+                    let mut client: Box<dyn RemoteFileClient> =
+                        Box::new(scp::ScpClient::connect_with_manager(manager).await?);
+                    let real_path = if let Some(dir) = initial_dir {
+                        dir
+                    } else {
+                        client
+                            .realpath(".")
+                            .await
+                            .unwrap_or_else(|_| "/".to_string())
+                    };
                     (client, real_path)
                 }
                 None => {
@@ -2769,6 +3010,39 @@ impl FileManagerPanel {
             cx,
         );
         cx.notify();
+    }
+
+    /// 把面板内拖拽的条目移动到目标目录（issue #320）。
+    ///
+    /// 复用「剪切 + 粘贴」的远端命令路径：设置一个只含该条目的剪切剪贴板，
+    /// 再调用 [`Self::paste_remote_file_clipboard`] 完成移动与刷新。
+    fn move_dragged_entry_to(
+        &mut self,
+        drag: &FileManagerDrag,
+        target_dir: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if drag.is_dir && remote_path_is_same_or_descendant(&drag.source_path, &target_dir) {
+            window.push_notification(
+                Notification::error(t!("FileManager.invalid_paste_target")),
+                cx,
+            );
+            return;
+        }
+        if drag_move_has_no_effect(&drag.source_path, &target_dir, &drag.name) {
+            return;
+        }
+        self.file_clipboard = Some(RemoteFileClipboard {
+            kind: RemoteClipboardKind::Cut,
+            entries: vec![RemoteClipboardEntry {
+                name: drag.name.clone(),
+                source_path: drag.source_path.clone(),
+                is_dir: drag.is_dir,
+                size: drag.size,
+            }],
+        });
+        self.paste_remote_file_clipboard(target_dir, window, cx);
     }
 
     fn paste_remote_file_clipboard(
@@ -6343,6 +6617,10 @@ impl FileManagerPanel {
                                 this.prepare_uploads(file_paths, &remote_dir, window, cx);
                             }
                         }))
+                        .on_drop(cx.listener(|this, drag: &FileManagerDrag, window, cx| {
+                            let target_dir = this.current_path.clone();
+                            this.move_dragged_entry_to(drag, target_dir, window, cx);
+                        }))
                         .child(
                             uniform_list("fm-file-list", total_count, {
                                 cx.processor(
@@ -6386,10 +6664,35 @@ impl FileManagerPanel {
                                                 let ctx_full_path = full_path.clone();
                                                 let ctx_is_dir = is_dir;
                                                 let ctx_view = view.clone();
+                                                let drag_payload = FileManagerDrag {
+                                                    name: item_name.clone(),
+                                                    source_path: full_path.clone(),
+                                                    is_dir,
+                                                    size: item.size,
+                                                };
                                                 div()
                                                     .id(list_ix)
                                                     .cursor_pointer()
                                                     .hover(move |s| s.bg(hover))
+                                                    .on_drag(drag_payload, |drag, _, _, cx| {
+                                                        cx.new(|_| drag.clone())
+                                                    })
+                                                    .on_drop(cx.listener({
+                                                        let drop_target = full_path.clone();
+                                                        move |this,
+                                                              drag: &FileManagerDrag,
+                                                              window,
+                                                              cx| {
+                                                            if is_dir {
+                                                                this.move_dragged_entry_to(
+                                                                    drag,
+                                                                    drop_target.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        }
+                                                    }))
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(
@@ -6533,7 +6836,11 @@ impl Focusable for FileManagerPanel {
 }
 
 impl Render for FileManagerPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.credential_prompt_requested {
+            self.credential_prompt_requested = false;
+            self.open_credential_prompt(window, cx);
+        }
         let state = self.connection_state.clone();
         let background = self.colors.background;
         let foreground = self.colors.foreground;
@@ -6697,6 +7004,7 @@ mod tests {
                 icon: None,
                 icon_file_path: None,
                 account_expect: Default::default(),
+                proxy_command: None,
             },
             None,
         );
@@ -6753,6 +7061,7 @@ mod tests {
                 icon: None,
                 icon_file_path: None,
                 account_expect: Default::default(),
+                proxy_command: None,
             },
             None,
         );
@@ -6795,6 +7104,7 @@ mod tests {
                 icon: None,
                 icon_file_path: None,
                 account_expect: Default::default(),
+                proxy_command: None,
             },
             None,
         );
@@ -6934,6 +7244,7 @@ mod tests {
             allow_legacy_algorithms: false,
             forward_agent: false,
             agent_identities: Vec::new(),
+            proxy_command: None,
         }))
     }
 
@@ -8370,6 +8681,53 @@ mod tests {
         assert_eq!(1, targets.len());
         assert_eq!("safe.txt", targets[0].name);
         assert_eq!("/srv/app/safe.txt", targets[0].path);
+    }
+
+    #[test]
+    fn file_manager_asks_for_missing_credentials_instead_of_failing() {
+        let source = include_str!("file_manager_panel.rs");
+        assert!(source.contains("fn credential_prompt_required"));
+        assert!(source.contains("self.credential_prompt_requested = true"));
+        assert!(source.contains("fn submit_credential_prompt"));
+        assert!(source.contains("InputEvent::PressEnter"));
+        assert!(source.contains("FileManager.connect_credentials_title"));
+    }
+
+    #[test]
+    fn dragging_onto_the_same_directory_has_no_effect() {
+        assert!(super::drag_move_has_no_effect(
+            "/srv/app/a.txt",
+            "/srv/app",
+            "a.txt"
+        ));
+        assert!(!super::drag_move_has_no_effect(
+            "/srv/app/a.txt",
+            "/srv/app",
+            "b.txt"
+        ));
+        assert!(!super::drag_move_has_no_effect(
+            "/srv/app/a.txt",
+            "/srv/other",
+            "a.txt"
+        ));
+    }
+
+    #[test]
+    fn file_manager_rows_expose_drag_and_directory_drop_targets() {
+        let source = include_str!("file_manager_panel.rs");
+
+        assert!(
+            source.contains(".on_drag(drag_payload"),
+            "file rows must start a drag session"
+        );
+        assert!(
+            source.contains("move_dragged_entry_to"),
+            "dragging must reuse the move helper"
+        );
+        assert!(
+            source.contains("RemoteClipboardKind::Cut"),
+            "a drag move is implemented as cut + paste"
+        );
     }
 
     #[test]

@@ -36,7 +36,7 @@ pub(crate) fn init(cx: &mut App) {
     one_core::extension_marketplace::init(open_composite_marketplace, cx);
 }
 
-fn open_composite_marketplace(window: &mut Window, cx: &mut App) {
+pub(crate) fn open_composite_marketplace(window: &mut Window, cx: &mut App) {
     let Some(tab_container) = cx
         .try_global::<GlobalTabContainer>()
         .map(|global| global.tab_container.clone())
