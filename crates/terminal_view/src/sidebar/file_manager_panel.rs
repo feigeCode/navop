@@ -2030,10 +2030,11 @@ impl FileManagerPanel {
         let session_manager = self.session_manager.clone();
         let ftp_config = self.ftp_config.clone();
         let is_scp = self.remote_file_is_scp();
+        let window_handle = self.window_handle;
         let task = Tokio::spawn(cx, async move {
             // FTP 独立建连：终端工作目录（working_dir_hint 来自 SSH 会话）对 FTP 无意义，
             // 初始路径使用服务器登录目录。
-            let (client, real_path) = match ftp_config {
+            let (client, real_path, sftp_fallback_reason) = match ftp_config {
                 Some(config) => {
                     let mut client: Box<dyn RemoteFileClient> =
                         Box::new(FtpClient::connect(config).await?);
@@ -2041,13 +2042,15 @@ impl FileManagerPanel {
                         .realpath(".")
                         .await
                         .unwrap_or_else(|_| "/".to_string());
-                    (client, real_path)
+                    (client, real_path, None)
                 }
                 None if is_scp => {
                     // SCP 复用共享 SSH 会话：认证与终端一致，不额外建连。
+                    // 远端不支持 scp（堡垒机只开放 sftp 子系统等）时整体退回 SFTP，
+                    // 浏览与传输保持同一个命名空间。
                     let manager: SshSessionManager = (*session_manager).clone();
-                    let mut client: Box<dyn RemoteFileClient> =
-                        Box::new(scp::ScpClient::connect_with_manager(manager).await?);
+                    let session = sftp_transfer::connect_scp_session(manager).await?;
+                    let (mut client, sftp_fallback_reason) = session.into_parts();
                     let real_path = if let Some(dir) = initial_dir {
                         dir
                     } else {
@@ -2056,7 +2059,7 @@ impl FileManagerPanel {
                             .await
                             .unwrap_or_else(|_| "/".to_string())
                     };
-                    (client, real_path)
+                    (client, real_path, sftp_fallback_reason)
                 }
                 None => {
                     let shared_client = session_manager.client().await?;
@@ -2071,14 +2074,24 @@ impl FileManagerPanel {
                             .await
                             .unwrap_or_else(|_| "/".to_string())
                     };
-                    (client, real_path)
+                    (client, real_path, None)
                 }
             };
-            Ok::<_, anyhow::Error>((client, real_path))
+            Ok::<_, anyhow::Error>((client, real_path, sftp_fallback_reason))
         });
 
         cx.spawn(async move |this, cx| match task.await {
-            Ok(Ok((client, real_path))) => {
+            Ok(Ok((client, real_path, sftp_fallback_reason))) => {
+                if let Some(reason) = sftp_fallback_reason {
+                    let _ = window_handle.update(cx, |_root, window, cx| {
+                        window.push_notification(
+                            Notification::warning(
+                                t!("FileManager.scp_fallback_to_sftp", reason = reason).to_string(),
+                            ),
+                            cx,
+                        );
+                    });
+                }
                 let _ = this.update(cx, |this, cx| {
                     if this.connection_generation != connection_generation {
                         return;

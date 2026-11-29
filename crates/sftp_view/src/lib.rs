@@ -250,8 +250,9 @@ impl TransferClientSource {
                         as Box<dyn RemoteFileClient>)
                 }
                 TransferClientSource::Scp(config) => {
-                    Ok(Box::new(scp::ScpClient::connect(config).await?)
-                        as Box<dyn RemoteFileClient>)
+                    let session =
+                        sftp_transfer::connect_scp_session(SshSessionManager::new(config)).await?;
+                    Ok(session.into_parts().0)
                 }
                 TransferClientSource::Ftp(config) => {
                     Ok(Box::new(FtpClient::connect(config).await?) as Box<dyn RemoteFileClient>)
@@ -687,9 +688,16 @@ pub async fn connect_remote_file_client(
     }
     let config = ssh_config::ssh_config_for(connection)?;
     if ssh_config::remote_file_is_scp(connection) {
-        return Ok(Arc::new(Mutex::new(Box::new(
-            scp::ScpClient::connect(config).await?,
-        ))));
+        let session = sftp_transfer::connect_scp_session(SshSessionManager::new(config)).await?;
+        let (client, sftp_fallback_reason) = session.into_parts();
+        if let Some(reason) = sftp_fallback_reason {
+            tracing::warn!(
+                connection = %connection.name,
+                reason = %reason,
+                "远端不支持 scp，远程文件会话退回 SFTP"
+            );
+        }
+        return Ok(Arc::new(Mutex::new(client)));
     }
     Ok(Arc::new(Mutex::new(Box::new(
         RusshSftpClient::connect(config).await?,
@@ -2194,11 +2202,16 @@ impl SftpView {
         }
 
         let task = Tokio::spawn(cx, async move {
-            let mut client: Box<dyn RemoteFileClient> = match ftp_config {
-                Some(ftp_config) => Box::new(FtpClient::connect(ftp_config).await?),
-                None if is_scp => Box::new(scp::ScpClient::connect(config).await?),
-                None => Box::new(RusshSftpClient::connect(config).await?),
-            };
+            let (mut client, sftp_fallback_reason): (Box<dyn RemoteFileClient>, Option<String>) =
+                match ftp_config {
+                    Some(ftp_config) => (Box::new(FtpClient::connect(ftp_config).await?), None),
+                    None if is_scp => {
+                        sftp_transfer::connect_scp_session(SshSessionManager::new(config))
+                            .await?
+                            .into_parts()
+                    }
+                    None => (Box::new(RusshSftpClient::connect(config).await?), None),
+                };
             // 连接成功后确定远端工作目录：优先使用配置的初始目录，否则使用服务器登录目录
             let real_path = match initial_directory {
                 Some(dir) => match client.realpath(&dir).await.ok() {
@@ -2212,12 +2225,22 @@ impl SftpView {
                 },
                 None => client.realpath(".").await.ok(),
             };
-            Ok::<_, anyhow::Error>((client, real_path))
+            Ok::<_, anyhow::Error>((client, real_path, sftp_fallback_reason))
         });
 
         cx.spawn(async move |this, cx| match task.await {
-            Ok(Ok((client, real_path))) => {
+            Ok(Ok((client, real_path, sftp_fallback_reason))) => {
                 tracing::info!("SFTP connection established successfully");
+                if let Some(reason) = sftp_fallback_reason {
+                    let _ = cx.update_window(window_handle, |_, window, cx| {
+                        window.push_notification(
+                            Notification::warning(
+                                t!("Connection.scp_fallback_to_sftp", reason = reason).to_string(),
+                            ),
+                            cx,
+                        );
+                    });
+                }
                 let client: SharedRemoteFileClient = Arc::new(Mutex::new(client));
 
                 let installed = this

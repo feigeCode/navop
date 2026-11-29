@@ -9,6 +9,7 @@ mod operation;
 mod progress;
 mod provider;
 mod record;
+mod remote_file_client;
 mod scheduler;
 mod ssh_config;
 
@@ -23,6 +24,7 @@ pub use model::{
     delete_remote_task_key, download_task_key, ftp_connect_config_from_stored, upload_task_key,
 };
 pub use provider::{RusshSftpTransferProvider, SftpTransferProvider};
+pub use remote_file_client::{RemoteFileSession, connect_scp_session};
 pub use scheduler::MAX_CONCURRENT_TRANSFERS_PER_CONNECTION;
 pub use ssh_config::{
     ResolvedSshTarget, jump_connect_config, proxy_connect_config, resolve_ssh_target,

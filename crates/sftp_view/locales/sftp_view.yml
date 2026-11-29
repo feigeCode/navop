@@ -542,6 +542,10 @@ Connection:
     en: SFTP session disconnected.
     zh-CN: SFTP 会话已断开连接。
     zh-HK: SFTP 會話已斷開連接。
+  scp_fallback_to_sftp:
+    en: "The remote host does not support scp (%{reason}); this session now uses SFTP."
+    zh-CN: "远端不支持 scp（%{reason}），本次会话已改用 SFTP。"
+    zh-HK: "遠端不支援 scp（%{reason}），本次對話已改用 SFTP。"
 
 # SSH 凭据
 Credentials:
