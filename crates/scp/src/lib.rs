@@ -34,6 +34,42 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use rcp::parse_c_record;
 
+/// 远端 `scp` 可执行文件缺失时的说明。
+const MISSING_SCP_REASON: &str = "远端没有可用的 scp 命令";
+
+/// 探测命令没有给出任何已知标记时，推断远端为什么不支持 scp。
+///
+/// JumpServer 的 Koko 等网关会在收到含 `scp` 的命令时直接回一句固定文案并
+/// 正常退出，因此这里优先识别这类「网关拒绝」特征，其次才退化成原始输出。
+fn describe_unsupported(stdout: &str, stderr: &str) -> String {
+    let lowered = stdout.to_lowercase();
+    if lowered.contains("not support scp") || lowered.contains("unsupported scp") {
+        return "远端（堡垒机或 SFTP 网关）不支持 scp 命令".to_string();
+    }
+    if stdout.trim().is_empty() && stderr.trim().is_empty() {
+        return "远端 scp 没有返回可用结果".to_string();
+    }
+    format!(
+        "无法判断远端 scp 能力：stdout={:?} stderr={:?}",
+        stdout.trim(),
+        stderr.trim()
+    )
+}
+
+/// 传输不可用时的错误；可用时返回 `None`。
+fn transfer_unavailable_error(
+    capability: ScpCapability,
+    unsupported_reason: Option<&str>,
+) -> Option<anyhow::Error> {
+    if capability.available {
+        return None;
+    }
+    let reason = unsupported_reason.unwrap_or(MISSING_SCP_REASON);
+    Some(anyhow!(
+        "{reason}；SCP 模式只能浏览、无法传输，请改用 SFTP 或安装 openssh-client"
+    ))
+}
+
 /// SCP 客户端的连接探测结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScpCapability {
@@ -43,21 +79,11 @@ pub struct ScpCapability {
     pub available: bool,
 }
 
-impl ScpCapability {
-    fn broken(self) -> Option<anyhow::Error> {
-        if self.available {
-            None
-        } else {
-            Some(anyhow!(
-                "远端没有可用的 scp 命令，SCP 模式只能浏览、无法传输；请安装 openssh-client 或改用 SFTP"
-            ))
-        }
-    }
-}
-
 pub struct ScpClient {
     manager: SshSessionManager,
     capability: ScpCapability,
+    /// 传输不可用时给用户看的具体原因（探测阶段得到）。
+    unsupported_reason: Option<String>,
 }
 
 impl ScpClient {
@@ -70,31 +96,51 @@ impl ScpClient {
             .await?
             .into_checked("探测远端 scp")?;
         let stdout = output.stdout_lossy();
-        let capability = if stdout.contains(command::SCP_MARKER_MODERN) {
-            ScpCapability {
-                force_legacy: false,
-                available: true,
-            }
+        let (capability, unsupported_reason) = if stdout.contains(command::SCP_MARKER_MODERN) {
+            (
+                ScpCapability {
+                    force_legacy: false,
+                    available: true,
+                },
+                None,
+            )
         } else if stdout.contains(command::SCP_MARKER_LEGACY) {
-            ScpCapability {
-                force_legacy: true,
-                available: true,
-            }
+            (
+                ScpCapability {
+                    force_legacy: true,
+                    available: true,
+                },
+                None,
+            )
         } else if stdout.contains(command::SCP_MARKER_MISSING) {
-            ScpCapability {
-                force_legacy: false,
-                available: false,
-            }
+            (
+                ScpCapability {
+                    force_legacy: false,
+                    available: false,
+                },
+                Some(MISSING_SCP_REASON.to_string()),
+            )
         } else {
-            bail!(
-                "无法判断远端 scp 能力：stdout={:?} stderr={:?}",
-                stdout.trim(),
-                output.stderr.trim()
-            );
+            // 探测命令本身包含 `scp`，某些网关（JumpServer 的 Koko 等）会
+            // 直接拒绝执行并返回固定文案；此时按「远端不支持 scp」处理。
+            (
+                ScpCapability {
+                    force_legacy: false,
+                    available: false,
+                },
+                Some(describe_unsupported(&stdout, &output.stderr)),
+            )
         };
+        tracing::debug!(
+            force_legacy = capability.force_legacy,
+            available = capability.available,
+            unsupported_reason = unsupported_reason.as_deref().unwrap_or(""),
+            "远端 scp 能力探测完成"
+        );
         Ok(Self {
             manager,
             capability,
+            unsupported_reason,
         })
     }
 
@@ -107,14 +153,79 @@ impl ScpClient {
         self.capability
     }
 
+    /// 远端不支持 scp 时的具体原因，供上层提示用户或决定是否回退 SFTP。
+    pub fn unsupported_reason(&self) -> Option<&str> {
+        self.unsupported_reason.as_deref()
+    }
+
     fn commands(&self) -> ScpCommands {
         ScpCommands {
             force_legacy: self.capability.force_legacy,
         }
     }
 
+    /// 单次下载尝试（不处理协议版本回退）。
+    async fn download_once(
+        &self,
+        commands: ScpCommands,
+        remote_path: &str,
+        local_path: &str,
+        cancelled: &Arc<AtomicBool>,
+        progress: &ProgressCallback,
+    ) -> Result<()> {
+        let mut channel = exec::open_channel(&self.manager, cancelled).await?;
+        let result = rcp::download_file_on_channel(
+            &mut channel,
+            commands,
+            remote_path,
+            local_path,
+            progress,
+            cancelled,
+        )
+        .await;
+        exec::close_quietly(&mut channel).await;
+        result
+    }
+
+    /// 单次上传尝试（不处理协议版本回退）。
+    async fn upload_once(
+        &self,
+        commands: ScpCommands,
+        local_path: &str,
+        remote_parent: &str,
+        remote_name: &str,
+        cancelled: &Arc<AtomicBool>,
+        progress: &ProgressCallback,
+    ) -> Result<()> {
+        let mut channel = exec::open_channel(&self.manager, cancelled).await?;
+        let result = rcp::upload_file_on_channel(
+            &mut channel,
+            commands,
+            local_path,
+            remote_parent,
+            remote_name,
+            progress,
+            cancelled,
+        )
+        .await;
+        exec::close_quietly(&mut channel).await;
+        result
+    }
+
+    /// 只有「带 `-O` 却连协议数据都没收到」才值得换旧语法再试一次。
+    fn should_retry_legacy(&self, commands: ScpCommands, error: &anyhow::Error) -> bool {
+        !commands.force_legacy && self.capability.available && rcp::is_channel_closed_early(error)
+    }
+
+    /// 旧语法重试成功后把结论固化，后续传输不再试错。
+    fn remember_legacy(&mut self, commands: ScpCommands) {
+        if commands.force_legacy {
+            self.capability.force_legacy = true;
+        }
+    }
+
     fn ensure_transferable(&self) -> Result<()> {
-        match self.capability.broken() {
+        match transfer_unavailable_error(self.capability, self.unsupported_reason.as_deref()) {
             Some(error) => Err(error),
             None => Ok(()),
         }
@@ -208,18 +319,28 @@ impl RemoteFileClient for ScpClient {
         progress: ProgressCallback,
     ) -> Result<()> {
         self.ensure_transferable()?;
-        let mut channel = exec::open_channel(&self.manager, &cancelled).await?;
-        let result = rcp::download_file_on_channel(
-            &mut channel,
-            self.commands(),
-            remote_path,
-            local_path,
-            &progress,
-            &cancelled,
-        )
-        .await;
-        exec::close_quietly(&mut channel).await;
-        result
+        let mut commands = self.commands();
+        let mut retried = false;
+        loop {
+            let result = self
+                .download_once(commands, remote_path, local_path, &cancelled, &progress)
+                .await;
+            match result {
+                Ok(()) => break,
+                Err(error) if !retried && self.should_retry_legacy(commands, &error) => {
+                    tracing::warn!(
+                        command = commands.source(remote_path),
+                        %error,
+                        "远端 scp 在 -O 模式下没有启动，改用旧版 rcp 语法重试"
+                    );
+                    commands = ScpCommands { force_legacy: true };
+                    retried = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.remember_legacy(commands);
+        Ok(())
     }
 
     async fn upload_with_progress(
@@ -232,19 +353,28 @@ impl RemoteFileClient for ScpClient {
         self.ensure_transferable()?;
         let name = command::remote_file_name(remote_path).to_string();
         let parent = command::remote_parent(remote_path).to_string();
-        let mut channel = exec::open_channel(&self.manager, &cancelled).await?;
-        let result = rcp::upload_file_on_channel(
-            &mut channel,
-            self.commands(),
-            local_path,
-            &parent,
-            &name,
-            &progress,
-            &cancelled,
-        )
-        .await;
-        exec::close_quietly(&mut channel).await;
-        result
+        let mut commands = self.commands();
+        let mut retried = false;
+        loop {
+            let result = self
+                .upload_once(commands, local_path, &parent, &name, &cancelled, &progress)
+                .await;
+            match result {
+                Ok(()) => break,
+                Err(error) if !retried && self.should_retry_legacy(commands, &error) => {
+                    tracing::warn!(
+                        command = commands.sink(&parent),
+                        %error,
+                        "远端 scp 在 -O 模式下没有启动，改用旧版 rcp 语法重试"
+                    );
+                    commands = ScpCommands { force_legacy: true };
+                    retried = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.remember_legacy(commands);
+        Ok(())
     }
 
     async fn delete(&mut self, path: &str, is_dir: bool) -> Result<()> {
@@ -508,25 +638,47 @@ mod tests {
         let modern = ScpCommands {
             force_legacy: false,
         };
-        assert_eq!(modern.sink("/srv/a b"), "scp -O -t -- '/srv/a b'");
-        assert_eq!(modern.source("/srv/x"), "scp -O -f -- /srv/x");
+        assert_eq!(modern.sink("/srv/a b"), "scp -O -t '/srv/a b'");
+        assert_eq!(modern.source("/srv/x"), "scp -O -f /srv/x");
         let legacy = ScpCommands { force_legacy: true };
-        assert_eq!(legacy.sink("/srv"), "scp -t -- /srv");
-        assert_eq!(legacy.source("-weird"), "scp -f -- ./-weird");
+        assert_eq!(legacy.sink("/srv"), "scp -t /srv");
+        assert_eq!(legacy.source("-weird"), "scp -f ./-weird");
     }
 
     #[test]
     fn capability_reports_missing_scp() {
-        let capability = ScpCapability {
-            force_legacy: false,
-            available: false,
-        };
-        assert!(capability.broken().is_some());
-        let capability = ScpCapability {
-            force_legacy: true,
-            available: true,
-        };
-        assert!(capability.broken().is_none());
+        let unavailable = transfer_unavailable_error(
+            ScpCapability {
+                force_legacy: false,
+                available: false,
+            },
+            Some(MISSING_SCP_REASON),
+        )
+        .expect("不可用时应报错")
+        .to_string();
+        assert!(unavailable.contains(MISSING_SCP_REASON), "{unavailable}");
+        assert!(unavailable.contains("改用 SFTP"), "{unavailable}");
+
+        assert!(
+            transfer_unavailable_error(
+                ScpCapability {
+                    force_legacy: true,
+                    available: true,
+                },
+                None,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn unsupported_gateway_rejection_is_described() {
+        assert_eq!(
+            describe_unsupported("Not support scp command", ""),
+            "远端（堡垒机或 SFTP 网关）不支持 scp 命令"
+        );
+        assert_eq!(describe_unsupported("", ""), "远端 scp 没有返回可用结果");
+        assert!(describe_unsupported("weird output", "boom").contains("stdout"));
     }
 
     #[test]

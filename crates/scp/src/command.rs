@@ -56,7 +56,7 @@ pub(crate) enum ListResult {
 /// POSIX shell 单引号转义。
 ///
 /// 安全字符原样输出保持可读性；其余字符整体用单引号包裹，内部单引号
-/// 用 `'\''` 拼接。空串也走引号分支，避免生成 `-- ` 这种残缺参数。
+/// 用 `'\''` 拼接。空串也走引号分支，避免生成残缺参数。
 pub(crate) fn shell_quote(value: &str) -> String {
     if !value.is_empty() && value.bytes().all(is_safe_shell_byte) {
         return value.to_string();
@@ -110,6 +110,19 @@ pub(crate) fn remote_file_name(path: &str) -> &str {
     match trimmed.rfind('/') {
         Some(index) => &trimmed[index + 1..],
         None => trimmed,
+    }
+}
+
+/// 把路径变成不会被当成选项的操作数。
+///
+/// 不能依赖 `--` 结束选项：BSD/macOS 与 BusyBox 的 `chmod` 会把 `--` 当成文件名
+/// （`chmod 600 -- f` 报 `chmod: --: No such file or directory`）。统一改成
+/// 给以 `-` 开头的相对路径加 `./` 前缀，这种写法在所有 POSIX 实现上都成立。
+fn path_operand(path: &str) -> String {
+    if path.starts_with('-') {
+        shell_quote(&format!("./{path}"))
+    } else {
+        shell_quote(path)
     }
 }
 
@@ -323,18 +336,18 @@ pub(crate) fn parse_ls_stdout(stdout: &str, base: &str, single: bool) -> ListRes
 
 /// 构造列目录命令；`single` 时用 `-d` 只列出路径本身（等价 stat）。
 pub(crate) fn ls_command(path: &str, single: bool) -> String {
-    let path = shell_quote(path);
+    let path = path_operand(path);
     let flag = if single { "-d" } else { "" };
     format!(
-        "if ls -lan --time-style=+%s -- / >/dev/null 2>&1; then\n\
+        "if ls -lan --time-style=+%s / >/dev/null 2>&1; then\n\
          \x20 printf '%s\\n' '{LS_MARKER_EPOCH}'\n\
-         \x20 ls -lan {flag} --time-style=+%s -- {path}\n\
-         elif ls -lan -D '%s' -- / >/dev/null 2>&1; then\n\
+         \x20 ls -lan {flag} --time-style=+%s {path}\n\
+         elif ls -lan -D '%s' / >/dev/null 2>&1; then\n\
          \x20 printf '%s\\n' '{LS_MARKER_EPOCH}'\n\
-         \x20 ls -lan {flag} -D '%s' -- {path}\n\
-         elif ls -lan --full-time -- / >/dev/null 2>&1; then\n\
+         \x20 ls -lan {flag} -D '%s' {path}\n\
+         elif ls -lan --full-time / >/dev/null 2>&1; then\n\
          \x20 printf '%s\\n' '{LS_MARKER_ISO}'\n\
-         \x20 ls -lan {flag} --full-time -- {path}\n\
+         \x20 ls -lan {flag} --full-time {path}\n\
          else\n\
          \x20 printf '%s\\n' '{LS_MARKER_UNSUPPORTED}'\n\
          fi"
@@ -346,41 +359,41 @@ pub(crate) fn stat_command(path: &str) -> String {
 }
 
 pub(crate) fn mkdir_command(path: &str) -> String {
-    format!("mkdir -- {}", shell_quote(path))
+    format!("mkdir {}", path_operand(path))
 }
 
 /// 递归建目录：目录已存在时视为成功。
 pub(crate) fn mkdir_parents_command(path: &str) -> String {
-    format!("mkdir -p -- {}", shell_quote(path))
+    format!("mkdir -p {}", path_operand(path))
 }
 
 pub(crate) fn rename_command(old_path: &str, new_path: &str) -> String {
     format!(
-        "mv -f -- {} {}",
-        shell_quote(old_path),
-        shell_quote(new_path)
+        "mv -f {} {}",
+        path_operand(old_path),
+        path_operand(new_path)
     )
 }
 
 pub(crate) fn remove_file_command(path: &str) -> String {
-    format!("rm -f -- {}", shell_quote(path))
+    format!("rm -f {}", path_operand(path))
 }
 
 pub(crate) fn remove_dir_command(path: &str) -> String {
-    format!("rmdir -- {}", shell_quote(path))
+    format!("rmdir {}", path_operand(path))
 }
 
 pub(crate) fn remove_tree_command(path: &str) -> String {
-    format!("rm -rf -- {}", shell_quote(path))
+    format!("rm -rf {}", path_operand(path))
 }
 
 pub(crate) fn chmod_command(mode: u32, path: &str) -> String {
-    format!("chmod {:o} -- {}", mode & 0o7777, shell_quote(path))
+    format!("chmod {:o} {}", mode & 0o7777, path_operand(path))
 }
 
 /// 取真实绝对路径：`cd` + `pwd -P` 解析符号链接，不依赖远端是否装了 `realpath`。
 pub(crate) fn realpath_command(path: &str) -> String {
-    let quoted = shell_quote(path);
+    let quoted = path_operand(path);
     format!(
         "target={quoted}\n\
          if [ ! -e \"$target\" ] && [ ! -L \"$target\" ]; then\n\
@@ -388,9 +401,9 @@ pub(crate) fn realpath_command(path: &str) -> String {
          \x20 exit 1\n\
          fi\n\
          if [ -d \"$target\" ]; then\n\
-         \x20 cd -- \"$target\" && pwd -P\n\
+         \x20 cd \"$target\" && pwd -P\n\
          else\n\
-         \x20 base=$(dirname -- \"$target\") && cd -- \"$base\" && printf '%s/%s\\n' \"$(pwd -P)\" \"$(basename -- \"$target\")\"\n\
+         \x20 base=$(dirname \"$target\") && cd \"$base\" && printf '%s/%s\\n' \"$(pwd -P)\" \"$(basename \"$target\")\"\n\
          fi"
     )
 }
@@ -398,9 +411,9 @@ pub(crate) fn realpath_command(path: &str) -> String {
 /// 读文件：多读 1 字节用于判断是否超过 `max_bytes`，避免把超大文件整个拉回内存。
 pub(crate) fn read_file_command(path: &str, max_bytes: usize) -> String {
     format!(
-        "head -c {} -- {}",
+        "head -c {} {}",
         max_bytes.saturating_add(1),
-        shell_quote(path)
+        path_operand(path)
     )
 }
 
@@ -410,13 +423,13 @@ pub(crate) fn write_file_command(path: &str, temp_path: &str) -> String {
         "tmp={tmp}\n\
          final={final_path}\n\
          if cat > \"$tmp\"; then\n\
-         \x20 mv -f -- \"$tmp\" \"$final\"\n\
+         \x20 mv -f \"$tmp\" \"$final\"\n\
          else\n\
-         \x20 rm -f -- \"$tmp\"\n\
+         \x20 rm -f \"$tmp\"\n\
          \x20 exit 1\n\
          fi",
-        tmp = shell_quote(temp_path),
-        final_path = shell_quote(path),
+        tmp = path_operand(temp_path),
+        final_path = path_operand(path),
     )
 }
 
@@ -592,10 +605,45 @@ mod tests {
 
     #[test]
     fn commands_quote_paths() {
-        assert_eq!(mkdir_command("/srv/a b"), "mkdir -- '/srv/a b'");
-        assert_eq!(rename_command("/srv/a", "/srv/b"), "mv -f -- /srv/a /srv/b");
-        assert_eq!(chmod_command(0o755, "/srv/a"), "chmod 755 -- /srv/a");
-        assert_eq!(remove_tree_command("/srv/a;b"), "rm -rf -- '/srv/a;b'");
+        assert_eq!(mkdir_command("/srv/a b"), "mkdir '/srv/a b'");
+        assert_eq!(rename_command("/srv/a", "/srv/b"), "mv -f /srv/a /srv/b");
+        assert_eq!(chmod_command(0o755, "/srv/a"), "chmod 755 /srv/a");
+        assert_eq!(remove_tree_command("/srv/a;b"), "rm -rf '/srv/a;b'");
+    }
+
+    /// BSD/macOS 与 BusyBox 的 `chmod` 把 `--` 当文件名，所以任何命令都不能带 `--`。
+    #[test]
+    fn commands_never_end_options_with_double_dash() {
+        let commands = [
+            ls_command("/srv", false),
+            ls_command("/srv/a.txt", true),
+            mkdir_command("/srv/a"),
+            mkdir_parents_command("/srv/a"),
+            rename_command("/srv/a", "/srv/b"),
+            remove_file_command("/srv/a"),
+            remove_dir_command("/srv/a"),
+            remove_tree_command("/srv/a"),
+            chmod_command(0o644, "/srv/a"),
+            realpath_command("/srv/a"),
+            read_file_command("/srv/a", 4096),
+            write_file_command("/srv/a", "/srv/.a.tmp"),
+        ];
+        for command in commands {
+            assert!(
+                !command.contains(" -- "),
+                "命令不能依赖 `--` 结束选项：{command}"
+            );
+        }
+    }
+
+    /// 以 `-` 开头的相对路径要加 `./` 前缀，避免被执行文件当成选项。
+    #[test]
+    fn leading_dash_paths_are_prefixed() {
+        assert_eq!(mkdir_command("-rf"), "mkdir ./-rf");
+        assert_eq!(chmod_command(0o600, "-x"), "chmod 600 ./-x");
+        assert_eq!(read_file_command("-f", 8), "head -c 9 ./-f");
+        // 绝对路径不需要前缀
+        assert_eq!(remove_file_command("/-f"), "rm -f /-f");
     }
 
     #[test]

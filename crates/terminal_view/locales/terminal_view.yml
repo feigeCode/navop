@@ -2350,6 +2350,10 @@ FileManager:
     en: Connection failed
     zh-CN: 连接失败
     zh-HK: 連接失敗
+  scp_fallback_to_sftp:
+    en: "The remote host does not support scp (%{reason}); this session now uses SFTP."
+    zh-CN: "远端不支持 scp（%{reason}），本次会话已改用 SFTP。"
+    zh-HK: "遠端不支援 scp（%{reason}），本次對話已改用 SFTP。"
   read_dir_failed_recovered:
     en: "Failed to read directory: %{error}. Returned to your working directory."
     zh-CN: "读取目录失败：%{error}。已返回你的工作目录。"

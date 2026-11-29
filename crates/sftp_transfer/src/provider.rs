@@ -52,9 +52,17 @@ pub(crate) async fn connect_remote(
         SftpUploadConnection::Config(config) => {
             Ok(Box::new(RusshSftpClient::connect(config).await?))
         }
-        SftpUploadConnection::Scp(session_manager) => Ok(Box::new(
-            scp::ScpClient::connect_with_manager((*session_manager).clone()).await?,
-        )),
+        // 远端不支持 scp 时（堡垒机只开放 sftp 子系统、缺少 openssh-client 等）
+        // 会话会整体退回 SFTP，与浏览侧保持同一个命名空间。
+        SftpUploadConnection::Scp(session_manager) => {
+            let session =
+                crate::remote_file_client::connect_scp_session((*session_manager).clone()).await?;
+            let (client, reason) = session.into_parts();
+            if let Some(reason) = reason {
+                tracing::warn!(reason = %reason, "SCP 传输退回 SFTP");
+            }
+            Ok(client)
+        }
         SftpUploadConnection::Ftp(config) => Ok(Box::new(FtpClient::connect(config).await?)),
     }
 }

@@ -31,6 +31,27 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 /// 协议记录行的长度上限（文件名理论上是 PATH_MAX 级别）。
 const MAX_RECORD_LINE: usize = 8 * 1024;
 
+/// 远端 scp 还没吐完协议数据就关闭了通道。
+///
+/// 这是唯一值得「换协议版本重试」的失败：能力探测要把只认老语法的 `scp`
+/// 认出来，但个别实现遇到不认识的 `-O` 会一声不吭地退出。上层据此用
+/// 旧语法重试一次，并把探测结论修正过来。
+#[derive(Debug)]
+pub(crate) struct ChannelClosedEarly;
+
+impl std::fmt::Display for ChannelClosedEarly {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "远端 scp 在协议未完成时关闭了通道")
+    }
+}
+
+impl std::error::Error for ChannelClosedEarly {}
+
+/// 判断失败是不是「远端 scp 没起来」导致的提前关闭。
+pub(crate) fn is_channel_closed_early(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<ChannelClosedEarly>())
+}
+
 /// SCP 远端命令的构造器。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ScpCommands {
@@ -58,13 +79,14 @@ impl ScpCommands {
         command.push(' ');
         command.push('-');
         command.push(direction);
-        command.push_str(" -- ");
+        command.push(' ');
         command.push_str(&scp_argument(target));
         command
     }
 }
 
-/// SCP 的目标参数：`scp` 没有普遍可靠的 `--` 支持，用 `./` 前缀规避 `-` 开头的路径。
+/// SCP 的目标参数：`scp` 没有普遍可靠的 `--` 支持（老版本会直接报 unknown option），
+/// 用 `./` 前缀规避 `-` 开头的路径。
 fn scp_argument(path: &str) -> String {
     let normalized = if path.starts_with('-') {
         format!("./{path}")
@@ -80,6 +102,10 @@ pub(crate) struct ScpStream<'a, C: SshChannel + ?Sized> {
     pending: VecDeque<u8>,
     stderr: String,
     exit_status: Option<u32>,
+    /// 当前传输执行的远端命令，失败时要带进错误信息。
+    command: String,
+    /// 已经从远端收到的协议字节数，用于说明卡在哪一步。
+    received: usize,
 }
 
 impl<'a, C: SshChannel + ?Sized> ScpStream<'a, C> {
@@ -89,10 +115,14 @@ impl<'a, C: SshChannel + ?Sized> ScpStream<'a, C> {
             pending: VecDeque::new(),
             stderr: String::new(),
             exit_status: None,
+            command: String::new(),
+            received: 0,
         }
     }
 
     pub(crate) async fn exec(&mut self, command: &str) -> Result<()> {
+        self.command = command.to_string();
+        tracing::debug!(command, "运行远端 scp 命令");
         self.channel.exec(command).await
     }
 
@@ -105,18 +135,25 @@ impl<'a, C: SshChannel + ?Sized> ScpStream<'a, C> {
     async fn fill(&mut self, cancelled: &AtomicBool) -> Result<()> {
         while self.pending.is_empty() {
             match next_event(self.channel, cancelled).await? {
-                Some(ChannelEvent::Data(data)) => self.pending.extend(data),
-                Some(ChannelEvent::ExtendedData { ext: 1, data }) => {
-                    self.append_stderr(&data);
+                Some(ChannelEvent::Data(data)) => {
+                    self.received += data.len();
+                    self.pending.extend(data);
                 }
-                Some(ChannelEvent::ExtendedData { .. }) => {}
+                // 标准里 stderr 是 ext=1，但个别服务端会用别的编号下发错误
+                // 文本；宁可多收进诊断信息，也不要让失败原因凭空消失。
+                Some(ChannelEvent::ExtendedData { data, .. }) => self.append_stderr(&data),
                 Some(ChannelEvent::ExitStatus(status)) => self.exit_status = Some(status),
                 Some(ChannelEvent::ExitSignal { signal_name, .. }) => {
-                    bail!("远端 scp 被信号中断：{signal_name}");
+                    bail!(
+                        "远端 scp 被信号中断：{signal_name}（命令 `{}`）",
+                        self.command
+                    );
                 }
                 Some(ChannelEvent::Eof) => {}
                 Some(ChannelEvent::Close) | None => {
-                    bail!("远端 scp 在协议未完成时关闭了通道{}", self.stderr_suffix());
+                    return Err(
+                        anyhow::Error::new(ChannelClosedEarly).context(self.closed_detail())
+                    );
                 }
             }
         }
@@ -125,6 +162,29 @@ impl<'a, C: SshChannel + ?Sized> ScpStream<'a, C> {
 
     fn append_stderr(&mut self, data: &[u8]) {
         self.stderr.push_str(&String::from_utf8_lossy(data));
+    }
+
+    /// 提前关闭时的完整现场描述：命令、退出码、已收字节、stderr。
+    fn closed_detail(&self) -> String {
+        let mut detail = format!("远端 scp 在协议未完成时关闭了通道（命令 `{}`", self.command);
+        match self.exit_status {
+            Some(status) => detail.push_str(&format!("，退出码 {status}")),
+            None => detail.push_str("，没有收到退出码"),
+        }
+        detail.push_str(&format!("，已收到 {} 字节协议数据", self.received));
+        let stderr = self.stderr.trim();
+        if stderr.is_empty() {
+            detail.push_str("，stderr 为空");
+        } else {
+            detail.push_str(&format!("，stderr：{stderr}"));
+        }
+        detail.push('）');
+        detail
+    }
+
+    /// 当前传输执行的远端命令。
+    pub(crate) fn command(&self) -> &str {
+        &self.command
     }
 
     fn stderr_suffix(&self) -> String {
@@ -160,11 +220,14 @@ impl<'a, C: SshChannel + ?Sized> ScpStream<'a, C> {
             error @ (1 | 2) => {
                 let message = self.read_line(cancelled).await?;
                 if error == 2 {
-                    bail!("远端 scp 致命错误：{message}");
+                    bail!("远端 scp 致命错误：{message}（命令 `{}`）", self.command);
                 }
-                bail!("远端 scp 报告错误：{message}");
+                bail!("远端 scp 报告错误：{message}（命令 `{}`）", self.command);
             }
-            other => bail!("远端 scp 返回了意外的 ack 字节 0x{other:02x}"),
+            other => bail!(
+                "远端 scp 返回了意外的 ack 字节 0x{other:02x}（命令 `{}`）",
+                self.command
+            ),
         }
     }
 
@@ -202,7 +265,11 @@ impl<'a, C: SshChannel + ?Sized> ScpStream<'a, C> {
         let _ = tokio::time::timeout(Duration::from_secs(1), self.channel.close()).await;
         match self.exit_status {
             Some(0) => Ok(()),
-            Some(code) => Err(anyhow!("远端 scp 退出码 {code}{}", self.stderr_suffix())),
+            Some(code) => Err(anyhow!(
+                "远端 scp 退出码 {code}（命令 `{}`）{}",
+                self.command,
+                self.stderr_suffix()
+            )),
             None => Ok(()),
         }
     }
@@ -340,7 +407,8 @@ pub(crate) async fn download_file_on_channel<C: SshChannel + ?Sized>(
         stream.send(&[0u8], cancelled).await?;
         record = stream.read_line(cancelled).await?;
     }
-    let (mode, size, name) = parse_c_record(&record)?;
+    let (mode, size, name) = parse_c_record(&record)
+        .map_err(|error| anyhow!("{error}（命令 `{}`）", stream.command()))?;
 
     if let Some(parent) = std::path::Path::new(local_path).parent() {
         if !parent.as_os_str().is_empty() {
@@ -369,7 +437,10 @@ pub(crate) async fn download_file_on_channel<C: SshChannel + ?Sized>(
 
     // 结束符必须存在，否则说明远端提前截断。
     if stream.read_byte(cancelled).await? != 0 {
-        bail!("远端 scp 的文件数据缺少结束符");
+        bail!(
+            "远端 scp 的文件数据缺少结束符（命令 `{}`）",
+            stream.command()
+        );
     }
     stream.send(&[0u8], cancelled).await?;
     emit_dir_progress(progress, received, size, &name, started);
@@ -499,7 +570,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(channel.commands, vec!["scp -O -t -- /srv".to_string()]);
+        assert_eq!(channel.commands, vec!["scp -O -t /srv".to_string()]);
         let sent = channel.sent_text();
         assert!(
             sent.starts_with('C'),
@@ -566,7 +637,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(channel.commands, vec!["scp -f -- /srv/a.txt".to_string()]);
+        assert_eq!(channel.commands, vec!["scp -f /srv/a.txt".to_string()]);
         assert_eq!(std::fs::read(&local).unwrap(), b"hello");
         // 握手 ack + 记录 ack + 数据结束 ack；数据按 size 精确读取，无额外分隔。
         assert_eq!(channel.sent, vec![0u8, 0u8, 0u8]);
@@ -627,6 +698,67 @@ mod tests {
             error.to_string().contains("协议未完成"),
             "unexpected error: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn download_reports_command_and_received_bytes_when_stream_closes_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("out.txt");
+
+        let mut channel = FakeChannel::new(vec![
+            ChannelEvent::Data(b"C0644 10 a.txt\n".to_vec()),
+            ChannelEvent::Data(b"hello".to_vec()),
+            ChannelEvent::Close,
+        ]);
+        let progress = silent_progress();
+        let error = download_file_on_channel(
+            &mut channel,
+            ScpCommands {
+                force_legacy: false,
+            },
+            "/srv/a.txt",
+            local.to_str().unwrap(),
+            &progress,
+            &not_cancelled(),
+        )
+        .await
+        .unwrap_err();
+
+        let text = error.to_string();
+        assert!(text.contains("scp -O -f /srv/a.txt"), "unexpected: {text}");
+        assert!(text.contains("没有收到退出码"), "unexpected: {text}");
+        assert!(text.contains("已收到 20 字节"), "unexpected: {text}");
+        assert!(text.contains("stderr 为空"), "unexpected: {text}");
+        assert!(is_channel_closed_early(&error), "unexpected: {error:#}");
+    }
+
+    #[tokio::test]
+    async fn download_keeps_error_output_from_unusual_extended_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("out.txt");
+
+        let mut channel = FakeChannel::new(vec![
+            ChannelEvent::ExtendedData {
+                ext: 2,
+                data: b"scp: not found\n".to_vec(),
+            },
+            ChannelEvent::Close,
+        ]);
+        let progress = silent_progress();
+        let error = download_file_on_channel(
+            &mut channel,
+            ScpCommands { force_legacy: true },
+            "/srv/a.txt",
+            local.to_str().unwrap(),
+            &progress,
+            &not_cancelled(),
+        )
+        .await
+        .unwrap_err();
+
+        let text = error.to_string();
+        assert!(text.contains("scp: not found"), "unexpected: {text}");
+        assert!(is_channel_closed_early(&error), "unexpected: {error:#}");
     }
 
     #[test]

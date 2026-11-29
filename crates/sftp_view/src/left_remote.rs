@@ -9,6 +9,7 @@ use one_core::gpui_tokio::Tokio;
 use one_core::storage::ActiveConnections;
 use rust_i18n::t;
 use sftp::{RemoteFileClient, RusshSftpClient, SftpClient, SharedRemoteFileClient};
+use ssh::SshSessionManager;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -132,11 +133,16 @@ impl SftpView {
         let is_scp = crate::ssh_config::remote_file_is_scp(&connection);
         let window_handle = self.window_handle.clone();
         let task = Tokio::spawn(cx, async move {
-            let mut client: Box<dyn RemoteFileClient> = match ftp_config {
-                Some(ftp_config) => Box::new(FtpClient::connect(ftp_config).await?),
-                None if is_scp => Box::new(scp::ScpClient::connect(config).await?),
-                None => Box::new(RusshSftpClient::connect(config).await?),
-            };
+            let (mut client, sftp_fallback_reason): (Box<dyn RemoteFileClient>, Option<String>) =
+                match ftp_config {
+                    Some(ftp_config) => (Box::new(FtpClient::connect(ftp_config).await?), None),
+                    None if is_scp => {
+                        sftp_transfer::connect_scp_session(SshSessionManager::new(config))
+                            .await?
+                            .into_parts()
+                    }
+                    None => (Box::new(RusshSftpClient::connect(config).await?), None),
+                };
             // 优先使用配置的初始目录，解析失败时回退到服务器登录目录
             let path = match initial_directory {
                 Some(dir) => match client.realpath(&dir).await.ok() {
@@ -156,12 +162,23 @@ impl SftpView {
                     .await
                     .unwrap_or_else(|_| ".".to_string()),
             };
-            Ok::<_, anyhow::Error>((client, path))
+            Ok::<_, anyhow::Error>((client, path, sftp_fallback_reason))
         });
 
         cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| match task.await {
-                Ok(Ok((client, path))) => {
+                Ok(Ok((client, path, sftp_fallback_reason))) => {
+                    if let Some(reason) = sftp_fallback_reason {
+                        let _ = cx.update_window(window_handle, |_, window, cx| {
+                            window.push_notification(
+                                Notification::warning(
+                                    t!("Connection.scp_fallback_to_sftp", reason = reason)
+                                        .to_string(),
+                                ),
+                                cx,
+                            );
+                        });
+                    }
                     let client: SharedRemoteFileClient = Arc::new(Mutex::new(client));
                     let installed = this.update(cx, |this, cx| {
                         if this.close_state.is_closing()
