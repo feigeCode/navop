@@ -138,9 +138,9 @@ impl NshHost {
                     Tracked::Page(_) => None,
                 })
                 .collect::<Vec<_>>();
-            entries.retain(|entry| {
-                !matches!(entry, Tracked::Panel(panel) if panel.upgrade().is_none())
-            });
+            entries.retain(
+                |entry| !matches!(entry, Tracked::Panel(panel) if panel.upgrade().is_none()),
+            );
             entries.retain(|entry| !matches!(entry, Tracked::Panel(_)));
             panels
         };

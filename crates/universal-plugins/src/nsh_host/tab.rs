@@ -21,8 +21,8 @@ use std::{
 use extension_host::CancellationToken;
 use extension_plugin_adapter::ActivationHandle;
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task, Window, div,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    ParentElement, Render, SharedString, Styled, Subscription, Task, Window, div,
 };
 use gpui_component::Theme;
 use nsh_engine::HostChannel;
@@ -512,13 +512,13 @@ impl NshTab {
         // （侧栏里再嵌一层侧栏没有意义）；页面也可以自己挂
         // `nativeComponent("navop.ai")` 取代这套默认位置。
         if self.surface_panel.is_none() {
-            let connection: Option<one_core::storage::StoredConnection> = self
-                .connection
-                .as_ref()
-                .and_then(|launch| {
+            let connection: Option<one_core::storage::StoredConnection> =
+                self.connection.as_ref().and_then(|launch| {
                     let id = launch.connection_id();
                     let state = cx.try_global::<one_core::storage::GlobalStorageState>()?;
-                    let repo = state.storage.get::<one_core::storage::ConnectionRepository>()?;
+                    let repo = state
+                        .storage
+                        .get::<one_core::storage::ConnectionRepository>()?;
                     use one_core::storage::traits::Repository as _;
                     repo.list().ok()?.into_iter().find(|c| c.id == Some(id))
                 });
@@ -636,7 +636,11 @@ fn params_payload(
     params.insert("context".to_owned(), launch_context.unwrap_or(Value::Null));
     params.insert(
         "surface".to_owned(),
-        json!(if surface_panel.is_some() { "panel" } else { "tab" }),
+        json!(if surface_panel.is_some() {
+            "panel"
+        } else {
+            "tab"
+        }),
     );
     params.insert("panel".to_owned(), json!(surface_panel));
     params.insert("anchor".to_owned(), json!(surface_anchor));
@@ -1031,7 +1035,9 @@ fn extension_icon(icon_path: Option<&std::path::Path>) -> gpui_component::Icon {
     use gpui_component::Icon;
     match icon_path {
         Some(path) if path.is_file() => Icon::default()
-            .path(one_core::storage::connection_icon::local_icon_asset_path(path))
+            .path(one_core::storage::connection_icon::local_icon_asset_path(
+                path,
+            ))
             .color(),
         _ => Icon::new(one_assets::IconName::ExtensionsLine),
     }

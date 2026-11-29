@@ -22,10 +22,10 @@ mod dev;
 mod dispatch;
 mod grant;
 mod host_events;
-mod native_ai;
-mod native_api;
 mod monitor;
 mod native;
+mod native_ai;
+mod native_api;
 mod opener;
 mod panel;
 mod plugin_ai_panel;
@@ -33,13 +33,13 @@ mod session;
 mod tab;
 mod theme;
 
-pub use dev::{DevOps, set_dev_ops};
-pub use native::{NativeFactory, NativeViewContext, register_native_component};
-pub use panel::NshPanel;
-pub use tab::NshTab;
 #[cfg(feature = "nsh-db")]
 pub use abi_db::{set_db_state, set_tree_refresh_hook};
+pub use dev::{DevOps, set_dev_ops};
+pub use native::{NativeFactory, NativeViewContext, register_native_component};
 pub use native_api::install as install_native_api;
+pub use panel::NshPanel;
+pub use tab::NshTab;
 /// 由终端色板派生一份 nsh 主题（终端侧栏的扩展面板用）。
 #[cfg(feature = "nsh-terminal")]
 pub fn nsh_terminal_theme(
@@ -49,7 +49,6 @@ pub fn nsh_terminal_theme(
     use gpui_component::ActiveTheme as _;
     theme::nsh_theme_from_terminal(cx.theme(), colors)
 }
-
 
 /// 打开一条扩展连接的页面（provider 资源由页面自己开）。
 pub struct ConnectionPageOpen {
@@ -737,7 +736,10 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         };
-        wait_for(&mut context, &["params", "invoke", "dev", "native", "native-notify"]);
+        wait_for(
+            &mut context,
+            &["params", "invoke", "dev", "native", "native-notify"],
+        );
 
         // 宿主的推送：`send("navop.event", …)` 之后页面 `host.on` 要收到。
         context.update(|_window, cx| {
@@ -753,7 +755,9 @@ mod tests {
                 )
                 .expect("通道应能推送 navop.event");
         });
-        wait_for(&mut context, &["event"]);
+        // 探针页收到推送后还要再报一条 host-subscribe，只等 "event" 会在
+        // 慢机器（CI 的 Linux runner）上抢跑，所以一起等。
+        wait_for(&mut context, &["event", "host-subscribe"]);
 
         let probes_arc = probes.clone();
         let probes = probes.lock().unwrap();
@@ -802,7 +806,11 @@ mod tests {
             "nativeModule 缺 Ui: {native}"
         );
         let notify = probe("native-notify");
-        assert_eq!(notify["ok"], serde_json::json!(true), "nativeModule 调用: {notify}");
+        assert_eq!(
+            notify["ok"],
+            serde_json::json!(true),
+            "nativeModule 调用: {notify}"
+        );
         // `probe` 是按引用捕获 `probes` 的 Copy 闭包；这一行只是显式标出它的
         // 最后一次使用，让 NLL 在下面的 `drop(probes)` 之前结束对 guard 的借用。
         #[allow(dropping_copy_types)]
