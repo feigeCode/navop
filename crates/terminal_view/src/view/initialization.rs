@@ -348,6 +348,8 @@ impl TerminalView {
             terminal_bounds: Bounds::default(),
             ime_state: None,
             history_prompt: HistoryPromptState::default(),
+            typed_history_pending: None,
+            typed_history_awaiting: None,
             history_prompt_scroll_handle: ScrollHandle::new(),
             shell_prompt_input_active: false,
             local_command_running: false,

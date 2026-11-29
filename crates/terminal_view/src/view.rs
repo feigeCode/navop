@@ -309,6 +309,11 @@ pub struct TerminalView {
 
     ime_state: Option<ImeState>,
     history_prompt: HistoryPromptState,
+    /// 键入命令的待确认缓冲（issue #570）：按下回车后先生成候选，
+    /// 等终端输出里回显出同一行文本才记入历史，密码输入因此不会被记录。
+    typed_history_pending: Option<String>,
+    /// 最近的候选行，收到回显后据此确认。
+    typed_history_awaiting: Option<String>,
     /// 补全/历史浮层列表滚动句柄：键盘切换选中项时 scroll_to_item 跟随。
     history_prompt_scroll_handle: ScrollHandle,
     /// shell prompt 当前是否处于可输入阶段，由 OSC 133 生命周期维护。

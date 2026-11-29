@@ -5,6 +5,24 @@ use super::credential_capture::{
 use super::*;
 
 impl TerminalView {
+    /// 回显确认（issue #570）：终端把同一行文本回显出来，才算这条命令真的被提交。
+    ///
+    /// 密码提示等 echo off 场景不会回显，因此键入的密码不会被写进历史；
+    /// 同时也能过滤掉按了回车但被本地编辑（行内补全）改写掉的内容。
+    fn confirm_typed_history_command(&mut self, cx: &mut Context<Self>) {
+        let Some(command) = self.typed_history_awaiting.clone() else {
+            return;
+        };
+        let snapshot = self.terminal.read(cx).scroll_proxy().recent_text(3);
+        if !snapshot.text.contains(&command) {
+            return;
+        }
+        self.typed_history_awaiting = None;
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.record_typed_history_command(&command, cx)
+        });
+    }
+
     pub(super) fn handle_terminal_event(
         &mut self,
         terminal: &Entity<Terminal>,
@@ -45,6 +63,7 @@ impl TerminalView {
                 self.sync_zmodem_background_task(None, cx);
                 self.focus_terminal_after_connect_if_ready(window, cx);
                 self.notify_x11_ready_once(window, cx);
+                self.confirm_typed_history_command(cx);
                 self.refresh_history_prompt_matches(cx);
                 cx.emit(TabContentEvent::ContentChanged);
                 cx.notify();

@@ -236,3 +236,29 @@ fn import_shell_history_only_adds_unknown_commands() {
     // 再次导入同样内容不再插入。
     assert_eq!(repo.import_shell_history(&scope, &imported).unwrap(), 0);
 }
+
+#[test]
+fn typed_commands_are_recorded_without_an_exit_code() {
+    let repo = test_repository();
+    let scope = TerminalHistoryScope::local();
+
+    let first = repo
+        .record_typed_command(&scope, "display version")
+        .expect("record typed command")
+        .expect("command should be recorded");
+    assert_eq!(first.use_count, 1);
+    assert_eq!(first.last_exit_code, None);
+
+    let second = repo
+        .record_typed_command(&scope, "display version")
+        .expect("record typed command again")
+        .expect("command should be recorded");
+    assert_eq!(second.use_count, 2);
+
+    // 空白命令不入库。
+    assert!(
+        repo.record_typed_command(&scope, "   ")
+            .expect("blank command")
+            .is_none()
+    );
+}

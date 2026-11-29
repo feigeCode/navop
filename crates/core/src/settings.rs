@@ -1607,6 +1607,12 @@ pub struct AppSettings {
     /// 新建 SSH 连接与快速连接（`ssh user@host`）默认使用的终端编码（issue #345）
     #[serde(default)]
     pub terminal_default_encoding: StoredTerminalEncoding,
+    /// 是否把用户键入的命令记入终端命令历史（issue #570）。
+    ///
+    /// 没有 shell 集成的设备（堡垒机、网络设备）上，命令历史面板只能靠键入内容补齐；
+    /// 默认关闭，开启后键入的明文命令（**包括在密码提示处输入的内容**）都会入库。
+    #[serde(default)]
+    pub terminal_record_typed_history: bool,
     #[serde(default = "default_true")]
     pub terminal_confirm_multiline_paste: bool,
     #[serde(default = "default_true")]
@@ -2180,6 +2186,7 @@ impl Default for AppSettings {
             terminal_theme: default_terminal_theme(),
             terminal_cursor_blink: false,
             terminal_default_encoding: StoredTerminalEncoding::Utf8,
+            terminal_record_typed_history: false,
             terminal_confirm_multiline_paste: default_true(),
             terminal_confirm_high_risk_command: default_true(),
             terminal_auto_session_logging: default_true(),
@@ -2969,6 +2976,17 @@ mod tests {
             legacy.terminal_default_encoding,
             StoredTerminalEncoding::Utf8
         );
+    }
+
+    #[test]
+    fn typed_history_recording_is_opt_in() {
+        assert!(!AppSettings::default().terminal_record_typed_history);
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"terminal_record_typed_history":true}"#)
+                .expect("settings json");
+        assert!(settings.terminal_record_typed_history);
+        let legacy: AppSettings = serde_json::from_str("{}").expect("legacy settings json");
+        assert!(!legacy.terminal_record_typed_history);
     }
 
     #[test]

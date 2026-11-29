@@ -182,6 +182,12 @@ fn terminal_input_group(defaults: &AppSettings) -> SettingGroup {
             ),
             suggestion_popup_opacity_item(defaults),
             default_terminal_encoding_item(defaults),
+            bool_item(
+                "record_typed_history",
+                false,
+                |settings| settings.terminal_record_typed_history,
+                |settings, value| settings.terminal_record_typed_history = value,
+            ),
         ])
 }
 

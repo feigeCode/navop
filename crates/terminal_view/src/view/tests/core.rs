@@ -666,3 +666,29 @@ fn terminal_focus_report_emits_csi_i_and_o_only_when_focus_in_out_enabled() {
         Some(b"\x1b[I".as_slice())
     );
 }
+
+#[test]
+fn typed_history_line_captures_printable_input_until_enter() {
+    use crate::view::text_input::typed_history_line_after_input;
+
+    let (buffer, submitted) = typed_history_line_after_input("", b"ls -l");
+    assert_eq!(buffer, "ls -l");
+    assert!(submitted.is_none());
+
+    let (buffer, submitted) = typed_history_line_after_input(&buffer, b"\r");
+    assert_eq!(buffer, "");
+    assert_eq!(submitted.as_deref(), Some("ls -l"));
+}
+
+#[test]
+fn typed_history_line_ignores_escape_sequences_and_handles_backspace() {
+    use crate::view::text_input::typed_history_line_after_input;
+
+    // 退格删除一个字符；方向键的转义序列不进入缓冲。
+    let (buffer, _) = typed_history_line_after_input("lss", b"\x7f\x1b[A");
+    assert_eq!(buffer, "ls");
+
+    // 空白行按回车不提交。
+    let (_, submitted) = typed_history_line_after_input("   ", b"\r");
+    assert!(submitted.is_none());
+}

@@ -480,6 +480,14 @@ Settings:
       en: Used by new SSH connections and quick connect (ssh user@host). Existing connections keep their own encoding.
       zh-CN: 新建 SSH 连接与快速连接（ssh user@host）默认使用；已有连接在连接表单里单独设置。
       zh-HK: 新建 SSH 連線與快速連線（ssh user@host）預設使用；已有連線在連線表單裡單獨設定。
+    record_typed_history:
+      en: Record typed commands in history
+      zh-CN: 记录键入命令到历史
+      zh-HK: 記錄鍵入命令到歷史
+    record_typed_history_description:
+      en: For devices without shell integration (bastion hosts, switches), commands are recorded after their echo appears in the terminal. Passwords typed at echo-off prompts are never echoed, so they are not recorded.
+      zh-CN: 没有 shell 集成的设备（堡垒机、交换机）靠键入内容补历史：终端回显出同一行后才记录。密码提示处于 echo off 状态不会回显，因此不会被记录。
+      zh-HK: 沒有 shell 整合的裝置（跳板機、交換器）靠鍵入內容補歷史：終端回顯出同一行後才記錄。密碼提示處於 echo off 狀態不會回顯，因此不會被記錄。
     safety_group:
       en: Confirmation
       zh-CN: 危险操作确认

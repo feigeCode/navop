@@ -3959,6 +3959,24 @@ impl Terminal {
         }
     }
 
+    /// 记录一条用户键入、且已确认被远端回显的命令（issue #570）。
+    ///
+    /// 没有 shell 集成的设备（堡垒机、交换机的 `>` 提示符）不会发 OSC 133，
+    /// `record_successful_history_entry` 永远不会被触发；键入回显是唯一可靠的
+    /// 「这行确实作为命令提交了」的信号。
+    pub fn record_typed_history_command(&mut self, command: &str, cx: &mut Context<Self>) {
+        let (Some(repo), Some(scope)) = (&self.history_repository, &self.history_scope) else {
+            return;
+        };
+        match repo.record_typed_command(scope, command) {
+            Ok(Some(_)) => cx.emit(TerminalModelEvent::CommandHistoryChanged),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "failed to record typed command history");
+            }
+        }
+    }
+
     fn set_persisted_history(&mut self, history: Vec<String>, cx: &mut Context<Self>) {
         let history = history
             .into_iter()

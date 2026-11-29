@@ -21,10 +21,7 @@ pub(super) fn is_plain_ctrl_c(keystroke: &Keystroke) -> bool {
 }
 
 /// 当按键命中 `terminal.copy` 快捷键时，决定本次是执行复制还是退化透传（如无选区的 Ctrl+C 发 `\x03`）。
-pub(super) fn should_copy_instead_of_interrupt(
-    keystroke: &Keystroke,
-    has_selection: bool,
-) -> bool {
+pub(super) fn should_copy_instead_of_interrupt(keystroke: &Keystroke, has_selection: bool) -> bool {
     if is_plain_ctrl_c(keystroke) {
         has_selection
     } else {
@@ -52,6 +49,60 @@ pub(super) fn disconnected_ctrl_d_close_target(
     }
 }
 
+/// 累积用户键入的字符，返回新的缓冲与（按下回车时）提交的命令行。
+///
+/// 只保留可打印 ASCII 与退格：转义序列、方向键、粘贴的换行等都不进入缓冲，
+/// 避免把光标移动指令拼进命令文本。
+pub(super) fn typed_history_line_after_input(
+    buffer: &str,
+    data: &[u8],
+) -> (String, Option<String>) {
+    let mut line = buffer.to_string();
+    let mut submitted = None;
+    let mut escape_state = EscapeState::Text;
+    for byte in data {
+        match escape_state {
+            EscapeState::Text => match byte {
+                b'\r' | b'\n' => {
+                    let command = line.trim().to_string();
+                    if !command.is_empty() {
+                        submitted = Some(command);
+                    }
+                    line.clear();
+                }
+                0x7f | 0x08 => {
+                    line.pop();
+                }
+                0x1b => escape_state = EscapeState::Escape,
+                0x20..=0x7e => line.push(*byte as char),
+                _ => {}
+            },
+            EscapeState::Escape => match byte {
+                b'[' => escape_state = EscapeState::Csi,
+                b'O' => escape_state = EscapeState::Sss3,
+                // 其他单字节转义序列（如 ESC c）直接结束。
+                _ => escape_state = EscapeState::Text,
+            },
+            EscapeState::Csi => {
+                // CSI 的参数/中间字节是 0x20..=0x3f，最终字节是 0x40..=0x7e。
+                if (0x40..=0x7e).contains(byte) {
+                    escape_state = EscapeState::Text;
+                }
+            }
+            EscapeState::Sss3 => escape_state = EscapeState::Text,
+        }
+    }
+    (line, submitted)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EscapeState {
+    Text,
+    Escape,
+    Csi,
+    Sss3,
+}
+
 impl TerminalView {
     pub(super) fn write_to_pty(&mut self, data: Vec<u8>, cx: &mut Context<Self>) {
         if !self.accepts_live_terminal_input(cx) {
@@ -71,6 +122,16 @@ impl TerminalView {
     pub(super) fn write_input_to_terminal(&mut self, data: &[u8], cx: &mut Context<Self>) {
         if !self.accepts_live_terminal_input(cx) {
             return;
+        }
+        // issue #570：没有 shell 集成的设备只能靠键入内容补历史。这里先记住
+        // 候选行，等终端把同一行回显出来再入库（见 handle_terminal_event）。
+        if one_core::settings::AppSettings::global(cx).terminal_record_typed_history {
+            let buffer = self.typed_history_pending.take().unwrap_or_default();
+            let (buffer, submitted) = typed_history_line_after_input(&buffer, data);
+            self.typed_history_pending = (!buffer.is_empty()).then_some(buffer);
+            if let Some(command) = submitted {
+                self.typed_history_awaiting = Some(command);
+            }
         }
         // 用户输入时自动滚动到底部
         let display_offset = self.terminal_frame_snapshot.display_offset;
