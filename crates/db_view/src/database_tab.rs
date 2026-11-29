@@ -27,7 +27,7 @@ use gpui::{
     StatefulInteractiveElement as _, Style, Styled, Task, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::WindowExt;
-use gpui_component::input::InputState;
+use gpui_component::input::{InputEvent, InputState};
 use gpui_component::{
     ActiveTheme, ElementExt as _, Icon, Sizable, Size, h_flex, notification::Notification, v_flex,
 };
@@ -170,6 +170,8 @@ pub struct DatabaseTabView {
     focus_handle: FocusHandle,
     sidebar: Entity<DatabaseSidebar>,
     _subscriptions: Vec<gpui::Subscription>,
+    /// 凭据弹窗的回车订阅；弹窗重开时整体替换（issue #39 评论）。
+    credential_prompt_subscriptions: Vec<gpui::Subscription>,
     tree_panel_size: Pixels,
     sidebar_panel_size: Pixels,
     bottom_extension_panel_height: Pixels,
@@ -325,6 +327,7 @@ impl DatabaseTabView {
             focus_handle: cx.focus_handle(),
             sidebar,
             _subscriptions: subscriptions,
+            credential_prompt_subscriptions: Vec::new(),
             tree_panel_size: TREE_PANEL_DEFAULT_SIZE,
             sidebar_panel_size: DATABASE_TOOLS_SIDEBAR_DEFAULT_WIDTH,
             bottom_extension_panel_height: DATABASE_EXTENSION_BOTTOM_PANEL_HEIGHT,
@@ -400,6 +403,45 @@ impl DatabaseTabView {
             input
         });
 
+        // 回车等价于点「确定」（issue #39 评论：弹窗要能回车确认）。
+        let enter_view = cx.entity();
+        let mut enter_subscriptions = Vec::new();
+        for input in [Some(username_input.clone()), Some(password_input.clone())]
+            .into_iter()
+            .flatten()
+        {
+            enter_subscriptions.push(cx.subscribe_in(&input, window, {
+                let enter_view = enter_view.clone();
+                let enter_state = state.clone();
+                let enter_connection_id = connection_id.clone();
+                let username_for_enter = username_input.clone();
+                let password_for_enter = password_input.clone();
+                move |_this, _input_entity, event: &InputEvent, window, cx| {
+                    if !matches!(event, InputEvent::PressEnter { .. }) {
+                        return;
+                    }
+                    if commit_session_credentials(
+                        &enter_state,
+                        &enter_connection_id,
+                        prompt,
+                        &username_for_enter,
+                        &password_for_enter,
+                        window,
+                        cx,
+                    ) {
+                        window.close_dialog(cx);
+                        let view = enter_view.clone();
+                        window.defer(cx, move |window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.prompt_for_pending_credentials(window, cx);
+                            });
+                        });
+                    }
+                }
+            }));
+        }
+        self.credential_prompt_subscriptions = enter_subscriptions;
+
         let view = cx.entity();
         let dialog_state = state.clone();
         let dialog_connection_id = connection_id.clone();
@@ -439,35 +481,17 @@ impl DatabaseTabView {
                 )
                 .confirm()
                 .on_ok(move |_, window, cx| {
-                    let username = username_input.read(cx).text().to_string();
-                    let password = password_input.read(cx).text().to_string();
-                    if prompt.prompts_for_username() && username.trim().is_empty() {
-                        window.push_notification(
-                            Notification::warning(
-                                t!("ConnectionForm.credential_prompt_username_required")
-                                    .to_string(),
-                            ),
-                            cx,
-                        );
-                        return false;
-                    }
-                    if prompt.prompts_for_password() && password.is_empty() {
-                        window.push_notification(
-                            Notification::warning(
-                                t!("ConnectionForm.credential_prompt_password_required")
-                                    .to_string(),
-                            ),
-                            cx,
-                        );
-                        return false;
-                    }
-                    dialog_state.set_session_credentials(
+                    if !commit_session_credentials(
+                        &dialog_state,
                         &dialog_connection_id,
-                        DbSessionCredentials {
-                            username: prompt.prompts_for_username().then_some(username),
-                            password: prompt.prompts_for_password().then_some(password),
-                        },
-                    );
+                        prompt,
+                        &username_input,
+                        &password_input,
+                        window,
+                        cx,
+                    ) {
+                        return false;
+                    }
                     // 还有别的连接需要补录时继续问下一条。
                     window.defer(cx, {
                         let view = view.clone();
@@ -1352,6 +1376,16 @@ mod tests {
         assert!(source.contains("set_session_credentials("));
     }
 
+    #[test]
+    fn credential_prompt_can_be_confirmed_with_enter() {
+        // issue #39 评论：补录弹窗要能回车确认，而不是只能点按钮。
+        let source = include_str!("database_tab.rs");
+        assert!(source.contains("fn commit_session_credentials"));
+        assert!(source.contains("InputEvent::PressEnter"));
+        assert!(source.contains("window.close_dialog(cx)"));
+        assert!(source.contains("credential_prompt_subscriptions"));
+    }
+
     fn external_config(driver_id: &str) -> DbConnectionConfig {
         DbConnectionConfig {
             id: "1".to_string(),
@@ -1810,4 +1844,44 @@ impl Element for ResizeEventHandler {
             }
         });
     }
+}
+
+/// 校验并写入本次会话的补录凭据；空值只提示、不关闭弹窗（issue #39 评论）。
+fn commit_session_credentials(
+    state: &GlobalDbState,
+    connection_id: &str,
+    prompt: DbCredentialPrompt,
+    username_input: &Entity<InputState>,
+    password_input: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let username = username_input.read(cx).text().to_string();
+    let password = password_input.read(cx).text().to_string();
+    if prompt.prompts_for_username() && username.trim().is_empty() {
+        window.push_notification(
+            Notification::warning(
+                t!("ConnectionForm.credential_prompt_username_required").to_string(),
+            ),
+            cx,
+        );
+        return false;
+    }
+    if prompt.prompts_for_password() && password.is_empty() {
+        window.push_notification(
+            Notification::warning(
+                t!("ConnectionForm.credential_prompt_password_required").to_string(),
+            ),
+            cx,
+        );
+        return false;
+    }
+    state.set_session_credentials(
+        connection_id,
+        DbSessionCredentials {
+            username: prompt.prompts_for_username().then_some(username),
+            password: prompt.prompts_for_password().then_some(password),
+        },
+    );
+    true
 }

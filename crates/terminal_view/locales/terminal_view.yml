@@ -2286,6 +2286,30 @@ SshSession:
 
 # 文件管理器
 FileManager:
+  connect_credentials_title:
+    en: Credentials required
+    zh-CN: 需要输入连接凭据
+    zh-HK: 需要輸入連線憑證
+  connect_credentials_hint:
+    en: The saved connection does not store a password. Enter the credentials for this session; they are kept in memory only.
+    zh-CN: 这个连接没有保存密码，请为本次会话输入凭据（只保存在内存中）。
+    zh-HK: 這個連線沒有儲存密碼，請為本次工作階段輸入憑證（只保存在記憶體中）。
+  connect_credentials_username:
+    en: Username
+    zh-CN: 用户名
+    zh-HK: 使用者名稱
+  connect_credentials_password:
+    en: Password
+    zh-CN: 密码
+    zh-HK: 密碼
+  connect_credentials_username_required:
+    en: Username is required.
+    zh-CN: 请输入用户名。
+    zh-HK: 請輸入使用者名稱。
+  connect_credentials_password_required:
+    en: Password is required.
+    zh-CN: 请输入密码。
+    zh-HK: 請輸入密碼。
   open_sftp:
     en: Open SFTP in New Tab
     zh-CN: 在新页签中打开 SFTP
