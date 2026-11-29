@@ -531,9 +531,29 @@ Home:
     zh-CN: "更多工具"
     zh-HK: "更多工具"
   toolbox_more_hint:
-    en: "Contributed by nsh extensions"
-    zh-CN: "由 nsh 扩展贡献"
-    zh-HK: "由 nsh 擴充功能貢獻"
+    en: "Browse and install composite extensions"
+    zh-CN: "浏览并下载复合扩展"
+    zh-HK: "瀏覽並下載複合擴充功能"
+  toolbox_open:
+    en: "Open"
+    zh-CN: "打开"
+    zh-HK: "開啟"
+  toolbox_open_new_tab:
+    en: "Open in New Tab"
+    zh-CN: "在新标签页打开"
+    zh-HK: "在新分頁開啟"
+  toolbox_bind_shortcut:
+    en: "Bind Shortcut…"
+    zh-CN: "绑定快捷键…"
+    zh-HK: "綁定快捷鍵…"
+  toolbox_clear_shortcut:
+    en: "Clear Shortcut"
+    zh-CN: "清除快捷键"
+    zh-HK: "清除快捷鍵"
+  toolbox_shortcut_press:
+    en: "Press a shortcut; Esc to cancel"
+    zh-CN: "请按下快捷键，Esc 取消"
+    zh-HK: "請按下快捷鍵，Esc 取消"
   sync_just_now:
     en: "Just now"
     zh-CN: "刚刚"

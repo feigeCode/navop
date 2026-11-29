@@ -9,6 +9,16 @@ use serde_json::Value;
 /// 默认路由。插件内部的后续导航完全由 app 自己负责，宿主不参与。
 pub trait ShellAppOpener {
     fn open(&self, extension_id: &str, route: Option<&str>, window: &mut Window, cx: &mut App);
+    /// 强制创建新页签；没有能力区分的宿主退回普通打开。
+    fn open_new_tab(
+        &self,
+        extension_id: &str,
+        route: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.open(extension_id, route, window, cx);
+    }
     /// 打开扩展 app 并携带宿主侧启动上下文（如 DB 树右键菜单的节点信息）。
     /// 上下文会注入页面 `host.params.context`。默认实现丢弃上下文、退化为普通 open。
     fn open_with_context(
@@ -69,6 +79,20 @@ pub fn open_shell_app(extension_id: &str, route: Option<&str>, window: &mut Wind
     };
     let opener = Rc::clone(&global.opener);
     opener.open(extension_id, route, window, cx);
+}
+
+pub fn open_shell_app_in_new_tab(
+    extension_id: &str,
+    route: Option<&str>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(global) = cx.try_global::<GlobalShellAppOpener>() else {
+        tracing::warn!(extension_id, "shell app opener is not registered");
+        return;
+    };
+    let opener = Rc::clone(&global.opener);
+    opener.open_new_tab(extension_id, route, window, cx);
 }
 
 /// 打开扩展的 nsh app，并携带宿主侧启动上下文（注入 `host.params.context`）。

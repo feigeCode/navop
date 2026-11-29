@@ -624,6 +624,8 @@ where
             AppSettings::current(cx).update_mirror.unwrap_or_default(),
         );
         universal_plugins::init(cx);
+        // 扩展目录此时已经可用，恢复工具箱自定义快捷键。
+        crate::home_tab::refresh_keybindings(cx);
         // 能力面（navop.db / terminal / app / ui）注册成 nsh 的 nativeModule：
         // UI set 是进程级整表替换，必须在任何 `AppView` 创建之前装好
         // （连同 `nsh/base`，否则页面连 `View` 都没有）。

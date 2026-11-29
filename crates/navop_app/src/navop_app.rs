@@ -1359,6 +1359,7 @@ fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
         None,
         QuitApp,
     ));
+    keybindings.extend(crate::toolbox_tab::shortcuts::keybindings(cx, true));
     keybindings
 }
 
@@ -1448,6 +1449,8 @@ fn init_action_handlers(cx: &mut App) {
             });
         });
     });
+    cx.on_action(crate::toolbox_tab::open_from_shortcut);
+    extension_runtime::set_extension_catalog_refresh_listener(crate::home_tab::refresh_keybindings);
     cx.on_action(|_: &ai_chat_view::OpenLlmProviderSettings, cx| {
         let Some(active_window) = cx.active_window() else {
             return;

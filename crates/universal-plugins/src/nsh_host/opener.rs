@@ -18,6 +18,23 @@ impl extension_view::ShellAppOpener for NshHost {
         super::open_view(self.clone(), contribution, route, None, window, cx);
     }
 
+    fn open_new_tab(
+        &self,
+        extension_id: &str,
+        route: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.retiring().contains(extension_id) {
+            return;
+        }
+        let Some(contribution) = self.contribution(extension_id) else {
+            tracing::warn!(extension_id, "扩展目录里没有这个 shell app，忽略打开请求");
+            return;
+        };
+        super::open_view_new_tab(self.clone(), contribution, route, window, cx);
+    }
+
     fn open_with_context(
         &self,
         extension_id: &str,
@@ -138,9 +155,9 @@ impl NshHost {
                     Tracked::Page(_) => None,
                 })
                 .collect::<Vec<_>>();
-            entries.retain(|entry| {
-                !matches!(entry, Tracked::Panel(panel) if panel.upgrade().is_none())
-            });
+            entries.retain(
+                |entry| !matches!(entry, Tracked::Panel(panel) if panel.upgrade().is_none()),
+            );
             entries.retain(|entry| !matches!(entry, Tracked::Panel(_)));
             panels
         };

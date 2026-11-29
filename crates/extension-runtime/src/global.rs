@@ -10,6 +10,22 @@ use gpui::BorrowAppContext;
 use super::catalog::ExtensionRuntimeCatalog;
 use crate::extension::manifest::Manifest;
 
+/// 应用层在 catalog 发布后刷新依赖扩展列表的动态快捷键。
+static EXTENSION_CATALOG_REFRESH_LISTENER: std::sync::OnceLock<fn(&mut gpui::App)> =
+    std::sync::OnceLock::new();
+
+pub fn set_extension_catalog_refresh_listener(listener: fn(&mut gpui::App)) {
+    if EXTENSION_CATALOG_REFRESH_LISTENER.set(listener).is_err() {
+        debug_assert!(false, "扩展 catalog 刷新监听器只能注册一次");
+    }
+}
+
+pub fn notify_extension_catalog_refreshed(cx: &mut gpui::App) {
+    if let Some(listener) = EXTENSION_CATALOG_REFRESH_LISTENER.get() {
+        listener(cx);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevelopmentManifestFailure {
     pub extension_id: String,
@@ -172,12 +188,13 @@ pub fn global_catalog(cx: &gpui::App) -> Option<Arc<ExtensionRuntimeCatalog>> {
         .and_then(|global| global.get())
 }
 
-pub fn refresh_global_runtime_catalog(cx: &mut impl BorrowAppContext) {
+pub fn refresh_global_runtime_catalog(cx: &mut gpui::App) {
     cx.update_default_global::<GlobalExtensionRuntimeCatalog, _>(|global, _| {
         if let Err(err) = global.refresh() {
             tracing::warn!("加载扩展运行时 catalog 失败: {err:?}");
         }
     });
+    notify_extension_catalog_refreshed(cx);
 }
 
 #[cfg(feature = "wasm-components")]

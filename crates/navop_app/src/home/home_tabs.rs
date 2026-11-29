@@ -334,6 +334,28 @@ impl HomePage {
         });
     }
 
+    pub(crate) fn add_json_formatter_new_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_container = self.active_tab_container(cx);
+        window.defer(cx, move |window, cx| {
+            tab_container.update(cx, |tabs, cx| {
+                let tab_id =
+                    one_core::tab_actions::duplicate_tab_id("json-formatter", |candidate| {
+                        tabs.tabs().iter().any(|tab| tab.id() == candidate)
+                    });
+                let view = cx.new(|cx| JsonFormatterView::new(window, cx));
+                tabs.add_and_activate_tab_with_focus(
+                    TabItem::new(tab_id, "home", view),
+                    window,
+                    cx,
+                );
+            });
+        });
+    }
+
     pub(crate) fn add_credential_vault_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab_container = self.active_tab_container(cx);
         window.defer(cx, move |window, cx| {

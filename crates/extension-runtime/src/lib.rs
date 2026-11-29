@@ -29,12 +29,15 @@ pub mod remote_desktop_provider_install;
 mod types;
 
 pub use catalog::ExtensionRuntimeCatalog;
-pub use extension::{init, manifest::set_current_host_version};
 pub use extension::manifest::{ToolAnnotations, ToolContrib, ToolRisk};
+pub use extension::{init, manifest::set_current_host_version};
 pub use extension_view_host::MainExtensionViewHost;
 #[cfg(feature = "wasm-components")]
 pub use extension_wasm::{DocumentRenderArtifact, DocumentRenderRequest, DocumentRenderTheme};
-pub use global::{GlobalExtensionRuntimeCatalog, global_catalog, refresh_global_runtime_catalog};
+pub use global::{
+    GlobalExtensionRuntimeCatalog, global_catalog, notify_extension_catalog_refreshed,
+    refresh_global_runtime_catalog, set_extension_catalog_refresh_listener,
+};
 pub use mirror::{extension_mirror, set_extension_mirror};
 pub use types::{
     RegisteredDocumentExporter, RegisteredIpcRuntimeBinding, RegisteredPanelContribution,
