@@ -15,7 +15,10 @@ pub mod process_session;
 pub mod transport;
 pub mod universal_plugin;
 
-pub use client::{CancellationToken, JsonRpcClient, JsonRpcClientHandle, RequestOptions};
+pub use client::{
+    CancellationToken, DEFAULT_NOTIFICATION_CAPACITY, JsonRpcClient, JsonRpcClientHandle,
+    NotificationStatsSnapshot, RequestOptions,
+};
 pub use error::{HostError, HostResult};
 pub use host_api::{HostApiHandler, HostApiProvider};
 pub use manifest::{

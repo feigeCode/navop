@@ -2,7 +2,7 @@ use std::{fs, sync::Arc};
 
 use crate::extension::{
     CompositeExtensionProvider, DatabaseDriverExtensionProvider, ExtensionKind, ExtensionRegistry,
-    ExtensionSummary, LanguageExtensionProvider,
+    ExtensionSummary, LanguageBundleExtensionProvider, LanguageExtensionProvider,
 };
 use crate::extension_downloader::{
     MarketplaceManifest, detect_package_kind, install_from_staging_generic,
@@ -301,6 +301,64 @@ fn install_from_staging_generic_installs_language_bundle_children_and_marker() {
         root.join("language_bundles/tree-sitter-languages/manifest.json")
             .exists()
     );
+}
+
+#[test]
+fn language_bundle_install_serializes_with_child_and_bundle_uninstall() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("extensions");
+    let staging = tmp.path().join("staging");
+    write_language_bundle_staging(&staging);
+    let mut registry = ExtensionRegistry::new(root.clone());
+    registry.register_provider(Arc::new(LanguageExtensionProvider));
+    registry.register_provider(Arc::new(LanguageBundleExtensionProvider));
+    install_from_staging_generic(&staging, &registry, Some(ExtensionKind::LanguageBundle)).unwrap();
+    let marker_dir = root.join("language_bundles/tree-sitter-languages");
+    let marker = fs::read(marker_dir.join("manifest.json")).unwrap();
+    let language = fs::read(root.join("languages/rust/manifest.json")).unwrap();
+
+    let _guard = crate::install_lock::acquire_target(
+        &root.join("language_bundles"),
+        "tree-sitter-languages",
+    );
+    let installer = {
+        let staging = staging.clone();
+        let root = root.clone();
+        std::thread::spawn(move || {
+            let mut registry = ExtensionRegistry::new(root);
+            registry.register_provider(Arc::new(LanguageExtensionProvider));
+            registry.register_provider(Arc::new(LanguageBundleExtensionProvider));
+            install_from_staging_generic(&staging, &registry, Some(ExtensionKind::LanguageBundle))
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(!installer.is_finished());
+    let uninstaller = {
+        let root = root.clone();
+        std::thread::spawn(move || {
+            let mut registry = ExtensionRegistry::new(root);
+            registry.register_provider(Arc::new(LanguageBundleExtensionProvider));
+            registry.uninstall(ExtensionKind::LanguageBundle, "tree-sitter-languages")
+        })
+    };
+    assert!(!uninstaller.is_finished());
+    assert!(marker_dir.join("manifest.json").exists());
+    assert!(root.join("languages/rust/manifest.json").exists());
+
+    drop(_guard);
+    installer.join().unwrap().unwrap();
+    uninstaller.join().unwrap().unwrap();
+    // std::sync::Mutex 不保证等待者入锁顺序；无论安装还是卸载先执行，
+    // 最终都必须留下一个完整、可读的安装状态，或完整的卸载状态。
+    if marker_dir.exists() {
+        assert_eq!(marker, fs::read(marker_dir.join("manifest.json")).unwrap());
+        assert_eq!(
+            language,
+            fs::read(root.join("languages/rust/manifest.json")).unwrap()
+        );
+    } else {
+        assert!(!root.join("languages/rust").exists());
+    }
 }
 
 #[test]

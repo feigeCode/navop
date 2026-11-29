@@ -43,7 +43,11 @@ impl crate::ExtensionViewHost for EmptyHost {
         Err(anyhow::anyhow!("测试不安装扩展"))
     }
 
-    fn install_confirmed_staging(&self, _staging: PathBuf) -> anyhow::Result<ExtensionSummary> {
+    fn install_confirmed_staging(
+        &self,
+        _staging: PathBuf,
+        _expected_entry_id: Option<String>,
+    ) -> anyhow::Result<ExtensionSummary> {
         Err(anyhow::anyhow!("测试不安装扩展"))
     }
 

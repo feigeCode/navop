@@ -70,6 +70,15 @@ fn read_manifest(dir: &Path) -> Result<LanguageBundleManifest> {
     Ok(manifest)
 }
 
+pub(crate) fn tracked_languages(dir: &Path) -> Result<Vec<String>> {
+    let manifest = read_manifest(dir)?;
+    manifest
+        .languages
+        .iter()
+        .map(|language| validate_tracked_language_name(language).map(str::to_owned))
+        .collect()
+}
+
 fn summary_from_manifest(manifest: LanguageBundleManifest, path: PathBuf) -> ExtensionSummary {
     let description = if manifest.description.trim().is_empty() {
         format!("{} language bundle", manifest.name)

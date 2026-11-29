@@ -63,10 +63,16 @@ impl extension_view::ExtensionViewHost for MainExtensionViewHost {
     ) -> BoxFuture<'static, anyhow::Result<extension_view::MarketplaceInstallOutcome>> {
         async move {
             let host_entry = to_host_entry(entry);
+            let expected_entry_id = Some(host_entry.id.clone());
             let staging =
                 host_downloader::download_marketplace_entry_to_staging(http_client, &host_entry)
                     .await?;
-            review_downloaded_extension(staging, host_entry.kind, to_view_entry(host_entry))
+            review_downloaded_extension(
+                staging,
+                host_entry.kind,
+                to_view_entry(host_entry),
+                expected_entry_id,
+            )
         }
         .boxed()
     }
@@ -103,14 +109,15 @@ impl extension_view::ExtensionViewHost for MainExtensionViewHost {
             manifest_fallback_url: None,
             screenshots: Vec::new(),
         };
-        review_downloaded_extension(staging, kind, entry)
+        review_downloaded_extension(staging, kind, entry, None)
     }
 
     fn install_confirmed_staging(
         &self,
         staging: PathBuf,
+        expected_entry_id: Option<String>,
     ) -> anyhow::Result<extension_view::ExtensionSummary> {
-        let summary = install_staging_with_permission(&staging);
+        let summary = install_staging_with_permission(&staging, expected_entry_id.as_deref());
         let _ = std::fs::remove_dir_all(&staging);
         summary
     }
@@ -282,7 +289,16 @@ fn review_downloaded_extension(
     staging: PathBuf,
     kind: host_extension::ExtensionKind,
     entry: extension_view::MarketplaceEntry,
+    expected_entry_id: Option<String>,
 ) -> anyhow::Result<extension_view::MarketplaceInstallOutcome> {
+    // 下载完成即校验包内身份：条目 A 不得装出条目 B 的包。
+    if let Some(expected) = expected_entry_id.as_deref()
+        && let Err(err) =
+            host_downloader::verify_package_identity(&staging, Some(kind), Some(expected))
+    {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
     if let Err(err) = ensure_language_package_supported(kind) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(err);
@@ -305,17 +321,19 @@ fn review_downloaded_extension(
                 entry,
                 target_extension_id,
                 staging,
+                expected_entry_id,
                 review,
             },
         ));
     }
-    let summary = match install_staging_without_permission(&staging, kind) {
-        Ok(summary) => summary,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(err);
-        }
-    };
+    let summary =
+        match install_staging_without_permission(&staging, kind, expected_entry_id.as_deref()) {
+            Ok(summary) => summary,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(err);
+            }
+        };
     let _ = std::fs::remove_dir_all(&staging);
     Ok(extension_view::MarketplaceInstallOutcome::Installed(
         summary,
@@ -342,26 +360,35 @@ fn permission_review_for_staging(
 fn install_staging_without_permission(
     staging: &std::path::Path,
     kind: host_extension::ExtensionKind,
+    expected_entry_id: Option<&str>,
 ) -> anyhow::Result<extension_view::ExtensionSummary> {
     let registry = registry()?;
     let registry = registry
         .read()
         .map_err(|err| anyhow::anyhow!("registry lock poisoned: {err}"))?;
-    host_downloader::install_from_staging_generic(staging, &registry, Some(kind))
-        .map(to_view_summary)
+    host_downloader::install_from_staging_with_policy(
+        staging,
+        &registry,
+        Some(kind),
+        false,
+        expected_entry_id,
+    )
+    .map(to_view_summary)
 }
 
 fn install_staging_with_permission(
     staging: &std::path::Path,
+    expected_entry_id: Option<&str>,
 ) -> anyhow::Result<extension_view::ExtensionSummary> {
     let registry = registry()?;
     let registry = registry
         .read()
         .map_err(|err| anyhow::anyhow!("registry lock poisoned: {err}"))?;
-    host_downloader::install_from_staging_with_high_risk_permissions(
+    host_downloader::install_confirmed_staging(
         staging,
         &registry,
         Some(host_extension::ExtensionKind::Composite),
+        expected_entry_id,
     )
     .map(to_view_summary)
 }

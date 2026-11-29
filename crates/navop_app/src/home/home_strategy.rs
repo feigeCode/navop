@@ -371,10 +371,12 @@ fn prompt_middleware_extension_install(
     let review_summary = SharedString::from(downloaded.review.summary.clone());
     let staging = downloaded.staging.clone();
     let entry_name = downloaded.entry.name.clone();
+    let expected_entry_id = downloaded.expected_entry_id.clone();
     window.open_dialog(cx, move |dialog, _window, _cx| {
         let host = host.clone();
         let staging = staging.clone();
         let connection = connection.clone();
+        let expected_entry_id = expected_entry_id.clone();
         dialog
             .title(SharedString::from(format!(
                 "Install extension {entry_name}"
@@ -386,7 +388,7 @@ fn prompt_middleware_extension_install(
             )
             .confirm()
             .on_ok(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                match host.install_confirmed_staging(staging.clone()) {
+                match host.install_confirmed_staging(staging.clone(), expected_entry_id.clone()) {
                     Ok(summary) => {
                         host.refresh_after_extension_change(summary.kind, cx);
                         open_extension_connection_now(connection.clone(), mode, window, cx);

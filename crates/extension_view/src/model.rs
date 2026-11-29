@@ -144,6 +144,8 @@ pub struct DownloadedMarketplaceExtension {
     pub entry: MarketplaceEntry,
     pub target_extension_id: String,
     pub staging: PathBuf,
+    /// 市场条目声明的安装身份；本地包没有该外部身份，保留为 `None`。
+    pub expected_entry_id: Option<String>,
     pub review: PermissionReviewModel,
 }
 
