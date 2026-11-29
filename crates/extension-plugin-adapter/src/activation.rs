@@ -226,6 +226,8 @@ pub struct RuntimeHealth {
     pub restart_attempts: u32,
     pub restart_budget: u32,
     pub restart_backoff_remaining: Option<Duration>,
+    /// 最近一次会话创建失败原因；成功启动后清空。
+    pub last_error: Option<String>,
 }
 
 impl From<HostError> for ActivationError {
@@ -759,6 +761,7 @@ struct ActivatedRuntime {
     factory_claimed: bool,
     restart_attempts: u32,
     next_restart_at: Option<Instant>,
+    last_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -997,6 +1000,7 @@ impl ActivationManager {
                         factory_claimed: false,
                         restart_attempts: 0,
                         next_restart_at: None,
+                        last_error: None,
                     },
                 );
 
@@ -1072,6 +1076,7 @@ impl ActivationManager {
             {
                 runtime.activations.insert(activation_id);
                 runtime.state = RuntimeActivationState::Active;
+                runtime.last_error = None;
                 if let Some(events) = &self.events {
                     events.mark_runtime_active(&runtime_id, starting.generation);
                 }
@@ -1303,6 +1308,19 @@ impl ActivationManager {
         }
     }
 
+    /// 退役当前进程代的全部宿主资源，但保留 runtime 健康记录供界面诊断。
+    fn retire_runtime_generation(&self, runtime_id: &str, generation: u64) {
+        if let Some(blobs) = &self.blobs {
+            blobs.remove_generation(runtime_id, generation);
+        }
+        if let Some(events) = &self.events {
+            events.retire_generation(runtime_id, generation);
+        }
+        if let Some(jobs) = &self.jobs {
+            self.cleanup_retired_jobs(jobs.retire_generation(runtime_id, generation));
+        }
+    }
+
     async fn cache_inline_result<T>(
         &self,
         runtime_id: &str,
@@ -1489,7 +1507,17 @@ impl ActivationManager {
             let binding = runtime.binding.clone();
             let budget = binding.max_restart_attempts;
 
-            if !binding.auto_restart {
+            // start_lock 之前的 closed 观察可能已过期：另一检查可能刚完成
+            // 重启并推进 generation。不能把健康的新代再次判死或退役。
+            if !matches!(
+                runtime.session.as_ref().map(|session| session.is_closed()),
+                Some(true) | None
+            ) {
+                Ok(CheckDecision::Return(
+                    self.health_locked(&mut state, runtime_id),
+                    None,
+                ))
+            } else if !binding.auto_restart {
                 tracing::warn!(
                     runtime_id = %runtime_id,
                     exit_diagnosis = runtime
@@ -1502,6 +1530,7 @@ impl ActivationManager {
                 );
                 runtime.state = RuntimeActivationState::Failed;
                 let stale_session = runtime.session.take();
+                self.retire_runtime_generation(runtime_id, runtime.start_generation);
                 let health = self.health_locked(&mut state, runtime_id);
                 Ok(CheckDecision::Return(health, stale_session))
             } else if runtime.restart_attempts >= budget {
@@ -1519,6 +1548,7 @@ impl ActivationManager {
                 );
                 runtime.state = RuntimeActivationState::CrashLoop;
                 let stale_session = runtime.session.take();
+                self.retire_runtime_generation(runtime_id, runtime.start_generation);
                 let health = self.health_locked(&mut state, runtime_id);
                 Ok(CheckDecision::Return(health, stale_session))
             } else if let Some(restart_at) = runtime.next_restart_at
@@ -1589,11 +1619,12 @@ impl ActivationManager {
         generation: u64,
         attempt: u32,
     ) -> Option<Arc<dyn ManagedRpcSession>> {
+        let attempted_generation = generation + 1;
         let context = SessionContext {
             binding: binding.clone(),
-            host_api: (self.host_api_factory)(binding.clone(), generation + 1),
+            host_api: (self.host_api_factory)(binding.clone(), attempted_generation),
         };
-        let session = (self.session_factory)(context).await.ok();
+        let session = (self.session_factory)(context).await;
 
         let mut stale_session = None;
         {
@@ -1605,10 +1636,11 @@ impl ActivationManager {
                 let backoff = self.supervision_policy.backoff_for_attempt(attempt);
                 runtime.next_restart_at = Some(Instant::now() + backoff);
                 match session {
-                    Some(session) => {
+                    Ok(session) => {
                         runtime.state = RuntimeActivationState::Active;
                         runtime.start_generation += 1;
                         runtime.factory_claimed = false;
+                        runtime.last_error = None;
                         stale_session = runtime.session.replace(session);
                         tracing::info!(
                             runtime_id = %runtime_id,
@@ -1617,37 +1649,37 @@ impl ActivationManager {
                             generation = runtime.start_generation,
                             "provider runtime restarted with a new process generation"
                         );
-                        if let Some(blobs) = &self.blobs {
-                            blobs.remove_generation(runtime_id, generation);
-                        }
+                        self.retire_runtime_generation(runtime_id, generation);
                         if let Some(events) = &self.events {
-                            events.retire_generation(runtime_id, generation);
                             events.mark_runtime_active(runtime_id, generation + 1);
                         }
                         if let Some(jobs) = &self.jobs {
-                            self.cleanup_retired_jobs(
-                                jobs.retire_generation(runtime_id, generation),
-                            );
                             jobs.mark_runtime_active(runtime_id, generation + 1);
                         }
                     }
-                    None => {
+                    Err(error) => {
                         runtime.state = if attempt >= binding.max_restart_attempts {
                             RuntimeActivationState::CrashLoop
                         } else {
                             RuntimeActivationState::Restarting
                         };
                         runtime.factory_claimed = false;
+                        runtime.last_error = Some(format!(
+                            "runtime `{runtime_id}` generation `{attempted_generation}` attempt `{attempt}` stage `session_start`: {error}"
+                        ));
+                        stale_session = runtime.session.take();
                         tracing::warn!(
                             runtime_id = %runtime_id,
                             attempt,
-                            generation,
+                            generation = attempted_generation,
                             state = ?runtime.state,
-                            "provider runtime restart attempt produced no session"
+                            error = %error,
+                            "provider runtime restart failed to create a session"
                         );
+                        self.retire_runtime_generation(runtime_id, generation);
                     }
                 }
-            } else if let Some(session) = session {
+            } else if let Ok(session) = session {
                 stale_session = Some(session);
             }
         }
@@ -1687,6 +1719,7 @@ impl ActivationManager {
                     && runtime.state != RuntimeActivationState::CrashLoop
                 {
                     runtime.state = RuntimeActivationState::Failed;
+                    self.retire_runtime_generation(runtime_id, runtime.start_generation);
                 }
             }
         }
@@ -1722,6 +1755,7 @@ impl ActivationManager {
             restart_attempts: runtime.restart_attempts,
             restart_budget: runtime.binding.max_restart_attempts,
             restart_backoff_remaining,
+            last_error: runtime.last_error.clone(),
         }
     }
 
@@ -1731,6 +1765,21 @@ impl ActivationManager {
             .runtimes
             .get(runtime_id)
             .and_then(|runtime| runtime.session.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_session_factory(&mut self, session_factory: SessionFactory) {
+        self.session_factory = session_factory;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_lock_for_test(&self, runtime_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.state
+            .lock()
+            .start_locks
+            .entry(runtime_id.to_owned())
+            .or_default()
+            .clone()
     }
 
     #[cfg(test)]

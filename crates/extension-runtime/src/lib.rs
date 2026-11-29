@@ -21,6 +21,7 @@ mod extension_view_host;
 pub mod global;
 #[cfg(any(feature = "database", feature = "remote-desktop"))]
 mod install_flow;
+mod install_lock;
 pub mod language_extensions;
 mod mirror;
 mod registration;

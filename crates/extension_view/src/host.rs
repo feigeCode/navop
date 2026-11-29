@@ -27,7 +27,11 @@ pub trait ExtensionViewHost: Send + Sync {
 
     fn review_local_tarball(&self, path: PathBuf) -> anyhow::Result<MarketplaceInstallOutcome>;
 
-    fn install_confirmed_staging(&self, staging: PathBuf) -> anyhow::Result<ExtensionSummary>;
+    fn install_confirmed_staging(
+        &self,
+        staging: PathBuf,
+        expected_entry_id: Option<String>,
+    ) -> anyhow::Result<ExtensionSummary>;
 
     fn uninstall(&self, summary: &ExtensionSummary) -> anyhow::Result<String>;
 

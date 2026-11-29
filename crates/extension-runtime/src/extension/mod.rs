@@ -2,7 +2,7 @@ mod composite_provider;
 #[cfg(feature = "database")]
 mod database_driver_provider;
 mod kind;
-mod language_bundle_provider;
+pub(crate) mod language_bundle_provider;
 mod language_provider;
 pub mod manifest;
 mod provider;

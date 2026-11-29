@@ -2,7 +2,10 @@ use std::{fs, sync::Arc};
 
 use crate::{
     extension::{CompositeExtensionProvider, ExtensionKind, ExtensionRegistry},
-    extension_downloader::{install_from_staging_with_high_risk_permissions, stage_local_tarball},
+    extension_downloader::{
+        install_confirmed_staging, install_from_staging_with_high_risk_permissions,
+        stage_local_tarball,
+    },
 };
 
 #[test]
@@ -25,6 +28,52 @@ fn stage_local_tarball_supports_permission_approved_composite_install() {
 
     assert_eq!("acme.shell", summary.name);
     assert!(root.join("composite/acme.shell/extension.json").exists());
+}
+
+#[test]
+fn confirmed_marketplace_install_revalidates_package_identity() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let tarball = tmp.path().join("shell.tar.gz");
+    write_composite_tarball(&tarball);
+    let staging = stage_local_tarball(&tarball).unwrap();
+    let root = tmp.path().join("extensions");
+    let mut registry = ExtensionRegistry::new(root.clone());
+    registry.register_provider(Arc::new(CompositeExtensionProvider));
+
+    let error = install_confirmed_staging(
+        &staging,
+        &registry,
+        Some(ExtensionKind::Composite),
+        Some("different.extension"),
+    )
+    .unwrap_err();
+    let _ = fs::remove_dir_all(&staging);
+
+    assert!(error.to_string().contains("包内身份与市场条目不一致"));
+    assert!(!root.join("composite/acme.shell").exists());
+}
+
+#[test]
+fn marketplace_install_rejects_blank_entry_identity() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let tarball = tmp.path().join("shell.tar.gz");
+    write_composite_tarball(&tarball);
+    let staging = stage_local_tarball(&tarball).unwrap();
+    let root = tmp.path().join("extensions");
+    let mut registry = ExtensionRegistry::new(root.clone());
+    registry.register_provider(Arc::new(CompositeExtensionProvider));
+
+    let error = install_confirmed_staging(
+        &staging,
+        &registry,
+        Some(ExtensionKind::Composite),
+        Some("   "),
+    )
+    .unwrap_err();
+    let _ = fs::remove_dir_all(&staging);
+
+    assert!(error.to_string().contains("市场条目身份为空或全为空白"));
+    assert!(!root.join("composite/acme.shell").exists());
 }
 
 fn write_composite_tarball(path: &std::path::Path) {

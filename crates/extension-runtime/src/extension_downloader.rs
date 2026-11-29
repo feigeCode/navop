@@ -12,6 +12,7 @@ use anyhow::{Context, Result, anyhow};
 use crate::extension::manifest::{build_permission_review, load_from_dir};
 use crate::extension::{ExtensionKind, ExtensionRegistry, ExtensionSummary};
 use crate::extension_package_layout::{detect_kind_in_package, direct_package_kind, package_root};
+use crate::install_lock;
 
 mod marketplace;
 mod transfer;
@@ -39,7 +40,7 @@ pub fn install_from_staging_generic(
     registry: &ExtensionRegistry,
     requested_kind: Option<ExtensionKind>,
 ) -> Result<ExtensionSummary> {
-    install_from_staging_with_policy(staging_dir, registry, requested_kind, false)
+    install_from_staging_with_policy(staging_dir, registry, requested_kind, false, None)
 }
 
 /// 从已解析的市场条目下载并安装到给定 `registry`，完成后清理 staging。
@@ -55,7 +56,7 @@ pub async fn install_marketplace_entry_with_registry(
     let staging =
         download_marketplace_entry_to_staging_with_progress(http_client, entry, on_progress)
             .await?;
-    install_staged_entry(&staging, registry, requested_kind)
+    install_staged_entry(&staging, registry, requested_kind, Some(entry.id.as_str()))
 }
 
 /// 使用全局扩展系统 registry 安装市场条目，供非注入式安装器使用。
@@ -74,15 +75,22 @@ pub async fn install_marketplace_entry_with_progress(
     let registry = registry
         .read()
         .map_err(|error| anyhow!("registry lock poisoned: {error}"))?;
-    install_staged_entry(&staging, &registry, requested_kind)
+    install_staged_entry(&staging, &registry, requested_kind, Some(entry.id.as_str()))
 }
 
 fn install_staged_entry(
     staging: &Path,
     registry: &ExtensionRegistry,
     requested_kind: ExtensionKind,
+    expected_entry_id: Option<&str>,
 ) -> Result<ExtensionSummary> {
-    let result = install_from_staging_generic(staging, registry, Some(requested_kind));
+    let result = install_from_staging_with_policy(
+        staging,
+        registry,
+        Some(requested_kind),
+        false,
+        expected_entry_id,
+    );
     let _ = std::fs::remove_dir_all(staging);
     result
 }
@@ -92,25 +100,53 @@ pub fn install_from_staging_with_high_risk_permissions(
     registry: &ExtensionRegistry,
     requested_kind: Option<ExtensionKind>,
 ) -> Result<ExtensionSummary> {
-    install_from_staging_with_policy(staging_dir, registry, requested_kind, true)
+    install_confirmed_staging(staging_dir, registry, requested_kind, None)
 }
 
-fn install_from_staging_with_policy(
+/// 权限确认完成后重新校验包内身份，再按既有策略安装。
+///
+/// 下载审查与用户确认之间存在可替换 staging 的时间窗，因此不能只在审查时校验。
+pub fn install_confirmed_staging(
+    staging_dir: &Path,
+    registry: &ExtensionRegistry,
+    requested_kind: Option<ExtensionKind>,
+    expected_entry_id: Option<&str>,
+) -> Result<ExtensionSummary> {
+    let package_root = package_root(staging_dir)?;
+    verify_package_identity_at(&package_root, requested_kind, expected_entry_id)?;
+    install_from_staging_with_policy(
+        staging_dir,
+        registry,
+        requested_kind,
+        true,
+        expected_entry_id,
+    )
+}
+
+pub(crate) fn install_from_staging_with_policy(
     staging_dir: &Path,
     registry: &ExtensionRegistry,
     requested_kind: Option<ExtensionKind>,
     allow_high_risk_permissions: bool,
+    expected_entry_id: Option<&str>,
 ) -> Result<ExtensionSummary> {
     let package_root = package_root(staging_dir)?;
     let kind = requested_kind
         .or_else(|| direct_package_kind(&package_root))
         .ok_or_else(|| anyhow!("无法识别扩展包类型: {}", staging_dir.display()))?;
     enforce_install_security_policy(&package_root, kind, allow_high_risk_permissions)?;
+    verify_package_identity_at(&package_root, Some(kind), expected_entry_id)?;
     if kind == ExtensionKind::LanguageBundle {
-        return install_language_bundle_from_package_root(&package_root, registry);
+        return install_language_bundle_from_package_root(
+            &package_root,
+            registry,
+            expected_entry_id,
+        );
     }
 
     let install_name = package_install_name(&package_root, kind)?;
+    // 同一安装目标的“备份 → 复制 → 校验”必须串行，避免并发安装互相覆盖。
+    let _target_guard = install_lock::acquire_target(&registry.root_for(kind), &install_name);
     let provider = registry
         .provider(kind)
         .ok_or_else(|| anyhow!("no provider for {:?}", kind))?;
@@ -141,6 +177,75 @@ fn install_from_staging_with_policy(
     }
 }
 
+/// 校验包内身份与市场条目一致。
+///
+/// - 包内可识别类型必须与条目声明的 kind 一致，防止用复合扩展条目安装数据库驱动等；
+/// - 包内安装名（Composite/驱动的 `id`、语言包的 `name`、bundle 的 `id`）必须等于条目 id，
+///   防止条目 A 投递条目 B 的包、覆盖已有扩展目录。
+pub fn verify_package_identity(
+    staging_dir: &Path,
+    requested_kind: Option<ExtensionKind>,
+    expected_entry_id: Option<&str>,
+) -> Result<()> {
+    let package_root = package_root(staging_dir)?;
+    verify_package_identity_at(&package_root, requested_kind, expected_entry_id)
+}
+
+fn verify_package_identity_at(
+    package_root: &Path,
+    requested_kind: Option<ExtensionKind>,
+    expected_entry_id: Option<&str>,
+) -> Result<()> {
+    if let (Some(requested), Some(detected)) = (requested_kind, direct_package_kind(package_root))
+        && requested != detected
+    {
+        anyhow::bail!(
+            "包内类型与市场条目不一致：条目声明 {:?}，包内实际为 {:?}",
+            requested,
+            detected
+        );
+    }
+    let Some(expected) = checked_expected_entry_id(expected_entry_id)? else {
+        return Ok(());
+    };
+    let kind = requested_kind
+        .or_else(|| direct_package_kind(package_root))
+        .ok_or_else(|| anyhow!("无法识别扩展包类型"))?;
+    let install_name = if kind == ExtensionKind::LanguageBundle {
+        read_language_bundle_install_manifest(package_root)?.id
+    } else {
+        package_install_name(package_root, kind)?
+    };
+    verify_entry_identity(Some(expected), &install_name)
+}
+
+fn checked_expected_entry_id(expected_entry_id: Option<&str>) -> Result<Option<&str>> {
+    match expected_entry_id {
+        None => Ok(None),
+        Some(expected) => {
+            let expected = expected.trim();
+            if expected.is_empty() {
+                anyhow::bail!("市场条目身份为空或全为空白，拒绝安装");
+            }
+            Ok(Some(expected))
+        }
+    }
+}
+
+fn verify_entry_identity(expected_entry_id: Option<&str>, install_name: &str) -> Result<()> {
+    let Some(expected) = checked_expected_entry_id(expected_entry_id)? else {
+        return Ok(());
+    };
+    if install_name != expected {
+        anyhow::bail!(
+            "包内身份与市场条目不一致：条目 {}，包内安装名为 {}；拒绝安装，避免覆盖其它扩展",
+            expected,
+            install_name
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 struct LanguageBundleInstallManifest {
     id: String,
@@ -163,14 +268,23 @@ struct LanguageBundleChildManifest {
 fn install_language_bundle_from_package_root(
     package_root: &Path,
     registry: &ExtensionRegistry,
+    expected_entry_id: Option<&str>,
 ) -> Result<ExtensionSummary> {
     let mut manifest = read_language_bundle_install_manifest(package_root)?;
+    verify_entry_identity(expected_entry_id, &manifest.id)?;
     manifest.languages = validated_bundle_languages(&manifest.languages)?;
+    let marker_root = registry.root_for(ExtensionKind::LanguageBundle);
+    let language_root = registry.root_for(ExtensionKind::Language);
+    // 同一 bundle 的重装/卸载必须从首个 child 复制前一直互斥到最后清理完成。
+    let _guards = install_lock::acquire_language_bundle(
+        &marker_root,
+        &language_root,
+        &manifest.id,
+        &manifest.languages,
+    );
     manifest.file_extensions =
         bundle_file_extensions(package_root, &manifest.languages, &manifest.file_extensions)?;
 
-    let language_root = registry.root_for(ExtensionKind::Language);
-    let marker_root = registry.root_for(ExtensionKind::LanguageBundle);
     std::fs::create_dir_all(&language_root)
         .with_context(|| format!("create {}", language_root.display()))?;
     std::fs::create_dir_all(&marker_root)
@@ -270,6 +384,7 @@ fn install_bundle_language_children(
     installed: &mut Vec<(PathBuf, Option<PathBuf>)>,
 ) -> Result<()> {
     for language in languages {
+        // 调用方持有整组 bundle/child 锁，不能复制完一个 child 就提前解锁。
         let source = package_root.join(language);
         let target = language_root.join(language);
         let backup = backup_existing_target(language_root, language, &target)?;

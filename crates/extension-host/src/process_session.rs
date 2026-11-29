@@ -15,7 +15,9 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::client::{JsonRpcClient, JsonRpcClientHandle, RequestOptions};
+use crate::client::{
+    JsonRpcClient, JsonRpcClientHandle, NotificationStatsSnapshot, RequestOptions,
+};
 use crate::error::{HostError, HostResult};
 use crate::host_api::HostApiHandler;
 use crate::negotiation::{ExtensionSession, NegotiationConfig, negotiate, shutdown};
@@ -28,8 +30,8 @@ pub const DEFAULT_SESSION_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// 通用 session 默认优雅关闭窗口。
 pub const DEFAULT_SESSION_SHUTDOWN_GRACE: u32 = 5_000;
 
-/// Host 接收到的低频扩展 notification。
-pub type NotificationReceiver = mpsc::UnboundedReceiver<Notification>;
+/// Host 接收到的有界扩展 notification 队列。
+pub type NotificationReceiver = mpsc::Receiver<Notification>;
 
 /// 启动通用进程 RPC session 所需的配置。
 #[derive(Debug, Clone)]
@@ -222,6 +224,10 @@ impl ProcessRpcSession {
 
     pub fn is_closed(&self) -> bool {
         self.handle.is_closed()
+    }
+
+    pub fn notification_stats(&self) -> NotificationStatsSnapshot {
+        self.handle.notification_stats()
     }
 
     /// provider 进程为何没了:退出码 + 最近的 stderr 尾部。

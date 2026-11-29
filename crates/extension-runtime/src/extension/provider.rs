@@ -70,6 +70,20 @@ impl ExtensionRegistry {
         if !dir.exists() {
             anyhow::bail!("extension {} not found at {}", name, dir.display());
         }
+        // bundle 锁必须先于 manifest 读取，再按其中的 children 逐个加锁。
+        let _bundle_guards = (kind == ExtensionKind::LanguageBundle)
+            .then(|| {
+                crate::install_lock::acquire_language_bundle_uninstall(
+                    &self.extensions_root,
+                    name,
+                    &dir,
+                )
+            })
+            .transpose()?;
+        // 与安装共用同一目标锁：卸载不能插进“备份→复制→校验”的过程中。
+        let _target_guard = _bundle_guards
+            .is_none()
+            .then(|| crate::install_lock::acquire_target(&self.root_for(kind), name));
         provider.uninstall(&dir).context("provider uninstall")
     }
 
