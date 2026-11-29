@@ -4,6 +4,40 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 
 <!-- NAVOP_RELEASES -->
 
+## [v0.24.5] - 2026-11-30
+
+#### 更新内容
+
+- 远程文件协议新增 SCP 支持：连接可选 SCP（复用同一 SSH 连接，无需额外配置），远端不支持 scp 命令时整体退回该连接上的 SFTP 子系统并说明原因。
+- 终端快捷指令横条恢复为仅常驻展示置顶指令：v0.24.4 引入的「有分组就把全部指令平铺到底部」已回退，快捷指令弹层里的搜索、分组、编辑与全量管理保持不变。
+
+#### 修复与优化
+
+- 修复终端命令栏折叠行在存在分组时显示全部快捷指令的问题，底部横条只保留置顶指令，并补充回归测试。
+- 扩展安装与卸载按目标互斥：同一扩展的并发安装 / 卸载不再互相覆盖，语言包按子项单独加锁。
+- 扩展 IPC 通知队列限制长度并保留丢弃统计，异常扩展刷屏时不再拖垮宿主。
+- 扩展失败终态统一退役进程、会话与订阅等资源；市场扩展在权限确认后重新校验包身份。
+- 终端侧边栏统一使用终端主题配色：文件管理器路径面包屑改为自绘并使用终端前景色（修复浅色应用主题下当前目录几乎不可见）、服务器监控的次要文字与 CPU 图表改用终端配色、侧边栏内联输入框与按钮不再回落到应用主题。
+- 传输失败时带出实际执行的远端命令、退出码、已收字节数与 stderr，便于定位堡垒机 / scp 版本差异问题。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.24.5) 下载桌面端安装包。
+
+---
+
+#### What's New
+
+- Remote file protocol now supports SCP: connections can browse and transfer over SCP (reusing the SSH connection), and fall back to the SCP-free SFTP subsystem on the same connection with an explanation when the remote rejects `scp`.
+- The terminal quick-command bar shows pinned commands only again: the "flatten every command when groups exist" behavior introduced in v0.24.4 is reverted, while search, grouping, editing and full management in the quick-command popover are unchanged.
+
+#### Fixes and Improvements
+
+- Fixed the terminal command bar's collapsed row listing every quick command when groups existed; the row keeps pinned commands only, with a regression test added.
+- Extension installs and uninstalls are now mutually exclusive per target, so concurrent operations on the same extension no longer overwrite each other; language packs are locked per sub-item.
+- The extension IPC notification queue is bounded and keeps drop statistics, so a misbehaving extension that spams notifications can no longer flood the host.
+- Failed extension states now retire their process, session and subscription resources, and marketplace extensions re-verify their package identity after the permission prompt.
+- The terminal sidebar now renders entirely in the terminal palette: the file-manager path breadcrumb is drawn with terminal foreground colors (the current directory is no longer nearly invisible under a light app theme), server-monitor secondary text and CPU charts use terminal colors, and inline sidebar inputs and buttons no longer fall back to the app theme.
+- Transfer failures now report the remote command that ran, its exit code, received bytes and stderr, making gateway and scp-version differences diagnosable.
+
 ## [v0.24.4] - 2026-11-29
 
 #### 更新内容
