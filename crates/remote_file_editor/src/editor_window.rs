@@ -315,6 +315,7 @@ struct RemoteEditorTab {
     policy: FilePolicy,
     loading: bool,
     saving: bool,
+    save_parse_warning: Option<String>,
     soft_wrap: bool,
     status_message: String,
     load_error: Option<String>,
@@ -343,6 +344,7 @@ impl RemoteEditorTab {
             },
             loading: true,
             saving: false,
+            save_parse_warning: None,
             soft_wrap: false,
             status_message: t!("RemoteFileEditor.status.loading").to_string(),
             load_error: None,
@@ -683,22 +685,26 @@ impl RemoteFileEditorWindow {
         let text = editor.read(cx).text().to_string();
         // 保存前对 JSON/YAML 做一次校验：语法错误只提示、不阻断保存，
         // 避免用户因为没注意到的缩进问题丢改动（issue #621）。
-        if let Some(Err(error)) = validate_document(&tab.remote_path, &text) {
-            let message = match (error.line, error.column) {
-                (Some(line), Some(column)) => t!(
-                    "RemoteFileEditor.notification.saved_with_parse_error_at",
-                    line = line,
-                    column = column,
-                    message = error.message
-                ),
-                _ => t!(
-                    "RemoteFileEditor.notification.saved_with_parse_error",
-                    message = error.message
-                ),
-            };
-            window.push_notification(Notification::warning(message.to_string()), cx);
-        }
+        let parse_warning = match validate_document(&tab.remote_path, &text) {
+            Some(Err(error)) => Some(
+                match (error.line, error.column) {
+                    (Some(line), Some(column)) => t!(
+                        "RemoteFileEditor.notification.saved_with_parse_error_at",
+                        line = line,
+                        column = column,
+                        message = error.message
+                    ),
+                    _ => t!(
+                        "RemoteFileEditor.notification.saved_with_parse_error",
+                        message = error.message
+                    ),
+                }
+                .to_string(),
+            ),
+            _ => None,
+        };
         tab.saving = true;
+        tab.save_parse_warning = parse_warning;
         tab.status_message = t!("RemoteFileEditor.status.saving").to_string();
         cx.notify();
 
@@ -799,19 +805,26 @@ impl RemoteFileEditorWindow {
         tab.saved_text = saved_text;
         tab.file_size = tab.saved_text.len();
         tab.saving = false;
+        let parse_warning = tab.save_parse_warning.take();
         tab.status_message = t!("RemoteFileEditor.status.saved").to_string();
         let on_remote_changed = tab.on_remote_changed.clone();
+        let closes_window = self.close_window_after_saves && !self.has_dirty_tabs(cx);
 
-        if self.close_window_after_saves && !self.has_dirty_tabs(cx) {
+        if let Some(message) = parse_warning {
+            window.push_notification(Notification::warning(message), cx);
+        } else if !close_after_save && !closes_window {
+            window.push_notification(
+                Notification::success(t!("RemoteFileEditor.notification.saved").to_string()),
+                cx,
+            );
+        }
+
+        if closes_window {
             self.close_window_after_saves = false;
             self.finish_window_close(window, cx);
         } else if close_after_save {
             self.close_clean_tab(index, window, cx);
         } else {
-            window.push_notification(
-                Notification::success(t!("RemoteFileEditor.notification.saved").to_string()),
-                cx,
-            );
             cx.notify();
         }
         on_remote_changed.notify(cx);
@@ -831,6 +844,7 @@ impl RemoteFileEditorWindow {
             return false;
         };
         tab.saving = false;
+        tab.save_parse_warning = None;
         tab.status_message = t!("RemoteFileEditor.status.save_failed").to_string();
         self.close_window_after_saves = false;
         cx.notify();
