@@ -6790,12 +6790,22 @@ mod tests {
 
         let armed_at_open = Rc::new(Cell::new(false));
         let probe = armed_at_open.clone();
-        let (designer, visual) = cx.add_window_view(move |window, cx| {
-            let designer = TableDesigner::new("表设计器", config, window, cx);
-            probe.set(designer.structure_load.is_loading());
-            designer
+        let opened_designer: Rc<Cell<Option<Entity<TableDesigner>>>> = Rc::new(Cell::new(None));
+        let designer_slot = opened_designer.clone();
+        let (_root, visual) = cx.add_window_view(move |window, cx| {
+            let entity = cx.new(|cx| TableDesigner::new("表设计器", config, window, cx));
+            probe.set(entity.read(cx).structure_load.is_loading());
+            designer_slot.set(Some(entity.clone()));
+            // 真实窗口的最外层永远是 `Root`：通知、对话框、Sheet 这些窗口级状态
+            // 都由它托管。测试窗口不包 Root 时，加载失败分支里的
+            // `window.push_notification` 会直接 panic。
+            gpui_component::Root::new(entity, window, cx)
         });
 
-        (designer, armed_at_open.get(), visual)
+        (
+            opened_designer.take().expect("测试窗口应已创建表设计器"),
+            armed_at_open.get(),
+            visual,
+        )
     }
 }
