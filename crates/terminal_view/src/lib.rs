@@ -40,6 +40,7 @@ pub use settings::{
 };
 pub use sidebar::{
     ExtensionPanelSpec as SidebarExtensionPanelSpec, TerminalExtensionPanelHost,
+    TerminalPanelContext as SidebarTerminalPanelContext,
     init_terminal_extension_panels as init_sidebar_extension_panels,
 };
 pub use sidebar::{

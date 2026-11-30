@@ -28,6 +28,7 @@ mod monitor;
 mod native;
 mod opener;
 mod panel;
+mod permissions;
 mod plugin_ai_panel;
 mod session;
 mod tab;
@@ -88,6 +89,7 @@ pub(crate) type Trust = Rc<RefCell<nsh_platform_gpui::package::TrustStore>>;
 pub struct NshHost {
     service: UniversalPluginService,
     trust: Trust,
+    permissions: permissions::SharedPermissionStore,
     tabs: Tabs,
     /// 正在退役的扩展 id 集合。
     retiring: Retiring,
@@ -110,6 +112,7 @@ impl NshHost {
         Self {
             service,
             trust: bundle::trust_store(),
+            permissions: permissions::PermissionStore::open(),
             tabs: Rc::new(RefCell::new(HashMap::new())),
             retiring: Rc::new(RefCell::new(std::collections::HashSet::new())),
             tracked: Rc::new(RefCell::new(HashMap::new())),
@@ -262,6 +265,7 @@ impl NshHost {
             None,
             self.service.clone(),
             self.trust.clone(),
+            self.permissions.clone(),
             self.dispatcher(),
             cx,
         );
@@ -295,6 +299,7 @@ impl NshHost {
             surface_theme,
             self.service.clone(),
             self.trust.clone(),
+            self.permissions.clone(),
             self.dispatcher(),
             cx,
         );
@@ -352,6 +357,7 @@ impl NshHost {
                             route.clone(),
                             host.service.clone(),
                             host.trust().clone(),
+                            host.permissions.clone(),
                             host.dispatcher(),
                             launch,
                             title,
@@ -549,6 +555,7 @@ fn create_nsh_tab(
             launch_tabs,
             host.service.clone(),
             host.trust().clone(),
+            host.permissions.clone(),
             host.dispatcher(),
             cx,
         ),
@@ -558,6 +565,7 @@ fn create_nsh_tab(
             launch_tabs,
             host.service.clone(),
             host.trust().clone(),
+            host.permissions.clone(),
             host.dispatcher(),
             cx,
         ),
@@ -671,6 +679,7 @@ mod tests {
                 Some("self-check".to_string()),
                 service.clone(),
                 trust,
+                Rc::new(RefCell::new(permissions::PermissionStore::in_memory())),
                 dispatch::MainThread::new(cx),
                 cx,
             );
@@ -780,6 +789,7 @@ mod tests {
                 Some("probe".to_string()),
                 service.clone(),
                 trust,
+                Rc::new(RefCell::new(permissions::PermissionStore::in_memory())),
                 dispatch::MainThread::new(cx),
                 cx,
             );

@@ -24,7 +24,8 @@ pub(crate) mod tool_dock;
 use broadcast_input_panel::{BroadcastInputPanel, BroadcastInputPanelConfig};
 use connection_notes_panel::ConnectionNotesPanel;
 pub use extension_panels::{
-    ExtensionPanelSpec, TerminalExtensionPanelHost, init_terminal_extension_panels,
+    ExtensionPanelSpec, TerminalExtensionPanelHost, TerminalPanelContext,
+    init_terminal_extension_panels,
 };
 pub use file_manager_panel::{FileManagerPanel, FileManagerPanelEvent};
 pub use history_command_panel::{HistoryCommandPanel, HistoryCommandPanelEvent};
@@ -913,6 +914,8 @@ pub struct TerminalSidebar {
     pending_ssh_tool_panels: Option<PendingSshToolPanels>,
     /// 扩展面板条目（宿主注入的 nsh 面板；view 惰性创建）
     extension_panels: Vec<ExtensionPanelEntry>,
+    /// 侧栏所属终端的“当前连接”，随面板一起交给宿主（页面据此锁定连接）
+    extension_panel_context: TerminalPanelContext,
     /// 焦点句柄
     focus_handle: FocusHandle,
     /// 终端主题配色（用于侧边栏工具栏）
@@ -1124,7 +1127,10 @@ impl TerminalSidebar {
             ));
         // 扩展面板规格可能随扩展启用/停用变化，一并同步（保留状态）。
         let extension_changed = {
-            let specs = extension_panels::terminal_extension_panel_specs(cx);
+            let specs = extension_panels::terminal_extension_panel_specs(
+                &self.extension_panel_context,
+                cx,
+            );
             let next = extension_panel_state::sync_extension_panels(
                 std::mem::take(&mut self.extension_panels),
                 specs,
@@ -1166,6 +1172,18 @@ impl TerminalSidebar {
         let has_file_manager = stored_connection.is_some();
         // 保留一份连接信息：临时连接（`id` 为空）据此支持“保存为连接”。
         let sidebar_connection = stored_connection.clone();
+        // 扩展面板绑定这台终端自己的连接：面板里不再提供“切换连接”。
+        let extension_panel_context = TerminalPanelContext {
+            session_id: terminal_ai_resource
+                .as_ref()
+                .map(|resource| resource.id.to_string()),
+            connection_id: connection_id.or(sidebar_connection.as_ref().and_then(|c| c.id)),
+            connection_kind: Some(format!("{connection_kind:?}")),
+            label: sidebar_connection
+                .as_ref()
+                .map(|connection| connection.name.trim().to_string())
+                .filter(|name| !name.is_empty()),
+        };
         let broadcast_supported = ssh_config.is_some();
         if broadcast_supported {
             init_broadcast_input_registry(cx);
@@ -1554,8 +1572,9 @@ impl TerminalSidebar {
                 .then_some(pending_ssh_tool_panels),
             extension_panels: extension_panel_state::sync_extension_panels(
                 Vec::new(),
-                extension_panels::terminal_extension_panel_specs(cx),
+                extension_panels::terminal_extension_panel_specs(&extension_panel_context, cx),
             ),
+            extension_panel_context,
             focus_handle: cx.focus_handle(),
             colors,
             _subs: subs,
@@ -1705,7 +1724,10 @@ impl TerminalSidebar {
             return true;
         }
         let colors = self.colors.clone();
-        let Some(view) = extension_panels::open_terminal_extension_panel(id, &colors, cx) else {
+        let context = self.extension_panel_context.clone();
+        let Some(view) =
+            extension_panels::open_terminal_extension_panel(id, &context, &colors, cx)
+        else {
             return false;
         };
         match self

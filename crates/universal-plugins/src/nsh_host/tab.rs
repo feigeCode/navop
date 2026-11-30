@@ -24,12 +24,21 @@ use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task, Window, div,
 };
-use gpui_component::Theme;
+use gpui_component::{Theme, WindowExt as _, dialog::DialogButtonProps, v_flex};
 use nsh_engine::HostChannel;
 use nsh_platform_gpui::{AppOptions, AppView, Locale};
 use serde_json::{Map, Value, json};
 
-use super::{Trust, abi, bundle, session::NshSession, theme};
+use super::{Trust, abi, bundle, permissions, session::NshSession, theme};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PermissionState {
+    NotRequired,
+    Required,
+    AwaitingDecision,
+    Approved,
+    Denied,
+}
 
 /// 一个扩展的 nsh app 实例（一个 `AppView` + 它的 manifest 元数据 + 初始路由）。
 pub struct NshTab {
@@ -39,6 +48,9 @@ pub struct NshTab {
     /// 签名包验签要信任库；它是主线程独占的（`Rc<RefCell<_>>`），所以
     /// 装载动作只在本结构所在线程上做。
     trust: Trust,
+    permissions: permissions::SharedPermissionStore,
+    permission_request: Option<permissions::PermissionRequest>,
+    permission_state: PermissionState,
     contribution: extension_runtime::RegisteredShellAppContribution,
     /// 页面的扩展身份：host 会话按它建，关闭与排障也要它。
     extension_id: SharedString,
@@ -109,6 +121,7 @@ impl NshTab {
         route: Option<String>,
         service: crate::UniversalPluginService,
         trust: Trust,
+        permissions: permissions::SharedPermissionStore,
         dispatcher: super::dispatch::MainThread,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -117,6 +130,7 @@ impl NshTab {
             route,
             service,
             trust,
+            permissions,
             dispatcher,
             None,
             None,
@@ -137,6 +151,7 @@ impl NshTab {
         context: Value,
         service: crate::UniversalPluginService,
         trust: Trust,
+        permissions: permissions::SharedPermissionStore,
         dispatcher: super::dispatch::MainThread,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -145,6 +160,7 @@ impl NshTab {
             route,
             service,
             trust,
+            permissions,
             dispatcher,
             None,
             None,
@@ -162,6 +178,7 @@ impl NshTab {
         tabs: gpui::WeakEntity<one_core::tab_container::TabContainer>,
         service: crate::UniversalPluginService,
         trust: Trust,
+        permissions: permissions::SharedPermissionStore,
         dispatcher: super::dispatch::MainThread,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -170,6 +187,7 @@ impl NshTab {
             route,
             service,
             trust,
+            permissions,
             dispatcher,
             None,
             None,
@@ -189,6 +207,7 @@ impl NshTab {
         tabs: gpui::WeakEntity<one_core::tab_container::TabContainer>,
         service: crate::UniversalPluginService,
         trust: Trust,
+        permissions: permissions::SharedPermissionStore,
         dispatcher: super::dispatch::MainThread,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -197,6 +216,7 @@ impl NshTab {
             route,
             service,
             trust,
+            permissions,
             dispatcher,
             None,
             None,
@@ -225,6 +245,7 @@ impl NshTab {
         surface_theme: Option<nsh_platform_gpui::Theme>,
         service: crate::UniversalPluginService,
         trust: Trust,
+        permissions: permissions::SharedPermissionStore,
         dispatcher: super::dispatch::MainThread,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -233,6 +254,7 @@ impl NshTab {
             None,
             service,
             trust,
+            permissions,
             dispatcher,
             None,
             None,
@@ -256,6 +278,7 @@ impl NshTab {
         route: Option<String>,
         service: crate::UniversalPluginService,
         trust: Trust,
+        permissions: permissions::SharedPermissionStore,
         dispatcher: super::dispatch::MainThread,
         connection: super::connection::NshConnectionLaunch,
         title: SharedString,
@@ -266,6 +289,7 @@ impl NshTab {
             route,
             service,
             trust,
+            permissions,
             dispatcher,
             Some(connection),
             Some(title),
@@ -282,6 +306,7 @@ impl NshTab {
         route: Option<String>,
         service: crate::UniversalPluginService,
         trust: Trust,
+        permissions: permissions::SharedPermissionStore,
         dispatcher: super::dispatch::MainThread,
         connection: Option<super::connection::NshConnectionLaunch>,
         connection_title: Option<SharedString>,
@@ -297,6 +322,15 @@ impl NshTab {
         let route: Option<SharedString> = route.map(Into::into);
         let tokio = one_core::gpui_tokio::Tokio::handle(cx);
         let channel = HostChannel::default();
+        let (permission_request, permission_error) = match permissions::request_for(&contribution) {
+            Ok(request) => (request, None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
+        let permission_state = match &permission_request {
+            Some(request) if permissions.borrow().is_approved(request) => PermissionState::Approved,
+            Some(_) => PermissionState::Required,
+            None => PermissionState::NotRequired,
+        };
 
         let tab: Entity<Self> = cx.new(|cx| {
             let _theme = cx.observe_global::<Theme>(move |this: &mut Self, cx| {
@@ -310,6 +344,9 @@ impl NshTab {
                 service,
                 tokio,
                 trust,
+                permissions,
+                permission_request,
+                permission_state,
                 contribution,
                 extension_id,
                 route,
@@ -317,7 +354,7 @@ impl NshTab {
                 channel,
                 pump: None,
                 view: None,
-                error: None,
+                error: permission_error,
                 prepared: None,
                 activations: Vec::new(),
                 cancel: CancellationToken::new(),
@@ -416,10 +453,102 @@ impl NshTab {
         }));
     }
 
+    fn load_if_permitted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.permission_state {
+            PermissionState::NotRequired | PermissionState::Approved => self.load(window, cx),
+            PermissionState::Required => self.open_permission_dialog(window, cx),
+            PermissionState::AwaitingDecision | PermissionState::Denied => {}
+        }
+    }
+
+    /// 每次打开只创建一个对话框；provider 租约留在 tab 中，批准后直接继续装载。
+    fn open_permission_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = self.permission_request.clone() else {
+            return;
+        };
+        self.permission_state = PermissionState::AwaitingDecision;
+        let tab = cx.entity().downgrade();
+        let window_handle = window.window_handle();
+        let store = self.permissions.clone();
+        let title = self.contribution.title.clone();
+        let version = request.extension_version.clone();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let request_for_ok = request.clone();
+            let store_for_ok = store.clone();
+            let tab_for_ok = tab.clone();
+            let window_for_ok = window_handle;
+            let tab_for_cancel = tab.clone();
+            let window_for_cancel = window_handle;
+            let permissions = request
+                .high_risk_permissions
+                .iter()
+                .map(|permission| div().child(format!("• {permission}")).into_any_element())
+                .collect::<Vec<_>>();
+            let mut body = v_flex()
+                .gap_3()
+                .child(format!("扩展 {title}（{version}）请求以下敏感权限："))
+                .children(permissions);
+            if request.clipboard {
+                body = body.child("剪贴板：允许此扩展读取和写入系统剪贴板。");
+            }
+            body = body.child("仅在批准后启动扩展。取消不会保存授权记录。");
+            dialog
+                .title("扩展权限申请")
+                .width(gpui::px(520.0))
+                .child(body)
+                .confirm()
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text("允许并打开")
+                        .cancel_text("取消")
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, _, cx| {
+                    let result = window_for_ok.update(cx, |_, window, cx| {
+                        tab_for_ok.update(cx, |tab, cx| {
+                            if tab.permission_state != PermissionState::AwaitingDecision {
+                                return;
+                            }
+                            let approval = store_for_ok.borrow_mut().approve(&request_for_ok);
+                            match approval {
+                                Ok(()) => {
+                                    tab.permission_state = PermissionState::Approved;
+                                    tab.load(window, cx);
+                                }
+                                Err(error) => {
+                                    let message =
+                                        format!("保存扩展权限批准失败，扩展未启动：{error:#}");
+                                    tracing::error!(extension_id = %tab.extension_id, "{message}");
+                                    tab.permission_state = PermissionState::Denied;
+                                    tab.error = Some(message);
+                                    cx.notify();
+                                }
+                            }
+                        })
+                    });
+                    if !matches!(result, Ok(Ok(()))) {
+                        tracing::warn!("NSH 扩展权限确认时窗口或页签已关闭，未记录授权");
+                    }
+                    true
+                })
+                .on_cancel(move |_, _, cx| {
+                    let result = window_for_cancel.update(cx, |_, _, cx| {
+                        tab_for_cancel.update(cx, |tab, cx| {
+                            if tab.permission_state == PermissionState::AwaitingDecision {
+                                tab.permission_state = PermissionState::Denied;
+                                cx.notify();
+                            }
+                        })
+                    });
+                    if !matches!(result, Ok(Ok(()))) {
+                        tracing::warn!("NSH 扩展权限取消时窗口或页签已关闭");
+                    }
+                    true
+                })
+        });
+    }
+
     /// 第二段：provider 已经起来了，把页面挂上去。
-    ///
-    /// 只在 `render` 里调用 —— 建 `AppView` 要 `&mut Window`，而激活完成是
-    /// 异步回来的，只能等下一帧拿到窗口。
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let program = match bundle::load(&self.contribution, &self.trust) {
             Ok(program) => program,
@@ -959,7 +1088,7 @@ impl Render for NshTab {
                 match result {
                     Ok(activations) => {
                         self.activations = activations;
-                        self.load(window, cx);
+                        self.load_if_permitted(window, cx);
                     }
                     Err(error) => {
                         tracing::error!(
@@ -1001,6 +1130,12 @@ impl Render for NshTab {
                     .p_4()
                     .text_sm()
                     .child(SharedString::from(format!("nsh 页面装载失败：\n{error}")));
+            }
+            (None, None) if self.permission_state == PermissionState::Denied => {
+                root = root
+                    .p_4()
+                    .text_sm()
+                    .child("未授予扩展权限，页面未启动。重新打开扩展可再次申请。");
             }
             (None, None) => {}
         }
@@ -1153,6 +1288,13 @@ impl NshTab {
         self.prepared_connection = None;
         self.prepared = None;
         self.error = None;
+        self.permission_state = match &self.permission_request {
+            Some(request) if self.permissions.borrow().is_approved(request) => {
+                PermissionState::Approved
+            }
+            Some(_) => PermissionState::Required,
+            None => PermissionState::NotRequired,
+        };
         self.cancel = CancellationToken::new();
         // 旧 lease 随旧进程一起失效，归还只是让记账对上（失败也无所谓）。
         let stale = std::mem::take(&mut self.activations);
