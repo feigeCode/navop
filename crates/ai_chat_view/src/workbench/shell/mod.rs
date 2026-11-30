@@ -12,8 +12,8 @@ use gpui_component::input::{InputEvent, InputState};
 use one_core::settings::AppSettings;
 
 use super::state::{WorkbenchPanelKind, WorkbenchPlacement, WorkbenchState, WorkbenchTab};
-use crate::DefaultAgentChatPanel;
 use crate::theme::AgentChatTheme;
+use crate::{DefaultAgentChatPanel, DefaultAgentChatPanelEvent};
 
 mod impls;
 mod nav;
@@ -130,6 +130,11 @@ pub struct WorkbenchShell {
 }
 
 impl WorkbenchShell {
+    /// 会话来源面板（内建会话列表的数据源）；外部自绘导航时可能是 `None`。
+    pub fn session_source(&self) -> Option<&Entity<DefaultAgentChatPanel>> {
+        self.session_source.as_ref()
+    }
+
     pub fn new(config: WorkbenchShellConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let WorkbenchShellConfig {
             panels,
@@ -144,6 +149,14 @@ impl WorkbenchShell {
         subscriptions.append(&mut external_subscriptions);
         if let Some(source) = session_source.as_ref() {
             subscriptions.push(cx.observe(source, |_this, _, cx| cx.notify()));
+            // 面板把内层视图的事件转发成自己的事件，而 `emit` 不会触发
+            // `observe`（那只跟 `notify` 走）。外挂会话栏的「执行中」指示依赖
+            // 一轮开始/结束这两个事件，所以这里显式订阅一次。
+            subscriptions.push(
+                cx.subscribe(source, |_this, _, _: &DefaultAgentChatPanelEvent, cx| {
+                    cx.notify()
+                }),
+            );
         }
 
         // 左右侧栏开关下沉到会话面板工具条（agent 切换器两侧），外壳不再有

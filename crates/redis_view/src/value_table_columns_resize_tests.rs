@@ -34,6 +34,9 @@ const COLUMN_WIDTH: f32 = 120.;
 const HEADER_HEIGHT: f32 = 36.;
 /// 拖动距离。留够余量，别和 2px 的拖动起步阈值贴太近。
 const DRAG_DISTANCE: f32 = 60.;
+/// 拖动真正起步要迈过的第一小步：gpui 在指针离开起点超过 2px 时才开始拖动，拖动锚点就是
+/// 起步那一刻的指针位置，所以先走 3px 把拖动"打开"，再走真正要测试的距离。
+const DRAG_START_STEP: f32 = 3.;
 /// 拖动后列宽至少该增加这么多（指针相对边界有偏移，所以不写等号）。
 const WIDENED_AT_LEAST: f32 = 40.;
 const WINDOW_WIDTH: f32 = 480.;
@@ -77,7 +80,7 @@ impl Render for ResizeHandleTestHost {
                         &COLUMNS,
                         index,
                         cx,
-                        |host: &Self, column| host.widths[slot(column)],
+                        |column| self.widths[slot(column)],
                         |host: &mut Self, column, width| host.widths[slot(column)] = width,
                     ))
             })
@@ -134,13 +137,13 @@ fn handle(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> 
 fn drag_from(cx: &mut VisualTestContext, start: Point<Pixels>, distance: f32) {
     let end = point(start.x + px(distance), start.y);
     cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
-    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
-    // 多走一格再松手，确保拖动本身真正起步（起步阈值 2px）。
+    // 先迈一小步让拖动起步：拖动锚点是起步那一刻的指针位置，起步本身不改列宽。
     cx.simulate_mouse_move(
-        point(end.x + px(1.), end.y),
+        point(start.x + px(DRAG_START_STEP), start.y),
         MouseButton::Left,
         Modifiers::default(),
     );
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
     cx.run_until_parked();
 }
@@ -230,5 +233,89 @@ fn dragging_from_the_right_of_the_line_widens_the_column(cx: &mut TestAppContext
         px(COLUMN_WIDTH),
         column_width(&mut cx, &host, 1),
         "不该动到第 1 列的宽度"
+    );
+}
+
+/// issue #645：指针平滑移动时列宽必须跟着单调走，不能来回抽动。
+///
+/// 旧实现里边界左右两半的抓取区都会响应同一次拖动，各自拿"指针 - 抓取区中心（上一帧画出来
+/// 的 bounds）"往当前列宽上累加，一帧里位移被叠加两次，列宽就会在指针两侧反复横跳。
+#[gpui::test]
+fn dragging_the_divider_follows_the_pointer_without_oscillating(cx: &mut TestAppContext) {
+    let (mut cx, host) = open_resize_handle_host(cx);
+
+    let trailing = handle(&mut cx, TRAILING_HANDLE);
+    let start = point(trailing.right() - px(1.), trailing.center().y);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+
+    let mut tracked = Vec::new();
+    for step in 1..=30u32 {
+        let mouse_x = start.x + px(1.5 * step as f32);
+        cx.simulate_mouse_move(
+            point(mouse_x, start.y),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        tracked.push((
+            f32::from(mouse_x - start.x),
+            f32::from(column_width(&mut cx, &host, 0)),
+        ));
+    }
+
+    for window in tracked.windows(2) {
+        let (_, previous) = window[0];
+        let (_, current) = window[1];
+        assert!(
+            current >= previous - 0.01,
+            "列宽必须随指针单调增长，实际轨迹：{tracked:?}"
+        );
+    }
+    for (mouse_dx, width) in &tracked {
+        assert!(
+            *width <= COLUMN_WIDTH + mouse_dx + 1.,
+            "列宽不该跑到指针前面（拖动被叠加了），实际轨迹：{tracked:?}"
+        );
+    }
+    let (last_dx, last_width) = *tracked.last().expect("至少拖动一步");
+    assert!(
+        last_width <= COLUMN_WIDTH + last_dx + 0.01
+            && last_width >= COLUMN_WIDTH + last_dx - DRAG_START_STEP - 0.01,
+        "列宽应当跟上指针（只差起步那一步），实际 {last_width}，指针位移 {last_dx}"
+    );
+}
+
+/// issue #645：一次大的指针位移只能把列宽改一次，不能被两半抓取区各改一遍。
+#[gpui::test]
+fn one_large_pointer_step_resizes_the_column_once(cx: &mut TestAppContext) {
+    let (mut cx, host) = open_resize_handle_host(cx);
+
+    let trailing = handle(&mut cx, TRAILING_HANDLE);
+    let start = point(trailing.right() - px(1.), trailing.center().y);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(
+        point(start.x + px(DRAG_START_STEP), start.y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    assert_eq!(
+        px(COLUMN_WIDTH),
+        column_width(&mut cx, &host, 0),
+        "拖动刚起步的那一步不该改列宽"
+    );
+
+    cx.simulate_mouse_move(
+        point(start.x + px(DRAG_START_STEP + 40.), start.y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    let widened = column_width(&mut cx, &host, 0);
+    assert!(
+        (f32::from(widened) - (COLUMN_WIDTH + 40.)).abs() <= 1.,
+        "指针走 40px，列宽也只该加 40px（旧实现会加 80px），实际 {widened:?}"
+    );
+    cx.simulate_mouse_up(
+        point(start.x + px(DRAG_START_STEP + 40.), start.y),
+        MouseButton::Left,
+        Modifiers::default(),
     );
 }

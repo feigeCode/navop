@@ -154,21 +154,37 @@ async fn open_session(
             .ok()
             .and_then(|state| acp_session_open_kind(state.agent_capabilities()));
         if let Some(kind) = reopen_kind(open_kind) {
-            if reopen_session(connection, state, &target, &workspace_root, kind)
-                .await
-                .is_ok()
-            {
-                record_session_continuity(state, continuity_for_reopen(kind));
-                return Ok(target);
+            match reopen_session(connection, state, &target, &workspace_root, kind).await {
+                Ok(()) => {
+                    record_session_continuity(state, continuity_for_reopen(kind));
+                    return Ok(target);
+                }
+                // agent 那边压根没有这条 thread 的落盘记录（Codex 的 rollout 只在第一轮
+                // 真正开始时才写）：这不是「复用失败」，而是**本来就没有上下文可复用**。
+                // 按失败提示用户「此前的上下文不再可用」是假警报——屏幕上从来没有过东西。
+                Err(error) if lacks_persisted_history(&error) => {
+                    tracing::debug!(
+                        session = %target.0,
+                        open = ?kind,
+                        error = %error.message,
+                        "remembered ACP session has nothing persisted on the agent side; starting fresh"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        session = %target.0,
+                        open = ?kind,
+                        error = %error.message,
+                        "failed to reopen the remembered ACP session; falling back to a new one"
+                    );
+                    let created = create_session(connection, state, workspace_root).await?;
+                    record_session_continuity(
+                        state,
+                        AcpSessionContinuity::RestartedAfterReuseFailure,
+                    );
+                    return Ok(created);
+                }
             }
-            tracing::warn!(
-                session = %target.0,
-                open = ?kind,
-                "failed to reopen the remembered ACP session; falling back to a new one"
-            );
-            let created = create_session(connection, state, workspace_root).await?;
-            record_session_continuity(state, AcpSessionContinuity::RestartedAfterReuseFailure);
-            return Ok(created);
         }
         tracing::debug!(
             session = %target.0,
@@ -211,14 +227,15 @@ enum Reopen {
     Resume,
 }
 
-/// 复用一条 ACP 会话。失败（含能力缺失）返回 `Err(())`，让调用方退回新建。
+/// 复用一条 ACP 会话。失败（含能力缺失）把 agent 的错误原样交出，让调用方决定是
+/// 「静默新建」还是「报上下文遗失」——两种失败对用户的意义不一样，不能在这里抹平。
 async fn reopen_session(
     connection: &ConnectionTo<Agent>,
     state: &Arc<Mutex<AcpSessionState>>,
     target: &SessionId,
     workspace_root: &PathBuf,
     kind: Reopen,
-) -> Result<(), ()> {
+) -> Result<(), agent_client_protocol::Error> {
     ensure_creating_session(state);
     let reopened = match kind {
         Reopen::Load => {
@@ -252,12 +269,37 @@ async fn reopen_session(
             })
         }
     };
-    let Ok(how) = reopened else {
-        return Err(());
-    };
+    let how = reopened?;
     transition_state(state, AcpConnectionPhase::Ready);
     tracing::info!(session = %target.0, how, "ACP session reused");
     Ok(())
+}
+
+/// 失败是不是「agent 那边没有这条会话的落盘历史」？
+///
+/// 典型例子是 Codex：thread 只有在第一轮提示词真正开始后才落 `rollout`，所以刚建好
+/// 还没发过话的会话重启后 `session/load` 必然报 `no rollout found for thread id ...`。
+/// 这类失败必须与「会话被删/迁移导致记忆失效」区分开：前者没有上下文可丢，不该吓用户。
+///
+/// 依据 agent 的错误文本判断——ACP 没有为「会话不存在」定义专属错误码，各家都回
+/// `internal error` / `unknown session` 并把细节塞在 `data` 里。多认几种措辞以免
+/// 换个 agent 版本就退回假警报。
+fn lacks_persisted_history(error: &agent_client_protocol::Error) -> bool {
+    const MARKERS: [&str; 6] = [
+        "no rollout",
+        "no history",
+        "has no messages yet",
+        "thread not found",
+        "no persisted",
+        "no turns",
+    ];
+    let mut haystacks = vec![error.message.to_lowercase()];
+    if let Some(data) = &error.data {
+        haystacks.push(data.to_string().to_lowercase());
+    }
+    MARKERS
+        .iter()
+        .any(|marker| haystacks.iter().any(|text| text.contains(marker)))
 }
 
 /// 推进到 `CreatingSession`；已经是该相位时不再重复推进。

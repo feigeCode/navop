@@ -2492,7 +2492,7 @@ impl AgentChatView {
             // 用户排在下一条的消息永远发不出去——两个都是静默的。
             match backend {
                 Backend::Local => {
-                    self.persist_session(&session_uid, cx);
+                    self.persist_session(&session_uid, true, cx);
                     self.start_next_pending(&session_uid, cx);
                 }
                 Backend::Acp if acp_terminal_allows_queue_advance(acp_phase.as_ref()) => {
@@ -4238,7 +4238,7 @@ impl AgentChatView {
         }
         // 本地轮次暂停等待用户输入时也要保存已产生的历史；ACP 会话由外部 agent 管理。
         if backend == Backend::Local && (clears_running || is_need_user_input) {
-            self.persist_session(&session_uid, cx);
+            self.persist_session(&session_uid, true, cx);
             self.reload_sessions(cx);
         }
         // ACP 会话的历史仍然归外部 agent，但侧栏得留着这一行，而且每轮结束
@@ -4908,7 +4908,12 @@ impl AgentChatView {
         }
     }
 
-    fn set_session_running(&mut self, session_uid: &str, running: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_session_running(
+        &mut self,
+        session_uid: &str,
+        running: bool,
+        cx: &mut Context<Self>,
+    ) {
         if running {
             self.running_sessions.insert(session_uid.to_string());
         } else {
@@ -5535,8 +5540,8 @@ impl AgentChatView {
             selected_model,
             ..
         } = binding;
-        // Runtime 与新会话已成功构造；提交切换前先保存旧会话。
-        self.persist_current(cx);
+        // Runtime 与新会话已成功构造；提交切换前先保存旧会话（换模型不是活跃）。
+        self.persist_current(false, cx);
         self.runtime = runtime;
         self.session_id = session_id;
         if self.system_instruction_from_settings {
@@ -5878,7 +5883,7 @@ impl AgentChatView {
         // 新建前先保存当前会话,避免内容丢失。
         // 草稿同理：先捕获再落盘，半句话跟着旧会话走。
         self.capture_session_draft(cx);
-        self.persist_current(cx);
+        self.persist_current(false, cx);
         self.show_archived = false;
         self.start_fresh_session(cx);
         self.reload_sessions(cx);
@@ -6051,12 +6056,15 @@ impl AgentChatView {
     }
 
     /// 把当前会话快照写入持久化存储,并刷新其侧边栏摘要(空会话不落库)。
-    fn persist_current(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// `mark_active` 语义见 [`persistence::save_session_with_context`]：被动落盘
+    /// （切会话 / 存草稿 / 换 runtime 前的兜底保存）传 `false`，不许动侧栏时间。
+    fn persist_current(&mut self, mark_active: bool, cx: &mut Context<Self>) {
         let uid = self.current_session.clone();
-        self.persist_session(&uid, cx);
+        self.persist_session(&uid, mark_active, cx);
     }
 
-    fn persist_session(&mut self, uid: &str, cx: &mut Context<Self>) {
+    fn persist_session(&mut self, uid: &str, mark_active: bool, cx: &mut Context<Self>) {
         if self.closed_sessions.contains(uid) {
             return;
         }
@@ -6085,6 +6093,7 @@ impl AgentChatView {
             &session,
             Some(&workspace_root),
             host.clone(),
+            mark_active,
         ) {
             if self.session_hosts.contains_key(uid) {
                 self.session_hosts.insert(uid.to_string(), host);
@@ -6668,7 +6677,7 @@ impl AgentChatView {
         // 草稿必须先于落盘捕获：persist_current 走 session.snapshot()，
         // 晚一步这次切换产生的草稿就不会进快照。
         self.capture_session_draft(cx);
-        self.persist_current(cx);
+        self.persist_current(false, cx);
         self.stash_current_transcript();
 
         let target_id = SessionId::from_string(uid.to_string());
@@ -7434,6 +7443,14 @@ impl AgentChatView {
     /// 当前可见会话列表（已合并实时运行中的会话）。
     pub fn session_summaries(&self) -> Vec<SessionSummary> {
         self.sessions.clone()
+    }
+
+    /// 该会话此刻是否有一轮在跑（侧栏据此显示「执行中」）。
+    ///
+    /// 工作台外壳的会话栏是宿主外挂渲染的，读不到视图私有字段，所以这里开一个
+    /// 只读出口；归档视图与内建侧栏用的是同一份 `running_sessions`。
+    pub fn is_session_running(&self, uid: &str) -> bool {
+        self.running_sessions.contains(uid)
     }
 
     /// 当前会话标识。
@@ -17874,6 +17891,85 @@ mod tests {
             .expect("background running conversation should show loading in the sidebar");
         cx.debug_bounds(current_spinner_id)
             .expect("current running conversation should show loading in the sidebar");
+    }
+
+    /// 工作台的会话栏由外壳统一渲染（内建侧栏被宿主抑制），与 `render_session_row`
+    /// 是两套绘制。历史上「运行中」只做在后者上，于是切到工作台后运行效果全没了：
+    /// 一轮在跑，列表里那条会话跟空闲时长得一模一样。
+    #[gpui::test]
+    fn gpui_workbench_session_nav_shows_running_spinner(cx: &mut TestAppContext) {
+        init_test_ui(cx);
+        // 面板的内层视图是异步建的，依赖 provider/storage 全局；与真机同形地建一次。
+        cx.update(|cx| {
+            if !cx.has_global::<one_core::llm::GlobalProviderState>() {
+                cx.set_global(one_core::llm::GlobalProviderState::default());
+            }
+            if !cx.has_global::<one_core::storage::GlobalStorageState>() {
+                cx.set_global(one_core::storage::GlobalStorageState {
+                    storage: test_session_storage(),
+                });
+            }
+        });
+        let (shell, cx) = cx.add_window_view(move |window, cx| {
+            let panel = cx.new(|cx| crate::DefaultAgentChatPanel::new_workbench(window, cx));
+            crate::workbench::WorkbenchShell::new(
+                crate::workbench::WorkbenchShellConfig {
+                    panels: vec![crate::workbench::WorkbenchPanelEntry::new(
+                        crate::workbench::WorkbenchPanelKind::Chat,
+                        panel.clone(),
+                    )],
+                    session_nav: None,
+                    session_source: Some(panel),
+                    initial_state: crate::workbench::WorkbenchState::new(
+                        crate::workbench::WorkbenchPanelKind::Chat,
+                    ),
+                    theme: None,
+                    subscriptions: Vec::new(),
+                    workspace_root: None,
+                },
+                window,
+                cx,
+            )
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+
+        let panel = cx
+            .update(|_, cx| shell.read(cx).session_source().cloned())
+            .expect("工作台会话栏应挂在面板上");
+        let uid = cx
+            .update(|_, cx| panel.read(cx).current_session_id(cx))
+            .expect("工作台应有一条当前会话");
+
+        let spinner_id: &'static str =
+            Box::leak(format!("workbench-session-running-spinner-{uid}").into_boxed_str());
+        assert!(
+            cx.debug_bounds(spinner_id).is_none(),
+            "空闲会话不该显示执行中指示"
+        );
+
+        // 链路一：后台会话开始跑（视图只 notify、不发事件）→ 面板转发重绘 → 外壳重排。
+        panel.update(cx, |panel, cx| {
+            panel.set_session_running(&uid, true, cx);
+        });
+        cx.run_until_parked();
+        cx.debug_bounds(spinner_id)
+            .expect("运行中的会话必须在工作台会话栏显示执行中指示");
+
+        // 链路二：一轮结束走面板事件；指示必须跟着消失，不能卡在「执行中」。
+        panel.update(cx, |panel, cx| {
+            panel.set_session_running(&uid, false, cx);
+            cx.emit(crate::DefaultAgentChatPanelEvent::TurnFinished {
+                session_id: uid.clone(),
+                turn_id: "turn-1".to_string(),
+                success: true,
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds(spinner_id).is_none(),
+            "一轮结束后必须撤掉执行中指示"
+        );
     }
 
     #[gpui::test]

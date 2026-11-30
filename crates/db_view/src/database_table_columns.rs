@@ -1,3 +1,6 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use db::{ObjectViewColumn, ObjectViewColumnAlign};
 use gpui::{
     AnyElement, AppContext, Context, Div, DragMoveEvent, EntityId, InteractiveElement, IntoElement,
@@ -12,10 +15,22 @@ const COLUMN_RESIZE_GRAB_PADDING: Pixels = px(4.0);
 /// 分隔线本身的宽度。
 const COLUMN_RESIZE_LINE_WIDTH: Pixels = px(1.0);
 
+/// 一次列宽拖动会话的锚点。
+///
+/// 拖动过程中，同一条列边界的左右两半抓取区都会收到 `on_drag_move`，两半必须算出同一个
+/// 目标宽度，否则同一帧里列宽会被叠加两次，边界就会在指针两侧来回跳（issue #645）。
+///
+/// 目标宽度按「拖动起步那一刻的列宽 + 指针相对起步位置的位移」算，而不是拿当前列宽反复
+/// 累加「指针 - 抓取区中心」。抓取区的 `bounds` 是上一帧画出来的，一帧里到多个 mouse move
+/// 时会拿过期边界反复累加，列宽会被放大再缩回，同样表现为剧烈抖动。
 #[derive(Clone)]
 struct ResizeDatabaseColumn {
     entity_id: EntityId,
     col_ix: usize,
+    /// 拖动起步时这一列的宽度。
+    start_width: Pixels,
+    /// 拖动起步时指针的横坐标；gpui 在拖动真正开始时才回调 `on_drag` 的构造器，由它写入。
+    start_x: Rc<Cell<Option<Pixels>>>,
 }
 
 impl Render for ResizeDatabaseColumn {
@@ -76,29 +91,27 @@ pub(crate) fn resize_table_column(columns: &mut [Column], col_ix: usize, width: 
 /// 得精确停在那几个像素上才拉得动，稍微偏一点光标就退回默认状态。
 ///
 /// 非 resizable 的列返回空，调用方可以直接对每一列调用本函数。
-pub(crate) fn render_table_column_resize_handles<T, WidthFn, ResizeFn>(
+pub(crate) fn render_table_column_resize_handles<T, ResizeFn>(
     id_prefix: &'static str,
     columns: &[Column],
     col_ix: usize,
     cx: &mut Context<T>,
-    current_width: WidthFn,
     resize_column: ResizeFn,
 ) -> Vec<AnyElement>
 where
     T: 'static,
-    WidthFn: Fn(&T, usize) -> Option<Pixels> + Copy + 'static,
     ResizeFn: Fn(&mut T, usize, Pixels) + Copy + 'static,
 {
     let trailing = columns
         .get(col_ix)
         .filter(|column| column.resizable)
-        .map(|_| {
+        .map(|column| {
             let group_id = SharedString::from(format!("{id_prefix}:{col_ix}"));
             column_resize_band(
                 format!("{id_prefix}:{col_ix}"),
                 col_ix,
+                column.width,
                 cx,
-                current_width,
                 resize_column,
             )
             .debug_selector(move || format!("{id_prefix}-{col_ix}"))
@@ -125,11 +138,12 @@ where
                 .is_some_and(|column| column.resizable)
         })
         .map(|boundary| {
+            let start_width = columns[boundary].width;
             column_resize_band(
                 format!("{id_prefix}:leading:{boundary}"),
                 boundary,
+                start_width,
                 cx,
-                current_width,
                 resize_column,
             )
             .debug_selector(move || format!("{id_prefix}-leading-{boundary}"))
@@ -144,16 +158,18 @@ where
 }
 
 /// 一侧抓取区的交互核心（命中、光标、拖动）：位置与外观由调用方决定。
-fn column_resize_band<T, WidthFn, ResizeFn>(
+///
+/// `start_width` 是渲染这一帧时的列宽，也就是用户按下抓取区那一刻的列宽：拖动开始前没有
+/// 别的东西会改它，所以整段拖动都以它为基准，不会随拖动过程漂移。
+fn column_resize_band<T, ResizeFn>(
     id: String,
     boundary_col_ix: usize,
+    start_width: Pixels,
     cx: &mut Context<T>,
-    current_width: WidthFn,
     resize_column: ResizeFn,
 ) -> Stateful<Div>
 where
     T: 'static,
-    WidthFn: Fn(&T, usize) -> Option<Pixels> + Copy + 'static,
     ResizeFn: Fn(&mut T, usize, Pixels) + Copy + 'static,
 {
     div()
@@ -172,11 +188,13 @@ where
                     return;
                 }
 
-                let Some(width) = current_width(this, boundary_col_ix) else {
+                // 起步位置没写进来时不动列宽：宁可这一帧不响应，也不要用过期基准瞎算。
+                let Some(start_x) = drag.start_x.get() else {
                     return;
                 };
-                let delta = e.event.position.x - e.bounds.center().x;
-                resize_column(this, boundary_col_ix, width + delta);
+
+                let width = drag.start_width + (e.event.position.x - start_x);
+                resize_column(this, boundary_col_ix, width);
                 cx.notify();
             },
         ))
@@ -184,8 +202,13 @@ where
             ResizeDatabaseColumn {
                 entity_id: cx.entity_id(),
                 col_ix: boundary_col_ix,
+                start_width,
+                start_x: Rc::new(Cell::new(None)),
             },
-            |drag, _, _, cx| {
+            |drag, _, window, cx| {
+                // 拖动是在指针离开按下点超过阈值的那一刻才真正开始：把这一刻的指针位置
+                // 记为基准，之后列宽只跟指针走，和抓取区画在哪、上一帧边界在哪都无关。
+                drag.start_x.set(Some(window.mouse_position().x));
                 cx.stop_propagation();
                 cx.new(|_| drag.clone())
             },
