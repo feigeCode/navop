@@ -7,8 +7,8 @@ use sftp::TransferProgress;
 use super::{
     super::{SftpConnectionIdentity, SftpTransferOperation, SftpTransferState, download_task_key},
     support::{
-        TestProvider, TestTransferOperation, download_request, new_executor, started_matches,
-        upload_request, wait_until,
+        TestProvider, TestTransferOperation, archive_download_request, download_request,
+        new_executor, started_matches, upload_request, wait_until,
     },
 };
 
@@ -198,4 +198,45 @@ fn directory_download_registers_no_reveal_target() {
 
     assert_eq!(request.open_folder(), Some(PathBuf::from("/tmp/folder")));
     assert_eq!(request.reveal_path(), None);
+}
+
+#[gpui::test]
+fn archive_download_reaches_provider_and_registers_the_tar_gz_as_the_result(
+    cx: &mut TestAppContext,
+) {
+    let provider = TestProvider::default();
+    let executor = new_executor(provider.clone(), cx);
+    let transfer = executor.update(cx, |executor, cx| {
+        executor.submit_download_archive(
+            archive_download_request(SftpConnectionIdentity::Local(7), "bundle"),
+            cx,
+        )
+    });
+
+    wait_until(cx, |_| provider.started() == vec![transfer]);
+    assert_eq!(
+        provider.operation(transfer),
+        Some(TestTransferOperation::DownloadArchive)
+    );
+    assert_eq!(
+        provider.paths(transfer),
+        Some((String::new(), PathBuf::from("/tmp/bundle.tar.gz"), false,))
+    );
+    assert_eq!(
+        executor
+            .read_with(cx, |executor, _| executor.snapshot(transfer))
+            .map(|snapshot| (snapshot.operation, snapshot.local_path)),
+        Some((
+            SftpTransferOperation::DownloadArchive,
+            PathBuf::from("/tmp/bundle.tar.gz"),
+        ))
+    );
+    let transfer_request = crate::operation::TransferRequest::DownloadArchive(
+        archive_download_request(SftpConnectionIdentity::Local(7), "bundle-request"),
+    );
+    assert_eq!(transfer_request.open_folder(), Some(PathBuf::from("/tmp")));
+    assert_eq!(
+        transfer_request.reveal_path(),
+        Some(PathBuf::from("/tmp/bundle-request.tar.gz"))
+    );
 }

@@ -12,9 +12,10 @@ use gpui::SharedString;
 use sftp::{ProgressCallback, TransferCancelled, TransferProgress};
 
 use super::{
-    SftpConnectionIdentity, SftpDeleteRemoteExecution, SftpDeleteRemoteRequest,
-    SftpDownloadExecution, SftpDownloadRequest, SftpTransferId, SftpTransferOperation,
-    SftpTransferProvider, SftpUploadExecution, SftpUploadRequest,
+    SftpArchiveDownloadExecution, SftpArchiveDownloadRequest, SftpConnectionIdentity,
+    SftpDeleteRemoteExecution, SftpDeleteRemoteRequest, SftpDownloadExecution, SftpDownloadRequest,
+    SftpTransferId, SftpTransferOperation, SftpTransferProvider, SftpUploadExecution,
+    SftpUploadRequest,
 };
 
 const MAX_UPLOAD_ATTEMPTS: usize = 2;
@@ -45,12 +46,14 @@ const TRANSIENT_UPLOAD_ERRORS: &[&str] = &[
 pub(super) enum TransferRequest {
     Upload(SftpUploadRequest),
     Download(SftpDownloadRequest),
+    DownloadArchive(SftpArchiveDownloadRequest),
     DeleteRemote(SftpDeleteRemoteRequest),
 }
 
 pub(super) enum TransferExecution {
     Upload(SftpUploadExecution),
     Download(SftpDownloadExecution),
+    DownloadArchive(SftpArchiveDownloadExecution),
     DeleteRemote(SftpDeleteRemoteExecution),
 }
 
@@ -59,6 +62,7 @@ impl TransferRequest {
         match self {
             Self::Upload(request) => &request.connection,
             Self::Download(request) => &request.connection,
+            Self::DownloadArchive(request) => &request.connection,
             Self::DeleteRemote(request) => &request.connection,
         }
     }
@@ -67,6 +71,7 @@ impl TransferRequest {
         match self {
             Self::Upload(_) => SftpTransferOperation::Upload,
             Self::Download(_) => SftpTransferOperation::Download,
+            Self::DownloadArchive(_) => SftpTransferOperation::DownloadArchive,
             Self::DeleteRemote(_) => SftpTransferOperation::DeleteRemote,
         }
     }
@@ -75,6 +80,7 @@ impl TransferRequest {
         match self {
             Self::Upload(request) => &request.local_path,
             Self::Download(request) => &request.local_path,
+            Self::DownloadArchive(request) => &request.local_path,
             Self::DeleteRemote(_) => Path::new(""),
         }
     }
@@ -83,6 +89,7 @@ impl TransferRequest {
         match self {
             Self::Upload(request) => &request.remote_path,
             Self::Download(request) => &request.remote_path,
+            Self::DownloadArchive(request) => &request.remote_dir,
             Self::DeleteRemote(request) => &request.remote_dir,
         }
     }
@@ -91,6 +98,7 @@ impl TransferRequest {
         match self {
             Self::Upload(request) => &request.display_name,
             Self::Download(request) => &request.display_name,
+            Self::DownloadArchive(request) => &request.display_name,
             Self::DeleteRemote(request) => &request.display_name,
         }
     }
@@ -99,6 +107,7 @@ impl TransferRequest {
         match self {
             Self::Upload(request) => request.title.clone(),
             Self::Download(request) => request.title.clone(),
+            Self::DownloadArchive(request) => request.title.clone(),
             Self::DeleteRemote(request) => request.title.clone(),
         }
     }
@@ -107,6 +116,7 @@ impl TransferRequest {
         match self {
             Self::Upload(request) => request.task_key.clone(),
             Self::Download(request) => request.task_key.clone(),
+            Self::DownloadArchive(request) => request.task_key.clone(),
             Self::DeleteRemote(request) => request.task_key.clone(),
         }
     }
@@ -115,6 +125,7 @@ impl TransferRequest {
         match self {
             Self::Upload(request) => request.task_group.clone(),
             Self::Download(request) => request.task_group.clone(),
+            Self::DownloadArchive(request) => request.task_group.clone(),
             Self::DeleteRemote(request) => request.task_group.clone(),
         }
     }
@@ -130,6 +141,14 @@ impl TransferRequest {
                     .unwrap_or_else(|| Path::new("."))
                     .to_path_buf(),
             ),
+            Self::DownloadArchive(request) => Some(
+                request
+                    .local_path
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf(),
+            ),
             Self::Upload(_) | Self::DeleteRemote(_) => None,
         }
     }
@@ -138,6 +157,7 @@ impl TransferRequest {
     pub(super) fn reveal_path(&self) -> Option<PathBuf> {
         match self {
             Self::Download(request) if !request.is_dir => Some(request.local_path.clone()),
+            Self::DownloadArchive(request) => Some(request.local_path.clone()),
             _ => None,
         }
     }
@@ -146,6 +166,7 @@ impl TransferRequest {
         match self {
             Self::Upload(_) => "sftp-upload",
             Self::Download(_) => "sftp-download",
+            Self::DownloadArchive(_) => "sftp-download-archive",
             Self::DeleteRemote(_) => "sftp-delete-remote",
         }
     }
@@ -154,6 +175,7 @@ impl TransferRequest {
         match self {
             Self::Upload(request) => request.remote_path.clone(),
             Self::Download(request) => request.local_path.to_string_lossy().into_owned(),
+            Self::DownloadArchive(request) => request.local_path.to_string_lossy().into_owned(),
             Self::DeleteRemote(request) => request.remote_dir.clone(),
         }
     }
@@ -181,6 +203,16 @@ impl TransferRequest {
                 is_dir: request.is_dir,
                 cancelled,
             }),
+            Self::DownloadArchive(request) => {
+                TransferExecution::DownloadArchive(SftpArchiveDownloadExecution {
+                    id,
+                    connection_source: request.connection_source.clone(),
+                    remote_dir: request.remote_dir.clone(),
+                    entries: request.entries.clone(),
+                    local_path: request.local_path.clone(),
+                    cancelled,
+                })
+            }
             Self::DeleteRemote(request) => {
                 TransferExecution::DeleteRemote(SftpDeleteRemoteExecution {
                     id,
@@ -204,6 +236,9 @@ pub(super) async fn execute_transfer(
             execute_upload_with_retry(provider, execution, progress).await
         }
         TransferExecution::Download(execution) => provider.download(execution, progress).await,
+        TransferExecution::DownloadArchive(execution) => {
+            provider.download_archive(execution, progress).await
+        }
         TransferExecution::DeleteRemote(execution) => {
             provider.delete_remote(execution, progress).await
         }

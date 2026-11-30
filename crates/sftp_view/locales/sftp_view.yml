@@ -344,6 +344,10 @@ File:
     en: Upload Folder
     zh-CN: 上传文件夹
     zh-HK: 上傳文件夾
+  download_archive:
+    en: Download as tar.gz
+    zh-CN: 打包下载 (tar.gz)
+    zh-HK: 打包下載 (tar.gz)
   toggle_hidden:
     en: Show/Hide Hidden Files
     zh-CN: 显示/隐藏隐藏文件

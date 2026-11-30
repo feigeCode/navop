@@ -55,6 +55,33 @@ pub fn download_task_key(
     .into()
 }
 
+pub fn archive_download_task_key(
+    connection: &SftpConnectionIdentity,
+    remote_dir: &str,
+    local_path: &Path,
+    entries: &[SftpArchiveEntry],
+) -> SharedString {
+    let connection = connection_label(connection);
+    let local_path = local_path.to_string_lossy();
+    let mut key = format!(
+        "sftp-download-archive:{connection}:{}:{remote_dir}:{}:{local_path}:{}",
+        remote_dir.len(),
+        local_path.len(),
+        entries.len()
+    );
+    for entry in entries {
+        let kind = if entry.is_dir { 'd' } else { 'f' };
+        key.push_str(&format!(
+            ":{}:{}:{kind}:{}:{}",
+            entry.remote_path.len(),
+            entry.remote_path,
+            entry.archive_path.len(),
+            entry.archive_path
+        ));
+    }
+    key.into()
+}
+
 pub fn delete_remote_task_key(
     connection: &SftpConnectionIdentity,
     remote_dir: &str,
@@ -213,6 +240,37 @@ pub struct SftpDownloadExecution {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpArchiveEntry {
+    pub remote_path: String,
+    pub archive_path: String,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
+#[derive(Clone)]
+pub struct SftpArchiveDownloadRequest {
+    pub connection: SftpConnectionIdentity,
+    pub connection_source: SftpUploadConnection,
+    pub remote_dir: String,
+    pub entries: Vec<SftpArchiveEntry>,
+    pub local_path: PathBuf,
+    pub display_name: String,
+    pub title: SharedString,
+    pub task_group: Option<SharedString>,
+    pub task_key: Option<SharedString>,
+}
+
+#[derive(Clone)]
+pub struct SftpArchiveDownloadExecution {
+    pub id: SftpTransferId,
+    pub connection_source: SftpUploadConnection,
+    pub remote_dir: String,
+    pub entries: Vec<SftpArchiveEntry>,
+    pub local_path: PathBuf,
+    pub cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SftpRemoteDeleteEntry {
     pub remote_path: String,
     pub is_dir: bool,
@@ -243,6 +301,7 @@ pub struct SftpDeleteRemoteExecution {
 pub enum SftpTransferOperation {
     Upload,
     Download,
+    DownloadArchive,
     DeleteRemote,
 }
 

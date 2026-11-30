@@ -9,7 +9,8 @@ use sftp::{
 };
 
 use super::{
-    SftpDeleteRemoteExecution, SftpDownloadExecution, SftpUploadConnection, SftpUploadExecution,
+    SftpArchiveDownloadExecution, SftpDeleteRemoteExecution, SftpDownloadExecution,
+    SftpUploadConnection, SftpUploadExecution,
 };
 
 #[async_trait]
@@ -23,6 +24,12 @@ pub trait SftpTransferProvider: Send + Sync {
     async fn download(
         &self,
         execution: SftpDownloadExecution,
+        progress: ProgressCallback,
+    ) -> Result<()>;
+
+    async fn download_archive(
+        &self,
+        execution: SftpArchiveDownloadExecution,
         progress: ProgressCallback,
     ) -> Result<()>;
 
@@ -140,6 +147,29 @@ impl SftpTransferProvider for RusshSftpTransferProvider {
                 )
                 .await
         }
+    }
+
+    async fn download_archive(
+        &self,
+        execution: SftpArchiveDownloadExecution,
+        progress: ProgressCallback,
+    ) -> Result<()> {
+        tracing::debug!(
+            transfer_id = execution.id.as_u64(),
+            local_path = %execution.local_path.display(),
+            entry_count = execution.entries.len(),
+            "starting remote archive download"
+        );
+        crate::archive::download_remote_archive(
+            execution.connection_source,
+            execution.id.as_u64(),
+            &execution.remote_dir,
+            &execution.entries,
+            &execution.local_path,
+            execution.cancelled,
+            progress,
+        )
+        .await
     }
 
     async fn delete_remote(
