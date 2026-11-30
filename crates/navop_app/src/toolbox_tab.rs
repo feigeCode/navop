@@ -539,7 +539,7 @@ mod tests {
     fn json_is_served_by_the_unified_developer_toolbox() {
         assert!(builtin_tools().is_empty());
         assert_eq!(
-            crate::home_tab::navigation::DEVELOPER_TOOLBOX_ID,
+            crate::home_tab::DEVELOPER_TOOLBOX_ID,
             "com.navop.tools.developer-toolbox"
         );
     }
