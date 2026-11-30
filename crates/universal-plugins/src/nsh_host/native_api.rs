@@ -44,6 +44,12 @@ use super::session::NshSession;
 /// 能力面注册的 UI set 名字：页面写 `nativeModule("navop")`。
 pub(crate) const UI_SET: &str = "navop";
 
+/// 面板放大的宿主回调：页面调 `App.maximize()` 时由宿主决定“放大到哪”。
+///
+/// 用不透明回调而不是暴露侧栏类型：universal-plugins 不依赖终端侧栏，
+/// 宿主（navop_app）在打开面板时把“把这个面板铺满内容区”的动作注进来。
+pub type PanelMaximizeHandler = Arc<dyn Fn(&mut gpui::App) + Send + Sync>;
+
 /// 一个 surface（tab / 面板）的宿主上下文，经 `AppOptions::context` 注入，
 /// 模块函数用 [`SurfaceApi::current`] 取回。
 ///
@@ -61,6 +67,8 @@ pub(crate) struct SurfaceApi {
     pub(crate) panel: Option<String>,
     pub(crate) anchor: Option<String>,
     pub(crate) dispatcher: MainThread,
+    /// 面板放大回调（只有面板 surface 有；tab 为 `None`）。
+    pub(crate) maximize: Option<PanelMaximizeHandler>,
     /// 页面自己的 provider 会话；模块里的能力面目前都用不上它，留作
     /// cancellation / 资源订阅的入口。
     #[allow(dead_code)]
@@ -86,11 +94,18 @@ impl SurfaceApi {
             panel: None,
             anchor: None,
             dispatcher,
+            maximize: None,
             session,
             tabs: None,
             #[cfg(feature = "nsh-db")]
             db_plane: Arc::new(super::abi_db::DbPlane::new()),
         }
+    }
+
+    /// 挂上面板放大回调（只有面板 surface 会挂）。
+    pub(crate) fn with_maximize(mut self, maximize: Option<PanelMaximizeHandler>) -> Self {
+        self.maximize = maximize;
+        self
     }
 
     pub(crate) fn with_panel(mut self, panel: Option<String>, anchor: Option<String>) -> Self {
@@ -193,6 +208,25 @@ impl App {
                     cx,
                 ),
                 None => super::abi::open_app_on_main(&extension_id, route, context, cx),
+            })
+            .await?;
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
+    /// 原地放大当前面板：`App.maximize()`。
+    ///
+    /// 面板铺满终端内容区、复用同一个页面实例：不重连、不新开页签，
+    /// 再调一次还原。页签里的页面没有“可放大的容器”，返回 `{"ok": false}`。
+    pub(crate) async fn maximize() -> Result<Value, String> {
+        let api = SurfaceApi::current()?;
+        api.require("navop.app")?;
+        let Some(maximize) = api.maximize.clone() else {
+            return Ok(serde_json::json!({ "ok": false }));
+        };
+        api.dispatcher
+            .run(move |cx| {
+                maximize(cx);
+                Ok(Value::Null)
             })
             .await?;
         Ok(serde_json::json!({ "ok": true }))

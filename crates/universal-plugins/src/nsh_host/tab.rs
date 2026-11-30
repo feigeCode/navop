@@ -104,6 +104,8 @@ pub struct NshTab {
     surface_anchor: Option<String>,
     /// 面板自带主题覆盖（终端侧栏面板跟终端配色）。
     surface_theme: Option<nsh_platform_gpui::Theme>,
+    /// 面板放大的宿主回调（`App.maximize()` 用它把面板铺满内容区）。
+    panel_maximize: Option<super::native_api::PanelMaximizeHandler>,
     /// 本页是不是连接型页面（连接启动参数在准备阶段就被消费掉了，
     /// 重装时要靠这个标记区分"能重来"和"要重开连接"）。
     is_connection: bool,
@@ -236,6 +238,7 @@ impl NshTab {
     /// 注意：`surface_panel` 要在 `create` 返回后经 `update` 设置——构造
     /// 体内拿不到半成品实体；而装载发生在第一次 `render`，所以这里设置
     /// 一定早于装载，`host.params.surface/panel` 不会错过。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_panel(
         contribution: extension_runtime::RegisteredShellAppContribution,
         panel_id: &str,
@@ -243,6 +246,7 @@ impl NshTab {
         launch_context: Option<serde_json::Value>,
         tabs: Option<gpui::WeakEntity<one_core::tab_container::TabContainer>>,
         surface_theme: Option<nsh_platform_gpui::Theme>,
+        panel_maximize: Option<super::native_api::PanelMaximizeHandler>,
         service: crate::UniversalPluginService,
         trust: Trust,
         permissions: permissions::SharedPermissionStore,
@@ -267,6 +271,7 @@ impl NshTab {
             tab.surface_panel = Some(panel_id.to_string());
             tab.surface_anchor = Some(panel_anchor.to_string());
             tab.launch_context = launch_context;
+            tab.panel_maximize = panel_maximize;
         });
         tab
     }
@@ -374,6 +379,7 @@ impl NshTab {
                 surface_panel: None,
                 surface_anchor: None,
                 surface_theme,
+                panel_maximize: None,
                 prepared_connection: None,
                 plugin_ai: None,
             }
@@ -616,6 +622,7 @@ impl NshTab {
             Arc::clone(&session),
         )
         .with_panel(self.surface_panel.clone(), self.surface_anchor.clone())
+        .with_maximize(self.panel_maximize.clone())
         // 页面自己 `App.open` 时也落在同一个页签容器里（数据库标签页内的
         // 扩展页不该把手伸到主窗口的页签栏）。
         .with_tabs(self.launch_tabs.clone());

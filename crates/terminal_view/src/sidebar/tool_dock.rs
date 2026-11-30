@@ -254,11 +254,21 @@ pub(crate) fn render_extension_tool_panel_frame(
         .extension_panel_title(&id)
         .unwrap_or_else(|| id.clone());
     let panel_header = one_ui::theme_geometry().layout.panel_header;
+    // 放大是侧栏级状态：同一个页面实例铺满内容区，不换 surface。
+    let maximized = sidebar
+        .read(cx)
+        .maximized_extension_panel()
+        .is_some_and(|maximized| maximized == &id);
 
     v_flex()
         .size_full()
         .min_w_0()
         .min_h_0()
+        // 和内建面板同一个外框：没有边线时面板与终端是两片同色区域，
+        // 拖动分隔条找不到着力点（分隔条本身只有一条细带）。
+        .bg(colors.background)
+        .border_1()
+        .border_color(colors.border)
         .child(
             h_flex()
                 .flex_shrink_0()
@@ -280,6 +290,13 @@ pub(crate) fn render_extension_tool_panel_frame(
                 .child(
                     h_flex()
                         .gap_1()
+                        .child(extension_maximize_button(
+                            sidebar.clone(),
+                            id.clone(),
+                            maximized,
+                            &colors,
+                            cx,
+                        ))
                         .child(extension_options_button(
                             sidebar.clone(),
                             id.clone(),
@@ -292,6 +309,37 @@ pub(crate) fn render_extension_tool_panel_frame(
         )
         .child(div().flex_1().min_h_0().overflow_hidden().child(content))
         .into_any_element()
+}
+
+/// 放大 / 还原按钮：放大后面板铺满终端内容区。
+fn extension_maximize_button(
+    sidebar: Entity<TerminalSidebar>,
+    id: SharedString,
+    maximized: bool,
+    colors: &TerminalColors,
+    cx: &App,
+) -> IconButton {
+    let tooltip = if maximized {
+        t!("Sidebar.restore_panel")
+    } else {
+        t!("Sidebar.maximize_panel")
+    };
+    IconButton::new(
+        SharedString::from(format!("terminal-ext-maximize-{id}")),
+        if maximized {
+            IconName::WindowMinimize
+        } else {
+            IconName::Maximize
+        },
+    )
+    .custom(colors.icon_button_variant(colors.foreground, cx))
+    .tooltip(tooltip.to_string())
+    .on_click(move |_, _, cx| {
+        let id = id.clone();
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.toggle_extension_panel_maximized(&id, cx);
+        });
+    })
 }
 
 fn extension_options_button(

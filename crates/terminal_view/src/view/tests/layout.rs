@@ -1023,8 +1023,39 @@ fn extension_panel_frame_is_shared_by_both_render_modes() {
     assert!(frame.contains("sidebar.move_extension_panel(&id, target, cx)"));
     assert!(frame.contains("sidebar.close_extension_panel(&remove_id, cx)"));
 
+    // 外框要有边线：内建面板有 `border_1`，扩展面板缺了这条线时面板和终端
+    // 背景连成一片，侧栏分隔条没有可见边界、很难抓住拖动。
+    let start = frame
+        .find("pub(crate) fn render_extension_tool_panel_frame")
+        .expect("frame fn");
+    let frame_body = &frame[start..(start + 2400).min(frame.len())];
+    assert!(frame_body.contains(".border_1()"));
+    assert!(frame_body.contains(".border_color(colors.border)"));
+
     assert!(include_str!("../tool_dock.rs").contains("render_extension_tool_panel_frame"));
     assert!(
         include_str!("../../workspace/render.rs").contains("render_extension_tool_panel_frame")
     );
+}
+
+#[test]
+fn maximized_extension_panel_takes_over_the_content_area() {
+    let layout = include_str!("../render_layout.rs");
+    let workspace = include_str!("../../workspace/layout.rs");
+
+    // 放大态必须短路常规布局：内嵌模式不再画终端/左侧分区，
+    // 工作区模式直接返回"面板 + 工具条"。
+    assert!(layout.contains("maximized_extension_panel()"));
+    assert!(layout.contains("terminal-tool-dock-maximized"));
+    assert!(workspace.contains("maximized_extension_panel()"));
+    assert!(
+        workspace.contains(".child(self.render_extension_tool_panel("),
+        "工作区放大后仍要画同一个面板实例（复用 context，不重连）"
+    );
+
+    // 放大/还原按钮长在扩展面板自己的标题栏上：面板属于谁，按钮就跟着谁。
+    let frame = include_str!("../../sidebar/tool_dock.rs");
+    assert!(frame.contains("toggle_extension_panel_maximized"));
+    assert!(frame.contains("Sidebar.maximize_panel"));
+    assert!(frame.contains("Sidebar.restore_panel"));
 }

@@ -42,6 +42,7 @@ pub use sidebar::{
     ExtensionPanelSpec as SidebarExtensionPanelSpec, TerminalExtensionPanelHost,
     TerminalPanelContext as SidebarTerminalPanelContext,
     init_terminal_extension_panels as init_sidebar_extension_panels,
+    request_extension_panel_maximize as request_sidebar_extension_panel_maximize,
 };
 pub use sidebar::{
     HostDiskUsage, HostMonitorSession, HostMonitorSnapshot, HostResourceUsage, SettingsPanel,

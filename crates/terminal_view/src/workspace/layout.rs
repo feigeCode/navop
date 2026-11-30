@@ -19,6 +19,51 @@ impl TerminalWorkspace {
         snapshot: Option<TerminalWorkspaceSidebarSnapshot>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // 原地放大的扩展面板：铺满内容区，右侧只留工具条（仍可切换/关闭面板）。
+        // 复用同一个页面实例，不重连、不新开页签。
+        if let Some(snapshot) = snapshot.as_ref() {
+            let sidebar = &snapshot.sidebar;
+            let maximized = sidebar
+                .read(cx)
+                .maximized_extension_panel()
+                .cloned()
+                .filter(|id| sidebar.read(cx).is_extension_panel_open(id));
+            if let Some(id) = maximized {
+                let placement = sidebar
+                    .read(cx)
+                    .open_extension_panels()
+                    .into_iter()
+                    .find(|(open_id, _)| open_id == &id)
+                    .map(|(_, placement)| placement)
+                    .unwrap_or(SidebarPlacement::Right);
+                return h_flex()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(self.render_extension_tool_panel(
+                                snapshot, id, placement, cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .h_full()
+                            .w(TOOLBAR_WIDTH)
+                            .min_w(TOOLBAR_WIDTH)
+                            .max_w(TOOLBAR_WIDTH)
+                            .flex_shrink_0()
+                            .child(snapshot.toolbar.clone()),
+                    )
+                    .into_any_element();
+            }
+        }
         // 结构变化(增删窗格)后先把已保存的分隔比例搬到新的槽位,
         // 再渲染,避免尺寸错位。
         self.split_sizing.reconcile(&self.split_tree, cx);

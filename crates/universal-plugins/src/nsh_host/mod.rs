@@ -41,6 +41,8 @@ pub use tab::NshTab;
 #[cfg(feature = "nsh-db")]
 pub use abi_db::{set_db_state, set_tree_refresh_hook};
 pub use native_api::install as install_native_api;
+/// 面板放大的宿主回调（页面 `App.maximize()` 触发）。
+pub use native_api::PanelMaximizeHandler;
 /// 由终端色板派生一份 nsh 主题（终端侧栏的扩展面板用）。
 #[cfg(feature = "nsh-terminal")]
 pub fn nsh_terminal_theme(
@@ -263,6 +265,7 @@ impl NshHost {
             launch_context,
             tabs,
             None,
+            None,
             self.service.clone(),
             self.trust.clone(),
             self.permissions.clone(),
@@ -274,6 +277,9 @@ impl NshHost {
     }
 
     /// 打开扩展面板，并指定面板自带主题（终端侧栏面板跟终端配色）。
+    ///
+    /// `maximize` 是面板放大的宿主回调：页面调 `App.maximize()`（`navop.app`
+    /// 能力面）时触发，让面板原地铺满内容区，不重开页面、不新开页签。
     #[allow(clippy::too_many_arguments)]
     pub fn open_panel_with_theme(
         &self,
@@ -282,6 +288,7 @@ impl NshHost {
         launch_context: Option<serde_json::Value>,
         tabs: Option<gpui::WeakEntity<one_core::tab_container::TabContainer>>,
         surface_theme: Option<nsh_platform_gpui::Theme>,
+        maximize: Option<PanelMaximizeHandler>,
         cx: &mut App,
     ) -> Option<Entity<panel::NshPanel>> {
         if self.retiring.borrow().contains(extension_id) {
@@ -297,6 +304,7 @@ impl NshHost {
             launch_context,
             tabs,
             surface_theme,
+            maximize,
             self.service.clone(),
             self.trust.clone(),
             self.permissions.clone(),

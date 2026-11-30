@@ -1936,6 +1936,14 @@ Sidebar:
     en: Add extension panel
     zh-CN: 添加扩展面板
     zh-HK: 添加擴展面板
+  maximize_panel:
+    en: Expand panel
+    zh-CN: 放大面板
+    zh-HK: 放大面板
+  restore_panel:
+    en: Restore panel
+    zh-CN: 还原面板
+    zh-HK: 還原面板
 
 # Telnet 连接
 Telnet:
