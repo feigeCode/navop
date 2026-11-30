@@ -203,8 +203,23 @@ fn split_host_port(rest: &str) -> Option<(String, Option<String>)> {
     }
 }
 
-/// 展开 `${pluginDir}`、`~`；无法展开返回 `None`（该权限作废）。
+/// 展开 `${pluginDir}`、`~`、`%VAR%`；无法展开返回 `None`（该权限作废）。
 fn expand_path(path: &str, extension_root: &Path) -> Option<PathBuf> {
+    if let Some(variable_path) = path.strip_prefix('%') {
+        let (variable, suffix) = variable_path.split_once('%')?;
+        if variable.is_empty() || !suffix.starts_with(['/', '\\']) {
+            return None;
+        }
+        let root = PathBuf::from(std::env::var_os(variable)?);
+        if !root.is_absolute() || suffix.contains("${") || suffix.contains('%') {
+            return None;
+        }
+        let expanded = root.join(suffix.trim_start_matches(['/', '\\']));
+        if !expanded.starts_with(&root) {
+            return None;
+        }
+        return Some(expanded);
+    }
     if let Some(rest) = path.strip_prefix("${pluginDir}") {
         let rest = rest.trim_start_matches('/');
         return Some(if rest.is_empty() {
@@ -255,6 +270,23 @@ mod tests {
             shell_api_version: "1.0".into(),
             required_nsh_version: Some("0.3.0".into()),
         }
+    }
+
+    #[test]
+    fn windows_environment_paths_expand_without_granting_unresolved_paths() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let variable = "NAVOP_HOSTS_GRANT_TEST";
+        unsafe { std::env::set_var(variable, temp.path()) };
+        let permission = format!("fs:read:%{variable}%\\System32\\drivers\\etc\\hosts");
+        let (capability, skipped) = granted(&view(&[permission.as_str()], &[]));
+        assert_eq!(capability.fs.read.len(), 1);
+        assert_eq!(capability.fs.write.len(), 0);
+        assert!(skipped.is_empty());
+        unsafe { std::env::remove_var(variable) };
+        let unresolved = format!("fs:read:%{variable}%\\System32\\drivers\\etc\\hosts");
+        let (capability, skipped) = granted(&view(&[unresolved.as_str()], &[]));
+        assert!(capability.fs.read.is_empty());
+        assert_eq!(skipped, vec![unresolved]);
     }
 
     #[test]

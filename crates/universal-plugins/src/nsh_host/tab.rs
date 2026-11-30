@@ -1,4 +1,4 @@
-//! 承载一个扩展 nsh app 的 tab。
+//! 页面内容独立呈现；AI 必须由页面通过 `nativeComponent("navop.ai")` 显式接入。
 //!
 //! 装载分两段，和 gpui-shell 那侧同构：先**租**provider（激活后端 runtime，
 //! 拿到 activation lease），租到手再挂页面。顺序不能倒 —— 页面 `mount` 的
@@ -21,8 +21,8 @@ use std::{
 use extension_host::CancellationToken;
 use extension_plugin_adapter::ActivationHandle;
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task, Window, div,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    ParentElement, Render, SharedString, Styled, Subscription, Task, Window, div,
 };
 use gpui_component::{Theme, WindowExt as _, dialog::DialogButtonProps, v_flex};
 use nsh_engine::HostChannel;
@@ -111,8 +111,6 @@ pub struct NshTab {
     is_connection: bool,
     /// 连接资源准备好了但还没交给会话（建会话要等窗口）。
     prepared_connection: Option<super::connection::PreparedNshConnection>,
-    /// 插件 AI 面板（收起时是页面右下角的浮钮，点开在右侧停靠）。
-    plugin_ai: Option<Entity<super::plugin_ai_panel::PluginAiPanel>>,
 }
 
 impl NshTab {
@@ -381,7 +379,6 @@ impl NshTab {
                 surface_theme,
                 panel_maximize: None,
                 prepared_connection: None,
-                plugin_ai: None,
             }
         });
         tab.update(cx, |tab, cx| tab.start_prepare(cx));
@@ -647,34 +644,6 @@ impl NshTab {
         // 事件泵先于 handler 建好：`navop.event.subscribe` 会把订阅交给它。
         let pump = EventPump::new(self.channel.clone(), Arc::clone(&session));
 
-        // 插件 AI（§9）：页面右下角的浮钮 + 右侧停靠面板。面板 surface 不建
-        // （侧栏里再嵌一层侧栏没有意义）；页面也可以自己挂
-        // `nativeComponent("navop.ai")` 取代这套默认位置。
-        if self.surface_panel.is_none() {
-            let connection: Option<one_core::storage::StoredConnection> = self
-                .connection
-                .as_ref()
-                .and_then(|launch| {
-                    let id = launch.connection_id();
-                    let state = cx.try_global::<one_core::storage::GlobalStorageState>()?;
-                    let repo = state.storage.get::<one_core::storage::ConnectionRepository>()?;
-                    use one_core::storage::traits::Repository as _;
-                    repo.list().ok()?.into_iter().find(|c| c.id == Some(id))
-                });
-            let title: Arc<str> = Arc::from(self.title.as_ref());
-            let panel = cx.new(|cx| {
-                super::plugin_ai_panel::PluginAiPanel::new(
-                    &self.service,
-                    Arc::from(self.extension_id.as_ref()),
-                    title,
-                    self.route.as_ref().map(|route| Arc::from(route.as_ref())),
-                    connection,
-                    window,
-                    cx,
-                )
-            });
-            self.plugin_ai = Some(panel);
-        }
         // 先把能力挂到通道上，再让页面跑起来。
         abi::register(
             &self.channel,
@@ -778,7 +747,11 @@ fn params_payload(
     params.insert("context".to_owned(), launch_context.unwrap_or(Value::Null));
     params.insert(
         "surface".to_owned(),
-        json!(if surface_panel.is_some() { "panel" } else { "tab" }),
+        json!(if surface_panel.is_some() {
+            "panel"
+        } else {
+            "tab"
+        }),
     );
     params.insert("panel".to_owned(), json!(surface_panel));
     params.insert("anchor".to_owned(), json!(surface_anchor));
@@ -1120,7 +1093,7 @@ impl Render for NshTab {
                 // 页面本体占满内容区，AI 侧栏只在展开时让出宽度。收起态以前由
                 // 侧栏自己渲染 size_full，会把页面挤成 0 宽（整个页面空白），
                 // 所以收起时改成 tab 上的右下角浮层按钮。
-                let mut row = gpui_component::h_flex()
+                let row = gpui_component::h_flex()
                     .size_full()
                     .min_w_0()
                     .min_h_0()
@@ -1132,10 +1105,7 @@ impl Render for NshTab {
                             .h_full()
                             .child(view.clone()),
                     );
-                // AI：收起时是右下角浮钮（绝对定位，不占布局），点开在右侧停靠。
-                if let Some(panel) = self.plugin_ai.clone() {
-                    row = row.child(panel);
-                }
+                // AI 由页面通过 `nativeComponent("navop.ai")` 显式接入。
                 root = root.child(row);
             }
             (None, Some(error)) => {
@@ -1179,7 +1149,9 @@ fn extension_icon(icon_path: Option<&std::path::Path>) -> gpui_component::Icon {
     use gpui_component::Icon;
     match icon_path {
         Some(path) if path.is_file() => Icon::default()
-            .path(one_core::storage::connection_icon::local_icon_asset_path(path))
+            .path(one_core::storage::connection_icon::local_icon_asset_path(
+                path,
+            ))
             .color(),
         _ => Icon::new(one_assets::IconName::ExtensionsLine),
     }
@@ -1409,7 +1381,17 @@ mod tests {
         );
     }
 
-    /// 光有拼法不够：装载页面的 `AppOptions` 必须真的把它传下去。少了这行，
+    /// AI 是页面显式选择的组件，不能随任何扩展 tab 自动创建。
+    #[test]
+    fn tabs_do_not_create_an_ai_panel_by_default() {
+        let source = include_str!("tab.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(!production.contains("PluginAiPanel::new("));
+        assert!(!production.contains("plugin-ai-fab"));
+        let native_component = include_str!("native_ai.rs");
+        assert!(native_component.contains("PluginAiPanel::new_embedded("));
+    }
+
     /// nsh 会静默退回系统目录，而这个测试是唯一会红的地方。
     #[test]
     fn app_options_pass_the_data_dir_to_the_page() {
