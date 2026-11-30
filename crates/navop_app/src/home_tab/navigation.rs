@@ -1,8 +1,10 @@
 use super::*;
 use crate::navigation_applications::NavigationApplication;
 
+#[cfg(any(test, feature = "nsh-host"))]
 pub(crate) const DEVELOPER_TOOLBOX_ID: &str = "com.navop.tools.developer-toolbox";
 
+#[cfg(feature = "nsh-host")]
 pub(crate) fn open_unified_json(
     window: &mut Window,
     cx: &mut Context<HomePage>,
@@ -44,9 +46,11 @@ impl HomePage {
             NavigationApplication::Notes => self.add_notes_tab(window, cx),
             NavigationApplication::Toolbox => self.add_toolbox_tab(window, cx),
             NavigationApplication::JsonFormatter => {
-                if !open_unified_json(window, cx, false) {
-                    self.add_json_formatter_tab(window, cx);
+                #[cfg(feature = "nsh-host")]
+                if open_unified_json(window, cx, false) {
+                    return;
                 }
+                self.add_json_formatter_tab(window, cx);
             }
             NavigationApplication::SessionLogs => {
                 let _ = app_kit::registry().open_tab(
