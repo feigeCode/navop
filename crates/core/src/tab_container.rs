@@ -5598,14 +5598,6 @@ struct SidebarResizeEventHandler {
     container: Entity<TabContainer>,
 }
 
-impl IntoElement for SidebarResizeEventHandler {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for SidebarResizeEventHandler {
     type RequestLayoutState = ();
     type PrepaintState = ();

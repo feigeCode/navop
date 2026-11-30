@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, Corners, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
-    IntoElement, LayoutId, Pixels, SharedString, Size, Style, TextRun, Window, fill, point, size,
+    LayoutId, Pixels, SharedString, Size, Style, TextRun, Window, fill, point, size,
 };
 
 use super::{MATCH_RADIUS, char_range_to_byte_range, find_highlight_color};
@@ -106,14 +106,6 @@ impl FindHighlightElement {
             segments,
             selection_color,
         }
-    }
-}
-
-impl IntoElement for FindHighlightElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
