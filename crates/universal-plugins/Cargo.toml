@@ -41,6 +41,7 @@ rust-i18n.workspace = true
 serde = { workspace = true, optional = true }
 serde_json.workspace = true
 smol.workspace = true
+tempfile = "3"
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
@@ -48,7 +49,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-tempfile = "3"
 
 [features]
 default = []

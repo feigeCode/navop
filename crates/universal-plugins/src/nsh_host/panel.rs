@@ -12,7 +12,7 @@ use gpui::{
     ParentElement, Render, Styled, Task, Window, div,
 };
 
-use super::{Trust, tab};
+use super::{Trust, permissions, tab};
 
 /// 一个扩展面板实例（`contributes.panels` 的一条已注册项）。
 ///
@@ -40,6 +40,7 @@ impl NshPanel {
         surface_theme: Option<nsh_platform_gpui::Theme>,
         service: crate::UniversalPluginService,
         trust: Trust,
+        permissions: permissions::SharedPermissionStore,
         dispatcher: super::dispatch::MainThread,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -52,6 +53,7 @@ impl NshPanel {
             surface_theme,
             service,
             trust,
+            permissions,
             dispatcher,
             cx,
         );
