@@ -8,13 +8,13 @@
 //! - 没有安装审批的扩展（本地复制安装）以及安装对话框没有披露的能力（页面在
 //!   `capabilities.json` 里自报的剪贴板）在首次打开时再确认一次。
 //!
-//! 批准身份 = 扩展 id + 版本 + 排序去重后的高风险权限 + 剪贴板能力，任一字段
-//! 变化都需要重新确认；拒绝只影响本次决定，不写入任何批准记录。记录文件损坏时
-//! fail-closed，且不会被覆盖。
+//! 批准身份 = 扩展 id + 排序去重后的高风险权限 + 剪贴板能力；**版本不进身份**，
+//! 升级只要能力集合没变就沿用同意、不再弹窗，能力集合变了才重新确认。拒绝只
+//! 影响本次决定，不写入任何批准记录。记录文件损坏时 fail-closed，且不会被覆盖。
 
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::Write as _,
     path::{Path, PathBuf},
     rc::Rc,
@@ -35,7 +35,10 @@ const PERMISSION_FILE_NAME: &str = "extension-permissions.json";
 /// GPUI 主线程共享的批准记录。tab 与 panel 使用同一个实例。
 pub type SharedPermissionStore = Rc<RefCell<PermissionStore>>;
 
-/// 一次敏感权限审批的完整身份；任一字段变化都需要重新确认。
+/// 一次敏感权限审批的完整身份。
+///
+/// 重新确认的触发条件是**高风险能力集合变化**（见 [`identity_key`]）；
+/// 只换版本号不重新确认：用户已经同意过这组能力，升级不该再问一遍。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRequest {
     pub extension_id: String,
@@ -61,39 +64,24 @@ struct PermissionFile {
 /// 已持久化的批准记录。损坏文件保留并阻止覆盖，避免把未知状态当成已批准。
 pub struct PermissionStore {
     path: PathBuf,
-    approvals: BTreeSet<PermissionIdentity>,
+    /// 键见 [`IdentityKey`]；值保留完整请求（含版本）用于回写文件。
+    approvals: BTreeMap<IdentityKey, PermissionRequest>,
     persistence_error: Option<String>,
 }
 
-/// 用可排序的身份字段存放记录，避免依赖 JSON 数组顺序。
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct PermissionIdentity {
-    extension_id: String,
-    extension_version: String,
-    high_risk_permissions: Vec<String>,
-    clipboard: bool,
-}
+/// 批准记录的键：扩展 + 高风险能力集合 + 剪贴板。
+///
+/// `extension_version` **不在**键里：同一扩展升级时只要高风险能力集合
+/// 没变，就沿用安装（或首次打开）时的同意，不再弹窗；只有能力集合变了
+/// ——例如新版新增一条 `fs:write` ——才会产生新键、重新确认。
+type IdentityKey = (String, Vec<String>, bool);
 
-impl From<PermissionRequest> for PermissionIdentity {
-    fn from(request: PermissionRequest) -> Self {
-        Self {
-            extension_id: request.extension_id,
-            extension_version: request.extension_version,
-            high_risk_permissions: request.high_risk_permissions,
-            clipboard: request.clipboard,
-        }
-    }
-}
-
-impl From<PermissionIdentity> for PermissionRequest {
-    fn from(identity: PermissionIdentity) -> Self {
-        Self {
-            extension_id: identity.extension_id,
-            extension_version: identity.extension_version,
-            high_risk_permissions: identity.high_risk_permissions,
-            clipboard: identity.clipboard,
-        }
-    }
+fn identity_key(request: &PermissionRequest) -> IdentityKey {
+    (
+        request.extension_id.clone(),
+        request.high_risk_permissions.clone(),
+        request.clipboard,
+    )
 }
 
 impl PermissionStore {
@@ -119,7 +107,7 @@ impl PermissionStore {
                 tracing::warn!(path = %path.display(), error = %message, "NSH 扩展权限批准记录不可用，已停止自动授权");
                 Self {
                     path,
-                    approvals: BTreeSet::new(),
+                    approvals: BTreeMap::new(),
                     persistence_error: Some(message),
                 }
             }
@@ -157,7 +145,7 @@ impl PermissionStore {
                     .map(|elapsed| elapsed.as_nanos())
                     .unwrap_or_default(),
             )),
-            approvals: BTreeSet::new(),
+            approvals: BTreeMap::new(),
             persistence_error: None,
         }
     }
@@ -165,9 +153,7 @@ impl PermissionStore {
     pub fn is_approved(&self, request: &PermissionRequest) -> bool {
         request.needs_approval()
             && self.persistence_error.is_none()
-            && self
-                .approvals
-                .contains(&PermissionIdentity::from(request.clone()))
+            && self.approvals.contains_key(&identity_key(request))
     }
 
     /// 只允许 UI 的「允许」分支调用；拒绝路径不得调用本方法。
@@ -179,14 +165,13 @@ impl PermissionStore {
             bail!("扩展权限批准记录不可用，不能授权：{error}");
         }
 
-        // 同一扩展只保留当前身份；旧版本或旧权限集合不再隐式匹配。
+        // 同一扩展只保留当前身份；旧权限集合不再隐式匹配（版本不进键）。
         self.approvals
-            .retain(|approval| approval.extension_id != request.extension_id);
-        self.approvals
-            .insert(PermissionIdentity::from(request.clone()));
+            .retain(|(extension_id, _, _), _| extension_id != &request.extension_id);
+        let key = identity_key(request);
+        self.approvals.insert(key.clone(), request.clone());
         if let Err(error) = self.persist() {
-            self.approvals
-                .retain(|approval| approval.extension_id != request.extension_id);
+            self.approvals.remove(&key);
             return Err(error);
         }
         Ok(())
@@ -195,12 +180,7 @@ impl PermissionStore {
     fn persist(&self) -> Result<()> {
         let file = PermissionFile {
             version: PERMISSION_FILE_VERSION,
-            approvals: self
-                .approvals
-                .iter()
-                .cloned()
-                .map(PermissionRequest::from)
-                .collect(),
+            approvals: self.approvals.values().cloned().collect(),
         };
         let bytes = serde_json::to_vec_pretty(&file).context("序列化 NSH 扩展权限批准记录失败")?;
         atomic_write(&self.path, &bytes).with_context(|| {
@@ -340,9 +320,9 @@ fn read_json(path: &Path) -> Result<serde_json::Value> {
         .with_context(|| format!("解析 {} 失败，已阻止打开", path.display()))
 }
 
-fn read_approvals(path: &Path) -> Result<BTreeSet<PermissionIdentity>> {
+fn read_approvals(path: &Path) -> Result<BTreeMap<IdentityKey, PermissionRequest>> {
     if !path.exists() {
-        return Ok(BTreeSet::new());
+        return Ok(BTreeMap::new());
     }
     let bytes = std::fs::read(path)
         .with_context(|| format!("读取 NSH 扩展权限批准记录失败（{}）", path.display()))?;
@@ -355,11 +335,11 @@ fn read_approvals(path: &Path) -> Result<BTreeSet<PermissionIdentity>> {
             path.display()
         );
     }
-    Ok(file
-        .approvals
-        .into_iter()
-        .map(PermissionIdentity::from)
-        .collect())
+    let mut approvals = BTreeMap::new();
+    for request in file.approvals {
+        approvals.entry(identity_key(&request)).or_insert(request);
+    }
+    Ok(approvals)
 }
 
 /// 同目录临时文件 + 原子替换；临时文件由 tempfile 安全创建并在失败时清理。
@@ -390,7 +370,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use super::*;
 
@@ -464,12 +444,13 @@ mod tests {
     }
 
     #[test]
-    fn version_or_permission_change_invalidates_approval() {
+    fn version_bump_keeps_approval_but_new_permission_requires_approval() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = PermissionStore::open_at(directory.path().join(PERMISSION_FILE_NAME));
         let request = high_risk_request(directory.path());
         store.approve(&request).unwrap();
 
+        // 升级只换版本号：用户同意的是这组能力，不该再问一遍。
         let new_version = request_for(&contribution(
             directory.path(),
             "1.0.1",
@@ -477,11 +458,12 @@ mod tests {
         ))
         .unwrap()
         .unwrap();
-        assert!(!store.is_approved(&new_version));
+        assert!(store.is_approved(&new_version));
 
+        // 新版多要一条高风险权限：能力集合变了，必须重新确认。
         let new_permissions = request_for(&contribution(
             directory.path(),
-            "1.0.0",
+            "1.0.1",
             &["fs:read:~", "fs:write:~/Documents", "net:tcp:*:443"],
         ))
         .unwrap()
