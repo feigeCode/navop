@@ -31,15 +31,67 @@ pub struct ExtensionPanelSpec {
     pub placement: SidebarPlacement,
 }
 
+/// 面板所在的「当前连接」上下文。
+///
+/// 终端侧栏属于某一台终端（本地的或 SSH 的），扩展面板因此天然绑定
+/// 那台终端的连接，而不是让用户在一个面板里再挑一次连接。侧栏在打开
+/// 面板 / 过滤面板时把这份上下文交给宿主，宿主写进 `host.params.context`，
+/// 页面从 `params.context` 读——切连接只发生在终端层，面板只跟随。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TerminalPanelContext {
+    /// 当前终端的会话 id（即 `Terminal.list()` 的 `sessionId`）。
+    ///
+    /// 终端尚未连上时为空；SSH 重连后会话 id 会变，所以页面还要用
+    /// `connection_id` 兜底重新定位。
+    pub session_id: Option<String>,
+    /// 当前终端所属的连接 id；本地终端为空。
+    pub connection_id: Option<i64>,
+    /// 连接形态（`Local` / `Ssh`），与 `TerminalSession.kind` 同源。
+    pub connection_kind: Option<String>,
+    /// 连接标签（连接名或主机名），只在会话查询拿不到标题时兜底展示。
+    pub label: Option<String>,
+}
+
+impl TerminalPanelContext {
+    /// 写进 `host.params.context` 的启动上下文。
+    ///
+    /// 字段名与 `navop.terminal` 的 `TerminalSession` 对齐：`sessionId` 定位精确
+    /// 会话，`connectionId` 在 SSH 重连换掉会话 id 后仍能找回同一台机器。
+    /// 页面只认这一份上下文，不再自己挑连接。
+    pub fn launch_context(&self) -> serde_json::Value {
+        let mut payload = serde_json::Map::new();
+        if let Some(session_id) = self.session_id.as_deref() {
+            payload.insert("sessionId".into(), session_id.into());
+        }
+        if let Some(connection_id) = self.connection_id {
+            payload.insert("connectionId".into(), connection_id.into());
+        }
+        if let Some(kind) = self.connection_kind.as_deref() {
+            payload.insert("connectionKind".into(), kind.into());
+        }
+        if let Some(label) = self.label.as_deref() {
+            payload.insert("label".into(), label.into());
+        }
+        serde_json::Value::Object(payload)
+    }
+}
+
 /// 终端扩展面板宿主：由 navop_app 实现。
 pub trait TerminalExtensionPanelHost: Send + Sync {
     /// 当前可用的扩展面板（已按 when 过滤、按 order 排序）。
-    fn panels(&self, cx: &App) -> Vec<ExtensionPanelSpec>;
+    fn panels(&self, context: &TerminalPanelContext, cx: &App) -> Vec<ExtensionPanelSpec>;
 
     /// 打开（或创建）指定面板的视图。首次打开时创建，之后复用同一实体。
     ///
+    /// `context` 是面板所属终端的当前连接：页面据此锁定连接，不再提供切换。
     /// `colors` 是终端自己的色板：面板要按它渲染，跟终端看起来是一体的。
-    fn open_panel(&self, id: &str, colors: &TerminalColors, cx: &mut App) -> Option<AnyView>;
+    fn open_panel(
+        &self,
+        id: &str,
+        context: &TerminalPanelContext,
+        colors: &TerminalColors,
+        cx: &mut App,
+    ) -> Option<AnyView>;
 }
 
 /// 全局注册表：持有宿主实现。
@@ -53,9 +105,12 @@ pub fn init_terminal_extension_panels(host: Arc<dyn TerminalExtensionPanelHost>,
 }
 
 /// 读取当前注册的扩展面板规格（未注册返回空）。
-pub fn terminal_extension_panel_specs(cx: &App) -> Vec<ExtensionPanelSpec> {
+pub fn terminal_extension_panel_specs(
+    context: &TerminalPanelContext,
+    cx: &App,
+) -> Vec<ExtensionPanelSpec> {
     match cx.try_global::<GlobalTerminalExtensionPanels>() {
-        Some(global) => global.0.panels(cx),
+        Some(global) => global.0.panels(context, cx),
         None => Vec::new(),
     }
 }
@@ -63,11 +118,59 @@ pub fn terminal_extension_panel_specs(cx: &App) -> Vec<ExtensionPanelSpec> {
 /// 请求宿主打开指定扩展面板视图（未注册返回 None）。
 pub fn open_terminal_extension_panel(
     id: &str,
+    context: &TerminalPanelContext,
     colors: &TerminalColors,
     cx: &mut App,
 ) -> Option<AnyView> {
     let host = cx
         .try_global::<GlobalTerminalExtensionPanels>()
         .map(|global| global.0.clone())?;
-    host.open_panel(id, colors, cx)
+    host.open_panel(id, context, colors, cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TerminalPanelContext;
+
+    #[test]
+    fn launch_context_carries_the_terminal_connection() {
+        let context = TerminalPanelContext {
+            session_id: Some("ssh-terminal-7-abc".into()),
+            connection_id: Some(7),
+            connection_kind: Some("Ssh".into()),
+            label: Some("prod".into()),
+        };
+        assert_eq!(
+            context.launch_context(),
+            serde_json::json!({
+                "sessionId": "ssh-terminal-7-abc",
+                "connectionId": 7,
+                "connectionKind": "Ssh",
+                "label": "prod",
+            })
+        );
+    }
+
+    #[test]
+    fn launch_context_omits_missing_fields() {
+        // 本地终端没有连接 id；终端还没连上时连会话 id 也没有。
+        let local = TerminalPanelContext {
+            session_id: Some("local-terminal-abc".into()),
+            connection_id: None,
+            connection_kind: Some("Local".into()),
+            label: Some("本地终端".into()),
+        };
+        assert_eq!(
+            local.launch_context(),
+            serde_json::json!({
+                "sessionId": "local-terminal-abc",
+                "connectionKind": "Local",
+                "label": "本地终端",
+            })
+        );
+        assert_eq!(
+            TerminalPanelContext::default().launch_context(),
+            serde_json::json!({})
+        );
+    }
 }
