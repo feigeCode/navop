@@ -215,7 +215,11 @@ impl PermissionStore {
 fn default_path() -> PathBuf {
     one_core::app_dirs::data_dir()
         .map(|directory| directory.join(PERMISSION_FILE_NAME))
-        .unwrap_or_else(|| std::env::temp_dir().join("navop").join(PERMISSION_FILE_NAME))
+        .unwrap_or_else(|| {
+            std::env::temp_dir()
+                .join("navop")
+                .join(PERMISSION_FILE_NAME)
+        })
 }
 
 /// 把一次已经得到的同意写进批准记录。
@@ -450,7 +454,10 @@ mod tests {
         let mut store = PermissionStore::open_at(path.clone());
         assert!(!store.is_approved(&request));
 
-        record_approval(&request).unwrap();
+        // 安装流程用另一个 store 实例写盘（`record_approval` 打开的是默认
+        // 路径），共享实例必须显式 reload 才能看到新的批准。
+        let mut installer = PermissionStore::open_at(path.clone());
+        installer.approve(&request).unwrap();
         assert!(!store.is_approved(&request));
         store.reload();
         assert!(store.is_approved(&request));
