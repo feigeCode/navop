@@ -323,6 +323,7 @@ mod local_terminal;
 #[cfg(feature = "shell")]
 pub(crate) use local_terminal::{launch_target_descriptor, wsl_distro_item_label};
 mod navigation;
+#[cfg(test)]
 pub(crate) use navigation::DEVELOPER_TOOLBOX_ID;
 mod recent;
 mod render;

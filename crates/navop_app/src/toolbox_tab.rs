@@ -1,8 +1,7 @@
-//! Built-in tools use a registry so contributions do not change the home menu.
 //! Extension tools (`contributes.shellViews` with `surface: "toolbox"`) are
-//! appended under their categories; connection-style extensions never appear
+//! listed under their categories; connection-style extensions never appear
 //! here — they belong to `contributes.connections`.
-use crate::{home_tab::HomePage, navigation_applications::NavigationApplication};
+use crate::home_tab::HomePage;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -22,20 +21,6 @@ use rust_i18n::t;
 pub(crate) mod shortcuts;
 use shortcuts::ToolShortcutTarget;
 pub(crate) use shortcuts::open_from_shortcut;
-
-#[derive(Clone)]
-pub(crate) struct ToolEntry {
-    pub id: &'static str,
-    pub title: SharedString,
-    pub description: SharedString,
-    pub icon: IconName,
-    pub launch: ToolLaunch,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ToolLaunch {
-    OpenTab(NavigationApplication),
-}
 
 /// 扩展贡献的 toolbox shell 视图（surface: "toolbox"）。
 pub(crate) struct ExtensionTool {
@@ -91,24 +76,18 @@ pub(crate) fn extension_tools(cx: &App) -> Vec<ExtensionTool> {
         .collect()
 }
 
-pub(crate) fn registered_tools(_cx: &App) -> Vec<ToolEntry> {
-    builtin_tools()
-}
-
-fn builtin_tools() -> Vec<ToolEntry> {
-    // JSON 由开发工具扩展提供；旧 NavigationApplication 仅保留深链/快捷键兼容。
-    Vec::new()
-}
-
 pub(crate) struct ToolboxTab {
-    home: Entity<HomePage>,
     focus_handle: FocusHandle,
     search_input: Entity<InputState>,
     tool_search: String,
     shortcut_capture: Entity<shortcuts::ToolShortcutCaptureState>,
 }
 impl ToolboxTab {
-    pub(crate) fn new(home: Entity<HomePage>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        _home: Entity<HomePage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("搜索工具…")
@@ -125,7 +104,6 @@ impl ToolboxTab {
         cx.observe(&shortcut_capture, |_, _, cx| cx.notify())
             .detach();
         Self {
-            home,
             focus_handle: cx.focus_handle(),
             search_input,
             tool_search: String::new(),
@@ -151,120 +129,6 @@ impl TabContent for ToolboxTab {
     }
 }
 impl ToolboxTab {
-    /// 内置工具卡片。
-    fn render_tool_card(&self, tool: ToolEntry, cx: &Context<Self>) -> impl IntoElement {
-        let home = self.home.clone();
-        let menu_home = self.home.clone();
-        let menu_tool = tool.clone();
-        let target = ToolShortcutTarget::Builtin(tool.id.to_string());
-        let shortcut_state = self.shortcut_capture.clone();
-        let shortcut_badges = shortcuts::render_current_shortcuts(cx, &target);
-        let has_shortcut = !shortcuts::current_shortcuts(cx, &target).is_empty();
-        let accent = cx.theme().accent;
-        let accent_soft = cx.theme().accent.opacity(0.12);
-        v_flex()
-            .id(SharedString::from(format!("tool-{}", tool.id)))
-            .w(gpui::rems(18.0))
-            .min_h(gpui::rems(7.5))
-            .flex_shrink_0()
-            .p_3()
-            .gap_2()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
-            .cursor_pointer()
-            .hover(move |style| style.border_color(accent))
-            .child(
-                div()
-                    .w(px(32.0))
-                    .h(px(32.0))
-                    .rounded(px(8.0))
-                    .bg(accent_soft)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        gpui_component::Icon::new(tool.icon)
-                            .with_size(one_ui::IconSize::Large)
-                            .text_color(accent),
-                    ),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(tool.title),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(tool.description),
-            )
-            .when_some(shortcut_badges, |this, badges| this.child(badges))
-            .on_click(move |_, window, cx| {
-                let ToolLaunch::OpenTab(application) = tool.launch;
-                home.update(cx, |home, cx| {
-                    home.activate_navigation_application(application, window, cx)
-                });
-            })
-            .context_menu(move |menu, _window, _cx| {
-                let mut menu = menu
-                    .item(
-                        PopupMenuItem::new(t!("Home.toolbox_open").to_string()).on_click({
-                            let home = menu_home.clone();
-                            let tool = menu_tool.clone();
-                            move |_, window, cx| {
-                                let ToolLaunch::OpenTab(application) = tool.launch;
-                                home.update(cx, |home, cx| {
-                                    home.activate_navigation_application(application, window, cx)
-                                });
-                            }
-                        }),
-                    )
-                    .item(
-                        PopupMenuItem::new(t!("Home.toolbox_open_new_tab").to_string()).on_click({
-                            let home = menu_home.clone();
-                            let tool = menu_tool.clone();
-                            move |_, window, cx| {
-                                let ToolLaunch::OpenTab(application) = tool.launch;
-                                home.update(cx, |home, cx| {
-                                    home.open_navigation_application_in_new_tab(
-                                        application,
-                                        window,
-                                        cx,
-                                    )
-                                });
-                            }
-                        }),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new(t!("Home.toolbox_bind_shortcut").to_string()).on_click(
-                            {
-                                let state = shortcut_state.clone();
-                                let target = target.clone();
-                                move |_, window, cx| {
-                                    shortcuts::begin_capture(&state, target.clone(), window, cx)
-                                }
-                            },
-                        ),
-                    );
-                if has_shortcut {
-                    menu = menu.item(
-                        PopupMenuItem::new(t!("Home.toolbox_clear_shortcut").to_string()).on_click(
-                            {
-                                let target = target.clone();
-                                move |_, _, cx| shortcuts::clear_shortcut(&target, cx)
-                            },
-                        ),
-                    );
-                }
-                menu
-            })
-    }
-
     /// 扩展工具卡片的图标：声明了且文件存在就用扩展自己的图标（原色），
     /// 否则退回内置占位图标。
     fn extension_tool_icon(
@@ -452,21 +316,9 @@ impl ToolboxTab {
 impl Render for ToolboxTab {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.tool_search.trim().to_lowercase();
-        let builtin_tools = registered_tools(cx)
-            .into_iter()
-            .filter(|tool| {
-                query.is_empty()
-                    || tool.title.to_lowercase().contains(&query)
-                    || tool.description.to_lowercase().contains(&query)
-                    || tool.id.contains(&query)
-            })
-            .collect::<Vec<_>>();
         let extension_tools = self.filtered_extension_tools(cx);
-        let has_results = !builtin_tools.is_empty() || !extension_tools.is_empty();
+        let has_results = !extension_tools.is_empty();
         let mut tools = h_flex().w_full().flex_wrap().gap_3();
-        for tool in builtin_tools {
-            tools = tools.child(self.render_tool_card(tool, cx));
-        }
         for tool in &extension_tools {
             tools = tools.child(self.render_extension_tool_card(tool, cx));
         }
@@ -537,7 +389,10 @@ mod tests {
     use super::*;
     #[test]
     fn json_is_served_by_the_unified_developer_toolbox() {
-        assert!(builtin_tools().is_empty());
+        assert_eq!(
+            shortcuts::LEGACY_JSON_APPLICATION,
+            crate::navigation_applications::NavigationApplication::JsonFormatter,
+        );
         assert_eq!(
             crate::home_tab::DEVELOPER_TOOLBOX_ID,
             "com.navop.tools.developer-toolbox"
