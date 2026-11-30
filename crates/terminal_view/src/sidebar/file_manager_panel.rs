@@ -175,7 +175,9 @@ enum TransferOperation {
 fn global_transfer_action(operation: &SftpTransferOperation) -> Option<TransferAction> {
     match operation {
         SftpTransferOperation::Upload => Some(TransferAction::Upload),
-        SftpTransferOperation::Download => Some(TransferAction::Download),
+        SftpTransferOperation::Download | SftpTransferOperation::DownloadArchive => {
+            Some(TransferAction::Download)
+        }
         SftpTransferOperation::DeleteRemote => None,
     }
 }
@@ -6357,7 +6359,9 @@ impl FileManagerPanel {
             let snapshot = executor.active_for_connection(&self.upload_connection_identity)?;
             let icon = match snapshot.operation {
                 SftpTransferOperation::Upload => IconName::ArrowUp,
-                SftpTransferOperation::Download => IconName::ArrowDown,
+                SftpTransferOperation::Download | SftpTransferOperation::DownloadArchive => {
+                    IconName::ArrowDown
+                }
                 SftpTransferOperation::DeleteRemote => IconName::Remove,
             };
             Some(TransferProgressView {
@@ -6998,10 +7002,11 @@ mod tests {
     use sftp::DirectoryConflictPolicy;
     use sftp::ProgressCallback;
     use sftp_transfer::{
-        MAX_CONCURRENT_TRANSFERS_PER_CONNECTION, SftpConnectionIdentity, SftpDeleteRemoteExecution,
-        SftpDownloadExecution, SftpRemoteDeleteEntry, SftpTransferEvent, SftpTransferExecutor,
-        SftpTransferId, SftpTransferOperation, SftpTransferProvider, SftpTransferState,
-        SftpUploadConnection, SftpUploadExecution, delete_remote_task_key,
+        MAX_CONCURRENT_TRANSFERS_PER_CONNECTION, SftpArchiveDownloadExecution,
+        SftpConnectionIdentity, SftpDeleteRemoteExecution, SftpDownloadExecution,
+        SftpRemoteDeleteEntry, SftpTransferEvent, SftpTransferExecutor, SftpTransferId,
+        SftpTransferOperation, SftpTransferProvider, SftpTransferState, SftpUploadConnection,
+        SftpUploadExecution, delete_remote_task_key,
     };
     use ssh::{HostKeyVerifier, SshAuth, SshConnectConfig, SshSessionManager};
     use std::collections::{HashMap, HashSet};
@@ -7332,6 +7337,7 @@ mod tests {
     enum FileManagerTestOperation {
         Upload,
         Download,
+        ArchiveDownload,
         DeleteRemote,
     }
 
@@ -7440,6 +7446,21 @@ mod tests {
                 execution.id,
                 FileManagerTestOperation::Download,
                 execution.remote_path,
+                None,
+                execution.cancelled,
+            )
+            .await
+        }
+
+        async fn download_archive(
+            &self,
+            execution: SftpArchiveDownloadExecution,
+            _progress: ProgressCallback,
+        ) -> Result<()> {
+            self.run(
+                execution.id,
+                FileManagerTestOperation::ArchiveDownload,
+                execution.remote_dir,
                 None,
                 execution.cancelled,
             )

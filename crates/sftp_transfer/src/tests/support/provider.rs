@@ -13,8 +13,9 @@ use sftp::ProgressCallback;
 use tokio::sync::oneshot;
 
 use super::super::super::{
-    SftpDeleteRemoteExecution, SftpDownloadExecution, SftpRemoteDeleteEntry, SftpTransferId,
-    SftpTransferProvider, SftpUploadConnection, SftpUploadExecution,
+    SftpArchiveDownloadExecution, SftpDeleteRemoteExecution, SftpDownloadExecution,
+    SftpRemoteDeleteEntry, SftpTransferId, SftpTransferProvider, SftpUploadConnection,
+    SftpUploadExecution,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +28,7 @@ pub(crate) enum TestConnectionSourceKind {
 pub(crate) enum TestTransferOperation {
     Upload,
     Download,
+    DownloadArchive,
     DeleteRemote,
 }
 
@@ -185,6 +187,26 @@ impl SftpTransferProvider for TestProvider {
                 remote_path: execution.remote_path,
                 local_path: execution.local_path,
                 is_dir: execution.is_dir,
+                cancelled: execution.cancelled,
+            },
+            progress,
+        )
+        .await
+    }
+
+    async fn download_archive(
+        &self,
+        execution: SftpArchiveDownloadExecution,
+        progress: ProgressCallback,
+    ) -> Result<()> {
+        self.run(
+            TestExecution {
+                id: execution.id,
+                operation: TestTransferOperation::DownloadArchive,
+                connection_source: execution.connection_source,
+                remote_path: String::new(),
+                local_path: execution.local_path,
+                is_dir: false,
                 cancelled: execution.cancelled,
             },
             progress,

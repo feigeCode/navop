@@ -345,6 +345,7 @@ pub struct FileListPanel {
     is_remote: bool,
     drag_source: DragSource,
     opposite_is_remote: bool,
+    server_archive_supported: bool,
 
     items: Vec<FileItem>,
     filtered_indices: Vec<usize>,
@@ -419,6 +420,7 @@ impl FileListPanel {
                 DragSource::LocalLeft
             },
             opposite_is_remote: false,
+            server_archive_supported: false,
             items: Vec::new(),
             filtered_indices: Vec::new(),
             selected_indices: HashSet::new(),
@@ -454,6 +456,14 @@ impl FileListPanel {
             return;
         }
         self.opposite_is_remote = is_remote;
+        cx.notify();
+    }
+
+    pub fn set_server_archive_supported(&mut self, supported: bool, cx: &mut Context<Self>) {
+        if self.server_archive_supported == supported {
+            return;
+        }
+        self.server_archive_supported = supported;
         cx.notify();
     }
 
@@ -1362,7 +1372,10 @@ impl FileListPanel {
         // 远程端点：下载或服务器间传输。
         if is_remote {
             let view_download = view_ref.clone();
-            let (label, icon) = match transfer_menu_action(source, opposite_is_remote) {
+            let transfer_action = transfer_menu_action(source, opposite_is_remote);
+            let can_download_archive = matches!(transfer_action, TransferMenuAction::Download)
+                && view.read(cx).server_archive_supported;
+            let (label, icon) = match transfer_action {
                 TransferMenuAction::Download => {
                     (t!("Common.download").to_string(), IconName::ArrowDown)
                 }
@@ -1387,6 +1400,20 @@ impl FileListPanel {
                         });
                     })),
             );
+            if can_download_archive {
+                let view_archive_download = view_ref.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(t!("File.download_archive").to_string())
+                        .icon(IconName::Archive)
+                        .on_click(window.listener_for(
+                            &view_archive_download,
+                            move |this, _, _, cx| {
+                                this.select_context_target(filtered_ix, cx);
+                                cx.emit(FileListPanelEvent::DownloadArchive);
+                            },
+                        )),
+                );
+            }
 
             if capabilities.supports_remote_editing && !is_dir {
                 let view_edit = view_ref.clone();
@@ -1658,6 +1685,8 @@ pub enum FileListPanelEvent {
         target_path: String,
         items: DraggedFileItems,
     },
+    /// 在服务器端打包当前选中的文件/文件夹后下载
+    DownloadArchive,
     Edit {
         full_path: String,
     },

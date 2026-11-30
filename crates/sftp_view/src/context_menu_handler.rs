@@ -491,6 +491,11 @@ impl ContextMenuHandler for SftpView {
                     self.download_selected(window, cx);
                 }
             }
+            FileListPanelEvent::DownloadArchive => {
+                if self.left_remote.is_none() {
+                    self.download_selected_archive(window, cx);
+                }
+            }
             FileListPanelEvent::Edit { full_path } => {
                 self.open_remote_file(full_path.clone(), window, cx);
             }

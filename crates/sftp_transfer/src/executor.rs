@@ -17,9 +17,9 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 use super::cancellation_watcher::CancellationWatcherGuard;
 use super::{
-    SftpConnectionIdentity, SftpDeleteRemoteRequest, SftpDownloadRequest, SftpTransferEvent,
-    SftpTransferId, SftpTransferProvider, SftpTransferSnapshot, SftpTransferState,
-    SftpUploadRequest,
+    SftpArchiveDownloadRequest, SftpConnectionIdentity, SftpDeleteRemoteRequest,
+    SftpDownloadRequest, SftpTransferEvent, SftpTransferId, SftpTransferProvider,
+    SftpTransferSnapshot, SftpTransferState, SftpUploadRequest,
     history::CompletedTransferHistory,
     operation::{TransferRequest, execute_transfer},
     progress::create_progress_bridge,
@@ -120,6 +120,22 @@ impl SftpTransferExecutor {
 
     pub fn reserve_download(&mut self, request: SftpDownloadRequest) -> SftpTransferReservation {
         self.reserve_request(TransferRequest::Download(request))
+    }
+
+    pub fn submit_download_archive(
+        &mut self,
+        request: SftpArchiveDownloadRequest,
+        cx: &mut Context<Self>,
+    ) -> SftpTransferId {
+        let reservation = self.reserve_download_archive(request);
+        self.commit_own_reservation(reservation, cx)
+    }
+
+    pub fn reserve_download_archive(
+        &mut self,
+        request: SftpArchiveDownloadRequest,
+    ) -> SftpTransferReservation {
+        self.reserve_request(TransferRequest::DownloadArchive(request))
     }
 
     pub fn submit_delete_remote(
