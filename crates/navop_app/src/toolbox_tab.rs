@@ -96,13 +96,8 @@ pub(crate) fn registered_tools(_cx: &App) -> Vec<ToolEntry> {
 }
 
 fn builtin_tools() -> Vec<ToolEntry> {
-    vec![ToolEntry {
-        id: "json-formatter",
-        title: t!("Home.json_formatter").into(),
-        description: t!("Home.toolbox_json_description").into(),
-        icon: IconName::Json,
-        launch: ToolLaunch::OpenTab(NavigationApplication::JsonFormatter),
-    }]
+    // JSON 由开发工具扩展提供；旧 NavigationApplication 仅保留深链/快捷键兼容。
+    Vec::new()
 }
 
 pub(crate) struct ToolboxTab {
@@ -541,13 +536,11 @@ impl Render for ToolboxTab {
 mod tests {
     use super::*;
     #[test]
-    fn builtin_registry_routes_json_to_the_existing_deduplicated_application() {
-        let tools = builtin_tools();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].id, "json-formatter");
+    fn json_is_served_by_the_unified_developer_toolbox() {
+        assert!(builtin_tools().is_empty());
         assert_eq!(
-            tools[0].launch,
-            ToolLaunch::OpenTab(NavigationApplication::JsonFormatter)
+            crate::home_tab::navigation::DEVELOPER_TOOLBOX_ID,
+            "com.navop.tools.developer-toolbox"
         );
     }
 

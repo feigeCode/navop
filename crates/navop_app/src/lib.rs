@@ -631,6 +631,12 @@ where
         // （连同 `nsh/base`，否则页面连 `View` 都没有）。
         #[cfg(feature = "nsh-host")]
         universal_plugins::install_native_api();
+        #[cfg(feature = "nsh-host")]
+        universal_plugins::register_native_component(
+            json_view::NATIVE_COMPONENT,
+            std::rc::Rc::new(|context| json_view::component(context.component)),
+            cx,
+        );
         // navop.db 能力面：把数据库状态交给 nsh 宿主（tokio 线程上的
         // 扩展页面 SQL 调用经它执行；DataDomain::init 已装好 global）。
         // `db` 依赖只在 `database` feature 下存在；navop-shell 这类

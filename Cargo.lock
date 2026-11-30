@@ -6956,6 +6956,7 @@ version = "0.15.2"
 dependencies = [
  "gpui-component",
  "gpui-fast",
+ "nsh-platform-gpui",
  "one-core",
  "ropey 2.0.0-beta.1",
  "rust-i18n",
