@@ -17,6 +17,41 @@ pub(crate) const EXTENSION_KINDS: [ExtensionKind; 4] = [
     ExtensionKind::Composite,
 ];
 
+/// 「有更新」chip 固定排在分类 chips 末尾，且只在市场模式出现。
+///
+/// 它和「全部」的 kind 都是 `None`，因此不能靠 kind 区分；渲染与点击都走这一个判定，
+/// 避免两边对 chip 的识别出现偏差。
+pub(crate) fn kind_chip_is_updates_only(
+    is_marketplace: bool,
+    index: usize,
+    entry_count: usize,
+    kind: Option<ExtensionKind>,
+) -> bool {
+    is_marketplace && kind.is_none() && index + 1 == entry_count
+}
+
+/// 分类 chips 点击后对过滤状态的影响。
+///
+/// 「全部」与「有更新」的 kind 都是 `None`，只能由 `updates_only_chip` 区分：
+/// - 点「有更新」：切换有更新过滤；开启时清掉分类选择，避免两类过滤相乘后出现空列表；
+/// - 点其它 chip（含「全部」）：设置分类并退出有更新过滤。
+pub(crate) fn apply_kind_chip_click(
+    selected_kind: &mut Option<ExtensionKind>,
+    updates_only: &mut bool,
+    kind: Option<ExtensionKind>,
+    updates_only_chip: bool,
+) {
+    if updates_only_chip {
+        *updates_only = !*updates_only;
+        if *updates_only {
+            *selected_kind = None;
+        }
+        return;
+    }
+    *selected_kind = kind;
+    *updates_only = false;
+}
+
 /// Market 分区：`kind` 为 `None` 表示扁平结果列表（搜索/有更新）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MarketplaceSection {
@@ -388,5 +423,66 @@ mod tests {
     #[test]
     fn empty_marketplace_filter_yields_no_sections() {
         assert!(marketplace_sections(Vec::new(), None, "", false).is_empty());
+    }
+
+    #[test]
+    fn only_last_marketplace_chip_is_the_updates_filter() {
+        // 全部 + 四类 + 有更新：只有末尾的 None kind 项是「有更新」。
+        let entry_count = EXTENSION_KINDS.len() + 2;
+        assert!(kind_chip_is_updates_only(
+            true,
+            entry_count - 1,
+            entry_count,
+            None
+        ));
+        // 「全部」同样是 None kind，但不是末尾项。
+        assert!(!kind_chip_is_updates_only(true, 0, entry_count, None));
+        // 具体分类 chip 不参与该判定。
+        assert!(!kind_chip_is_updates_only(
+            true,
+            1,
+            entry_count,
+            Some(EXTENSION_KINDS[0])
+        ));
+        // 已安装页没有「有更新」chip。
+        assert!(!kind_chip_is_updates_only(
+            false,
+            entry_count - 1,
+            entry_count,
+            None
+        ));
+    }
+
+    #[test]
+    fn kind_chip_click_toggles_updates_filter_and_clears_kind() {
+        // 点「有更新」：开启过滤，并清掉已选分类，避免两个过滤相乘后落到空列表。
+        let mut kind = Some(ExtensionKind::DatabaseDriver);
+        let mut updates_only = false;
+        apply_kind_chip_click(&mut kind, &mut updates_only, None, true);
+        assert_eq!((None, true), (kind, updates_only));
+
+        // 再点一次「有更新」：关闭过滤。
+        apply_kind_chip_click(&mut kind, &mut updates_only, None, true);
+        assert_eq!((None, false), (kind, updates_only));
+
+        // 点「全部」：退出有更新过滤（此前 kind=None 分支漏了这一步）。
+        let mut kind = None;
+        let mut updates_only = true;
+        apply_kind_chip_click(&mut kind, &mut updates_only, None, false);
+        assert_eq!((None, false), (kind, updates_only));
+
+        // 点具体分类：选中分类并退出有更新过滤。
+        let mut kind = None;
+        let mut updates_only = true;
+        apply_kind_chip_click(
+            &mut kind,
+            &mut updates_only,
+            Some(ExtensionKind::Composite),
+            false,
+        );
+        assert_eq!(
+            (Some(ExtensionKind::Composite), false),
+            (kind, updates_only)
+        );
     }
 }
