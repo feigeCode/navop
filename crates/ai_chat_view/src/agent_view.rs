@@ -238,6 +238,8 @@ pub type ContextAttachmentProvider = Arc<dyn Fn(&App) -> Option<ContextAttachmen
 
 const MAX_CACHED_SESSION_TRANSCRIPTS: usize = 32;
 const MAX_RUNTIME_EVENT_BATCH_SIZE: usize = 64;
+/// 流式 UI 最多约每 120ms 提交一次；运行事件仍逐条归约，终态不等待。
+const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(120);
 
 fn runtime_event_matches_session(event: &RuntimeEvent, session_filter: Option<&SessionId>) -> bool {
     session_filter.is_none_or(|session_id| {
@@ -298,6 +300,221 @@ fn collect_ready_runtime_events(
         }
     }
     batch
+}
+
+/// 收取一个流式展示帧。事件转录仍逐条执行；这里只限制 UI 提交的频率。
+///
+/// 终态 / 审批就绪时会带着已经积累的增量立即返回。通道 closed 时也要先交出
+/// 已收到的事件，下一圈才退出，不能丢掉最后一条终态。
+async fn receive_runtime_frame(
+    rx: &mut RuntimeEventReceiver,
+    session_filter: Option<&SessionId>,
+) -> Option<RuntimeEventBatch> {
+    let first = match rx.recv().await {
+        Ok(event) => event,
+        Err(RecvError::Lagged(skipped)) => {
+            return Some(RuntimeEventBatch {
+                events: Vec::new(),
+                skipped,
+            });
+        }
+        Err(RecvError::Closed) => return None,
+    };
+    if runtime_event_bypasses_stream_frame(&first) {
+        return Some(collect_ready_runtime_events(rx, first, session_filter));
+    }
+
+    let frame_started = tokio::time::Instant::now();
+    let mut batch = collect_ready_runtime_events(rx, first, session_filter);
+    if batch.skipped > 0
+        || batch.events.len() >= MAX_RUNTIME_EVENT_BATCH_SIZE
+        || batch
+            .events
+            .last()
+            .is_some_and(runtime_event_bypasses_stream_frame)
+    {
+        return Some(batch);
+    }
+    loop {
+        let remaining = STREAM_FRAME_INTERVAL.saturating_sub(frame_started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Err(_) | Ok(Err(RecvError::Closed)) => break,
+            Ok(Err(RecvError::Lagged(skipped))) => {
+                batch.skipped = batch.skipped.saturating_add(skipped);
+                break;
+            }
+            Ok(Ok(event)) => {
+                if !runtime_event_matches_session(&event, session_filter) {
+                    continue;
+                }
+                let complete = stream_frame_complete(frame_started.elapsed(), &event);
+                batch.events.push(event);
+                if complete || batch.events.len() >= MAX_RUNTIME_EVENT_BATCH_SIZE {
+                    break;
+                }
+            }
+        }
+    }
+    Some(batch)
+}
+
+/// 终态、审批和错误必须绕过流式帧，不能让用户多等 120ms。
+fn runtime_event_bypasses_stream_frame(event: &RuntimeEvent) -> bool {
+    matches!(
+        event,
+        RuntimeEvent::Status { .. }
+            | RuntimeEvent::NeedUserInput { .. }
+            | RuntimeEvent::ToolApprovalResolved { .. }
+            | RuntimeEvent::TurnCompleted { .. }
+            | RuntimeEvent::TurnCancelled { .. }
+            | RuntimeEvent::TurnFailed { .. }
+    )
+}
+
+fn stream_frame_complete(elapsed: Duration, latest_event: &RuntimeEvent) -> bool {
+    runtime_event_bypasses_stream_frame(latest_event) || elapsed >= STREAM_FRAME_INTERVAL
+}
+
+#[cfg(test)]
+mod stream_frame_tests {
+    use super::*;
+
+    #[test]
+    fn critical_events_bypass_stream_frames() {
+        for event in [
+            RuntimeEvent::TurnCompleted {
+                session_id: SessionId::from_string("session"),
+                turn_id: TurnId::new(),
+                answer: None,
+            },
+            RuntimeEvent::TurnCancelled {
+                session_id: SessionId::from_string("session"),
+                turn_id: TurnId::new(),
+            },
+            RuntimeEvent::Status {
+                session_id: SessionId::from_string("session"),
+                turn_id: TurnId::new(),
+                title: "working".into(),
+                is_done: false,
+            },
+            RuntimeEvent::NeedUserInput {
+                session_id: SessionId::from_string("session"),
+                turn_id: TurnId::new(),
+                question: "approve?".into(),
+                pending_tool_call_id: None,
+                tool_name: None,
+                arguments: None,
+                pending_tool_calls: Vec::new(),
+            },
+            RuntimeEvent::ToolApprovalResolved {
+                session_id: SessionId::from_string("session"),
+                turn_id: TurnId::new(),
+                call_id: "call-1".into(),
+                approved: true,
+            },
+            RuntimeEvent::TurnFailed {
+                session_id: SessionId::from_string("session"),
+                turn_id: TurnId::new(),
+                reason: "failed".into(),
+            },
+        ] {
+            assert!(runtime_event_bypasses_stream_frame(&event));
+            assert!(stream_frame_complete(Duration::ZERO, &event));
+        }
+    }
+
+    #[test]
+    fn ordinary_deltas_flush_pending_content_before_starting_a_new_frame() {
+        let event = RuntimeEvent::AssistantMessageDelta {
+            session_id: SessionId::from_string("session"),
+            turn_id: TurnId::new(),
+            delta: "delta".into(),
+        };
+        assert!(!stream_frame_complete(Duration::from_millis(30), &event));
+        assert!(!stream_frame_complete(Duration::from_millis(119), &event));
+        assert!(stream_frame_complete(Duration::from_millis(120), &event));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_frame_stops_at_an_immediately_ready_terminal_event() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let session_id = SessionId::from_string("frame-session");
+        let turn_id = TurnId::from_string("frame-turn");
+        for index in 0..3 {
+            tx.send(RuntimeEvent::AssistantMessageDelta {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                delta: index.to_string(),
+            })
+            .unwrap();
+        }
+        tx.send(RuntimeEvent::TurnCompleted {
+            session_id,
+            turn_id,
+            answer: None,
+        })
+        .unwrap();
+        let started = std::time::Instant::now();
+        let batch = receive_runtime_frame(&mut rx, None)
+            .await
+            .expect("终态不能丢");
+        assert_eq!(4, batch.events.len());
+        assert!(matches!(
+            batch.events.last(),
+            Some(RuntimeEvent::TurnCompleted { .. })
+        ));
+        assert!(
+            started.elapsed() < STREAM_FRAME_INTERVAL,
+            "已就绪的终态必须绕过剩余帧等待"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_frame_coalesces_bursty_deltas_within_the_deadline() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(32);
+        let session_id = SessionId::from_string("frame-session");
+        let turn_id = TurnId::from_string("frame-turn");
+        let mut frames = Vec::new();
+        for index in 0..24 {
+            tx.send(RuntimeEvent::AssistantMessageDelta {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                delta: index.to_string(),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        while let Some(frame) = receive_runtime_frame(&mut rx, None).await {
+            frames.push(frame.events.len());
+        }
+        assert_eq!(24, frames.iter().sum::<usize>());
+        assert!(
+            frames.len() <= 3,
+            "120ms 内的突发增量不应每个都触发一帧：{frames:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_frame_returns_final_event_before_channel_close() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        tx.send(RuntimeEvent::TurnCancelled {
+            session_id: SessionId::from_string("frame-session"),
+            turn_id: TurnId::from_string("frame-turn"),
+        })
+        .unwrap();
+        drop(tx);
+        let batch = receive_runtime_frame(&mut rx, None)
+            .await
+            .expect("关闭通道不能吞掉最后的终态");
+        assert!(matches!(
+            batch.events.as_slice(),
+            [RuntimeEvent::TurnCancelled { .. }]
+        ));
+        assert!(receive_runtime_frame(&mut rx, None).await.is_none());
+    }
 }
 
 /// 当前驱动后端:自研内核(One_Agent)或外部 ACP agent。
@@ -1581,6 +1798,8 @@ pub struct AgentChatView {
     acp_public_mcp_approval_provider: Option<AcpPublicMcpApprovalProvider>,
     scroll_handle: ScrollHandle,
     auto_scroll: AutoScrollState,
+    /// 当前会话事件帧待同步的附属 UI；转录本身已逐事件归约。
+    current_session_event_ui_pending: bool,
     /// 当前工具执行模式。由 AI Chat 设置恢复，并用于后续提交。
     tool_execution_mode: ToolExecutionMode,
     /// 本轮的任务类型（问答 / 常规 / 计划）。与工具策略合成一个下拉。
@@ -1958,6 +2177,7 @@ impl AgentChatView {
             acp_public_mcp_approval_provider: None,
             scroll_handle: ScrollHandle::new(),
             auto_scroll: AutoScrollState::default(),
+            current_session_event_ui_pending: false,
             tool_execution_mode,
             task_kind,
             selected_model,
@@ -2390,15 +2610,9 @@ impl AgentChatView {
                 // 先收事件，再把「丢过事件」这件事补掉。
                 // 顺序不能反：本批里可能就带着某个会话的终态，先落地它，
                 // 重同步就少一次误判。
-                let batch = match rx.recv().await {
-                    Ok(event) => {
-                        collect_ready_runtime_events(&mut rx, event, session_filter.as_ref())
-                    }
-                    Err(RecvError::Lagged(skipped)) => RuntimeEventBatch {
-                        events: Vec::new(),
-                        skipped,
-                    },
-                    Err(RecvError::Closed) => break,
+                let Some(batch) = receive_runtime_frame(&mut rx, session_filter.as_ref()).await
+                else {
+                    break;
                 };
                 if !batch.events.is_empty()
                     && this
@@ -2433,6 +2647,7 @@ impl AgentChatView {
         for transcript in self.session_transcripts.values_mut() {
             transcript.flush_deferred_budget();
         }
+        self.flush_current_session_event_ui(cx);
     }
 
     /// 事件流被广播通道挤掉之后的补救。
@@ -4025,6 +4240,7 @@ impl AgentChatView {
     #[cfg(test)]
     fn apply_runtime_event(&mut self, event: RuntimeEvent, cx: &mut Context<Self>) {
         self.apply_runtime_event_inner(event, false, cx);
+        self.flush_current_session_event_ui(cx);
     }
 
     fn apply_runtime_event_with_deferred_budget(
@@ -4230,10 +4446,7 @@ impl AgentChatView {
             return;
         }
         if is_current_session {
-            self.sync_composer(cx);
-            // 跟随当前会话的流式输出 / 新卡片自动滚到底；
-            // 用户正在上翻读历史时不抢滚动位置。
-            self.follow_streaming_scroll();
+            self.refresh_current_session_after_event();
         }
         if backend == Backend::Acp
             && is_real_terminal
@@ -4752,6 +4965,11 @@ impl AgentChatView {
         self.scroll_handle.scroll_to_bottom();
     }
 
+    /// 把焦点交还当前后端的实际输入框，而不是只聚焦聊天面板外壳。
+    pub(crate) fn focus_composer(&mut self, window: &mut Window, cx: &mut App) {
+        self.composer().focus_input(window, cx);
+    }
+
     pub fn on_sidebar_shown(&mut self, cx: &mut Context<Self>) {
         if !self.sidebar_mode {
             return;
@@ -4976,6 +5194,25 @@ impl AgentChatView {
             Some(session_uid),
         );
         self.session_transcripts.get_mut(session_uid)
+    }
+
+    /// 把当前会话附属 UI 的刷新合并到一次事件帧；直接注入单事件的测试也走这里。
+    ///
+    /// 不记录精确 token / 工具开始时间：这里优化的是 composer 同步、滚动和通知
+    /// 这些 UI 侧重复工作，不能把它冒充端到端模型延迟。
+    fn refresh_current_session_after_event(&mut self) {
+        self.current_session_event_ui_pending = true;
+    }
+
+    fn flush_current_session_event_ui(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.current_session_event_ui_pending) {
+            return;
+        }
+        self.sync_composer(cx);
+        // 跟随当前会话的流式输出 / 新卡片自动滚到底；
+        // 用户正在上翻读历史时不抢滚动位置。
+        self.follow_streaming_scroll();
+        cx.notify();
     }
 
     /// 重建并把展示上下文推给输入框。

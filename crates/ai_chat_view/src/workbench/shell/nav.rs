@@ -297,6 +297,7 @@ impl WorkbenchShell {
         let count = group.sessions.len();
         let key = group_key(group);
         let click_key = key.clone();
+        let key_key = key.clone();
         let collapsed = self.group_collapsed(&key);
         let hover_group = SharedString::from(format!(
             "ws-group-hover-{}",
@@ -322,9 +323,18 @@ impl WorkbenchShell {
                 move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
             })
             .hover(|style| style.bg(theme.hover_background()))
+            .focusable()
+            .focus_visible(|style| style.border_1().border_color(theme.accent.opacity(0.65)))
             .on_click(
                 cx.listener(move |this, _, _, cx| this.toggle_workspace_group(&click_key, cx)),
             )
+            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                if sidebar_activation_key(event.keystroke.key.as_str(), &event.keystroke.modifiers)
+                {
+                    this.toggle_workspace_group(&key_key, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 Icon::new(if collapsed {
                     IconName::ChevronRight
@@ -489,9 +499,9 @@ impl WorkbenchShell {
                             .on_click({
                                 let this = this.clone();
                                 let root = root.clone();
-                                move |_, _, cx| {
+                                move |_, window, cx| {
                                     this.update(cx, |this, cx| {
-                                        this.hide_workspace_group(&root, cx);
+                                        this.hide_workspace_group(&root, window, cx);
                                     });
                                 }
                             }),
@@ -521,6 +531,8 @@ impl WorkbenchShell {
         let element_id = SharedString::from(format!("workbench-session-{}", summary.id));
         let archive_panel = panel.clone();
         let archive_uid = id.clone();
+        let key_id = id.clone();
+        let key_workspace_root = workspace_root.clone();
         // 会话名和主机名过长会截断，完整信息放 tooltip。
         let row_tooltip = match summary.host.as_ref() {
             Some(host) => format!("{} · {}", summary.name, host.name),
@@ -548,6 +560,24 @@ impl WorkbenchShell {
             .tooltip(move |window, cx| Tooltip::new(row_tooltip.clone()).build(window, cx))
             .when(selected, |this| this.bg(theme.panel_hover))
             .hover(move |style| style.bg(hover))
+            .focusable()
+            .focus_visible(|style| style.border_1().border_color(theme.accent.opacity(0.65)))
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if sidebar_activation_key(
+                        event.keystroke.key.as_str(),
+                        &event.keystroke.modifiers,
+                    ) {
+                        this.open_session_from_list(
+                            &key_id,
+                            key_workspace_root.as_deref(),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .child(
                 v_flex()
                     .flex_1()
@@ -643,8 +673,8 @@ impl WorkbenchShell {
                     })
                     .into_any_element()
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_session_from_list(&id, workspace_root.as_deref(), cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_session_from_list(&id, workspace_root.as_deref(), window, cx);
             }))
             .into_any_element()
     }
@@ -685,6 +715,16 @@ impl WorkbenchShell {
                 .into_any_element(),
         }
     }
+}
+
+/// 侧栏会话行与分组头共用激活键；带修饰键的组合保留给全局快捷键。
+fn sidebar_activation_key(key: &str, modifiers: &gpui::Modifiers) -> bool {
+    matches!(key, "enter" | " ")
+        && !modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.platform
+        && !modifiers.function
 }
 
 /// 折叠表里的组键：工作区根目录；未分组会话用固定键。
@@ -748,5 +788,26 @@ fn reveal_command(root: &str) -> Option<std::process::Command> {
         let mut command = std::process::Command::new("xdg-open");
         command.arg(root);
         Some(command)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_rows_activate_only_on_unmodified_enter_or_space() {
+        let plain = gpui::Modifiers::default();
+        assert!(sidebar_activation_key("enter", &plain));
+        assert!(sidebar_activation_key(" ", &plain));
+        assert!(!sidebar_activation_key("tab", &plain));
+        assert!(!sidebar_activation_key("escape", &plain));
+
+        let shifted = gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(!sidebar_activation_key("enter", &shifted));
+        assert!(!sidebar_activation_key(" ", &shifted));
     }
 }

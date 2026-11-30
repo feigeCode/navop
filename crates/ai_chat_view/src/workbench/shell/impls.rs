@@ -321,7 +321,7 @@ impl WorkbenchShell {
                 .role(IconButtonRole::Compact)
                 .tooltip(t!("Workbench.add_tab").to_string())
                 .text_color(theme.muted_foreground)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_tab_picker(cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_tab_picker(window, cx))),
         );
         // 还没并排打开的面板：点一下就进标签组，避免再叠一层下拉菜单。
         bar = bar.child(div().flex_1());
@@ -399,7 +399,8 @@ impl WorkbenchShell {
     ) -> gpui::AnyElement {
         let kind = tab.kind;
         let on_select = cx.listener(move |this, _, _, cx| this.select_right_tab_instance(tab, cx));
-        let on_close = cx.listener(move |this, _, _, cx| this.close_right_tab_instance(tab, cx));
+        let on_close =
+            cx.listener(move |this, _, window, cx| this.close_right_tab_instance(tab, window, cx));
 
         h_flex()
             .id(SharedString::from(format!(
@@ -478,7 +479,7 @@ impl WorkbenchShell {
                         )
                         .to_string(),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.close_tab_picker(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.close_tab_picker(window, cx))),
             )
             .into_any_element()
     }
@@ -584,7 +585,7 @@ impl WorkbenchShell {
             .map(WorkbenchPlacement::next)
             .unwrap_or(WorkbenchPlacement::Right);
         let on_cycle = cx.listener(move |this, _, _, cx| this.cycle_panel_placement(kind, cx));
-        let on_close = cx.listener(move |this, _, _, cx| this.close_panel(kind, cx));
+        let on_close = cx.listener(move |this, _, window, cx| this.close_panel(kind, window, cx));
 
         h_flex()
             .h(sp(PANEL_HEADER_HEIGHT))

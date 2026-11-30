@@ -174,9 +174,10 @@ impl WorkbenchShell {
                                 .map(|shell| shell.read(cx).state().right_sidebar_open())
                                 .unwrap_or(false)
                         }),
-                        toggle_right: std::sync::Arc::new(move |_, cx| {
+                        toggle_right: std::sync::Arc::new(move |window, cx| {
                             if let Some(shell) = shell_right_action.upgrade() {
-                                shell.update(cx, |shell, cx| shell.toggle_right_sidebar(cx));
+                                shell
+                                    .update(cx, |shell, cx| shell.toggle_right_sidebar(window, cx));
                             }
                         }),
                     },
@@ -367,6 +368,7 @@ impl WorkbenchShell {
         &mut self,
         uid: &str,
         workspace_root: Option<&str>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(root) = workspace_root
@@ -377,15 +379,24 @@ impl WorkbenchShell {
         if let Some(panel) = self.session_source.clone() {
             panel.update(cx, |panel, cx| panel.select_session(uid, cx));
         }
+        self.restore_composer_focus(window, cx);
     }
 
     /// 侧栏分组「...」菜单：把该工作区从侧栏移除。
     ///
     /// 分组由会话归属派生，隐藏必须记名单落盘；用户显式切回该工作区时恢复
     /// （见 [`Self::set_workspace_root`]）。
-    pub fn hide_workspace_group(&mut self, root: &str, cx: &mut Context<Self>) {
+    pub fn hide_workspace_group(
+        &mut self,
+        root: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let changed = self.state.hide_workspace(root);
         self.commit(changed, cx);
+        if changed {
+            self.restore_composer_focus(window, cx);
+        }
     }
 
     /// 侧栏分组「...」菜单：归档该工作区里超过 `days` 天没动静的会话。
@@ -415,7 +426,8 @@ impl WorkbenchShell {
 
     /// 顶栏右侧栏开关：无标签时展开即打开第一个可用面板；有标签时在
     /// 收起/展开间切换；放大中先退出放大。
-    pub fn toggle_right_sidebar(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_right_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let right_was_open = self.state.right_sidebar_open();
         if self.state.right_maximized() {
             let changed = self.state.toggle_right_maximized();
             self.commit(changed, cx);
@@ -430,6 +442,9 @@ impl WorkbenchShell {
             let collapsed = !self.state.right_collapsed();
             let changed = self.state.set_right_collapsed(collapsed);
             self.commit(changed, cx);
+        }
+        if right_was_open && !self.state.right_sidebar_open() {
+            self.restore_composer_focus(window, cx);
         }
     }
 
@@ -585,9 +600,17 @@ impl WorkbenchShell {
     }
 
     /// 从所有落位关闭面板。
-    pub fn close_panel(&mut self, kind: WorkbenchPanelKind, cx: &mut Context<Self>) {
+    pub fn close_panel(
+        &mut self,
+        kind: WorkbenchPanelKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let changed = self.state.close(kind);
         self.commit(changed, cx);
+        if changed {
+            self.restore_composer_focus(window, cx);
+        }
     }
 
     /// 选中右侧标签组里的某个面板（定位到它的第一个实例）。
@@ -603,9 +626,17 @@ impl WorkbenchShell {
     }
 
     /// 关闭右侧标签组里的一个具体实例（标签上的 X）。
-    pub fn close_right_tab_instance(&mut self, tab: WorkbenchTab, cx: &mut Context<Self>) {
+    pub fn close_right_tab_instance(
+        &mut self,
+        tab: WorkbenchTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let changed = self.state.close_tab(tab);
         self.commit(changed, cx);
+        if changed {
+            self.restore_composer_focus(window, cx);
+        }
     }
 
     /// 把面板移到下一个落位；顺序与 [`WorkbenchPlacement::CYCLE`] 一致。
@@ -662,22 +693,26 @@ impl WorkbenchShell {
     }
 
     /// 打开/关闭「新建页签」选择面板（虚拟页签）。
-    pub fn toggle_tab_picker(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_tab_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker_open = !self.picker_open;
         if self.picker_open && self.state.right_collapsed() {
             // 从收起态点 +：先展开右侧组，否则选择面板看不见。
             let changed = self.state.set_right_collapsed(false);
             self.commit(changed, cx);
         }
+        if !self.picker_open {
+            self.restore_composer_focus(window, cx);
+        }
         cx.notify();
     }
 
     /// 关闭「新建页签」选择面板（点选面板 / 点 X 时调用）。
-    pub fn close_tab_picker(&mut self, cx: &mut Context<Self>) {
+    pub fn close_tab_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.picker_open {
             return;
         }
         self.picker_open = false;
+        self.restore_composer_focus(window, cx);
         cx.notify();
     }
 
@@ -697,6 +732,7 @@ impl WorkbenchShell {
         } else {
             self.activate_panel(kind, cx);
         }
+        // 标签选择器只是导航入口；关闭它不能把焦点从刚打开的终端等面板抢走。
     }
 
     /// 为多例面板创建一个新实例标签。
@@ -750,6 +786,17 @@ impl WorkbenchShell {
         if due {
             self.last_width_persist = Some(now);
             self.persist_layout(cx);
+        }
+    }
+
+    /// 关闭临时界面后优先回到当前会话输入框；尚未创建聊天视图时退回外壳。
+    fn restore_composer_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let composer_focused = self
+            .session_source
+            .clone()
+            .is_some_and(|panel| panel.update(cx, |panel, cx| panel.focus_composer(window, cx)));
+        if !composer_focused {
+            self.focus_handle.focus(window, cx);
         }
     }
 
@@ -914,6 +961,83 @@ mod tests {
                 assert!(shell.read(cx).state().nav_collapsed());
                 shell.update(cx, |shell, cx| shell.toggle_session_nav(window, cx));
                 assert!(!shell.read(cx).state().nav_collapsed());
+                shell
+            })
+            .expect("window opens");
+        });
+    }
+
+    #[gpui::test]
+    fn closing_right_surfaces_returns_focus_to_shell_without_composer(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(gpui_component::Theme::default());
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let chat = cx.new(|_| DummyPanel);
+                let terminal = WorkbenchTab::new(WorkbenchPanelKind::Terminal);
+                let mut shell_config = config(vec![
+                    WorkbenchPanelEntry::new(WorkbenchPanelKind::Chat, chat),
+                    WorkbenchPanelEntry::new(WorkbenchPanelKind::Terminal, cx.new(|_| DummyPanel)),
+                    WorkbenchPanelEntry::new(WorkbenchPanelKind::Files, cx.new(|_| DummyPanel)),
+                ]);
+                shell_config
+                    .initial_state
+                    .open(WorkbenchPanelKind::Terminal, WorkbenchPlacement::Right);
+                let shell = cx.new(|cx| WorkbenchShell::new(shell_config, window, cx));
+                let other_focus = cx.focus_handle();
+
+                shell.update(cx, |shell, cx| {
+                    shell.close_right_tab_instance(terminal, window, cx)
+                });
+                assert!(
+                    shell.read(cx).focus_handle.is_focused(window),
+                    "关闭右侧标签后应退回外壳焦点"
+                );
+
+                other_focus.focus(window, cx);
+                shell.update(cx, |shell, cx| {
+                    shell.open_panel(WorkbenchPanelKind::Files, WorkbenchPlacement::Right, cx);
+                    shell.close_panel(WorkbenchPanelKind::Files, window, cx)
+                });
+                assert!(
+                    shell.read(cx).focus_handle.is_focused(window),
+                    "关闭面板后应退回外壳焦点"
+                );
+
+                other_focus.focus(window, cx);
+                shell.update(cx, |shell, cx| {
+                    shell.open_panel(WorkbenchPanelKind::Files, WorkbenchPlacement::Right, cx);
+                    shell.toggle_right_sidebar(window, cx)
+                });
+                assert!(
+                    !shell.read(cx).state.right_sidebar_open(),
+                    "测试应先展开再收起右侧栏"
+                );
+                assert!(
+                    shell.read(cx).focus_handle.is_focused(window),
+                    "收起右侧栏后应退回外壳焦点"
+                );
+
+                other_focus.focus(window, cx);
+                shell.update(cx, |shell, cx| {
+                    shell.toggle_tab_picker(window, cx);
+                    assert!(shell.picker_open);
+                    shell.close_tab_picker(window, cx);
+                });
+                assert!(
+                    shell.read(cx).focus_handle.is_focused(window),
+                    "关闭标签选择器后应退回外壳焦点"
+                );
+
+                other_focus.focus(window, cx);
+                shell.update(cx, |shell, cx| {
+                    shell.hide_workspace_group("/tmp/hidden-workspace", window, cx)
+                });
+                assert!(
+                    shell.read(cx).focus_handle.is_focused(window),
+                    "隐藏工作区分组后应退回外壳焦点"
+                );
+
                 shell
             })
             .expect("window opens");
