@@ -118,6 +118,9 @@ pub struct DefaultAgentChatPanel {
     mode: DefaultAgentChatPanelMode,
     view: Option<Entity<AgentChatView>>,
     view_subscription: Option<Subscription>,
+    /// 内层视图的重绘转发：宿主的会话栏观察本面板，事件订阅覆盖不到
+    /// 「后台会话开始/结束」这类只 `notify` 不发事件的变化。
+    view_notify_subscription: Option<Subscription>,
     pending_message: Option<String>,
     pending_system_instruction: Option<String>,
     pending_resource_context: Option<(
@@ -281,6 +284,7 @@ impl DefaultAgentChatPanel {
             mode,
             view: None,
             view_subscription: None,
+            view_notify_subscription: None,
             pending_message: None,
             pending_system_instruction: None,
             pending_resource_context: Some((
@@ -712,6 +716,22 @@ impl DefaultAgentChatPanel {
             .unwrap_or_default()
     }
 
+    /// 该会话此刻是否有一轮在跑；视图尚未建好时为 `false`。
+    pub fn is_session_running(&self, uid: &str, cx: &App) -> bool {
+        self.view
+            .as_ref()
+            .is_some_and(|view| view.read(cx).is_session_running(uid))
+    }
+
+    /// 标记某个会话「一轮在跑」。会话状态归内层视图，面板只做转发——
+    /// 测试与宿主都可能需要在没有真实轮次时同步这个状态。
+    pub fn set_session_running(&mut self, uid: &str, running: bool, cx: &mut Context<Self>) {
+        if let Some(view) = &self.view {
+            let uid = uid.to_string();
+            view.update(cx, |view, cx| view.set_session_running(&uid, running, cx));
+        }
+    }
+
     pub fn current_session_id(&self, cx: &App) -> Option<String> {
         self.view
             .as_ref()
@@ -1007,8 +1027,11 @@ impl DefaultAgentChatPanel {
                                     view.set_context_attachment_provider(Some(provider), cx);
                                 });
                             }
+                            let view_notify_subscription =
+                                cx.observe(&view, |_, _, cx| cx.notify());
                             panel.view = Some(view);
                             panel.view_subscription = Some(view_subscription);
+                            panel.view_notify_subscription = Some(view_notify_subscription);
                             panel.error = None;
                             cx.notify();
                         }

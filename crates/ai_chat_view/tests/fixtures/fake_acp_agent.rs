@@ -95,6 +95,9 @@ fn new_session_id(mode: Mode) -> String {
 /// `session-reuse` 模式下：目标 id 以 `fake-missing` 开头就当它不存在，回错误——
 /// 用来验证客户端会降级到新建，而不是把整次连接判死。
 ///
+/// 以 `fake-no-rollout` 开头则模拟 Codex 的「thread 没跑过一轮所以没有 rollout」：
+/// 错误细节里带 `no rollout found for thread id ...`。此时不该再报「上下文遗失」。
+///
 /// `session-resume-only` 模式复用同一段应答：那个模式只声明 `session/resume`，
 /// 客户端也不会发 `session/load`，所以「能被复用」的语义是一样的。
 fn respond_reopen_session(
@@ -106,6 +109,20 @@ fn respond_reopen_session(
         return Ok(());
     }
     let target = message["params"]["sessionId"].as_str().unwrap_or("");
+    if target.starts_with("fake-no-rollout") {
+        return write_json(
+            json!({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "error": {
+                    "code": -32603,
+                    "message": "Internal error",
+                    "data": {"details": format!("no rollout found for thread id {target}")}
+                }
+            }),
+            stdout,
+        );
+    }
     if target.starts_with("fake-missing") {
         return write_json(
             json!({

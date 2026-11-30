@@ -121,7 +121,7 @@ const PRESETS: &[BuiltinAcpAgentPreset] = &[
             "exec",
             "--yes",
             "--",
-            "@agentclientprotocol/codex-acp@2.2.2",
+            "@agentclientprotocol/codex-acp@2.12.1",
         ],
     ),
     cli_preset("opencode-acp", "OpenCode", "opencode", &["acp"]),

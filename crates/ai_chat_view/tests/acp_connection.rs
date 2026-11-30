@@ -82,6 +82,33 @@ async fn a_vanished_remembered_session_falls_back_to_a_new_one() {
     );
 }
 
+/// Codex 的真实失败模式：thread 从没跑过一轮，agent 那边没有 rollout 可回放。
+///
+/// 这不是「上下文遗失」——屏幕上从来没有过东西——所以必须静默新建，
+/// 否则每次点开这种会话都会看到「此前的上下文不再可用」的假警报。
+#[tokio::test]
+async fn a_session_without_persisted_history_starts_fresh_silently() {
+    let log = temp_method_log("no-rollout");
+
+    let connection = connect_reuse(&log, Some("fake-no-rollout-thread")).await;
+
+    assert!(
+        connection.protocol_session_id().starts_with("fake-new-"),
+        "an empty thread still needs a fresh session, got {}",
+        connection.protocol_session_id()
+    );
+    assert_eq!(
+        vec!["initialize", "session/load", "session/new"],
+        read_method_log(&log),
+        "the fallback is a real new session, not a silent stop"
+    );
+    assert_eq!(
+        Some(AcpSessionContinuity::StartedFresh),
+        connection.session_continuity(),
+        "a thread with nothing persisted has no context to lose, so no warning"
+    );
+}
+
 /// 只声明 `session/resume` 的 agent：接上了会话，但 agent 不回放历史。
 ///
 /// 这一档必须与「干净的新会话」区分开——否则屏幕上空空如也时，

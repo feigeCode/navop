@@ -14,6 +14,7 @@ use gpui_component::{
     input::Input,
     menu::{DropdownMenu as _, PopupMenuItem},
     scroll::ScrollableElement as _,
+    spinner::Spinner,
     v_flex,
 };
 use one_assets::IconName;
@@ -153,13 +154,12 @@ impl WorkbenchShell {
                             rows.push(date_bucket_header(bucket, cx).into_any_element());
                         }
                         for summary in sessions {
+                            let selected = current.as_deref() == Some(summary.id.as_str());
+                            // 运行中状态由实时视图提供：外壳读不到视图私有字段，
+                            // 每行现查一次（哈希集查询，量级可忽略）。
+                            let running = panel.read(cx).is_session_running(&summary.id, cx);
                             rows.push(Self::session_row(
-                                summary,
-                                current.as_deref() == Some(summary.id.as_str()),
-                                true,
-                                theme,
-                                &panel,
-                                cx,
+                                summary, selected, running, true, theme, &panel, cx,
                             ));
                         }
                     }
@@ -508,6 +508,7 @@ impl WorkbenchShell {
     fn session_row(
         summary: &SessionSummary,
         selected: bool,
+        running: bool,
         indented: bool,
         theme: &AgentChatTheme,
         panel: &Entity<DefaultAgentChatPanel>,
@@ -600,7 +601,36 @@ impl WorkbenchShell {
                         }),
                     ),
             )
-            .child(
+            // 右侧信息位：跑着的时候让位给「执行中…」——那才是此刻有用的信息
+            // （相对时间只会一直变旧，反而看不出这条活着）。
+            .child(if running {
+                let debug_selector = format!("workbench-session-running-spinner-{id}");
+                let animation_id =
+                    SharedString::from(format!("workbench-session-running-animation-{id}"));
+                let color = if selected {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                };
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "workbench-session-running-{id}"
+                    )))
+                    .debug_selector(move || debug_selector.clone())
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_0p5()
+                    .text_xs()
+                    .text_color(color)
+                    .child(
+                        Spinner::new()
+                            .small()
+                            .color(color)
+                            .animation_id(animation_id),
+                    )
+                    .child(t!("AgentUi.running").to_string())
+                    .into_any_element()
+            } else {
                 div()
                     .flex_shrink_0()
                     .text_xs()
@@ -610,8 +640,9 @@ impl WorkbenchShell {
                             format!("{} · {}", agent, format_timestamp(summary.updated_at))
                         }
                         None => format_timestamp(summary.updated_at),
-                    }),
-            )
+                    })
+                    .into_any_element()
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_session_from_list(&id, workspace_root.as_deref(), cx);
             }))

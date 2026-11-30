@@ -34,15 +34,20 @@ pub fn save_session_with_workspace(
     session: &Session,
     workspace_root: Option<&str>,
 ) -> Option<(String, i64)> {
-    save_session_with_context(cx, session, workspace_root, None)
+    save_session_with_context(cx, session, workspace_root, None, true)
 }
 
 /// 带工作区与 SSH 主机归属定格的保存。
+///
+/// `mark_active` 区分「真有过动静」与「只是点开看一眼」：只有前者才把侧栏时间
+/// 顶到当前（发送消息 / 一轮结束）。切会话、存草稿、被动补写归属这类**被动**
+/// 落盘传 `false`，否则点一下会话它就排到列表最前面去了。
 pub fn save_session_with_context(
     cx: &App,
     session: &Session,
     workspace_root: Option<&str>,
     host: Option<SessionHost>,
+    mark_active: bool,
 ) -> Option<(String, i64)> {
     let mut snapshot = session.snapshot();
     if snapshot.history.is_empty() {
@@ -61,9 +66,13 @@ pub fn save_session_with_context(
     let title = derive_title(&snapshot);
     let snapshot_json = serde_json::to_string(&snapshot).ok()?;
     let repo = agent_session_repository(cx)?;
-    let saved = repo
-        .save_snapshot(&snapshot.id.to_string(), &title, &snapshot_json)
-        .ok()?;
+    let uid = snapshot.id.to_string();
+    let saved = if mark_active {
+        repo.save_snapshot(&uid, &title, &snapshot_json).ok()?
+    } else {
+        repo.save_snapshot_preserving_updated_at(&uid, &title, &snapshot_json)
+            .ok()?
+    };
     Some((saved.title, saved.updated_at))
 }
 
@@ -203,7 +212,14 @@ pub fn save_acp_session_with_context(
     };
     let snapshot_json = serde_json::to_string(&snapshot).ok()?;
     let repo = agent_session_repository(cx)?;
-    let saved = repo.save_snapshot(uid, &title, &snapshot_json).ok()?;
+    let saved = if mark_active {
+        repo.save_snapshot(uid, &title, &snapshot_json).ok()?
+    } else {
+        // 被动落盘也不许提时间：内容会变（上下文占用、首次归属），但「点开看一眼」
+        // 不是活跃，侧栏不该因此把它顶到最前面。
+        repo.save_snapshot_preserving_updated_at(uid, &title, &snapshot_json)
+            .ok()?
+    };
     // 外部会话的快照内容几乎不变（地址一存就定），仓储层会跳过写入，更新时间就会
     // 永远停在首次落盘那一刻；而列表按时间倒序排，刚聊过的对话反而沉到底部。
     // 但只有「真有过动静」（发送消息 / 一轮结束）才该提时间：点开一条历史会话
@@ -577,7 +593,7 @@ mod tests {
             name: "生产 API 主机".into(),
         };
 
-        cx.update(|cx| save_session_with_context(cx, &session, None, Some(host.clone())))
+        cx.update(|cx| save_session_with_context(cx, &session, None, Some(host.clone()), true))
             .expect("保存带主机的会话");
         cx.update(|cx| {
             save_session_with_context(
@@ -588,6 +604,7 @@ mod tests {
                     id: "ssh-99".into(),
                     name: "另一台主机".into(),
                 }),
+                true,
             )
         })
         .expect("重复保存不得漂移主机归属");
@@ -974,6 +991,91 @@ mod tests {
             first, summaries[0].updated_at,
             "点开看一眼不应把会话排到列表最前面"
         );
+    }
+
+    /// 被动落盘时**内容确实会变**（点开历史会话会补写首次工作区归属、草稿、上下文
+    /// 占用），只比对内容相等是拦不住的 —— 必须整条链都不提时间。
+    #[gpui::test]
+    fn passively_saving_changed_acp_content_keeps_sidebar_time(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(GlobalStorageState {
+                storage: test_storage(),
+            });
+        });
+        let uid = "sess_acp";
+        let first = cx
+            .update(|cx| {
+                save_acp_session(cx, uid, "第一句话", None, acp_ref("agent-1", "acp-1"), true)
+            })
+            .expect("首次保存")
+            .1;
+
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        // 首次带上工作区归属：快照内容真的变了。
+        cx.update(|cx| {
+            save_acp_session(
+                cx,
+                uid,
+                "第一句话",
+                Some("/tmp/navop-ws"),
+                acp_ref("agent-1", "acp-1"),
+                false,
+            )
+        })
+        .expect("被动补写归属");
+
+        let summaries = cx.update(|cx| list_summaries(cx));
+        assert_eq!(
+            first, summaries[0].updated_at,
+            "被动落盘即使内容变化，也不能把会话顶到列表最前面"
+        );
+        let saved = cx
+            .update(|cx| load_snapshot(cx, uid))
+            .expect("被动保存的内容仍要写进快照");
+        assert_eq!(
+            Some("/tmp/navop-ws".to_string()),
+            saved.workspace_root,
+            "内容照写，只是不动时间"
+        );
+    }
+
+    /// 本地会话同理：切会话 / 点开历史会话都会把草稿与上下文占用写回快照。
+    /// 这条链上任何一次「内容变了就提时间」都会让用户看到点一下就重排。
+    #[gpui::test]
+    fn passively_saving_changed_local_content_keeps_sidebar_time(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(GlobalStorageState {
+                storage: test_storage(),
+            });
+        });
+        let session = test_session();
+        session.record_user_input("先问一句");
+        let first = cx
+            .update(|cx| save_session_with_context(cx, &session, None, None, true))
+            .expect("初次保存")
+            .1;
+
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        // 点开看一眼：草稿与上下文占用被写回快照，内容确实不同了。
+        session.set_draft(Some("还没发出去的草稿".to_string()));
+        session.set_context_tokens(Some(12_345));
+        cx.update(|cx| save_session_with_context(cx, &session, None, None, false))
+            .expect("被动保存");
+
+        let summaries = cx.update(|cx| list_summaries(cx));
+        assert_eq!(
+            first, summaries[0].updated_at,
+            "被动落盘不得改动侧栏时间（否则点一下就重排）"
+        );
+        let saved = cx
+            .update(|cx| load_snapshot(cx, "sess_persist"))
+            .expect("读回快照");
+        assert_eq!(
+            Some("还没发出去的草稿".to_string()),
+            saved.draft,
+            "草稿仍要落盘，只是不提时间"
+        );
+        assert_eq!(Some(12_345), saved.context_tokens);
     }
 
     /// 历史数据里存在 `snapshot_json` 为空串 / 非合法 JSON 的行（早期 chat 会话）。

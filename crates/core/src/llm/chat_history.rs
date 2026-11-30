@@ -350,6 +350,31 @@ impl AgentSessionRepository {
         title: &str,
         snapshot_json: &str,
     ) -> Result<AgentSession> {
+        self.save_snapshot_with_activity(uid, title, snapshot_json, true)
+    }
+
+    /// 保存快照但**不动** `updated_at`：被动落盘专用。
+    ///
+    /// 侧栏按 `updated_at` 倒序排。被动落盘（点开一条历史会话看一眼、切会话时顺手
+    /// 把草稿存回快照、被动补写工作区归属）如果顺手提了时间，用户「点一下就发现
+    /// 列表重排」。只有真有过动静（发送消息 / 一轮结束）才该走 [`Self::save_snapshot`]。
+    pub fn save_snapshot_preserving_updated_at(
+        &self,
+        uid: &str,
+        title: &str,
+        snapshot_json: &str,
+    ) -> Result<AgentSession> {
+        self.save_snapshot_with_activity(uid, title, snapshot_json, false)
+    }
+
+    /// 快照落盘；`touch_updated_at` 决定内容变化时是否把 `updated_at` 顶到当前。
+    fn save_snapshot_with_activity(
+        &self,
+        uid: &str,
+        title: &str,
+        snapshot_json: &str,
+        touch_updated_at: bool,
+    ) -> Result<AgentSession> {
         let uid = uid.to_string();
         let title = title.to_string();
         let snapshot_json = snapshot_json.to_string();
@@ -357,14 +382,23 @@ impl AgentSessionRepository {
             if existing.title == title && existing.snapshot_json == snapshot_json {
                 return Ok(existing);
             }
-            let updated_at = now();
             self.conn.with_connection(|conn| {
-                conn.execute(
-                    "UPDATE chat_sessions
-                     SET name = ?1, snapshot_json = ?2, updated_at = ?3
-                     WHERE id = ?4",
-                    params![title, snapshot_json, updated_at, existing.id],
-                )?;
+                if touch_updated_at {
+                    conn.execute(
+                        "UPDATE chat_sessions
+                         SET name = ?1, snapshot_json = ?2, updated_at = ?3
+                         WHERE id = ?4",
+                        params![title, snapshot_json, now(), existing.id],
+                    )?;
+                } else {
+                    // 只换内容，时间留旧值：被动写不参与侧栏排序。
+                    conn.execute(
+                        "UPDATE chat_sessions
+                         SET name = ?1, snapshot_json = ?2
+                         WHERE id = ?3",
+                        params![title, snapshot_json, existing.id],
+                    )?;
+                }
                 Ok(())
             })?;
             return self
