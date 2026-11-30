@@ -708,6 +708,15 @@ impl DefaultAgentChatPanel {
         }
     }
 
+    /// 把焦点交给当前后端的会话输入框；内层视图尚未建好时返回 `false`。
+    pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(view) = self.view.clone() else {
+            return false;
+        };
+        view.update(cx, |view, cx| view.focus_composer(window, cx));
+        true
+    }
+
     /// 当前可见会话列表；视图尚未建好时为空。
     pub fn session_summaries(&self, cx: &App) -> Vec<SessionSummary> {
         self.view
