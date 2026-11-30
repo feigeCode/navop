@@ -32,12 +32,14 @@ impl NshPanel {
     /// `contribution` 是所属 app 的贡献项（入口/后端/能力都取自它）；
     /// `panel` 提供面板 id 与标题。`when` 过滤与排序由宿主锚点在列出
     /// 面板时处理，这里只负责装载。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         contribution: extension_runtime::RegisteredShellAppContribution,
         panel: extension_runtime::RegisteredPanelContribution,
         launch_context: Option<serde_json::Value>,
         tabs: Option<gpui::WeakEntity<one_core::tab_container::TabContainer>>,
         surface_theme: Option<nsh_platform_gpui::Theme>,
+        panel_maximize: Option<super::native_api::PanelMaximizeHandler>,
         service: crate::UniversalPluginService,
         trust: Trust,
         permissions: permissions::SharedPermissionStore,
@@ -51,6 +53,7 @@ impl NshPanel {
             launch_context,
             tabs,
             surface_theme,
+            panel_maximize,
             service,
             trust,
             permissions,

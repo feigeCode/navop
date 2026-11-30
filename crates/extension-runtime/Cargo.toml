@@ -28,6 +28,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tar = "0.4"
+tempfile = "3"
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tree-sitter = { version = "0.26", features = ["wasm"] }
@@ -36,7 +37,6 @@ tree-sitter = { version = "0.26", features = ["wasm"] }
 # 契约测试直接加载 extension-wasm 的文本 fixture（*.wat），需要打开 wat 解析器。
 extension-wasm = { workspace = true, features = ["wat-fixtures"] }
 smol = { workspace = true }
-tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { workspace = true }

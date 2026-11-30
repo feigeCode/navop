@@ -117,7 +117,34 @@ impl extension_view::ExtensionViewHost for MainExtensionViewHost {
         staging: PathBuf,
         expected_entry_id: Option<String>,
     ) -> anyhow::Result<extension_view::ExtensionSummary> {
+        // 市场安装的对话框已经逐条列出 manifest 权限并拿到同意：安装成功后把这
+        // 次同意写成该扩展的运行时批准，首次打开不再重复询问。本地复制安装
+        // （没有 expected_entry_id）没有对等审查，仍然走首次打开审批。
+        let approval = if expected_entry_id.is_some() {
+            match crate::nsh_permissions::install_approval_request(&staging) {
+                Ok(request) => request,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "读取待安装扩展的权限声明失败，首次打开时会再次确认"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let summary = install_staging_with_permission(&staging, expected_entry_id.as_deref());
+        if summary.is_ok()
+            && let Some(request) = approval
+            && let Err(error) = crate::nsh_permissions::record_approval(&request)
+        {
+            tracing::warn!(
+                extension_id = %request.extension_id,
+                error = %format!("{error:#}"),
+                "记录安装时的扩展权限批准失败，首次打开时会再次确认"
+            );
+        }
         let _ = std::fs::remove_dir_all(&staging);
         summary
     }

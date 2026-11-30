@@ -8,6 +8,8 @@ struct ToolDockRenderState {
     left_panel: Option<AnyElement>,
     right_panel: Option<AnyElement>,
     bottom_panel: Option<AnyElement>,
+    /// 原地放大的扩展面板：铺满内容区，替代终端视口与左右面板。
+    maximized: Option<AnyElement>,
 }
 
 struct CenterRegionState {
@@ -96,10 +98,20 @@ impl TerminalView {
             bottom_panel: state.bottom_panel,
             sidebar_size: state.sidebar_size,
         };
+        // 放大时右侧只留工具条：面板内容已经铺到内容区，不再重复画一份。
+        let maximized_active = state.maximized.is_some();
         let right = RightRegionState {
-            panel: state.right_panel,
+            panel: if maximized_active {
+                None
+            } else {
+                state.right_panel
+            },
             sidebar_size: state.sidebar_size,
-            width: state.right_width,
+            width: if maximized_active {
+                TOOLBAR_WIDTH
+            } else {
+                state.right_width
+            },
         };
 
         h_flex()
@@ -121,10 +133,13 @@ impl TerminalView {
             .on_action(cx.listener(Self::pause_recording_action))
             .on_action(cx.listener(Self::resume_recording_action))
             .on_action(cx.listener(Self::stop_recording_action))
-            .when_some(state.left_panel, |this, panel| {
-                this.child(self.render_left_region(panel, state.sidebar_size, cx))
+            .when(state.maximized.is_none(), |this| {
+                this.when_some(state.left_panel, |this, panel| {
+                    this.child(self.render_left_region(panel, state.sidebar_size, cx))
+                })
+                .child(self.render_center_region(center, cx))
             })
-            .child(self.render_center_region(center, cx))
+            .when_some(state.maximized, |this, maximized| this.child(maximized))
             .when(state.render_internal_dock, |this| {
                 this.child(self.render_right_region(right, cx))
             })
@@ -149,6 +164,13 @@ impl TerminalView {
             ToolDockLayout::<SharedString>::default()
         };
         let sidebar_size = self.sidebar_panel_size;
+        // 放大是侧栏级状态：面板还开着才生效（关闭/切换面板时自动失效）。
+        let maximized_id = self
+            .sidebar
+            .read(cx)
+            .maximized_extension_panel()
+            .cloned()
+            .filter(|id| self.sidebar.read(cx).is_extension_panel_open(id));
         let has_right = layout.has_right() || extension_layout.has_right();
         // 宽度按“合并后的右栏”算：内建面板优先，但只被扩展面板占用的边
         // 也要留出面板宽度，否则面板会被压进 44px 的工具条里（内容全部裁掉）。
@@ -185,6 +207,17 @@ impl TerminalView {
                         self.render_extension_tool_panel(id, SidebarPlacement::Bottom, cx)
                     })
                 }),
+            maximized: maximized_id.map(|id| {
+                div()
+                    .debug_selector(|| "terminal-tool-dock-maximized".to_string())
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(self.render_extension_tool_panel(id, SidebarPlacement::Right, cx))
+                    .into_any_element()
+            }),
         }
     }
 

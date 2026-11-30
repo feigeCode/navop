@@ -301,7 +301,7 @@ fn windows_native_controls_occlude_the_tab_drag_region() {
 }
 
 #[test]
-fn tab_items_keep_visible_blocks_and_a_neutral_active_outline() {
+fn tab_items_keep_visible_blocks_and_an_accent_active_outline() {
     let source = include_str!("tab_container.rs").replace("\r\n", "\n");
     let tab_bar_start = source
         .find("pub fn render_tab_bar")
@@ -309,12 +309,21 @@ fn tab_items_keep_visible_blocks_and_a_neutral_active_outline() {
     let tab_bar = &source[tab_bar_start..];
 
     assert!(tab_bar.contains(".unwrap_or(gpui::transparent_black())"));
-    assert!(tab_bar.contains("let active_tab_border_color = border_color;"));
+    // 选中页签靠 accent 描边区分：与未选中页签共用中性 border 时，
+    // 深色主题下只剩一两档底色亮度差，选中态几乎不可见。
+    assert!(tab_bar.contains("let active_tab_border_color = theme.list_active_border;"));
     assert!(
         tab_bar.contains(
             "let active_tab_color = self.active_tab_bg_color.unwrap_or(theme.background);"
         )
     );
+    // 选中页签的文字也要比未选中亮一档，而不是所有页签共用 tab.foreground。
+    assert!(
+        tab_bar.contains(
+            "let text_color = self.tab_text_color.unwrap_or(theme.tab_active_foreground);"
+        )
+    );
+    assert!(tab_bar.matches("tab_text_color").count() >= 6);
     assert!(tab_bar.matches(".border_1()").count() >= 2);
     assert!(
         tab_bar

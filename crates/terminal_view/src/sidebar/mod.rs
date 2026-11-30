@@ -25,7 +25,7 @@ use broadcast_input_panel::{BroadcastInputPanel, BroadcastInputPanelConfig};
 use connection_notes_panel::ConnectionNotesPanel;
 pub use extension_panels::{
     ExtensionPanelSpec, TerminalExtensionPanelHost, TerminalPanelContext,
-    init_terminal_extension_panels,
+    init_terminal_extension_panels, request_extension_panel_maximize,
 };
 pub use file_manager_panel::{FileManagerPanel, FileManagerPanelEvent};
 pub use history_command_panel::{HistoryCommandPanel, HistoryCommandPanelEvent};
@@ -916,6 +916,8 @@ pub struct TerminalSidebar {
     extension_panels: Vec<ExtensionPanelEntry>,
     /// 侧栏所属终端的“当前连接”，随面板一起交给宿主（页面据此锁定连接）
     extension_panel_context: TerminalPanelContext,
+    /// 已原地放大的扩展面板：铺满终端内容区，不新开页签、不换 surface。
+    maximized_extension_panel: Option<SharedString>,
     /// 焦点句柄
     focus_handle: FocusHandle,
     /// 终端主题配色（用于侧边栏工具栏）
@@ -1575,10 +1577,13 @@ impl TerminalSidebar {
                 extension_panels::terminal_extension_panel_specs(&extension_panel_context, cx),
             ),
             extension_panel_context,
+            maximized_extension_panel: None,
             focus_handle: cx.focus_handle(),
             colors,
             _subs: subs,
         };
+        // 放大请求按面板 id 路由，登记这份侧栏（面板页面 `App.maximize()`）。
+        extension_panels::register_terminal_sidebar(cx.entity(), cx);
         // 上次用「移动到」选好的停靠位置在设置里，构造时就复位，
         // 否则新建终端会把面板全部拉回默认的右侧。
         sidebar.restore_tool_panel_placements(cx);
@@ -1649,6 +1654,14 @@ impl TerminalSidebar {
         if !self.ensure_extension_panel_view(id, cx) {
             return;
         }
+        // 放大的是“某一个面板的视图”，换面板就还原：不把新面板塞进放大的
+        // 内容区里（两套 UI 会互相挤）。
+        if self.maximized_extension_panel.as_deref() != Some(id) {
+            self.maximized_extension_panel = None;
+        }
+        if self.maximized_extension_panel.as_deref() != Some(id) {
+            self.maximized_extension_panel = None;
+        }
         if activate_extension_panel(&mut self.tool_dock, &mut self.extension_panels, id) {
             cx.emit(TerminalSidebarEvent::PanelChanged(None));
             cx.notify();
@@ -1664,9 +1677,43 @@ impl TerminalSidebar {
         {
             if entry.open {
                 entry.open = false;
+                if self.maximized_extension_panel.as_deref() == Some(id) {
+                    self.maximized_extension_panel = None;
+                }
                 cx.emit(TerminalSidebarEvent::PanelChanged(None));
                 cx.notify();
             }
+        }
+    }
+
+    /// 已原地放大的扩展面板 id（未放大为 `None`）。
+    pub fn maximized_extension_panel(&self) -> Option<&SharedString> {
+        self.maximized_extension_panel.as_ref()
+    }
+
+    /// 切换扩展面板的原地放大状态。
+    ///
+    /// 放大后面板铺满终端内容区，复用同一个页面实例：不重连、不新开页签，
+    /// 再点一次（或关掉这个面板）就还原。
+    pub fn toggle_extension_panel_maximized(&mut self, id: &str, cx: &mut Context<Self>) {
+        let target = SharedString::from(id);
+        if self.maximized_extension_panel.as_ref() == Some(&target) {
+            self.restore_extension_panel_maximized(cx);
+            return;
+        }
+        if !self.is_extension_panel_open(&target) {
+            return;
+        }
+        self.maximized_extension_panel = Some(target);
+        cx.emit(TerminalSidebarEvent::PanelChanged(None));
+        cx.notify();
+    }
+
+    /// 退出原地放大（面板回到原来的停靠边）。
+    pub fn restore_extension_panel_maximized(&mut self, cx: &mut Context<Self>) {
+        if self.maximized_extension_panel.take().is_some() {
+            cx.emit(TerminalSidebarEvent::PanelChanged(None));
+            cx.notify();
         }
     }
 

@@ -10,10 +10,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui::{AnyView, App, SharedString};
+use gpui::{AnyView, App, Entity, SharedString, WeakEntity};
 use one_core::sidebar_contribution::SidebarPlacement;
 
 use crate::TerminalColors;
+use crate::sidebar::TerminalSidebar;
 
 /// 扩展面板规格：宿主已按 anchor/when 过滤、按 order 排序后的条目。
 #[derive(Clone, Debug)]
@@ -92,6 +93,50 @@ pub trait TerminalExtensionPanelHost: Send + Sync {
         colors: &TerminalColors,
         cx: &mut App,
     ) -> Option<AnyView>;
+}
+
+/// 活着的终端侧栏：放大请求按面板 id 找到面板所属的那个侧栏。
+///
+/// 面板页面（nsh）只能报“我是 {@code panel_id}”，宿主侧需要把请求落到
+/// 持有这个面板的那份侧栏上；同一进程里可能同时开着多个终端侧栏。
+#[derive(Default)]
+struct LiveTerminalSidebars(Vec<WeakEntity<TerminalSidebar>>);
+
+impl gpui::Global for LiveTerminalSidebars {}
+
+/// 侧栏创建时登记自己（放大请求据此路由）。
+pub fn register_terminal_sidebar(sidebar: Entity<TerminalSidebar>, cx: &mut App) {
+    let mut live = cx
+        .try_global::<LiveTerminalSidebars>()
+        .map(|live| live.0.clone())
+        .unwrap_or_default();
+    live.retain(|existing| existing.upgrade().is_some());
+    if !live
+        .iter()
+        .any(|existing| existing.upgrade().as_ref() == Some(&sidebar))
+    {
+        live.push(sidebar.downgrade());
+    }
+    cx.set_global(LiveTerminalSidebars(live));
+}
+
+/// 请求把某个扩展面板原地放大 / 还原。
+///
+/// 面板页面调 `App.maximize()`（`navop.app` 能力面）时走到这里：
+/// 面板铺满终端内容区、复用同一个页面实例，不重连、不新开页签。
+pub fn request_extension_panel_maximize(panel_id: &str, cx: &mut App) {
+    let sidebars: Vec<_> = cx
+        .try_global::<LiveTerminalSidebars>()
+        .map(|live| live.0.iter().filter_map(|weak| weak.upgrade()).collect())
+        .unwrap_or_default();
+    for sidebar in sidebars {
+        if sidebar.read(cx).is_extension_panel_open(panel_id) {
+            sidebar.update(cx, |sidebar, cx| {
+                sidebar.toggle_extension_panel_maximized(panel_id, cx);
+            });
+            return;
+        }
+    }
 }
 
 /// 全局注册表：持有宿主实现。

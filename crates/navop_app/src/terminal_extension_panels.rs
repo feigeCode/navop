@@ -71,12 +71,20 @@ impl TerminalExtensionPanelHost for NavopTerminalExtensionPanels {
         let host = cx.try_global::<universal_plugins::NshHost>()?.clone();
         // 面板跟随终端配色，而不是应用主题：侧栏和面板看起来是一体的。
         let theme = universal_plugins::nsh_terminal_theme(colors, cx);
+        // 页面 `App.maximize()` 的落点：把请求路由回持有这个面板的终端侧栏，
+        // 由它原地放大（铺满内容区），不重开页面、不新开页签。
+        let panel_key = id.to_string();
+        let maximize: universal_plugins::PanelMaximizeHandler =
+            Arc::new(move |cx: &mut gpui::App| {
+                terminal_view::request_sidebar_extension_panel_maximize(&panel_key, cx);
+            });
         let panel = host.open_panel_with_theme(
             extension_id,
             panel_id,
             Some(context.launch_context()),
             None,
             Some(theme),
+            Some(maximize),
             cx,
         )?;
         Some(panel.into())

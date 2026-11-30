@@ -307,6 +307,7 @@ fn collect_ready_runtime_events(
 /// 终态 / 审批就绪时会带着已经积累的增量立即返回。通道 closed 时也要先交出
 /// 已收到的事件，下一圈才退出，不能丢掉最后一条终态。
 async fn receive_runtime_frame(
+    executor: &gpui::BackgroundExecutor,
     rx: &mut RuntimeEventReceiver,
     session_filter: Option<&SessionId>,
 ) -> Option<RuntimeEventBatch> {
@@ -324,7 +325,7 @@ async fn receive_runtime_frame(
         return Some(collect_ready_runtime_events(rx, first, session_filter));
     }
 
-    let frame_started = tokio::time::Instant::now();
+    let frame_started = std::time::Instant::now();
     let mut batch = collect_ready_runtime_events(rx, first, session_filter);
     if batch.skipped > 0
         || batch.events.len() >= MAX_RUNTIME_EVENT_BATCH_SIZE
@@ -340,13 +341,18 @@ async fn receive_runtime_frame(
         if remaining.is_zero() {
             break;
         }
-        match tokio::time::timeout(remaining, rx.recv()).await {
-            Err(_) | Ok(Err(RecvError::Closed)) => break,
-            Ok(Err(RecvError::Lagged(skipped))) => {
+        // cx.spawn 走 GPUI 调度器，主线程不在 Tokio reactor 内。
+        let receive = rx.recv();
+        let frame_timer = executor.timer(remaining);
+        futures::pin_mut!(receive, frame_timer);
+        match futures::future::select(receive, frame_timer).await {
+            futures::future::Either::Right(((), _))
+            | futures::future::Either::Left((Err(RecvError::Closed), _)) => break,
+            futures::future::Either::Left((Err(RecvError::Lagged(skipped)), _)) => {
                 batch.skipped = batch.skipped.saturating_add(skipped);
                 break;
             }
-            Ok(Ok(event)) => {
+            futures::future::Either::Left((Ok(event), _)) => {
                 if !runtime_event_matches_session(&event, session_filter) {
                     continue;
                 }
@@ -381,6 +387,7 @@ fn stream_frame_complete(elapsed: Duration, latest_event: &RuntimeEvent) -> bool
 #[cfg(test)]
 mod stream_frame_tests {
     use super::*;
+    use gpui::TestAppContext;
 
     #[test]
     fn critical_events_bypass_stream_frames() {
@@ -438,8 +445,9 @@ mod stream_frame_tests {
         assert!(stream_frame_complete(Duration::from_millis(120), &event));
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn stream_frame_stops_at_an_immediately_ready_terminal_event() {
+    #[gpui::test]
+    async fn stream_frame_stops_at_an_immediately_ready_terminal_event(cx: &mut TestAppContext) {
+        let executor = cx.background_executor.clone();
         let (tx, mut rx) = tokio::sync::broadcast::channel(8);
         let session_id = SessionId::from_string("frame-session");
         let turn_id = TurnId::from_string("frame-turn");
@@ -458,7 +466,7 @@ mod stream_frame_tests {
         })
         .unwrap();
         let started = std::time::Instant::now();
-        let batch = receive_runtime_frame(&mut rx, None)
+        let batch = receive_runtime_frame(&executor, &mut rx, None)
             .await
             .expect("终态不能丢");
         assert_eq!(4, batch.events.len());
@@ -472,8 +480,9 @@ mod stream_frame_tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn stream_frame_coalesces_bursty_deltas_within_the_deadline() {
+    #[gpui::test]
+    async fn stream_frame_coalesces_bursty_deltas_within_the_deadline(cx: &mut TestAppContext) {
+        let executor = cx.background_executor.clone();
         let (tx, mut rx) = tokio::sync::broadcast::channel(32);
         let session_id = SessionId::from_string("frame-session");
         let turn_id = TurnId::from_string("frame-turn");
@@ -487,7 +496,7 @@ mod stream_frame_tests {
             .unwrap();
         }
         drop(tx);
-        while let Some(frame) = receive_runtime_frame(&mut rx, None).await {
+        while let Some(frame) = receive_runtime_frame(&executor, &mut rx, None).await {
             frames.push(frame.events.len());
         }
         assert_eq!(24, frames.iter().sum::<usize>());
@@ -497,8 +506,27 @@ mod stream_frame_tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn stream_frame_returns_final_event_before_channel_close() {
+    #[gpui::test]
+    async fn stream_frame_waits_on_the_gpui_scheduler_without_a_tokio_reactor(
+        cx: &mut TestAppContext,
+    ) {
+        let executor = cx.background_executor.clone();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        tx.send(RuntimeEvent::AssistantMessageDelta {
+            session_id: SessionId::from_string("frame-session"),
+            turn_id: TurnId::from_string("frame-turn"),
+            delta: "first".into(),
+        })
+        .unwrap();
+        let frame = receive_runtime_frame(&executor, &mut rx, None)
+            .await
+            .expect("普通流式事件应在 GPUI 帧尾返回，而不是要求 Tokio reactor");
+        assert_eq!(1, frame.events.len());
+    }
+
+    #[gpui::test]
+    async fn stream_frame_returns_final_event_before_channel_close(cx: &mut TestAppContext) {
+        let executor = cx.background_executor.clone();
         let (tx, mut rx) = tokio::sync::broadcast::channel(8);
         tx.send(RuntimeEvent::TurnCancelled {
             session_id: SessionId::from_string("frame-session"),
@@ -506,14 +534,18 @@ mod stream_frame_tests {
         })
         .unwrap();
         drop(tx);
-        let batch = receive_runtime_frame(&mut rx, None)
+        let batch = receive_runtime_frame(&executor, &mut rx, None)
             .await
             .expect("关闭通道不能吞掉最后的终态");
         assert!(matches!(
             batch.events.as_slice(),
             [RuntimeEvent::TurnCancelled { .. }]
         ));
-        assert!(receive_runtime_frame(&mut rx, None).await.is_none());
+        assert!(
+            receive_runtime_frame(&executor, &mut rx, None)
+                .await
+                .is_none()
+        );
     }
 }
 
@@ -2606,11 +2638,13 @@ impl AgentChatView {
         cx: &mut Context<Self>,
     ) -> Task<()> {
         cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
             loop {
                 // 先收事件，再把「丢过事件」这件事补掉。
                 // 顺序不能反：本批里可能就带着某个会话的终态，先落地它，
                 // 重同步就少一次误判。
-                let Some(batch) = receive_runtime_frame(&mut rx, session_filter.as_ref()).await
+                let Some(batch) =
+                    receive_runtime_frame(&executor, &mut rx, session_filter.as_ref()).await
                 else {
                     break;
                 };

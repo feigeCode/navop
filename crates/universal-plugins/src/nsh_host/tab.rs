@@ -104,6 +104,8 @@ pub struct NshTab {
     surface_anchor: Option<String>,
     /// 面板自带主题覆盖（终端侧栏面板跟终端配色）。
     surface_theme: Option<nsh_platform_gpui::Theme>,
+    /// 面板放大的宿主回调（`App.maximize()` 用它把面板铺满内容区）。
+    panel_maximize: Option<super::native_api::PanelMaximizeHandler>,
     /// 本页是不是连接型页面（连接启动参数在准备阶段就被消费掉了，
     /// 重装时要靠这个标记区分"能重来"和"要重开连接"）。
     is_connection: bool,
@@ -234,6 +236,7 @@ impl NshTab {
     /// 注意：`surface_panel` 要在 `create` 返回后经 `update` 设置——构造
     /// 体内拿不到半成品实体；而装载发生在第一次 `render`，所以这里设置
     /// 一定早于装载，`host.params.surface/panel` 不会错过。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_panel(
         contribution: extension_runtime::RegisteredShellAppContribution,
         panel_id: &str,
@@ -241,6 +244,7 @@ impl NshTab {
         launch_context: Option<serde_json::Value>,
         tabs: Option<gpui::WeakEntity<one_core::tab_container::TabContainer>>,
         surface_theme: Option<nsh_platform_gpui::Theme>,
+        panel_maximize: Option<super::native_api::PanelMaximizeHandler>,
         service: crate::UniversalPluginService,
         trust: Trust,
         permissions: permissions::SharedPermissionStore,
@@ -265,6 +269,7 @@ impl NshTab {
             tab.surface_panel = Some(panel_id.to_string());
             tab.surface_anchor = Some(panel_anchor.to_string());
             tab.launch_context = launch_context;
+            tab.panel_maximize = panel_maximize;
         });
         tab
     }
@@ -320,6 +325,9 @@ impl NshTab {
         let route: Option<SharedString> = route.map(Into::into);
         let tokio = one_core::gpui_tokio::Tokio::handle(cx);
         let channel = HostChannel::default();
+        // 安装流程在别的宿主组件里写批准记录：打开面板前重新读一次，安装时的
+        // 同意才能立刻生效（否则本实例会一直用启动时的旧快照，重复询问）。
+        permissions.borrow_mut().reload();
         let (permission_request, permission_error) = match permissions::request_for(&contribution) {
             Ok(request) => (request, None),
             Err(error) => (None, Some(format!("{error:#}"))),
@@ -369,6 +377,7 @@ impl NshTab {
                 surface_panel: None,
                 surface_anchor: None,
                 surface_theme,
+                panel_maximize: None,
                 prepared_connection: None,
             }
         });
@@ -465,7 +474,6 @@ impl NshTab {
         };
         self.permission_state = PermissionState::AwaitingDecision;
         let tab = cx.entity().downgrade();
-        let window_handle = window.window_handle();
         let store = self.permissions.clone();
         let title = self.contribution.title.clone();
         let version = request.extension_version.clone();
@@ -473,9 +481,7 @@ impl NshTab {
             let request_for_ok = request.clone();
             let store_for_ok = store.clone();
             let tab_for_ok = tab.clone();
-            let window_for_ok = window_handle;
             let tab_for_cancel = tab.clone();
-            let window_for_cancel = window_handle;
             let permissions = request
                 .high_risk_permissions
                 .iter()
@@ -500,45 +506,47 @@ impl NshTab {
                         .cancel_text("取消")
                         .show_cancel(true),
                 )
-                .on_ok(move |_, _, cx| {
-                    let result = window_for_ok.update(cx, |_, window, cx| {
-                        tab_for_ok.update(cx, |tab, cx| {
-                            if tab.permission_state != PermissionState::AwaitingDecision {
-                                return;
+                .on_ok(move |_, window, cx| {
+                    // 走对话框回调自带的 window：回调执行时窗口已经被 GPUI 从
+                    // 窗口表 take 出来放进更新栈，再 nest 一层
+                    // `WindowHandle::update` 只会拿到 `window not found`。
+                    // 以前就是在这里静默失败：批准写不进 extension-permissions.json，
+                    // 面板停在未装载的空白，而且每次重开都会再问一遍。
+                    let window = &mut *window;
+                    let updated = tab_for_ok.update(cx, |tab, cx| {
+                        if tab.permission_state != PermissionState::AwaitingDecision {
+                            return;
+                        }
+                        let approval = store_for_ok.borrow_mut().approve(&request_for_ok);
+                        match approval {
+                            Ok(()) => {
+                                tab.permission_state = PermissionState::Approved;
+                                tab.load(window, cx);
                             }
-                            let approval = store_for_ok.borrow_mut().approve(&request_for_ok);
-                            match approval {
-                                Ok(()) => {
-                                    tab.permission_state = PermissionState::Approved;
-                                    tab.load(window, cx);
-                                }
-                                Err(error) => {
-                                    let message =
-                                        format!("保存扩展权限批准失败，扩展未启动：{error:#}");
-                                    tracing::error!(extension_id = %tab.extension_id, "{message}");
-                                    tab.permission_state = PermissionState::Denied;
-                                    tab.error = Some(message);
-                                    cx.notify();
-                                }
+                            Err(error) => {
+                                let message =
+                                    format!("保存扩展权限批准失败，扩展未启动：{error:#}");
+                                tracing::error!(extension_id = %tab.extension_id, "{message}");
+                                tab.permission_state = PermissionState::Denied;
+                                tab.error = Some(message);
+                                cx.notify();
                             }
-                        })
+                        }
                     });
-                    if !matches!(result, Ok(Ok(()))) {
-                        tracing::warn!("NSH 扩展权限确认时窗口或页签已关闭，未记录授权");
+                    if updated.is_err() {
+                        tracing::warn!("NSH 扩展权限确认时页签已关闭，未记录授权");
                     }
                     true
                 })
-                .on_cancel(move |_, _, cx| {
-                    let result = window_for_cancel.update(cx, |_, _, cx| {
-                        tab_for_cancel.update(cx, |tab, cx| {
-                            if tab.permission_state == PermissionState::AwaitingDecision {
-                                tab.permission_state = PermissionState::Denied;
-                                cx.notify();
-                            }
-                        })
+                .on_cancel(move |_, _window, cx| {
+                    let updated = tab_for_cancel.update(cx, |tab, cx| {
+                        if tab.permission_state == PermissionState::AwaitingDecision {
+                            tab.permission_state = PermissionState::Denied;
+                            cx.notify();
+                        }
                     });
-                    if !matches!(result, Ok(Ok(()))) {
-                        tracing::warn!("NSH 扩展权限取消时窗口或页签已关闭");
+                    if updated.is_err() {
+                        tracing::warn!("NSH 扩展权限取消时页签已关闭");
                     }
                     true
                 })
@@ -557,6 +565,7 @@ impl NshTab {
                     "nsh 页面装载失败: {error:#}"
                 );
                 self.error = Some(format!("{error:#}"));
+                cx.notify();
                 return;
             }
         };
@@ -610,6 +619,7 @@ impl NshTab {
             Arc::clone(&session),
         )
         .with_panel(self.surface_panel.clone(), self.surface_anchor.clone())
+        .with_maximize(self.panel_maximize.clone())
         // 页面自己 `App.open` 时也落在同一个页签容器里（数据库标签页内的
         // 扩展页不该把手伸到主窗口的页签栏）。
         .with_tabs(self.launch_tabs.clone());
@@ -690,6 +700,9 @@ impl NshTab {
                 let _ = cx.update(|_cx| bundle::accept(&loaded, &trust));
             }));
         }
+        // 批准后从对话框回调里走这条路：脱离 render 之后必须显式重画，
+        // 否则面板会一直停在批准前的空白，直到别的通知碰巧触发一帧。
+        cx.notify();
     }
 }
 
@@ -1260,6 +1273,7 @@ impl NshTab {
         self.prepared_connection = None;
         self.prepared = None;
         self.error = None;
+        self.permissions.borrow_mut().reload();
         self.permission_state = match &self.permission_request {
             Some(request) if self.permissions.borrow().is_approved(request) => {
                 PermissionState::Approved
