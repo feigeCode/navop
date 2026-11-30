@@ -4479,7 +4479,11 @@ impl TabContainer {
         let inactive_tab_color = self
             .inactive_tab_bg_color
             .unwrap_or(gpui::transparent_black());
-        let text_color = self.tab_text_color.unwrap_or(theme.tab_foreground);
+        // 活动页签的前景取主题专门给 tab 留的 active 前景（缺失时才回落到
+        // foreground），它一定比 tab.foreground 亮；Navop Dark 里
+        // tab.foreground 与 muted.foreground 同为 #98a3b3，若仍用它，
+        // 选中页签的文字和非活动页签一模一样。
+        let text_color = self.tab_text_color.unwrap_or(theme.tab_active_foreground);
         let inactive_text_color = theme.muted_foreground;
         let close_btn_color = self
             .tab_close_button_color
@@ -4493,7 +4497,10 @@ impl TabContainer {
         let inactive_tab_border_color = self
             .inactive_tab_border_color
             .unwrap_or(border_color.opacity(0.65));
-        let active_tab_border_color = border_color;
+        // 活动页签用选中描边色（list.active.border，主题里即 accent 蓝）勾一圈：
+        // 与非活动页签同用中性 border 时，选中态只剩一两档底色亮度差，
+        // 深色主题下几乎看不出哪个是当前页签。
+        let active_tab_border_color = theme.list_active_border;
         let drag_border_color = theme.drag_border;
         let active_index = self.active_index;
         let mut left_padding = self.left_padding.unwrap_or(px(8.0));
@@ -4684,6 +4691,11 @@ impl TabContainer {
                         let top_padding = self.top_padding;
                         let display_number =
                             tab_display_number(ActiveTabSlot::Pinned(pinned_index), 0);
+                        let tab_text_color = if is_pinned_active {
+                            text_color
+                        } else {
+                            inactive_text_color
+                        };
 
                         div()
                             .id(SharedString::from(format!("pinned-tab-{pinned_index}")))
@@ -4721,12 +4733,8 @@ impl TabContainer {
                                     this.activate_pinned_tab_at(pinned_index, window, cx);
                                 });
                             })
-                            .child(render_tab_display_number(display_number, text_color))
-                            .text_color(if is_pinned_active {
-                                text_color
-                            } else {
-                                inactive_text_color
-                            })
+                            .child(render_tab_display_number(display_number, tab_text_color))
+                            .text_color(tab_text_color)
                             .when_some(pinned_icon, |el, icon| {
                                 el.child(div().flex_shrink_0().flex().items_center().child(icon))
                             })
@@ -4735,7 +4743,7 @@ impl TabContainer {
                                 pinned_is_locked,
                                 &format!("pinned-status-{pinned_index}"),
                             ))
-                            .child(render_tab_title(pinned_title, text_color))
+                            .child(render_tab_title(pinned_title, tab_text_color))
                     }),
             )
             .when(!self.pinned_tabs.is_empty(), |this| {
@@ -4841,6 +4849,11 @@ impl TabContainer {
                             is_active,
                             rename_input_for_tab.is_some(),
                         );
+                        let tab_text_color = if is_active {
+                            text_color
+                        } else {
+                            inactive_text_color
+                        };
 
                         div()
                             .id(idx)
@@ -4867,11 +4880,7 @@ impl TabContainer {
                                 el.hover(move |style| style.bg(hover_tab_color))
                                     .bg(inactive_tab_color)
                             })
-                            .text_color(if is_active {
-                                text_color
-                            } else {
-                                inactive_text_color
-                            })
+                            .text_color(tab_text_color)
                             .when(show_title_tooltip, |el| {
                                 el.tooltip(move |window, cx| {
                                     Tooltip::new(tooltip_text.clone()).build(window, cx)
@@ -4986,7 +4995,7 @@ impl TabContainer {
                                     this.close_tab(idx, window, cx).detach();
                                 });
                             })
-                            .child(render_tab_display_number(display_number, text_color))
+                            .child(render_tab_display_number(display_number, tab_text_color))
                             .when_some(icon, |el, icon| {
                                 el.child(div().flex_shrink_0().flex().items_center().child(icon))
                             })
@@ -5001,7 +5010,7 @@ impl TabContainer {
                                     .min_w_0()
                                     .child(Input::new(&input).small().w_full())
                                     .into_any_element(),
-                                None => render_tab_title(title_clone, text_color)})
+                                None => render_tab_title(title_clone, tab_text_color)})
                             .when(closeable && !is_locked, |el| {
                                 let view_clone = view_clone.clone();
                                 el.child(
