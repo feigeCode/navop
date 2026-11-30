@@ -3200,6 +3200,7 @@ impl AgentChatView {
         let session_uid = self.current_session.clone();
         // 文字与附件已从输入框消费（AgentInput::submit 里清空 / take），草稿同步
         // 作废——否则切走再切回，已发送的半句话和图片会「复活」回输入框。
+        self.draft_save_task = None;
         if let Some(session) = self
             .runtime
             .session(&SessionId::from_string(session_uid.clone()))
@@ -3207,6 +3208,10 @@ impl AgentChatView {
             session.set_draft(None);
         }
         self.session_draft_attachments.remove(&session_uid);
+        persistence::clear_composer_draft(cx, &session_uid);
+        self.drafted_sessions.remove(&session_uid);
+        // 草稿状态也驱动外挂会话侧栏；发送后立即灭掉蓝点，不必等下一次防抖保存。
+        cx.notify();
         let submission = PendingSubmission {
             text,
             mentions,
@@ -13506,6 +13511,10 @@ mod tests {
                 view.session_draft_attachments.contains_key(&first),
                 "前置：附件草稿已进入该会话的草稿位"
             );
+            assert!(
+                view.session_has_draft(&first),
+                "前置：侧栏已经显示这条会话的草稿标记"
+            );
             // 排队一个提交并标记运行中：submit 走入队路径，不触发模型调用。
             view.pending_submissions
                 .enqueue(&first, pending_submission("already queued"));
@@ -13521,6 +13530,14 @@ mod tests {
             assert!(
                 !view.session_draft_attachments.contains_key(&first),
                 "发送后该会话的附件草稿必须作废"
+            );
+            assert!(
+                !view.session_has_draft(&first),
+                "发送后侧栏的草稿蓝点必须立即消失"
+            );
+            assert!(
+                crate::persistence::load_composer_draft(cx, &first).is_none(),
+                "已发送内容不能继续留在草稿表里"
             );
             // 排队路径没有丢内容：图片跟着提交进了队列。
             assert_eq!(
