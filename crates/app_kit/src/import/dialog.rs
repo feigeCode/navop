@@ -17,6 +17,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     notification::Notification,
+    scroll::ScrollableElement as _,
     v_flex,
 };
 use one_core::popup_window::{PopupWindowOptions, open_reusable_popup_window};
@@ -27,7 +28,9 @@ use super::{
 };
 
 const DIALOG_WIDTH: f32 = 760.0;
-const DIALOG_HEIGHT: f32 = 600.0;
+/// 迁移包页比 600px 高一截（路径 + 密码 + 150px JSON 输入框 + 两个导入按钮），
+/// 高度按内容给足；小屏被压缩时正文自己滚动，状态行始终留在可见处。
+const DIALOG_HEIGHT: f32 = 680.0;
 const DIALOG_REUSE_KEY: &str = "app-kit-import";
 const DB_PICKER_PROMPT: &str = "选择全量产品的 one-hub.db";
 const BUNDLE_PICKER_PROMPT: &str = "选择迁移包文件（.json 或 one-hub.db）";
@@ -198,6 +201,19 @@ impl ImportDialog {
             return;
         }
         let password = self.bundle_password(cx);
+        if password.is_none() && super::bundle_requires_password(&text) {
+            // v3 包的凭据是加密的：没填密码跑下去只会得到一句「请输入密码」，
+            // 用户只当是「选了 JSON 不行」。这里直接把密码框聚焦、把要求说清。
+            let password_input = self.password_input.clone();
+            password_input.update(cx, |input, cx| input.focus(window, cx));
+            self.fail(
+                "迁移包带加密的连接凭据：请先填写「迁移包密码」（导出这个包时设置的密码），再点「从 JSON 导入」"
+                    .to_string(),
+                window,
+                cx,
+            );
+            return;
+        }
         match import_bundle(&text, password.as_deref(), cx) {
             Ok(report) => self.finish("已从迁移包导入", &report, window, cx),
             Err(error) => self.fail(error.to_string(), window, cx),
@@ -264,6 +280,7 @@ impl ImportDialog {
         cx: &mut Context<Self>,
     ) {
         let message = format!("{prefix}：{}", report.summary());
+        tracing::info!("导入连接完成：{message}");
         self.status = Some(SharedString::from(message.clone()));
         self.status_ok = true;
         window.push_notification(Notification::success(message), cx);
@@ -271,6 +288,9 @@ impl ImportDialog {
     }
 
     fn fail(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        // 结果只在这行状态和一次性 toast 里出现，落一行日志才能事后判断用户
+        // 到底卡在哪一步（解析、密码、主密钥还是落库）。
+        tracing::warn!("导入连接失败：{message}");
         self.status = Some(SharedString::from(message.clone()));
         self.status_ok = false;
         window.push_notification(Notification::error(message), cx);
@@ -436,11 +456,17 @@ impl ImportDialog {
             .child(div().mt_2().text_sm().child("或粘贴迁移包 JSON"))
             .child(Textarea::new(&self.json_input).h(px(150.0)))
             .child(
-                Button::new("import-from-json")
-                    .label("从 JSON 导入")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.import_json(window, cx);
-                    })),
+                div()
+                    .debug_selector(|| "import-dialog-json-action".to_owned())
+                    .w_full()
+                    .child(
+                        Button::new("import-from-json")
+                            .w_full()
+                            .label("从 JSON 导入")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.import_json(window, cx);
+                            })),
+                    ),
             )
     }
 }
@@ -495,20 +521,212 @@ impl Render for ImportDialog {
                 .text_color(cx.theme().muted_foreground)
                 .child("支持导入任意产品导出的迁移包，或从全量 Navop 数据库直接迁移。"),
         };
+        // 页签内容固定，正文单独滚动，状态行固定在窗口底部。
+        //
+        // 迁移包页内容（路径 + 密码 + 10 行 JSON 输入框 + 两个导入按钮）在
+        // 760x600 的弹窗里本来就放不下：此前正文与状态行同在一个不可滚动的
+        // 纵向布局里，多出来的部分由弹窗边界裁掉，于是「从 JSON 导入」按钮被
+        // 压到窗口下沿之下、状态行（导入结果 / 失败原因）整条不可见。用户点完
+        // 导入只看到一闪而过的 toast，很容易判断成「点了没反应」。正文改为
+        // 滚动区、状态行挪到滚动区之外后，任何一次点击的结果都会留在可见处。
         v_flex()
             .size_full()
             .track_focus(&self.focus_handle)
             .bg(cx.theme().background)
             .child(header)
-            .child(v_flex().p_3().gap_3().child(tabs).child(body))
-            .child(div().flex_1())
+            .child(v_flex().px_3().pt_3().child(tabs))
             .child(
                 div()
+                    .id("import-dialog-body")
+                    .debug_selector(|| "import-dialog-body".to_owned())
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .child(v_flex().p_3().gap_3().child(body)),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "import-dialog-status".to_owned())
+                    .w_full()
                     .px_3()
-                    .pb_3()
+                    .py_2()
                     .child(status)
                     .border_t_1()
                     .border_color(cx.theme().border),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui::{
+        AppContext as _, Bounds, Focusable as _, TestAppContext, VisualTestContext, WindowBounds,
+        WindowOptions, size,
+    };
+    use gpui_component::{Root, Theme};
+
+    use super::{DIALOG_HEIGHT, DIALOG_WIDTH, ImportDialog};
+
+    /// 迁移包页真实布局高度 = 弹窗高度 - 原生标题栏。
+    const CONTENT_HEIGHT: f32 = DIALOG_HEIGHT - 34.0;
+
+    struct Harness {
+        cx: VisualTestContext,
+        dialog: gpui::Entity<ImportDialog>,
+    }
+
+    fn open_dialog(cx: &mut TestAppContext, width: f32, height: f32) -> Harness {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+        });
+        let slot: Rc<RefCell<Option<gpui::Entity<ImportDialog>>>> = Rc::new(RefCell::new(None));
+        let slot_in_window = slot.clone();
+        let window = cx.update(|cx| {
+            let bounds = Bounds::centered(None, size(gpui::px(width), gpui::px(height)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let dialog = cx.new(|cx| ImportDialog::new(window, cx));
+                    *slot_in_window.borrow_mut() = Some(dialog.clone());
+                    cx.new(|cx| Root::new(dialog, window, cx))
+                },
+            )
+            .expect("「导入连接」测试窗口")
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        Harness {
+            cx,
+            dialog: slot.borrow_mut().take().expect("弹窗视图实体"),
+        }
+    }
+
+    fn paste_json(harness: &mut Harness, json: &str) {
+        let dialog = harness.dialog.clone();
+        harness.cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| {
+                dialog
+                    .json_input
+                    .update(cx, |input, cx| input.set_value(json, window, cx));
+            });
+        });
+        harness.cx.update(|window, _| window.refresh());
+        harness.cx.run_until_parked();
+    }
+
+    fn click_json_import(harness: &mut Harness) {
+        let dialog = harness.dialog.clone();
+        harness.cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| dialog.import_json(window, cx));
+        });
+        harness.cx.update(|window, _| window.refresh());
+        harness.cx.run_until_parked();
+    }
+
+    fn status_text(harness: &mut Harness) -> String {
+        let dialog = harness.dialog.clone();
+        harness.cx.update(|_, cx| {
+            dialog
+                .read(cx)
+                .status
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default()
+        })
+    }
+
+    /// v3 迁移包：可见参数已脱敏，连接凭据放在 encrypted_credentials 里。
+    fn v3_bundle_json() -> String {
+        r#"{"version":3,"exported_at":0,"workspaces":[],"connections":[{"name":"主库","connection_type":"Database","params":"{\"host\":\"db.internal\",\"password\":\"\",\"private_key\":\"\"}","sync_enabled":true}],"encrypted_credentials":{"format":"navop-credentials-v1","ciphertext":"bm90LWEtcmVhbC1jaXBoZXJ0ZXh0"}}"#.to_string()
+    }
+
+    #[gpui::test]
+    fn import_feedback_stays_visible_inside_the_popup(cx: &mut TestAppContext) {
+        let mut harness = open_dialog(cx, DIALOG_WIDTH, CONTENT_HEIGHT);
+        let viewport = harness.cx.update(|window, _| window.viewport_size());
+
+        let status = harness
+            .cx
+            .debug_bounds("import-dialog-status")
+            .expect("状态行必须渲染出来");
+        assert!(
+            status.size.height > gpui::px(0.0),
+            "状态行不能是 0 高: {status:?}"
+        );
+        assert!(
+            status.bottom() <= viewport.height,
+            "状态行（导入成功/失败原因）必须在窗口内可见，否则用户点完只会觉得「没反应」: status={status:?}, viewport={viewport:?}"
+        );
+
+        let action = harness
+            .cx
+            .debug_bounds("import-dialog-json-action")
+            .expect("「从 JSON 导入」按钮必须渲染出来");
+        assert!(
+            action.bottom() <= viewport.height,
+            "「从 JSON 导入」按钮不能被窗口下沿切掉: action={action:?}, viewport={viewport:?}"
+        );
+
+        let body = harness
+            .cx
+            .debug_bounds("import-dialog-body")
+            .expect("正文滚动区必须渲染出来");
+        assert!(
+            body.origin.y < body.bottom() && body.bottom() <= viewport.height,
+            "正文（可滚动）不能溢出到状态行下面: body={body:?}, status={status:?}"
+        );
+
+        // 点一次，确认结果落在可见的状态行里而不是只闪一下 toast。
+        click_json_import(&mut harness);
+        assert_eq!(status_text(&mut harness), "请先粘贴迁移包 JSON 内容");
+    }
+
+    #[gpui::test]
+    fn tiny_popup_still_keeps_the_status_line_visible(cx: &mut TestAppContext) {
+        // 用户把弹窗拉小、或屏幕更矮时，正文自己滚动，但结果必须还看得见。
+        let mut harness = open_dialog(cx, DIALOG_WIDTH, 520.0);
+        let viewport = harness.cx.update(|window, _| window.viewport_size());
+        let status = harness
+            .cx
+            .debug_bounds("import-dialog-status")
+            .expect("状态行必须渲染出来");
+        assert!(
+            status.bottom() <= viewport.height,
+            "窗口被压矮时状态行仍在窗口内: status={status:?}, viewport={viewport:?}"
+        );
+        click_json_import(&mut harness);
+        assert_eq!(status_text(&mut harness), "请先粘贴迁移包 JSON 内容");
+    }
+
+    #[gpui::test]
+    fn v3_bundle_without_password_asks_for_it_before_importing(cx: &mut TestAppContext) {
+        let mut harness = open_dialog(cx, DIALOG_WIDTH, CONTENT_HEIGHT);
+        paste_json(&mut harness, &v3_bundle_json());
+        click_json_import(&mut harness);
+
+        let message = status_text(&mut harness);
+        assert!(
+            message.contains("迁移包密码"),
+            "带加密凭据的 v3 包必须直接点名缺的是「迁移包密码」: {message}"
+        );
+
+        let focused = harness.cx.update(|window, cx| {
+            let dialog = harness.dialog.read(cx);
+            dialog
+                .password_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        });
+        assert!(focused, "密码框必须自动聚焦，用户才知道要填哪里");
     }
 }

@@ -417,3 +417,42 @@ fn stored_connection(name: &str, params: &str) -> StoredConnection {
         ai_access_level: Default::default(),
     }
 }
+
+#[test]
+fn password_precheck_only_fires_for_bundles_with_credentials() {
+    let protected = serde_json::to_string(&protected_bundle(r#"{"host":"db.internal"}"#)).unwrap();
+    assert!(
+        bundle_requires_password(&protected),
+        "v3 包带 encrypted_credentials，必须在导入前要求密码"
+    );
+
+    let legacy = ConnectionBundle {
+        version: BUNDLE_VERSION - 1,
+        exported_at: 0,
+        app_id: None,
+        workspaces: vec![],
+        connections: vec![],
+        encrypted_credentials: None,
+    };
+    let legacy = serde_json::to_string(&legacy).unwrap();
+    assert!(
+        !bundle_requires_password(&legacy),
+        "旧包没有加密凭据，不应逼着用户填密码"
+    );
+    assert!(
+        !bundle_requires_password("这不是 JSON"),
+        "解析不了的文本交给导入流程报错，预检不能抢先报"
+    );
+}
+
+#[test]
+fn truncated_bundle_json_reports_the_serde_position() {
+    let error = parse_bundle(r#"{"version":3,"connections":["#)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("迁移包 JSON 解析失败"), "{error}");
+    assert!(
+        error.contains("line"),
+        "解析失败必须带上 serde 的位置信息，否则用户不知道该看哪一行: {error}"
+    );
+}

@@ -462,9 +462,26 @@ fn to_bundle_connection(
 ///
 /// `password` 用于解开 v3 包的加密凭据；包内没有凭据时可为 `None`。
 pub fn import_bundle(json: &str, password: Option<&str>, cx: &mut App) -> Result<ImportReport> {
-    let bundle: ConnectionBundle =
-        serde_json::from_str(json).context("迁移包 JSON 解析失败，请确认文件内容")?;
-    import_parsed_bundle(bundle, password, cx)
+    import_parsed_bundle(parse_bundle(json)?, password, cx)
+}
+
+/// 把迁移包 JSON 解析成结构体。
+///
+/// 带上 serde 的原始报错：用户从聊天窗口复制粘贴时最常见的失败是被截断或
+/// 夹了多余内容，只说「解析失败」没法让他们判断该看哪里。
+fn parse_bundle(json: &str) -> Result<ConnectionBundle> {
+    serde_json::from_str(json)
+        .map_err(|error| anyhow!("迁移包 JSON 解析失败（{error}）：请确认粘贴的是完整的迁移包内容"))
+}
+
+/// 迁移包是否自带加密凭据（v3 包：没有导出密码就解不开，导入必然被拒）。
+///
+/// 只用于在点「从 JSON 导入」之前给出可操作的提示：把密码输入框顶到用户面前，
+/// 而不是先跑一遍导入、再把「请输入密码」写进一行结果。
+pub fn bundle_requires_password(json: &str) -> bool {
+    serde_json::from_str::<ConnectionBundle>(json)
+        .map(|bundle| bundle.encrypted_credentials.is_some())
+        .unwrap_or(false)
 }
 
 /// 迁移包版本不能高于当前产品支持的版本。
