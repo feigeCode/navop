@@ -82,11 +82,11 @@ use sftp::{
     TransferProgress,
 };
 use sftp_transfer::{
-    SftpConnectionIdentity, SftpDeleteRemoteRequest, SftpDownloadRequest, SftpRemoteDeleteEntry,
-    SftpTransferEvent, SftpTransferExecutor, SftpTransferId, SftpTransferOperation,
-    SftpTransferReservation, SftpTransferSnapshot, SftpTransferState, SftpUploadConnection,
-    SftpUploadRequest, UploadConflictResolver, delete_remote_task_key, download_task_key,
-    upload_task_key,
+    SftpArchiveDownloadRequest, SftpArchiveEntry, SftpConnectionIdentity, SftpDeleteRemoteRequest,
+    SftpDownloadRequest, SftpRemoteDeleteEntry, SftpTransferEvent, SftpTransferExecutor,
+    SftpTransferId, SftpTransferOperation, SftpTransferReservation, SftpTransferSnapshot,
+    SftpTransferState, SftpUploadConnection, SftpUploadRequest, UploadConflictResolver,
+    archive_download_task_key, delete_remote_task_key, download_task_key, upload_task_key,
 };
 use ssh::{ChannelEvent, SshChannel, SshConnectConfig, SshSessionManager};
 use std::cell::RefCell;
@@ -375,6 +375,9 @@ enum TransferOperation {
         remote_path: String,
         local_dir: PathBuf,
     },
+    DownloadArchive {
+        local_dir: PathBuf,
+    },
     DeleteRemote {
         entries: Vec<FileItem>,
         remote_dir: String,
@@ -393,6 +396,7 @@ struct PendingTransfer {
     remote_path: String,
     is_dir: bool,
     has_conflict: bool,
+    archive_entries: Option<Vec<FileItem>>,
 }
 
 #[derive(Clone)]
@@ -422,6 +426,11 @@ struct PreparedGlobalUpload {
 
 struct PreparedGlobalDownload {
     request: SftpDownloadRequest,
+    operation: TransferOperation,
+}
+
+struct PreparedGlobalArchiveDownload {
+    request: SftpArchiveDownloadRequest,
     operation: TransferOperation,
 }
 
@@ -1297,6 +1306,58 @@ fn prepare_global_download(
     PreparedGlobalDownload { request, operation }
 }
 
+fn archive_download_name(entries: &[FileItem]) -> String {
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    archive_download_name_for_date(entries, &date)
+}
+
+fn archive_download_name_for_date(entries: &[FileItem], date: &str) -> String {
+    match entries {
+        [entry] => format!("{}.tar.gz", entry.name),
+        _ => format!("{date}.tar.gz"),
+    }
+}
+
+fn prepare_global_archive_download(
+    transfer: &PendingTransfer,
+    entries: &[FileItem],
+    remote_dir: &str,
+    context: &SftpUploadContext,
+) -> PreparedGlobalArchiveDownload {
+    let entries = entries
+        .iter()
+        .map(|entry| SftpArchiveEntry {
+            remote_path: join_remote_path(remote_dir, &entry.name),
+            archive_path: entry.name.clone(),
+            size: entry.size,
+            is_dir: entry.is_dir,
+        })
+        .collect::<Vec<_>>();
+    let request = SftpArchiveDownloadRequest {
+        connection: context.connection.clone(),
+        connection_source: context.connection_source.clone(),
+        remote_dir: remote_dir.to_string(),
+        task_key: Some(archive_download_task_key(
+            &context.connection,
+            remote_dir,
+            &transfer.local_path,
+            &entries,
+        )),
+        entries,
+        local_path: transfer.local_path.clone(),
+        display_name: transfer.name.clone(),
+        title: format!("{} · {}", t!("File.download_archive"), transfer.name).into(),
+        task_group: Some(context.task_group.clone()),
+    };
+    let local_dir = transfer
+        .local_path
+        .parent()
+        .map(|path| path.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let operation = TransferOperation::DownloadArchive { local_dir };
+    PreparedGlobalArchiveDownload { request, operation }
+}
+
 fn prepare_global_remote_delete(
     entries: &[FileItem],
     remote_dir: &str,
@@ -1485,6 +1546,10 @@ fn transfer_refresh_target(
             Some(TransferRefreshTarget::Local(local_dir.clone()))
         }
         (
+            TransferOperation::DownloadArchive { local_dir },
+            SftpTransferOperation::DownloadArchive,
+        ) => Some(TransferRefreshTarget::Local(local_dir.clone())),
+        (
             TransferOperation::DeleteRemote { remote_dir, .. },
             SftpTransferOperation::DeleteRemote,
         ) => Some(TransferRefreshTarget::Remote(remote_dir.clone())),
@@ -1636,6 +1701,7 @@ pub struct SftpView {
     /// 远程文件协议为 FTP 时的独立 FTP 连接配置；`None` 表示走 SFTP。
     remote_file_ftp: Option<FtpConnectConfig>,
     sftp_client: Option<SharedRemoteFileClient>,
+    sftp_session_manager: Option<Arc<SshSessionManager>>,
     /// 当前主 SFTP 连接尝试的代次；迟到的异步结果不能覆盖更新的连接。
     connection_generation: ConnectionGeneration,
     /// 左侧远程 SFTP 连接尝试的代次；即使切走后又选回同一连接，也不能应用旧结果。
@@ -1802,6 +1868,9 @@ impl SftpView {
         });
 
         let remote_panel = cx.new(|cx| FileListPanel::new("/root".to_string(), true, window, cx));
+        remote_panel.update(cx, |panel, cx| {
+            panel.set_server_archive_supported(remote_file_ftp.is_none(), cx);
+        });
         let local_path_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(t!("Placeholder.path").to_string()));
         let remote_path_input = cx
@@ -2035,6 +2104,7 @@ impl SftpView {
             sftp_mfa_event_tx: Some(sftp_mfa_event_tx),
             _sftp_mfa_event_task: None,
             sftp_client: None,
+            sftp_session_manager: None,
             connection_generation: ConnectionGeneration::default(),
             left_connection_generation: ConnectionGeneration::default(),
             stored_connection: conn.clone(),
@@ -2202,16 +2272,27 @@ impl SftpView {
         }
 
         let task = Tokio::spawn(cx, async move {
-            let (mut client, sftp_fallback_reason): (Box<dyn RemoteFileClient>, Option<String>) =
-                match ftp_config {
-                    Some(ftp_config) => (Box::new(FtpClient::connect(ftp_config).await?), None),
-                    None if is_scp => {
-                        sftp_transfer::connect_scp_session(SshSessionManager::new(config))
-                            .await?
-                            .into_parts()
-                    }
-                    None => (Box::new(RusshSftpClient::connect(config).await?), None),
-                };
+            let (mut client, session_manager, sftp_fallback_reason): (
+                Box<dyn RemoteFileClient>,
+                Option<Arc<SshSessionManager>>,
+                Option<String>,
+            ) = match ftp_config {
+                Some(ftp_config) => (Box::new(FtpClient::connect(ftp_config).await?), None, None),
+                None if is_scp => {
+                    let session_manager = Arc::new(SshSessionManager::new(config));
+                    let session =
+                        sftp_transfer::connect_scp_session((*session_manager).clone()).await?;
+                    let (client, sftp_fallback_reason) = session.into_parts();
+                    (client, Some(session_manager), sftp_fallback_reason)
+                }
+                None => {
+                    let session_manager = Arc::new(SshSessionManager::new(config));
+                    let shared_client = session_manager.client().await?;
+                    let client =
+                        Box::new(RusshSftpClient::connect_with_client(shared_client).await?);
+                    (client, Some(session_manager), None)
+                }
+            };
             // 连接成功后确定远端工作目录：优先使用配置的初始目录，否则使用服务器登录目录
             let real_path = match initial_directory {
                 Some(dir) => match client.realpath(&dir).await.ok() {
@@ -2225,11 +2306,11 @@ impl SftpView {
                 },
                 None => client.realpath(".").await.ok(),
             };
-            Ok::<_, anyhow::Error>((client, real_path, sftp_fallback_reason))
+            Ok::<_, anyhow::Error>((client, real_path, session_manager, sftp_fallback_reason))
         });
 
         cx.spawn(async move |this, cx| match task.await {
-            Ok(Ok((client, real_path, sftp_fallback_reason))) => {
+            Ok(Ok((client, real_path, session_manager, sftp_fallback_reason))) => {
                 tracing::info!("SFTP connection established successfully");
                 if let Some(reason) = sftp_fallback_reason {
                     let _ = cx.update_window(window_handle, |_, window, cx| {
@@ -2242,6 +2323,7 @@ impl SftpView {
                     });
                 }
                 let client: SharedRemoteFileClient = Arc::new(Mutex::new(client));
+                let installed_manager = session_manager.clone();
 
                 let installed = this
                     .update(cx, |this, cx| {
@@ -2252,6 +2334,7 @@ impl SftpView {
                         }
                         this.credential_inputs = None;
                         this.sftp_client = Some(client.clone());
+                        this.sftp_session_manager = installed_manager;
                         this.set_connection_state(ConnectionState::Connected, cx);
                         this.set_connection_active(true, cx);
 
@@ -2270,6 +2353,9 @@ impl SftpView {
                     .unwrap_or(false);
 
                 if !installed {
+                    if let Some(session_manager) = session_manager {
+                        session_manager.invalidate().await;
+                    }
                     let task = Tokio::spawn(cx, disconnect_sftp_client(client));
                     let _ = task.await;
                 }
@@ -2379,9 +2465,13 @@ impl SftpView {
             return;
         }
         let old_client = self.sftp_client.take();
+        let old_session_manager = self.sftp_session_manager.take();
         self.set_connection_active(false, cx);
         if let Some(old_client) = old_client {
             Tokio::spawn(cx, disconnect_sftp_client(old_client)).detach();
+        }
+        if let Some(session_manager) = old_session_manager {
+            Tokio::spawn(cx, async move { session_manager.invalidate().await }).detach();
         }
         self.remote_loading = false;
         self.connect(cx);
@@ -3757,6 +3847,7 @@ impl SftpView {
                             remote_path: join_remote_path(&remote_path, &entry.name),
                             is_dir: entry.is_dir,
                             has_conflict: conflict,
+                            archive_entries: None,
                         });
                     }
 
@@ -3785,11 +3876,16 @@ impl SftpView {
             return SftpUploadConnection::Ftp(ftp.clone());
         }
         if ssh_config::remote_file_is_scp(&self.stored_connection) {
-            return SftpUploadConnection::Scp(Arc::new(SshSessionManager::new(
-                self.sftp_config.clone(),
-            )));
+            let session_manager = self
+                .sftp_session_manager
+                .clone()
+                .unwrap_or_else(|| Arc::new(SshSessionManager::new(self.sftp_config.clone())));
+            return SftpUploadConnection::Scp(session_manager);
         }
-        SftpUploadConnection::Config(self.sftp_config.clone())
+        self.sftp_session_manager
+            .clone()
+            .map(SftpUploadConnection::SessionManager)
+            .unwrap_or_else(|| SftpUploadConnection::Config(self.sftp_config.clone()))
     }
 
     /// 将指定的本地路径上传到远程目录
@@ -3871,6 +3967,7 @@ impl SftpView {
                             remote_path: join_remote_path(&remote_base_path, &name),
                             is_dir,
                             has_conflict: conflict,
+                            archive_entries: None,
                         });
                     }
 
@@ -4273,7 +4370,7 @@ impl SftpView {
                     cx,
                 );
             }
-            TransferOperation::Download { .. } => {
+            TransferOperation::Download { .. } | TransferOperation::DownloadArchive { .. } => {
                 unreachable!("global SFTP downloads must not enter the local transfer scheduler")
             }
             TransferOperation::DeleteLocal { entries, local_dir } => {
@@ -4728,7 +4825,9 @@ impl SftpView {
             TransferOperation::Upload { .. } | TransferOperation::DeleteRemote { .. } => {
                 self.refresh_remote_dir(cx);
             }
-            TransferOperation::Download { .. } | TransferOperation::DeleteLocal { .. } => {
+            TransferOperation::Download { .. }
+            | TransferOperation::DownloadArchive { .. }
+            | TransferOperation::DeleteLocal { .. } => {
                 self.refresh_local_dir(cx);
             }
             TransferOperation::ServerCopy(operation) => match operation.target_side {
@@ -5066,6 +5165,7 @@ impl SftpView {
                 remote_path: join_remote_path(&remote_path, &entry.name),
                 is_dir: entry.is_dir,
                 has_conflict: conflict,
+                archive_entries: None,
             });
         }
 
@@ -5092,6 +5192,70 @@ impl SftpView {
         }
     }
 
+    fn download_selected_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sftp_client.is_none() {
+            return;
+        }
+        if self.remote_file_ftp.is_some() {
+            window.push_notification(Notification::error(t!("Error.ftp_not_supported")), cx);
+            return;
+        }
+
+        let mut selected_entries = self.remote_panel.read(cx).selected_items(cx);
+        if selected_entries.is_empty() {
+            return;
+        }
+        selected_entries.sort_by(|left, right| left.name.cmp(&right.name));
+        if selected_entries
+            .iter()
+            .any(|entry| !is_valid_entry_name(&entry.name))
+        {
+            window.push_notification(Notification::error(t!("Error.invalid_name")), cx);
+            return;
+        }
+
+        let local_root = self.local_current_path.clone();
+        let archive_name = archive_download_name(&selected_entries);
+        let Some(local_path) = safe_local_download_path(&local_root, &archive_name) else {
+            window.push_notification(Notification::error(t!("Error.invalid_name")), cx);
+            return;
+        };
+        let local_names = match std::fs::read_dir(&local_root) {
+            Ok(entries) => entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .collect::<HashSet<_>>(),
+            Err(error) => {
+                window.push_notification(
+                    Notification::error(t!("Error.read_dir_failed", error = error)),
+                    cx,
+                );
+                return;
+            }
+        };
+        let has_conflict = local_names.contains(&archive_name);
+        let transfer = PendingTransfer {
+            name: archive_name.clone(),
+            local_path,
+            remote_path: self.remote_current_path.clone(),
+            is_dir: false,
+            has_conflict,
+            archive_entries: Some(selected_entries),
+        };
+
+        if has_conflict {
+            self.show_download_conflict_dialog(
+                vec![archive_name],
+                vec![transfer],
+                local_names,
+                window,
+                cx,
+            );
+        } else {
+            self.execute_downloads(vec![transfer], cx);
+        }
+    }
+
     fn execute_downloads(&mut self, transfers: Vec<PendingTransfer>, cx: &mut Context<Self>) {
         tracing::info!("execute_downloads: {} transfers", transfers.len());
         if matches!(self.transfer_queue.admission, TransferAdmission::Frozen) {
@@ -5104,16 +5268,31 @@ impl SftpView {
             task_group: self.background_task_group(),
         };
         for transfer in transfers {
-            let prepared = prepare_global_download(&transfer, &download_context);
-            let reservation = self.upload_executor.update(cx, |executor, _| {
-                executor.reserve_download(prepared.request)
-            });
+            let (reservation, operation) = if let Some(entries) = transfer.archive_entries.as_ref()
+            {
+                let prepared = prepare_global_archive_download(
+                    &transfer,
+                    entries,
+                    &self.remote_current_path,
+                    &download_context,
+                );
+                let reservation = self.upload_executor.update(cx, |executor, _| {
+                    executor.reserve_download_archive(prepared.request)
+                });
+                (reservation, prepared.operation)
+            } else {
+                let prepared = prepare_global_download(&transfer, &download_context);
+                let reservation = self.upload_executor.update(cx, |executor, _| {
+                    executor.reserve_download(prepared.request)
+                });
+                (reservation, prepared.operation)
+            };
             let Some(snapshot) = commit_external_transfer(
                 &mut self.transfer_queue,
                 &mut self.next_task_id,
                 &self.upload_executor,
                 reservation,
-                prepared.operation,
+                operation,
                 cx,
             ) else {
                 tracing::debug!("Ignoring download after transfer admission was frozen");
@@ -5765,6 +5944,7 @@ impl SftpView {
                             remote_path: join_remote_path(&remote_path, &file_name),
                             is_dir: path.is_dir(),
                             has_conflict: conflict,
+                            archive_entries: None,
                         });
                     }
 
@@ -6327,6 +6507,7 @@ impl SftpView {
                 remote_path: item.full_path.clone(),
                 is_dir: item.is_dir,
                 has_conflict: conflict,
+                archive_entries: None,
             });
         }
 
@@ -6457,6 +6638,7 @@ impl SftpView {
                             remote_path: join_remote_path(&remote_path, &item.name),
                             is_dir: item.is_dir,
                             has_conflict: conflict,
+                            archive_entries: None,
                         });
                     }
 
@@ -6675,6 +6857,9 @@ impl SftpView {
                 TransferOperation::Download { remote_path, .. } => {
                     let name = remote_path.rsplit('/').next().unwrap_or(remote_path);
                     (IconName::ArrowDown, name.to_string())
+                }
+                TransferOperation::DownloadArchive { .. } => {
+                    (IconName::ArrowDown, t!("File.download_archive").to_string())
                 }
                 TransferOperation::DeleteRemote { entries, .. } => (
                     IconName::Remove,
@@ -7505,6 +7690,7 @@ impl SftpView {
         let has_selection = selected_count > 0;
         let is_connected = self.connection_state == ConnectionState::Connected;
         let left_is_remote = self.left_remote.is_some();
+        let remote_archive_supported = self.remote_file_ftp.is_none();
         let left_ready = self
             .left_remote
             .as_ref()
@@ -7691,6 +7877,7 @@ impl SftpView {
                                             let new_file_view = remote_actions_view.clone();
                                             let new_folder_view = remote_actions_view.clone();
                                             let delete_view = remote_actions_view.clone();
+                                            let download_archive_view = remote_actions_view.clone();
 
                                             menu.item(
                                                 PopupMenuItem::new(t!("File.paste").to_string())
@@ -7707,6 +7894,24 @@ impl SftpView {
                                                             );
                                                         },
                                                     )),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new(
+                                                    t!("File.download_archive").to_string(),
+                                                )
+                                                .icon(IconName::Archive)
+                                                .disabled(
+                                                    !has_selection
+                                                        || !is_connected
+                                                        || left_is_remote
+                                                        || !remote_archive_supported,
+                                                )
+                                                .on_click(window.listener_for(
+                                                    &download_archive_view,
+                                                    move |this, _, window, cx| {
+                                                        this.download_selected_archive(window, cx);
+                                                    },
+                                                )),
                                             )
                                             .separator()
                                             .item(
@@ -7990,7 +8195,7 @@ async fn disconnect_view_clients(
     disconnect_pool: bool,
     await_clients: bool,
 ) {
-    let (clients, pool) = view.update(cx, |this, cx| {
+    let (clients, session_manager, pool) = view.update(cx, |this, cx| {
         let mut clients = Vec::with_capacity(2);
         if let Some(client) = this.sftp_client.take() {
             clients.push(client);
@@ -8000,7 +8205,11 @@ async fn disconnect_view_clients(
         }
         this.set_connection_active(false, cx);
         cx.notify();
-        (clients, this.transfer_client_pool.clone())
+        (
+            clients,
+            this.sftp_session_manager.take(),
+            this.transfer_client_pool.clone(),
+        )
     });
 
     for client in clients {
@@ -8010,6 +8219,9 @@ async fn disconnect_view_clients(
         } else {
             task.detach();
         }
+    }
+    if let Some(session_manager) = session_manager {
+        session_manager.invalidate().await;
     }
     if disconnect_pool {
         let task = Tokio::spawn(cx, disconnect_transfer_pool(pool));
@@ -8189,15 +8401,16 @@ mod tests {
         TransferClientPool, TransferClientPoolState, TransferClientSource, TransferOperation,
         TransferQueue, TransferRefreshTarget, TransferTask, TransferTaskState,
         UploadConflictResolver, UploadConflictSession, acquire_transfer_client,
-        active_external_transfer_ids, apply_global_transfer_snapshot, bounded_disconnect,
-        breadcrumb_item_min_width, is_valid_entry_name, join_remote_path,
-        mark_server_copy_directory_replacements, prepare_global_download,
-        prepare_global_remote_delete, prepare_global_upload, reconcile_global_transfer_snapshot,
-        release_transfer_client, remote_path_parent, resolve_initial_local_directory,
-        resolve_upload_conflict, resolve_upload_conflicts, safe_local_download_path,
-        server_copy_conflict_flags, should_apply_local_listing, should_apply_remote_listing,
-        should_refresh_transfer_target, tab_connection_status, transfer_error_summary,
-        transfer_task_state_from_global, upload_directory_conflict_policy,
+        active_external_transfer_ids, apply_global_transfer_snapshot, archive_download_name,
+        archive_download_name_for_date, bounded_disconnect, breadcrumb_item_min_width,
+        is_valid_entry_name, join_remote_path, mark_server_copy_directory_replacements,
+        prepare_global_archive_download, prepare_global_download, prepare_global_remote_delete,
+        prepare_global_upload, reconcile_global_transfer_snapshot, release_transfer_client,
+        remote_path_parent, resolve_initial_local_directory, resolve_upload_conflict,
+        resolve_upload_conflicts, safe_local_download_path, server_copy_conflict_flags,
+        should_apply_local_listing, should_apply_remote_listing, should_refresh_transfer_target,
+        tab_connection_status, transfer_error_summary, transfer_task_state_from_global,
+        upload_directory_conflict_policy,
     };
     use anyhow::{Result, anyhow};
     use async_trait::async_trait;
@@ -8210,12 +8423,12 @@ mod tests {
     use sftp::ProgressCallback;
     use sftp::{DirectoryConflictPolicy, ServerCopyItem};
     use sftp_transfer::{
-        SftpConnectionIdentity, SftpDeleteRemoteExecution, SftpDownloadExecution,
-        SftpRemoteDeleteEntry, SftpTransferEvent, SftpTransferExecutor, SftpTransferId,
-        SftpTransferOperation, SftpTransferProvider, SftpTransferSnapshot, SftpTransferState,
-        SftpUploadConnection, SftpUploadExecution, download_task_key,
+        SftpArchiveDownloadExecution, SftpConnectionIdentity, SftpDeleteRemoteExecution,
+        SftpDownloadExecution, SftpRemoteDeleteEntry, SftpTransferEvent, SftpTransferExecutor,
+        SftpTransferId, SftpTransferOperation, SftpTransferProvider, SftpTransferSnapshot,
+        SftpTransferState, SftpUploadConnection, SftpUploadExecution, download_task_key,
     };
-    use ssh::{HostKeyVerifier, SshAuth, SshConnectConfig};
+    use ssh::{HostKeyVerifier, SshAuth, SshConnectConfig, SshSessionManager};
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
@@ -8286,6 +8499,7 @@ mod tests {
     enum SftpViewTestOperation {
         Upload,
         Download,
+        DownloadArchive,
         DeleteRemote,
     }
 
@@ -8424,6 +8638,25 @@ mod tests {
             .await
         }
 
+        async fn download_archive(
+            &self,
+            execution: SftpArchiveDownloadExecution,
+            progress: ProgressCallback,
+        ) -> Result<()> {
+            self.run(
+                SftpViewTestExecution {
+                    id: execution.id,
+                    operation: SftpViewTestOperation::DownloadArchive,
+                    remote_path: String::new(),
+                    local_path: execution.local_path,
+                    is_dir: false,
+                    cancelled: execution.cancelled,
+                },
+                progress,
+            )
+            .await
+        }
+
         async fn delete_remote(
             &self,
             execution: SftpDeleteRemoteExecution,
@@ -8555,6 +8788,22 @@ mod tests {
         (provider, executor, view, window)
     }
 
+    #[gpui::test]
+    fn archive_downloads_reuse_the_open_sftp_session_manager(cx: &mut TestAppContext) {
+        let temp_dir = tempfile::tempdir().expect("create fixture directory");
+        let (_provider, _executor, view, _window) = sftp_view_fixture(cx, &temp_dir);
+        let session_manager = Arc::new(SshSessionManager::new(transfer_pool_config()));
+
+        view.update(cx, |view, _| {
+            view.sftp_session_manager = Some(session_manager.clone());
+            assert!(matches!(
+                view.remote_file_connection_source(),
+                SftpUploadConnection::SessionManager(source)
+                    if Arc::ptr_eq(&source, &session_manager)
+            ));
+        });
+    }
+
     fn submit_upload(
         cx: &mut TestAppContext,
         view: &Entity<SftpView>,
@@ -8570,6 +8819,7 @@ mod tests {
                 remote_path,
                 is_dir: false,
                 has_conflict: false,
+                archive_entries: None,
             };
             this.execute_uploads_with_directory_policy(
                 vec![transfer],
@@ -8596,6 +8846,7 @@ mod tests {
                 remote_path: "/remote/report.txt".to_string(),
                 is_dir: false,
                 has_conflict: false,
+                archive_entries: None,
             };
             this.execute_downloads(vec![transfer], cx);
             this.transfer_queue
@@ -8798,6 +9049,7 @@ mod tests {
                             remote_path: "/remote/frozen.txt".to_string(),
                             is_dir: false,
                             has_conflict: false,
+                            archive_entries: None,
                         }],
                         DirectoryConflictPolicy::Merge,
                         cx,
@@ -8809,6 +9061,7 @@ mod tests {
                             remote_path: "/remote/frozen.txt".to_string(),
                             is_dir: false,
                             has_conflict: false,
+                            archive_entries: None,
                         }],
                         cx,
                     );
@@ -9316,6 +9569,7 @@ mod tests {
             remote_path: "/srv/backups/archive".to_string(),
             is_dir: true,
             has_conflict: true,
+            archive_entries: None,
         };
 
         let prepared = prepare_global_upload(&transfer, DirectoryConflictPolicy::Replace, &context);
@@ -9348,6 +9602,7 @@ mod tests {
             remote_path: "/srv/archive".to_string(),
             is_dir: true,
             has_conflict: true,
+            archive_entries: None,
         };
 
         let prepared = prepare_global_download(&transfer, &context);
@@ -9369,6 +9624,71 @@ mod tests {
             prepared.operation,
             TransferOperation::Download { ref local_dir, .. }
                 if local_dir == Path::new("/local/backups")
+        ));
+    }
+
+    #[test]
+    fn archive_download_name_follows_server_archive_client_conventions() {
+        assert_eq!(
+            "report.txt.tar.gz",
+            archive_download_name(&[remote_delete_entry("report.txt", false)])
+        );
+        assert_eq!(
+            "archive.tar.gz",
+            archive_download_name(&[remote_delete_entry("archive", true)])
+        );
+        assert_eq!(
+            "2026-11-30.tar.gz",
+            archive_download_name_for_date(
+                &[
+                    remote_delete_entry("report.txt", false),
+                    remote_delete_entry("archive", true),
+                ],
+                "2026-11-30",
+            )
+        );
+    }
+
+    #[test]
+    fn prepared_archive_download_preserves_selected_remote_entries() {
+        let context = SftpUploadContext {
+            connection: SftpConnectionIdentity::Runtime(3),
+            connection_source: SftpUploadConnection::Config(transfer_pool_config()),
+            task_group: "Test SFTP".into(),
+        };
+        let transfer = PendingTransfer {
+            name: "2026-11-30.tar.gz".to_string(),
+            local_path: PathBuf::from("/local/2026-11-30.tar.gz"),
+            remote_path: "/srv/reports".to_string(),
+            is_dir: false,
+            has_conflict: false,
+            archive_entries: Some(vec![
+                remote_delete_entry("report.txt", false),
+                remote_delete_entry("archive", true),
+            ]),
+        };
+        let entries = transfer.archive_entries.as_deref().unwrap();
+
+        let prepared =
+            prepare_global_archive_download(&transfer, entries, "/srv/reports", &context);
+
+        assert_eq!(context.connection, prepared.request.connection);
+        assert_eq!("/srv/reports", prepared.request.remote_dir);
+        assert_eq!(transfer.local_path, prepared.request.local_path);
+        assert_eq!(2, prepared.request.entries.len());
+        assert_eq!(
+            "/srv/reports/report.txt",
+            prepared.request.entries[0].remote_path
+        );
+        assert_eq!("report.txt", prepared.request.entries[0].archive_path);
+        assert_eq!(
+            "/srv/reports/archive",
+            prepared.request.entries[1].remote_path
+        );
+        assert!(matches!(
+            prepared.operation,
+            TransferOperation::DownloadArchive { ref local_dir }
+                if local_dir == Path::new("/local")
         ));
     }
 
@@ -9570,6 +9890,7 @@ mod tests {
             remote_path: "/remote/app".to_string(),
             is_dir,
             has_conflict,
+            archive_entries: None,
         };
 
         assert_eq!(
@@ -9603,6 +9924,7 @@ mod tests {
             remote_path: "/remote/report.txt".to_string(),
             is_dir: false,
             has_conflict: true,
+            archive_entries: None,
         };
         let resolved = resolve_upload_conflict(
             PendingUploadDecision {
@@ -9628,6 +9950,7 @@ mod tests {
                 remote_path: format!("/remote/{name}"),
                 is_dir: true,
                 has_conflict: true,
+                archive_entries: None,
             },
             directory_conflict_policy: DirectoryConflictPolicy::Merge,
         };
