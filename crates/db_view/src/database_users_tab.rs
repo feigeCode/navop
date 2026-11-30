@@ -233,7 +233,6 @@ impl DatabaseUsersTab {
             &self.columns,
             col_ix,
             cx,
-            |this: &Self, col_ix| this.columns.get(col_ix).map(|column| column.width),
             |this: &mut Self, col_ix, width| {
                 resize_table_column(&mut this.columns, col_ix, width);
             },

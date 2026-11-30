@@ -3578,7 +3578,7 @@ impl KeyValueView {
                     columns,
                     index,
                     cx,
-                    |view: &Self, column| px(view.column_width(column)),
+                    |column| px(self.column_width(column)),
                     |view: &mut Self, column, width| view.set_column_width(column, width),
                 ));
 
@@ -4344,6 +4344,12 @@ mod tests {
         let start = handle.center();
         let end = point(start.x + px(60.0), start.y);
         cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        // 先迈过 2px 的拖动起步阈值：拖动锚点取「起步那一刻的指针位置」，这一步不改列宽。
+        cx.simulate_mouse_move(
+            point(start.x + px(3.0), start.y),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
         cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_move(
             point(end.x + px(1.0), end.y),
