@@ -19,7 +19,10 @@ use crate::{
     ExtensionKind, ExtensionManagerMode, ExtensionManagerView,
     cards::{extension_kind_id, kind_label},
     chips,
-    state::{EXTENSION_KINDS, install_progress_value, marketplace_filter_query},
+    state::{
+        EXTENSION_KINDS, apply_kind_chip_click, install_progress_value, kind_chip_is_updates_only,
+        marketplace_filter_query,
+    },
 };
 
 /// 内容区最大宽度：宽窗口下保持目录式版心，避免卡片被拉散。
@@ -346,8 +349,9 @@ impl ExtensionManagerView {
             entries.push((None, t!("Extension.updates_only").to_string()));
         }
         // “有更新”是特殊过滤项：None kind 已被“全部”占用，用 updates_only 标志单独识别。
+        let entry_count = entries.len();
         let is_updates_only = |kind: Option<ExtensionKind>, index: usize| -> bool {
-            is_marketplace && index == entries.len() - 1 && kind.is_none()
+            kind_chip_is_updates_only(is_marketplace, index, entry_count, kind)
         };
 
         let available_width = f32::from(window.viewport_size().width).min(CONTENT_MAX_WIDTH_PX)
@@ -403,6 +407,7 @@ impl ExtensionManagerView {
             row = row.child(self.render_kind_filter_button(
                 format!("extension-manager-kind-{}", chip_ids[index]),
                 *kind,
+                is_updates_only(*kind, index),
                 label.clone(),
                 selected,
                 cx,
@@ -444,11 +449,11 @@ impl ExtensionManagerView {
         &self,
         id: String,
         kind: Option<ExtensionKind>,
+        updates_only_chip: bool,
         label: String,
         selected: bool,
         cx: &mut Context<Self>,
     ) -> Button {
-        let updates_only_target = kind.is_none() && id == "updates-only";
         Button::new(id)
             .xsmall()
             .rounded(ButtonRounded::Size(px(PILL_ROUNDED_PX)))
@@ -456,14 +461,12 @@ impl ExtensionManagerView {
             .when(selected, |button| button.primary())
             .when(!selected, |button| button.outline())
             .on_click(cx.listener(move |view, _, _, cx| {
-                if updates_only_target {
-                    view.updates_only = !view.updates_only;
-                } else {
-                    view.selected_kind = kind;
-                    if kind.is_some() {
-                        view.updates_only = false;
-                    }
-                }
+                apply_kind_chip_click(
+                    &mut view.selected_kind,
+                    &mut view.updates_only,
+                    kind,
+                    updates_only_chip,
+                );
                 cx.notify();
             }))
     }
