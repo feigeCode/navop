@@ -55,14 +55,9 @@ pub(crate) fn current_shortcuts(cx: &App, target: &ToolShortcutTarget) -> Vec<St
 }
 
 pub(crate) fn keybindings(cx: &App, rebind: bool) -> Vec<KeyBinding> {
-    let targets = super::registered_tools(cx)
+    let targets = super::extension_tools(cx)
         .into_iter()
-        .map(|tool| ToolShortcutTarget::Builtin(tool.id.to_string()))
-        .chain(
-            super::extension_tools(cx)
-                .into_iter()
-                .map(|tool| ToolShortcutTarget::Extension(tool.extension_id)),
-        );
+        .map(|tool| ToolShortcutTarget::Extension(tool.extension_id));
     targets
         .flat_map(|target| {
             let id = action_id(&target);
@@ -280,6 +275,9 @@ pub(super) fn shortcut_spec(keystroke: &Keystroke) -> Option<String> {
     Some(tokens.join("-"))
 }
 
+pub(super) const LEGACY_JSON_APPLICATION: crate::navigation_applications::NavigationApplication =
+    crate::navigation_applications::NavigationApplication::JsonFormatter;
+
 pub(crate) fn open_from_shortcut(action: &OpenToolShortcut, cx: &mut App) {
     let Some(active_window) = cx.active_window() else {
         return;
@@ -292,16 +290,9 @@ pub(crate) fn open_from_shortcut(action: &OpenToolShortcut, cx: &mut App) {
     cx.defer(move |cx| {
         let _ = active_window.update(cx, |_, window, cx| match target {
             ToolShortcutTarget::Builtin(id) => {
-                let application = super::registered_tools(cx)
-                    .into_iter()
-                    .find(|tool| tool.id == id)
-                    .map(|tool| {
-                        let super::ToolLaunch::OpenTab(application) = tool.launch;
-                        application
-                    });
-                if let Some(application) = application {
+                if id == "json-formatter" {
                     home.update(cx, |home, cx| {
-                        home.activate_navigation_application(application, window, cx);
+                        home.activate_navigation_application(LEGACY_JSON_APPLICATION, window, cx);
                     });
                 }
             }
