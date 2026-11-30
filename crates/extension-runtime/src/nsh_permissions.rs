@@ -1,7 +1,16 @@
-//! NSH 扩展首次打开的敏感权限审批与跨启动批准记录。
+//! NSH 扩展敏感权限审批与跨启动批准记录。
 //!
-//! 市场安装审批覆盖不了本地复制安装的扩展；这里把「是否已批准」与「本次
-//! 打开是否直接装载」分开，拒绝只影响本次决定，不写入任何批准记录。
+//! 两个入口共用同一份批准记录（`data_dir/extension-permissions.json`）：
+//!
+//! - 市场安装对话框已经逐条列出权限并由用户确认，安装成功即写入批准，首次打开
+//!   不再重复询问（[`install_approval_request`]，由 `MainExtensionViewHost` 在
+//!   安装确认后调用）；
+//! - 没有安装审批的扩展（本地复制安装）以及安装对话框没有披露的能力（页面在
+//!   `capabilities.json` 里自报的剪贴板）在首次打开时再确认一次。
+//!
+//! 批准身份 = 扩展 id + 版本 + 排序去重后的高风险权限 + 剪贴板能力，任一字段
+//! 变化都需要重新确认；拒绝只影响本次决定，不写入任何批准记录。记录文件损坏时
+//! fail-closed，且不会被覆盖。
 
 use std::{
     cell::RefCell,
@@ -12,21 +21,23 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use extension_runtime::{
-    RegisteredShellAppContribution,
-    extension::manifest::{build_permission_review, security::PermissionRisk},
-};
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    RegisteredShellAppContribution,
+    extension::manifest::{build_permission_review, load_from_dir, security::PermissionRisk},
+    extension_package_layout::package_root,
+};
 
 const PERMISSION_FILE_VERSION: u32 = 1;
 const PERMISSION_FILE_NAME: &str = "extension-permissions.json";
 
-/// 全宿主共享的批准记录。GPUI 主线程上的 tab 与 panel 使用同一个实例。
-pub(crate) type SharedPermissionStore = Rc<RefCell<PermissionStore>>;
+/// GPUI 主线程共享的批准记录。tab 与 panel 使用同一个实例。
+pub type SharedPermissionStore = Rc<RefCell<PermissionStore>>;
 
 /// 一次敏感权限审批的完整身份；任一字段变化都需要重新确认。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PermissionRequest {
+pub struct PermissionRequest {
     pub extension_id: String,
     pub extension_version: String,
     /// 排序、去重后的 manifest 高风险权限原文。
@@ -48,7 +59,7 @@ struct PermissionFile {
 }
 
 /// 已持久化的批准记录。损坏文件保留并阻止覆盖，避免把未知状态当成已批准。
-pub(crate) struct PermissionStore {
+pub struct PermissionStore {
     path: PathBuf,
     approvals: BTreeSet<PermissionIdentity>,
     persistence_error: Option<String>,
@@ -88,14 +99,12 @@ impl From<PermissionIdentity> for PermissionRequest {
 impl PermissionStore {
     /// 生产启动时打开批准记录；文件缺失只是尚无批准，损坏则 fail-closed。
     pub fn open() -> SharedPermissionStore {
-        let path = one_core::app_dirs::data_dir()
-            .map(|directory| directory.join(PERMISSION_FILE_NAME))
-            .unwrap_or_else(|| {
-                std::env::temp_dir()
-                    .join("navop")
-                    .join(PERMISSION_FILE_NAME)
-            });
-        Rc::new(RefCell::new(Self::open_at(path)))
+        Rc::new(RefCell::new(Self::load_default()))
+    }
+
+    /// 打开默认位置的批准记录。安装流程写完文件后需要重新读取时用这个。
+    pub fn load_default() -> Self {
+        Self::open_at(default_path())
     }
 
     fn open_at(path: PathBuf) -> Self {
@@ -117,13 +126,36 @@ impl PermissionStore {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn in_memory() -> Self {
+    /// 重新读取批准记录。
+    ///
+    /// 安装流程在别的宿主组件里写盘，共享的 store 实例可能早于那次写入创建；
+    /// 打开面板前重新读一次，安装时的同意才会立刻生效。读取失败时同样
+    /// fail-closed，不会沿用内存里可能过期的批准。
+    pub fn reload(&mut self) {
+        match read_approvals(&self.path) {
+            Ok(approvals) => {
+                self.approvals = approvals;
+                self.persistence_error = None;
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                tracing::warn!(path = %self.path.display(), error = %message, "NSH 扩展权限批准记录不可用，已停止自动授权");
+                self.approvals.clear();
+                self.persistence_error = Some(message);
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn in_memory() -> Self {
         Self {
             path: std::env::temp_dir().join(format!(
                 "navop-permission-test-{}-{}.json",
                 std::process::id(),
-                uuid::Uuid::new_v4()
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or_default(),
             )),
             approvals: BTreeSet::new(),
             persistence_error: None,
@@ -180,26 +212,70 @@ impl PermissionStore {
     }
 }
 
-/// 从宿主 manifest 与页面实际能力声明构造审批请求。
+fn default_path() -> PathBuf {
+    one_core::app_dirs::data_dir()
+        .map(|directory| directory.join(PERMISSION_FILE_NAME))
+        .unwrap_or_else(|| std::env::temp_dir().join("navop").join(PERMISSION_FILE_NAME))
+}
+
+/// 把一次已经得到的同意写进批准记录。
+///
+/// `PermissionStore` 是主线程上的 `Rc<RefCell<_>>`，这里按需单独打开一个实例，
+/// 供安装流程（不在 GPUI 主线程上持有 store）写盘。
+pub fn record_approval(request: &PermissionRequest) -> Result<()> {
+    let mut store = PermissionStore::load_default();
+    store.approve(request)
+}
+
+/// 从宿主 manifest 与页面实际能力声明构造首次打开时的审批请求。
 ///
 /// manifest 的高风险权限是批准键的一部分；页面声明只用于剪贴板提示，不能
 /// 自行扩大 `bundle.rs` 最终授予的能力上限。
-pub(super) fn request_for(
+pub fn request_for(
     contribution: &RegisteredShellAppContribution,
 ) -> Result<Option<PermissionRequest>> {
+    let manifest_clipboard = declares_clipboard(&contribution.permissions);
     // `clipboard` 是宿主单独审批的 NSH 能力，不是 manifest 的高风险项。
     // 即使旧 manifest 校验器尚不认识这个字面量，也不能因此跳过剪贴板提示。
-    let manifest_clipboard = contribution
-        .permissions
-        .iter()
-        .any(|permission| permission == "clipboard");
-    let review_permissions = contribution
-        .permissions
-        .iter()
-        .filter(|permission| permission.as_str() != "clipboard")
-        .cloned()
-        .collect::<Vec<_>>();
-    let review = build_permission_review(&review_permissions)
+    let clipboard = manifest_clipboard || page_requests_clipboard(&contribution.entry_path)?;
+    build_request(
+        &contribution.extension_id,
+        &contribution.extension_version,
+        &contribution.permissions,
+        clipboard,
+    )
+}
+
+/// 市场安装对话框里已经确认过的权限身份。
+///
+/// 只用于「安装时已经逐条列出并同意」的路径，因此剪贴板只按 manifest 声明记录：
+/// 页面在 `capabilities.json` 里额外自报的能力没有出现在安装对话框里，不能据此
+/// 记为已批准，首次打开时仍会确认。
+///
+/// 返回 `None` 表示安装时没有出现审批对话框（没有高风险权限），不能代替用户同意。
+pub fn install_approval_request(staging: &Path) -> Result<Option<PermissionRequest>> {
+    let root = package_root(staging)?;
+    let manifest = load_from_dir(&root)?;
+    let review_permissions = without_clipboard(&manifest.permissions);
+    let review = build_permission_review(&review_permissions)?;
+    if review.high_risk_count == 0 {
+        return Ok(None);
+    }
+    build_request(
+        &manifest.id,
+        &manifest.version,
+        &manifest.permissions,
+        declares_clipboard(&manifest.permissions),
+    )
+}
+
+fn build_request(
+    extension_id: &str,
+    extension_version: &str,
+    permissions: &[String],
+    clipboard: bool,
+) -> Result<Option<PermissionRequest>> {
+    let review = build_permission_review(&without_clipboard(permissions))
         .map_err(|error| anyhow!("扩展权限声明无效，已阻止打开：{error}"))?;
     let high_risk_permissions = review
         .permissions
@@ -209,14 +285,27 @@ pub(super) fn request_for(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let clipboard = manifest_clipboard || page_requests_clipboard(&contribution.entry_path)?;
     let request = PermissionRequest {
-        extension_id: contribution.extension_id.clone(),
-        extension_version: contribution.extension_version.clone(),
+        extension_id: extension_id.to_string(),
+        extension_version: extension_version.to_string(),
         high_risk_permissions,
         clipboard,
     };
     Ok(request.needs_approval().then_some(request))
+}
+
+fn declares_clipboard(permissions: &[String]) -> bool {
+    permissions
+        .iter()
+        .any(|permission| permission == "clipboard")
+}
+
+fn without_clipboard(permissions: &[String]) -> Vec<String> {
+    permissions
+        .iter()
+        .filter(|permission| permission.as_str() != "clipboard")
+        .cloned()
+        .collect()
 }
 
 /// 与 bundle 的诊断读取保持同一入口优先级，但审批输入解析失败不能静默忽略。
@@ -354,6 +443,20 @@ mod tests {
     }
 
     #[test]
+    fn reload_picks_up_approvals_written_after_the_store_was_created() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(PERMISSION_FILE_NAME);
+        let request = high_risk_request(directory.path());
+        let mut store = PermissionStore::open_at(path.clone());
+        assert!(!store.is_approved(&request));
+
+        record_approval(&request).unwrap();
+        assert!(!store.is_approved(&request));
+        store.reload();
+        assert!(store.is_approved(&request));
+    }
+
+    #[test]
     fn version_or_permission_change_invalidates_approval() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = PermissionStore::open_at(directory.path().join(PERMISSION_FILE_NAME));
@@ -476,5 +579,43 @@ mod tests {
         assert!(!store.is_approved(&request));
         assert!(store.approve(&request).is_err());
         assert_eq!(std::fs::read(path).unwrap(), b"not-json");
+    }
+
+    #[test]
+    fn install_approval_skips_extensions_without_high_risk_permissions() {
+        // 没有高风险权限时安装不会弹审批对话框，不能替用户写下同意。
+        let request = build_request("dev.example.tool", "1.0.0", &[], false).unwrap();
+        assert!(request.is_none());
+    }
+
+    #[test]
+    fn install_approval_matches_first_open_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        // 安装对话框披露的是 manifest 权限，首次打开审批也基于同一组权限：
+        // 两边构造出的身份必须一致，安装时的同意才对首次打开生效。
+        let install = build_request(
+            "dev.example.tool",
+            "1.0.0",
+            &[
+                "net:tcp:*:443".to_string(),
+                "fs:read:~".to_string(),
+                "clipboard".to_string(),
+            ],
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let opened = request_for(&contribution(
+            directory.path(),
+            "1.0.0",
+            &["fs:read:~", "clipboard", "net:tcp:*:443"],
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(install, opened);
+
+        let mut store = PermissionStore::open_at(directory.path().join(PERMISSION_FILE_NAME));
+        store.approve(&install).unwrap();
+        assert!(store.is_approved(&opened));
     }
 }

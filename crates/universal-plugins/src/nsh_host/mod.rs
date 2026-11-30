@@ -28,12 +28,12 @@ mod monitor;
 mod native;
 mod opener;
 mod panel;
-mod permissions;
 mod plugin_ai_panel;
 mod session;
 mod tab;
 mod theme;
 
+pub(crate) use extension_runtime::nsh_permissions as permissions;
 pub use dev::{DevOps, set_dev_ops};
 pub use native::{NativeFactory, NativeViewContext, register_native_component};
 pub use panel::NshPanel;

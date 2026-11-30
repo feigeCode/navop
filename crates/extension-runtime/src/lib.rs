@@ -24,6 +24,7 @@ mod install_flow;
 mod install_lock;
 pub mod language_extensions;
 mod mirror;
+pub mod nsh_permissions;
 mod registration;
 #[cfg(feature = "remote-desktop")]
 pub mod remote_desktop_provider_install;
