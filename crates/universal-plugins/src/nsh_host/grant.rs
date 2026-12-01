@@ -126,12 +126,19 @@ fn grants_from_permissions(permissions: &[String], extension_root: &Path) -> Gra
                 };
                 match expand_path(path, extension_root) {
                     Some(root) => {
-                        let root = root.canonicalize().unwrap_or(root);
-                        let text = root.display().to_string();
+                        // nsh 按**文本**比较根：macOS 的 /etc、/tmp 是指向
+                        // /private/... 的符号链接，只给 canonical 文本会让
+                        // 页面读 /etc/hosts 永远判成未授权。两条都给。
+                        let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+                        let mut texts = vec![root.display().to_string()];
+                        let canonical = canonical.display().to_string();
+                        if canonical != texts[0] {
+                            texts.push(canonical);
+                        }
                         if is_read {
-                            read.push(text);
+                            read.extend(texts);
                         } else {
-                            write.push(text);
+                            write.extend(texts);
                         }
                     }
                     None => skipped.push(permission.raw.clone()),
@@ -360,6 +367,30 @@ mod tests {
             capabilities.network.hosts
         );
         assert_eq!(skipped, vec![raw.to_string()]);
+    }
+
+    /// macOS 上 /etc 与 /private/etc 是同一处：nsh 按文本比较根，只给
+    /// canonical 文本会让页面读 /etc/hosts 判成未授权，所以清单里写的
+    /// 原样路径必须保留。
+    #[test]
+    fn fs_root_keeps_authored_text_next_to_canonical() {
+        let (capabilities, _) = granted(&view(&["fs:read:/etc/hosts"], &[]));
+        assert!(
+            capabilities.fs.read.iter().any(|path| path == "/etc/hosts"),
+            "authored text must be granted: {:?}",
+            capabilities.fs.read
+        );
+
+        let (capabilities, _) = granted(&view(&["fs:write:/etc/hosts"], &[]));
+        assert!(
+            capabilities
+                .fs
+                .write
+                .iter()
+                .any(|path| path == "/etc/hosts"),
+            "authored text must be granted: {:?}",
+            capabilities.fs.write
+        );
     }
 
     #[test]
