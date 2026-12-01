@@ -15,7 +15,7 @@ use gpui_component::{
     color_picker::{ColorPicker, ColorPickerState},
     dialog::DialogButtonProps,
     h_flex,
-    input::{Input, InputEvent, InputState, NumberInput, NumberInputEvent, StepAction},
+    input::{Input, InputEvent, InputState, NumberInputEvent, StepAction},
     notification::Notification,
     scroll::ScrollableElement,
     select::{Select, SelectEvent, SelectItem, SelectState},
@@ -34,6 +34,7 @@ use crate::{
         is_supported_terminal_primary_font,
     },
 };
+use super::terminal_input::{TerminalInput, TerminalNumberInput};
 use one_core::settings::{AppSettings, CustomFont, is_installed_font_family};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1064,10 +1065,8 @@ impl SettingsPanel {
                             .child(t!("Settings.font_size").to_uppercase()),
                     )
                     .child(
-                        NumberInput::new(&self.font_size_input_state)
+                        TerminalNumberInput::new(&self.font_size_input_state, colors.clone())
                             .small()
-                            .appearance(false)
-                            .text_color(fg)
                             .suffix(div().text_xs().text_color(muted_fg).child("px")),
                     ),
             )
@@ -1113,16 +1112,17 @@ impl SettingsPanel {
                             .child(t!("Settings.scrollback_lines").to_uppercase()),
                     )
                     .child(
-                        NumberInput::new(&self.scrollback_lines_input_state)
-                            .small()
-                            .appearance(false)
-                            .text_color(colors.foreground)
-                            .suffix(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child(t!("Settings.lines")),
-                            ),
+                        TerminalNumberInput::new(
+                            &self.scrollback_lines_input_state,
+                            colors.clone(),
+                        )
+                        .small()
+                        .suffix(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child(t!("Settings.lines")),
+                        ),
                     )
                     .child(div().text_xs().text_color(muted_fg).child(t!(
                         "Settings.scrollback_lines_help",
@@ -1180,11 +1180,8 @@ impl SettingsPanel {
                                     .child(t!("Settings.tmux_socket")),
                             )
                             .child(
-                                Input::new(&self.tmux_socket_input_state)
-                                    .small()
-                                    .appearance(false)
-                                    .text_color(colors.foreground)
-                                    .w_full(),
+                                TerminalInput::new(&self.tmux_socket_input_state, colors.clone())
+                                    .small(),
                             )
                             .child(
                                 div()

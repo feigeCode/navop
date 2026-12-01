@@ -18,6 +18,7 @@ mod quick_command_panel;
 mod remote_path;
 mod server_monitor_panel;
 mod settings_panel;
+pub(crate) mod terminal_input;
 mod tmux_panes_panel;
 pub(crate) mod tool_dock;
 

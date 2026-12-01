@@ -5,6 +5,7 @@
 //! 支持文件传输（上传/下载/拖拽），使用独立的传输连接避免阻塞浏览。
 
 use super::remote_path::{join_remote_path, normalize_remote_path, resolve_remote_path};
+use super::terminal_input::TerminalInput;
 use crate::theme::TerminalColors;
 use crate::transfer_notice::{TransferAction, transfer_finish_notification};
 use chrono::{DateTime, Local};
@@ -5285,12 +5286,7 @@ impl FileManagerPanel {
                             .bg(field_bg)
                             .rounded_md()
                             .child(
-                                Input::new(&self.path_input)
-                                    .small()
-                                    .appearance(false)
-                                    .cleanable(false)
-                                    .text_color(foreground)
-                                    .w_full(),
+                                TerminalInput::new(&self.path_input, self.colors.clone()).small(),
                             )
                             .into_any_element()
                     } else {
@@ -5630,7 +5626,6 @@ impl FileManagerPanel {
         let total_count = self.items.len();
         let border = self.colors.border;
         let background = self.colors.background;
-        let foreground = self.colors.foreground;
         let muted_foreground = self.colors.muted_foreground;
 
         h_flex()
@@ -5648,11 +5643,9 @@ impl FileManagerPanel {
             )
             .child(
                 div().flex_1().child(
-                    Input::new(&self.search_input)
+                    TerminalInput::new(&self.search_input, self.colors.clone())
                         .xsmall()
-                        .appearance(false)
-                        .text_color(foreground)
-                        .cleanable(has_query),
+                        .cleanable(true),
                 ),
             )
             .when(has_query, |el| {
