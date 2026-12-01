@@ -150,13 +150,13 @@ jobs:
       - name: Test release packaging
         if: ${{ matrix.run_on == 'ubuntu-latest' }}
         run: node --test script/test-release-packaging.mjs
-      # 固定 1.99.1：cargo 1.100 的新构建布局在 Windows 上把 rustc 命令行撑到
-      # 4.4 万字符，超过 CreateProcess 上限，sccache 无法 spawn。
+      # 跟随上游 GPUI 使用 Rust 1.100；Windows 保留短构建路径，避免触发
+      # CreateProcess 的 32,767 字符上限。
       - name: Setup Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           target: ${{ matrix.target }}
-          toolchain: 1.99.1
+          toolchain: 1.100.0
           cache: false
       # sccache 只是构建加速器：GitHub Release CDN 偶发 504 会让下载安装失败，
       # 此时必须退化成无缓存构建，而不是让整个测试 job 失败。
@@ -260,12 +260,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # 固定 1.99.1：cargo 1.100 的新构建布局在 Windows 上把 rustc 命令行撑到
-      # 4.4 万字符，超过 CreateProcess 上限，sccache 无法 spawn。
+      # 跟随上游 GPUI 使用 Rust 1.100；Windows 保留短构建路径，避免触发
+      # CreateProcess 的 32,767 字符上限。
       - name: Setup Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.0
           cache: false
       - name: Setup sccache
         id: sccache
@@ -360,13 +360,13 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ contains(matrix.target, 'i686') && 'x86' || 'x64' }}
-      # 固定 1.99.1：cargo 1.100 的新构建布局在 Windows 上把 rustc 命令行撑到
-      # 4.4 万字符，超过 CreateProcess 上限，sccache 无法 spawn。
+      # 跟随上游 GPUI 使用 Rust 1.100；Windows 保留短构建路径，避免触发
+      # CreateProcess 的 32,767 字符上限。
       - name: Setup Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           target: ${{ matrix.target }}
-          toolchain: 1.99.1
+          toolchain: 1.100.0
           cache: false
       - name: Setup sccache
         id: sccache
@@ -459,13 +459,13 @@ jobs:
           $env:Path = "$nasmDir;$env:Path"
           $nasmDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           nasm -v
-      # 固定 1.99.1：cargo 1.100 的新构建布局在 Windows 上把 rustc 命令行撑到
-      # 4.4 万字符，超过 CreateProcess 上限，sccache 无法 spawn。
+      # 跟随上游 GPUI 使用 Rust 1.100；Windows 保留短构建路径，避免触发
+      # CreateProcess 的 32,767 字符上限。
       - name: Setup Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           target: ${{ matrix.target }}
-          toolchain: 1.99.1
+          toolchain: 1.100.0
           cache: false
       - name: Build ATL/MSVC probe
         shell: pwsh
