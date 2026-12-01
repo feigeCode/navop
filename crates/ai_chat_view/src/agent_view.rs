@@ -17303,6 +17303,18 @@ mod tests {
                 .to_string(),
             )),
             ModelResponse::text("已创建计划清单。"),
+            ModelResponse::tool_call(function_tool_call(
+                "c_plan_completed",
+                "update_plan",
+                json!({
+                    "plan": [
+                        {"step": "创建计划清单", "status": "completed"},
+                        {"step": "给出总结", "status": "completed"}
+                    ]
+                })
+                .to_string(),
+            )),
+            ModelResponse::text("计划已完成。"),
         ]));
         let runtime = test_runtime_with_model(model.clone());
         let config = AgentChatViewConfig::new(runtime.clone(), ResourceContext::new(), vec![]);
@@ -17323,9 +17335,13 @@ mod tests {
                 cx,
             );
         });
-        run_gpui_until(cx, || model.request_count() >= 3);
+        run_gpui_until(cx, || model.request_count() >= 5);
 
-        assert_eq!(3, model.request_count());
+        assert_eq!(
+            5,
+            model.request_count(),
+            "计划未完成时纯文本预告应触发自动续跑，完成计划后再收尾"
+        );
         let session = runtime.session(&session_id).expect("session should exist");
         let history = session.history_snapshot();
         assert!(history.items().iter().any(|item| {
