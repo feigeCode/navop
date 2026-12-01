@@ -324,6 +324,21 @@ impl Session {
             .record_tools_declared(names);
     }
 
+    /// 记录运行时内部调度指令，供下一次模型请求使用。
+    ///
+    /// 与真实用户插话分开：内部指令不应产生用户气泡，也不会被误当成用户新需求。
+    pub fn record_system_message(&self, text: impl Into<String>) {
+        let text = text.into();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.state
+            .lock()
+            .expect("session 锁中毒")
+            .history
+            .record_system(text);
+    }
+
     /// 记录一条运行中到达的插话(steering)并广播 [`RuntimeEvent::UserMessage`]。
     ///
     /// 首次输入由 UI 先入历史，runtime 不重发事件避免气泡重复；插话走 runtime
