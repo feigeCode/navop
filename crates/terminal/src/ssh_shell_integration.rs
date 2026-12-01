@@ -9,7 +9,7 @@ pub(crate) const SHELL_INTEGRATION_BOOTSTRAP_COMMAND: &[u8] = b" _ONETCLI_RUNTIM
 /// 握手静默期里，PTY 会先把我们注入的那整行命令回显出来，然后才执行它。回显
 /// 前面的内容才是真正的首屏输出（pam_motd 打印的登录 banner / 欢迎信息），
 /// 它只是在静默期里被连带吞掉了；握手完成时可以按这个前缀切出来还回去。
-const INJECTION_ECHO_PREFIX: &[u8] = b" _ONETCLI_RUNTIME_SETUP=1";
+const RUNTIME_SETUP_ECHO_PREFIX: &[u8] = b" _ONETCLI_RUNTIME_SETUP=1";
 
 /// 最后一个完整行的结束位置；末尾没有换行的半行（注入前的旧提示符）会被丢掉。
 fn last_complete_line_end(bytes: &[u8]) -> usize {
@@ -18,6 +18,20 @@ fn last_complete_line_end(bytes: &[u8]) -> usize {
         .rposition(|byte| *byte == b'\n')
         .map(|index| index + 1)
         .unwrap_or(0)
+}
+
+/// 从静默缓冲中切出 bootstrap/注入命令回显之前的真实首屏输出。
+/// 回显前的半行旧提示符会被丢掉；缓冲已截断时不做不完整还原。
+fn restore_pre_echo_output(suppressed: &[u8], marker_start: usize, overflowed: bool) -> Vec<u8> {
+    if overflowed {
+        return Vec::new();
+    }
+    find_subslice(&suppressed[..marker_start], RUNTIME_SETUP_ECHO_PREFIX)
+        .map(|echo_start| {
+            let keep = last_complete_line_end(&suppressed[..echo_start]);
+            suppressed[..keep].to_vec()
+        })
+        .unwrap_or_default()
 }
 
 fn ansi_c_quote(input: &str) -> String {
@@ -116,7 +130,10 @@ pub enum ShellIntegrationReady {
 #[derive(Debug, PartialEq, Eq)]
 pub enum FilteredShellOutput {
     Suppressed,
-    BootstrapReady,
+    /// 已确认 shell 可执行命令；`data` 是 bootstrap 静默期恢复的首屏输出。
+    BootstrapReady {
+        data: Vec<u8>,
+    },
     Forward {
         data: Vec<u8>,
         ready: ShellIntegrationReady,
@@ -128,6 +145,8 @@ enum RuntimeShellIntegrationPhase {
     WaitingForFirstOutput,
     Bootstrapping {
         suppressed: Vec<u8>,
+        /// 静默缓冲超过上限被截断时，首屏已被切掉一段，不再尝试还原。
+        overflowed: bool,
     },
     BootstrapReady,
     Injecting {
@@ -202,6 +221,7 @@ impl RuntimeShellIntegration {
         ) {
             self.phase = RuntimeShellIntegrationPhase::Bootstrapping {
                 suppressed: Vec::new(),
+                overflowed: false,
             };
         }
     }
@@ -226,17 +246,24 @@ impl RuntimeShellIntegration {
 
     pub fn filter_output(&mut self, data: Vec<u8>) -> FilteredShellOutput {
         match &mut self.phase {
-            RuntimeShellIntegrationPhase::Bootstrapping { suppressed } => {
+            RuntimeShellIntegrationPhase::Bootstrapping {
+                suppressed,
+                overflowed,
+            } => {
                 suppressed.extend_from_slice(&data);
                 if suppressed.len() > MAX_SUPPRESSED_OUTPUT_BYTES {
                     let retain_from = suppressed.len() - MAX_SUPPRESSED_OUTPUT_BYTES;
                     suppressed.drain(..retain_from);
+                    *overflowed = true;
                 }
-                if find_subslice(suppressed, SHELL_INTEGRATION_BOOTSTRAP_MARKER).is_some() {
-                    self.phase = RuntimeShellIntegrationPhase::BootstrapReady;
-                    return FilteredShellOutput::BootstrapReady;
-                }
-                FilteredShellOutput::Suppressed
+                let Some(marker_start) =
+                    find_subslice(suppressed, SHELL_INTEGRATION_BOOTSTRAP_MARKER)
+                else {
+                    return FilteredShellOutput::Suppressed;
+                };
+                let data = restore_pre_echo_output(suppressed, marker_start, *overflowed);
+                self.phase = RuntimeShellIntegrationPhase::BootstrapReady;
+                FilteredShellOutput::BootstrapReady { data }
             }
             RuntimeShellIntegrationPhase::Injecting {
                 suppressed,
@@ -272,16 +299,7 @@ impl RuntimeShellIntegration {
                 // 注入回显之前的内容是真实首屏（登录 banner 等），只是被静默期连带
                 // 吞掉了：这里原样还回去，同时丢掉回显本身、以及注入前那半截旧
                 // 提示符行，避免多出一行残留 prompt。
-                let restored = if *overflowed {
-                    Vec::new()
-                } else {
-                    find_subslice(&suppressed[..marker_start], INJECTION_ECHO_PREFIX)
-                        .map(|echo_start| {
-                            let keep = last_complete_line_end(&suppressed[..echo_start]);
-                            suppressed[..keep].to_vec()
-                        })
-                        .unwrap_or_default()
-                };
+                let restored = restore_pre_echo_output(suppressed, marker_start, *overflowed);
                 let suffix_start = marker_start + marker_len;
                 let suffix = suppressed.split_off(suffix_start);
                 suppressed.clear();
@@ -364,14 +382,14 @@ impl RuntimeShellIntegration {
     /// 注入静默期内的原始输出，仅供真机诊断测试定位缺失 marker 的原因。
     pub fn suppressed_output(&self) -> &[u8] {
         match &self.phase {
-            RuntimeShellIntegrationPhase::Bootstrapping { suppressed } => suppressed,
+            RuntimeShellIntegrationPhase::Bootstrapping { suppressed, .. } => suppressed,
             RuntimeShellIntegrationPhase::Injecting { suppressed, .. } => suppressed,
             _ => &[],
         }
     }
 
     pub fn saw_injection_echo(&self) -> bool {
-        find_subslice(self.suppressed_output(), INJECTION_ECHO_PREFIX).is_some()
+        find_subslice(self.suppressed_output(), RUNTIME_SETUP_ECHO_PREFIX).is_some()
     }
 
     /// 看门狗兜底：把仍会暂存用户输入的握手态强制推进到裸终端。
@@ -687,7 +705,7 @@ mod tests {
             integration.filter_output(SHELL_INTEGRATION_BOOTSTRAP_MARKER[..split].to_vec())
         );
         assert_eq!(
-            FilteredShellOutput::BootstrapReady,
+            FilteredShellOutput::BootstrapReady { data: Vec::new() },
             integration.filter_output(SHELL_INTEGRATION_BOOTSTRAP_MARKER[split..].to_vec())
         );
         assert_eq!("bootstrap-ready", integration.phase_name());
@@ -696,6 +714,49 @@ mod tests {
         integration.begin_injection();
         assert_eq!("injecting", integration.phase_name());
         assert!(!integration.should_inject(b"prompt", true, false));
+    }
+
+    #[test]
+    fn bootstrap_marker_restores_login_banner_swallowed_while_waiting_for_shell() {
+        let mut integration = RuntimeShellIntegration::new(true);
+        integration.begin_bootstrap();
+
+        let motd = b"Welcome to Ubuntu 24.04.5 LTS\r\n\
+                     12 updates can be applied immediately.\r\n\
+                     Last login: Sun Nov  9 09:50:00 2026 from 10.0.0.2\r\n";
+        assert_eq!(
+            FilteredShellOutput::Suppressed,
+            integration.filter_output(motd.to_vec())
+        );
+        assert_eq!(
+            FilteredShellOutput::BootstrapReady {
+                data: motd.to_vec()
+            },
+            integration.filter_output(
+                b"user@host:~$  _ONETCLI_RUNTIME_SETUP=1; : __ONETCLI_RUNTIME_SETUP_1; printf \
+                  '\\033]1337;ShellIntegrationBootstrap=1\\007'\r\n\
+                  \x1b]1337;ShellIntegrationBootstrap=1\x07"
+                    .to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn overflowed_bootstrap_window_skips_banner_restore() {
+        let mut integration = RuntimeShellIntegration::new(true);
+        integration.begin_bootstrap();
+
+        let mut output = vec![b'x'; MAX_SUPPRESSED_OUTPUT_BYTES + 4096];
+        output.extend_from_slice(
+            b"\nuser@host:~$  _ONETCLI_RUNTIME_SETUP=1; printf \
+              '\\033]1337;ShellIntegrationBootstrap=1\\007'\r\n\
+              \x1b]1337;ShellIntegrationBootstrap=1\x07",
+        );
+
+        assert_eq!(
+            FilteredShellOutput::BootstrapReady { data: Vec::new() },
+            integration.filter_output(output)
+        );
     }
 
     /// 握手静默期里被吞掉的登录 banner（pam_motd 在注入前打印的那几行）必须还回去，
