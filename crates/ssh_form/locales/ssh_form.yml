@@ -551,6 +551,14 @@ SSH:
     en: Bastion Port
     zh-CN: 堡垒机端口
     zh-HK: 堡壘機端口
+  bastion_username:
+    en: Bastion Account
+    zh-CN: 堡垒机账号
+    zh-HK: 堡壘機賬號
+  bastion_password:
+    en: Bastion Password
+    zh-CN: 堡垒机密码
+    zh-HK: 堡壘機密碼
   # 跳板机相关
   jump_tab_enabled_hint:
     en: Traffic is forwarded through the jump server (ProxyJump). Fill in the jump server below.
