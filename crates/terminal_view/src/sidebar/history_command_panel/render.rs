@@ -7,7 +7,6 @@ use gpui_component::{
     ActiveTheme, Icon, Sizable, Size,
     button::{Button, ButtonVariants},
     h_flex,
-    input::Input,
     tooltip::Tooltip,
     v_flex,
 };
@@ -18,10 +17,10 @@ use rust_i18n::t;
 use std::ops::Range;
 
 use super::HistoryCommandPanel;
+use crate::sidebar::terminal_input::TerminalInput;
 
 impl HistoryCommandPanel {
     fn render_search_bar(&self, _cx: &mut Context<Self>) -> impl IntoElement {
-        let has_query = !self.search_query.is_empty();
         h_flex()
             .flex_shrink_0()
             .h_8()
@@ -37,11 +36,9 @@ impl HistoryCommandPanel {
             )
             .child(
                 div().flex_1().child(
-                    Input::new(&self.search_input_state)
+                    TerminalInput::new(&self.search_input_state, self.colors.clone())
                         .xsmall()
-                        .appearance(false)
-                        .text_color(self.colors.foreground)
-                        .cleanable(has_query),
+                        .cleanable(true),
                 ),
             )
     }

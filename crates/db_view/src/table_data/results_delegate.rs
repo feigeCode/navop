@@ -812,7 +812,10 @@ impl EditorTableDelegate {
             return;
         }
         for (meta, comment) in self.column_meta.iter_mut().zip(comments) {
-            if let Some(comment) = comment.as_ref().filter(|comment| !comment.trim().is_empty()) {
+            if let Some(comment) = comment
+                .as_ref()
+                .filter(|comment| !comment.trim().is_empty())
+            {
                 meta.comment = Some(comment.clone());
             }
         }
@@ -2693,13 +2696,23 @@ impl EditTableDelegate for EditorTableDelegate {
                     state
                 });
 
+                fn calendar_date(date: chrono::NaiveDate) -> Option<jiff::civil::Date> {
+                    use chrono::Datelike;
+                    let year = i16::try_from(date.year()).ok()?;
+                    jiff::civil::Date::new(year, date.month() as i8, date.day() as i8).ok()
+                }
+
                 let picker = cx.new(|cx| {
                     let mut state = DatePickerState::new(window, cx).date_format("%Y-%m-%d");
                     if let Ok(date) = chrono::NaiveDate::parse_from_str(&edit_value, "%Y-%m-%d") {
-                        state.set_date(date, window, cx);
+                        state.set_date(Date::Single(calendar_date(date)), window, cx);
                     } else if !edit_value.is_empty() {
                         tracing::warn!("Failed to parse date value: '{}'", edit_value);
-                        state.set_date(chrono::Local::now().date_naive(), window, cx);
+                        state.set_date(
+                            Date::Single(calendar_date(chrono::Local::now().date_naive())),
+                            window,
+                            cx,
+                        );
                     }
                     state.set_open(true, cx);
                     state
@@ -2725,7 +2738,11 @@ impl EditTableDelegate for EditorTableDelegate {
                                     chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
                                 {
                                     picker_handle.update(cx, |state, cx| {
-                                        state.set_date(date, window, cx);
+                                        state.set_date(
+                                            Date::Single(calendar_date(date)),
+                                            window,
+                                            cx,
+                                        );
                                     });
                                 }
                             }

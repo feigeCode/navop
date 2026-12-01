@@ -18,7 +18,7 @@ use gpui_component::{
     checkbox::Checkbox,
     dialog::DialogButtonProps,
     h_flex,
-    input::{Input, InputEvent, InputState, TextareaState},
+    input::{InputEvent, InputState, TextareaState},
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
     notification::Notification,
     radio::{Radio, RadioGroup},
@@ -39,6 +39,8 @@ use crate::quick_command_parameters::prompt_for_quick_command_parameters;
 use crate::quick_command_sync::emit_quick_commands_changed;
 use crate::theme::TerminalColors;
 use crate::view::quick_command_executes_on_click;
+
+use super::terminal_input::TerminalInput;
 
 const QUICK_COMMAND_ROW_HEIGHT: f32 = 52.0;
 
@@ -1341,7 +1343,7 @@ impl QuickCommandPanel {
                 .child(
                     div()
                         .bg(colors.background)
-                        .child(Input::new(&input).small().w_full()),
+                        .child(TerminalInput::new(&input, colors.clone()).small()),
                 )
                 .confirm()
                 .button_props(
@@ -1588,7 +1590,6 @@ impl QuickCommandPanel {
     }
 
     fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_query = !self.search_query.is_empty();
         let border = self.colors.border;
         let muted_fg = self.colors.muted_foreground;
         h_flex()
@@ -1602,11 +1603,9 @@ impl QuickCommandPanel {
             .child(Icon::new(IconName::Search).xsmall().text_color(muted_fg))
             .child(
                 div().flex_1().child(
-                    Input::new(&self.search_input_state)
+                    TerminalInput::new(&self.search_input_state, self.colors.clone())
                         .xsmall()
-                        .appearance(false)
-                        .text_color(self.colors.foreground)
-                        .cleanable(has_query),
+                        .cleanable(true),
                 ),
             )
             .child(

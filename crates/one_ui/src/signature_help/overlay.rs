@@ -132,14 +132,6 @@ pub(super) struct OverlayLayoutState {
     element: Option<AnyElement>,
 }
 
-impl IntoElement for SignatureHelpOverlay {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for SignatureHelpOverlay {
     type RequestLayoutState = OverlayLayoutState;
     type PrepaintState = ();

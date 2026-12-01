@@ -41,7 +41,7 @@ lsp-types.workspace = true
 chrono.workspace = true
 sum-tree.workspace = true
 gpui-webview = { workspace = true, optional = true }
-wry = { version = "0.53.3", package = "lb-wry", optional = true }
+wry = { version = "0.57.3", optional = true }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

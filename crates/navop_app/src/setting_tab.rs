@@ -2281,13 +2281,13 @@ impl Render for SettingsPanel {
             Some(state) => state,
             None => {
                 let state = cx.new(|cx| {
-                    SettingsState::new(
-                        window,
-                        cx,
+                    SettingsState::with_selected_index(
                         SelectIndex {
                             page_ix: initial_page_ix,
                             ..Default::default()
                         },
+                        window,
+                        cx,
                     )
                 });
                 self.settings_state = Some(state.clone());
@@ -2301,7 +2301,7 @@ impl Render for SettingsPanel {
             Settings::new(settings_id)
                 .with_size(self.size)
                 .with_group_variant(self.group_variant)
-                .with_state(settings_state)
+                .state(&settings_state)
                 .pages(self.pages.clone())
                 .when(self.external_categories, |this| {
                     this.sidebar_size_range(px(0.)..px(0.))
@@ -4332,7 +4332,10 @@ mod tests {
 
         for (action, keys) in [
             (one_core::keybindings::action_id::SQL_DELETE_LINE, "ctrl-l"),
-            (one_core::keybindings::action_id::SQL_DUPLICATE_LINE, "ctrl-d"),
+            (
+                one_core::keybindings::action_id::SQL_DUPLICATE_LINE,
+                "ctrl-d",
+            ),
             (one_core::keybindings::action_id::SQL_SWAP_LINE_UP, "ctrl-t"),
         ] {
             let entry = DATABASE_SHORTCUTS

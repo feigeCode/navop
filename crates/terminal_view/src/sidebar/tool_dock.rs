@@ -2,13 +2,15 @@ use super::{SidebarPanel, TerminalSidebar};
 use crate::theme::TerminalColors;
 use gpui::{
     Anchor, AnyElement, AnyView, App, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Pixels, SharedString, Styled, Window, div, prelude::FluentBuilder, px,
+    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_component::{
     Sizable,
     button::ButtonVariants as _,
     h_flex,
     menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+    tooltip::Tooltip,
     v_flex,
 };
 use one_assets::IconName;
@@ -312,34 +314,56 @@ pub(crate) fn render_extension_tool_panel_frame(
 }
 
 /// 放大 / 还原按钮：放大后面板铺满终端内容区。
+///
+/// 提示框没走 `IconButton::tooltip`：那条路的弹层底色来自应用主题（浅色主题
+/// 是白底），悬在终端的深色面板上很刺眼；这里按终端配色自己画，并挂在
+/// 外层 `div` 的 `tooltip` 上（`Container` 的样式不会影响内部按钮）。
 fn extension_maximize_button(
     sidebar: Entity<TerminalSidebar>,
     id: SharedString,
     maximized: bool,
     colors: &TerminalColors,
     cx: &App,
-) -> IconButton {
+) -> AnyElement {
     let tooltip = if maximized {
         t!("Sidebar.restore_panel")
     } else {
         t!("Sidebar.maximize_panel")
-    };
-    IconButton::new(
+    }
+    .to_string();
+    let tooltip_background = colors.background;
+    let tooltip_foreground = colors.foreground;
+    let tooltip_border = colors.border;
+    let wrapper_id = SharedString::from(format!("terminal-ext-maximize-wrap-{id}"));
+    let button = IconButton::new(
         SharedString::from(format!("terminal-ext-maximize-{id}")),
         if maximized {
-            IconName::WindowMinimize
+            // 还原：两个箭头向里收（lucide minimize-2），和放大时向外展开成对。
+            IconName::Minimize
         } else {
+            // 放大：两支箭头向外展开（lucide maximize-2）。
             IconName::Maximize
         },
     )
     .custom(colors.icon_button_variant(colors.foreground, cx))
-    .tooltip(tooltip.to_string())
     .on_click(move |_, _, cx| {
         let id = id.clone();
         sidebar.update(cx, |sidebar, cx| {
             sidebar.toggle_extension_panel_maximized(&id, cx);
         });
-    })
+    });
+    div()
+        .id(wrapper_id)
+        .debug_selector(|| "terminal-ext-maximize".to_string())
+        .child(button)
+        .tooltip(move |window, cx| {
+            Tooltip::new(tooltip.clone())
+                .bg(tooltip_background)
+                .text_color(tooltip_foreground)
+                .border_color(tooltip_border)
+                .build(window, cx)
+        })
+        .into_any_element()
 }
 
 fn extension_options_button(

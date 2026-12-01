@@ -42,6 +42,7 @@ pub use sidebar::{
     ExtensionPanelSpec as SidebarExtensionPanelSpec, TerminalExtensionPanelHost,
     TerminalPanelContext as SidebarTerminalPanelContext,
     init_terminal_extension_panels as init_sidebar_extension_panels,
+    is_extension_panel_maximized as is_sidebar_extension_panel_maximized,
     request_extension_panel_maximize as request_sidebar_extension_panel_maximize,
 };
 pub use sidebar::{

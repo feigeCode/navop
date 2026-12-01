@@ -77,6 +77,7 @@ impl TerminalExtensionPanelHost for NavopTerminalExtensionPanels {
         let maximize: universal_plugins::PanelMaximizeHandler =
             Arc::new(move |cx: &mut gpui::App| {
                 terminal_view::request_sidebar_extension_panel_maximize(&panel_key, cx);
+                terminal_view::is_sidebar_extension_panel_maximized(&panel_key, cx)
             });
         let panel = host.open_panel_with_theme(
             extension_id,

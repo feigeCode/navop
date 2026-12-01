@@ -238,6 +238,42 @@ fn import_shell_history_only_adds_unknown_commands() {
 }
 
 #[test]
+fn import_shell_history_drops_legacy_bash_epoch_markers() {
+    // bash 在 `HISTTIMEFORMAT` 生效时会把 `#<epoch>` 时间戳单独写成一行，
+    // 早期版本把它当成命令导入；这类脏数据删掉后下次连接还会被重新导入，
+    // 所以导入时顺手清理同一作用域的历史标记行，并拒绝继续导入标记行。
+    let repo = test_repository();
+    let scope = TerminalHistoryScope::ssh(11);
+
+    repo.record_success(&scope, "#1795775464", None, Some(0))
+        .unwrap()
+        .expect("旧版本导入的标记行已存在");
+    repo.record_success(&scope, "# 更新 yum 缓存（可选）", None, Some(0))
+        .unwrap()
+        .expect("以 # 开头的真实注释命令");
+
+    let changed = repo
+        .import_shell_history(&scope, &["#1795775467".to_string(), "codex".to_string()])
+        .unwrap();
+    assert_eq!(changed, 2, "1 条新命令入库 + 1 条旧标记行被清理");
+
+    let commands = repo
+        .list(&scope, TerminalCommandHistorySort::Latest, None, 20)
+        .unwrap();
+    assert!(
+        commands.iter().all(|entry| entry.command != "#1795775464"),
+        "旧的标记行被清理"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|entry| entry.command == "# 更新 yum 缓存（可选）"),
+        "以 # 开头的真实命令不能被误删"
+    );
+    assert!(commands.iter().any(|entry| entry.command == "codex"));
+}
+
+#[test]
 fn typed_commands_are_recorded_without_an_exit_code() {
     let repo = test_repository();
     let scope = TerminalHistoryScope::local();

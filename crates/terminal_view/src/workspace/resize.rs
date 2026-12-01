@@ -82,14 +82,6 @@ pub(super) struct WorkspaceResizeEventHandler {
     pub(super) workspace: Entity<TerminalWorkspace>,
 }
 
-impl IntoElement for WorkspaceResizeEventHandler {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for WorkspaceResizeEventHandler {
     type RequestLayoutState = ();
     type PrepaintState = ();

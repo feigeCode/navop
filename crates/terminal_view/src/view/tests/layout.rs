@@ -1058,4 +1058,11 @@ fn maximized_extension_panel_takes_over_the_content_area() {
     assert!(frame.contains("toggle_extension_panel_maximized"));
     assert!(frame.contains("Sidebar.maximize_panel"));
     assert!(frame.contains("Sidebar.restore_panel"));
+    // 还原图标是两个箭头向里收（lucide minimize-2），放大是向外展开的一对；
+    // 都不能用窗口最小化那种横杠。
+    assert!(frame.contains("IconName::Minimize"));
+    assert!(frame.contains("IconName::Maximize"));
+    // 提示框按终端配色画：浅色应用主题下的白色弹层贴在深色面板上会刺眼。
+    assert!(frame.contains(".bg(tooltip_background)"));
+    assert!(frame.contains(".text_color(tooltip_foreground)"));
 }
