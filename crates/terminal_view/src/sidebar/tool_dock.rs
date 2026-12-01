@@ -341,7 +341,9 @@ fn extension_maximize_button(
             // 还原：两个箭头向里收（lucide minimize-2），和放大时向外展开成对。
             IconName::Minimize
         } else {
-            IconName::Maximize
+            // 放大用“面板展开”的方框箭头：maximize-2 的两支斜箭头和还原用的
+            // minimize-2 在 16px 下几乎同形，用户分不出哪个是放大。
+            IconName::PanelRightOpen
         },
     )
     .custom(colors.icon_button_variant(colors.foreground, cx))
