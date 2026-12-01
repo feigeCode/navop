@@ -351,9 +351,9 @@ Home:
     zh-CN: "小技巧"
     zh-HK: "小技巧"
   tip_ssh:
-    en: "Type ssh user@host in search to connect straight away"
-    zh-CN: "搜索框输入 ssh user@host 可直达目标机器"
-    zh-HK: "搜尋框輸入 ssh user@host 可直達目標機器"
+    en: "Type ssh -p 2222 user@host (or ssh user@host:2222) in search to connect straight away"
+    zh-CN: "搜索框输入 ssh -p 2222 user@host（或 ssh user@host:2222）可直达目标机器"
+    zh-HK: "搜尋框輸入 ssh -p 2222 user@host（或 ssh user@host:2222）可直達目標機器"
   tip_quick_open:
     en: "Press %{shortcut} to jump to any connection"
     zh-CN: "按 %{shortcut} 可以快速跳到任意连接"
@@ -379,9 +379,9 @@ Home:
     zh-CN: "快速 SSH"
     zh-HK: "快速 SSH"
   quick_ssh_hint:
-    en: "Type ssh user@host to connect"
-    zh-CN: "输入 ssh user@host 直接连接"
-    zh-HK: "輸入 ssh user@host 直接連線"
+    en: "Type ssh -p 2222 user@host to connect"
+    zh-CN: "输入 ssh -p 2222 user@host 直接连接"
+    zh-HK: "輸入 ssh -p 2222 user@host 直接連線"
   quick_notes:
     en: "Open notes"
     zh-CN: "打开笔记"
@@ -439,9 +439,9 @@ Home:
     zh-CN: "请在左侧资源栏浏览完整的连接树。"
     zh-HK: "請在左側資源欄瀏覽完整的連線樹。"
   global_search_placeholder:
-    en: "Search sessions and connections, or type ssh user@host…"
-    zh-CN: "搜索会话、连接，或输入 ssh user@host 快速连接…"
-    zh-HK: "搜尋工作階段、連線，或輸入 ssh user@host 快速連線…"
+    en: "Search sessions and connections, or type ssh -p 2222 user@host…"
+    zh-CN: "搜索会话、连接，或输入 ssh -p 2222 user@host 快速连接…"
+    zh-HK: "搜尋工作階段、連線，或輸入 ssh -p 2222 user@host 快速連線…"
   global_search_empty:
     en: "No matching open sessions or connections"
     zh-CN: "没有匹配的已打开会话或连接"
@@ -639,9 +639,9 @@ Home:
     zh-CN: 首页
     zh-HK: 首頁
   search_placeholder:
-    en: "Search connections or type ssh user@hostname…"
-    zh-CN: "搜索连接或输入 ssh user@hostname…"
-    zh-HK: "搜尋連線或輸入 ssh user@hostname…"
+    en: "Search connections or type ssh -p 2222 user@host…"
+    zh-CN: "搜索连接或输入 ssh -p 2222 user@host…"
+    zh-HK: "搜尋連線或輸入 ssh -p 2222 user@host…"
   new_connection:
     en: New Connection
     zh-CN: 新建连接

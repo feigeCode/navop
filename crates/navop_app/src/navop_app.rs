@@ -235,6 +235,12 @@ fn tab_quick_open_resolves_only_supported_ssh_commands() {
         let (title, _) = resolver(query).expect("SSH command should produce an actionable result");
         assert!(title.contains("host"));
     }
+    let (custom_port_title, _) = resolver("ssh -p 2222 user@host")
+        .expect("SSH command with a custom port should produce an actionable result");
+    assert!(
+        custom_port_title.contains("host:2222"),
+        "temporary SSH title should show the custom port, got {custom_port_title:?}"
+    );
     for query in ["", "Settings", "ssh -p 0 host", "ssh -i key host"] {
         assert!(resolver(query).is_none(), "{query}");
     }
