@@ -1204,7 +1204,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools 0.13.0",
+ "itertools 0.11.0",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -5139,7 +5139,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -5210,7 +5210,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-apple"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "anyhow",
  "async-task",
@@ -5249,7 +5249,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-bench-metrics"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "anyhow",
  "criterion",
@@ -5260,7 +5260,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-collections"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "gpui-fast-util",
  "indexmap 2.14.2",
@@ -5270,7 +5270,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-derive-refineable"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5280,7 +5280,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-http-client"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5298,7 +5298,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-http-client-tls"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "log",
  "rustls 0.23.45",
@@ -5309,7 +5309,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-linux"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -5353,7 +5353,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-macos"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -5393,7 +5393,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-macros"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -5404,7 +5404,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-platform"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -5418,7 +5418,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-refineable"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "gpui-fast-derive-refineable",
 ]
@@ -5426,7 +5426,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-reqwest-client"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5443,7 +5443,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-scheduler"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "async-task",
  "backtrace",
@@ -5458,7 +5458,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-shared-string"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "schemars 1.2.2",
  "serde",
@@ -5468,7 +5468,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-sum-tree"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "gpui-fast-ztracing",
  "heapless",
@@ -5479,7 +5479,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-util"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "anyhow",
  "log",
@@ -5489,7 +5489,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-web"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5518,7 +5518,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-wgpu"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -5545,7 +5545,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-windows"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -5574,7 +5574,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-ztracing"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "gpui-fast-ztracing-macro",
  "tracing",
@@ -5583,7 +5583,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-ztracing-macro"
 version = "0.1.20"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 
 [[package]]
 name = "gpui-kit"
@@ -5618,7 +5618,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "gpui-fast",
 ]
@@ -5626,7 +5626,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-macros"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "gpui-fast-macros",
 ]
@@ -5634,7 +5634,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-platform"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "gpui-fast-platform",
 ]
@@ -5692,7 +5692,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-reqwest-client"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "gpui-fast-reqwest-client",
 ]
@@ -5700,7 +5700,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-sum-tree"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "gpui-fast-sum-tree",
 ]
@@ -5708,7 +5708,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-util"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "gpui-fast-util",
 ]
@@ -5716,7 +5716,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-web"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 dependencies = [
  "gpui-fast-web",
 ]
@@ -18223,79 +18223,79 @@ dependencies = [
 [[patch.unused]]
 name = "gpui-pre-apple"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 
 [[patch.unused]]
 name = "gpui-pre-bench-metrics"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 
 [[patch.unused]]
 name = "gpui-pre-collections"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 
 [[patch.unused]]
 name = "gpui-pre-derive-refineable"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 
 [[patch.unused]]
 name = "gpui-pre-http-client"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 
 [[patch.unused]]
 name = "gpui-pre-http-client-tls"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 
 [[patch.unused]]
 name = "gpui-pre-linux"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 
 [[patch.unused]]
 name = "gpui-pre-macos"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 
 [[patch.unused]]
 name = "gpui-pre-refineable"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 
 [[patch.unused]]
 name = "gpui-pre-scheduler"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 
 [[patch.unused]]
 name = "gpui-pre-shared-string"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 
 [[patch.unused]]
 name = "gpui-pre-wgpu"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 
 [[patch.unused]]
 name = "gpui-pre-windows"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 
 [[patch.unused]]
 name = "gpui-pre-zlog"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 
 [[patch.unused]]
 name = "gpui-pre-ztracing"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
 
 [[patch.unused]]
 name = "gpui-pre-ztracing-macro"
 version = "0.3.126"
-source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#a2533a982e042396c54de44656ec0e9e9e671a5b"
+source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.20#71cd92b687db4a23ba8b320f00fde9fefd6c0f61"
