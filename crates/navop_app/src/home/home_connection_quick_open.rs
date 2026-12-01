@@ -257,8 +257,13 @@ pub(crate) fn temporary_ssh_connection_with_encoding(
     terminal_encoding: StoredTerminalEncoding,
 ) -> Option<StoredConnection> {
     let (username, host, port) = parse_temporary_ssh_command(input)?;
+    let displayed_host = if port == 22 {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
     let name = format!(
-        "SSH {}{host} (temporary)",
+        "SSH {}{displayed_host} (temporary)",
         if username.is_empty() {
             String::new()
         } else {
@@ -349,6 +354,10 @@ mod temporary_ssh_tests {
             Some(("".into(), "127.0.0.1".into(), 2222)),
             parse_temporary_ssh_command("ssh 127.0.0.1:2222")
         );
+        assert_eq!(
+            Some(("alice".into(), "example.com".into(), 2222)),
+            parse_temporary_ssh_command("ssh alice@example.com:2222")
+        );
         for command in [
             "ssh -p 2222 alice@example.com",
             "ssh alice@example.com -p 2222",
@@ -364,6 +373,8 @@ mod temporary_ssh_tests {
             assert!(connection.id.is_none());
             assert_eq!(2222, connection.to_ssh_params().unwrap().port);
         }
+        let custom_port = super::temporary_ssh_connection("ssh -p 2222 alice@example.com").unwrap();
+        assert_eq!("SSH alice@example.com:2222 (temporary)", custom_port.name);
         for command in [
             "ssh -p host",
             "ssh host -p",
