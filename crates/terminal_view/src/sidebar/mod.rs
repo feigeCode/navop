@@ -26,7 +26,7 @@ use broadcast_input_panel::{BroadcastInputPanel, BroadcastInputPanelConfig};
 use connection_notes_panel::ConnectionNotesPanel;
 pub use extension_panels::{
     ExtensionPanelSpec, TerminalExtensionPanelHost, TerminalPanelContext,
-    init_terminal_extension_panels, request_extension_panel_maximize,
+    init_terminal_extension_panels, is_extension_panel_maximized, request_extension_panel_maximize,
 };
 pub use file_manager_panel::{FileManagerPanel, FileManagerPanelEvent};
 pub use history_command_panel::{HistoryCommandPanel, HistoryCommandPanelEvent};

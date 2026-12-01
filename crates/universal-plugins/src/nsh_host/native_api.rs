@@ -48,7 +48,7 @@ pub(crate) const UI_SET: &str = "navop";
 ///
 /// 用不透明回调而不是暴露侧栏类型：universal-plugins 不依赖终端侧栏，
 /// 宿主（navop_app）在打开面板时把“把这个面板铺满内容区”的动作注进来。
-pub type PanelMaximizeHandler = Arc<dyn Fn(&mut gpui::App) + Send + Sync>;
+pub type PanelMaximizeHandler = Arc<dyn Fn(&mut gpui::App) -> bool + Send + Sync>;
 
 /// 一个 surface（tab / 面板）的宿主上下文，经 `AppOptions::context` 注入，
 /// 模块函数用 [`SurfaceApi::current`] 取回。
@@ -221,15 +221,13 @@ impl App {
         let api = SurfaceApi::current()?;
         api.require("navop.app")?;
         let Some(maximize) = api.maximize.clone() else {
-            return Ok(serde_json::json!({ "ok": false }));
+            return Ok(serde_json::json!({ "ok": false, "maximized": false }));
         };
-        api.dispatcher
-            .run(move |cx| {
-                maximize(cx);
-                Ok(Value::Null)
-            })
+        let maximized = api
+            .dispatcher
+            .run_with(move |cx| Ok(maximize(cx)))
             .await?;
-        Ok(serde_json::json!({ "ok": true }))
+        Ok(serde_json::json!({ "ok": true, "maximized": maximized }))
     }
 }
 

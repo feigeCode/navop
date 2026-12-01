@@ -124,6 +124,24 @@ pub fn register_terminal_sidebar(sidebar: Entity<TerminalSidebar>, cx: &mut App)
 ///
 /// 面板页面调 `App.maximize()`（`navop.app` 能力面）时走到这里：
 /// 面板铺满终端内容区、复用同一个页面实例，不重连、不新开页签。
+/// 指定扩展面板当前是否处于原地放大状态（页面按钮据此换图标）。
+pub fn is_extension_panel_maximized(panel_id: &str, cx: &App) -> bool {
+    cx.try_global::<LiveTerminalSidebars>()
+        .map(|live| {
+            live.0
+                .iter()
+                .filter_map(|weak| weak.upgrade())
+                .find(|sidebar| sidebar.read(cx).is_extension_panel_open(panel_id))
+                .is_some_and(|sidebar| {
+                    sidebar
+                        .read(cx)
+                        .maximized_extension_panel()
+                        .is_some_and(|maximized| maximized.as_ref() == panel_id)
+                })
+        })
+        .unwrap_or(false)
+}
+
 pub fn request_extension_panel_maximize(panel_id: &str, cx: &mut App) {
     let sidebars: Vec<_> = cx
         .try_global::<LiveTerminalSidebars>()
