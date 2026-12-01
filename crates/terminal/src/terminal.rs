@@ -48,9 +48,9 @@ use std::path::Path;
 use crate::encoding::TerminalEncoding;
 use crate::history::{
     HistoryEntry, PERSISTED_HISTORY_LIMIT, SESSION_HISTORY_LIMIT, ShellHistoryFormat,
-    collect_history_search_results, collect_history_suggestions_with_cwd, collect_recent_history,
-    normalize_history_command, normalize_recorded_command, parse_shell_history,
-    push_rich_history_entry,
+    bash_history_epoch_marker, collect_history_search_results,
+    collect_history_suggestions_with_cwd, collect_recent_history, normalize_history_command,
+    normalize_recorded_command, parse_shell_history, push_rich_history_entry,
 };
 use crate::line_timeline::{LineTimelineSample, SharedLineTimeline};
 use crate::pty_backend::{GpuiEventProxy, LocalPtyBackend};
@@ -1390,6 +1390,10 @@ fn parse_remote_history_section(section: &str) -> Vec<String> {
         .lines()
         .filter_map(|line| {
             let line = line.trim();
+            // bash 的 `#<epoch>` 时间戳行不是命令，不能被当成历史导入。
+            if bash_history_epoch_marker(line).is_some() {
+                return None;
+            }
             if is_zsh_extended_history_line(line) {
                 let (_, command) = line.split_once(';')?;
                 normalize_history_command(command)
@@ -7819,6 +7823,20 @@ mod tests {
         let commands = parse_remote_history_output("ls -la\ncd /tmp\n");
 
         assert_eq!(commands, vec!["ls -la", "cd /tmp"]);
+    }
+
+    #[test]
+    fn parse_remote_history_output_skips_bash_history_epoch_markers() {
+        // 远端 `~/.bash_history` 里 `#<epoch>` 是 bash 写的时间戳行，
+        // 不能当成命令导入（否则会在「命令历史」面板里出现一堆 `#17957…`）。
+        let output = format!(
+            "\n{marker}\n#1795775464\ncd /data/navop/navop\n{marker}\n#1795775467\ncodex\n",
+            marker = REMOTE_HISTORY_SPLIT_MARKER
+        );
+
+        let commands = parse_remote_history_output(&output);
+
+        assert_eq!(commands, vec!["cd /data/navop/navop", "codex"]);
     }
 
     #[test]
