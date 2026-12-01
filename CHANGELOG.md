@@ -4,6 +4,60 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 
 <!-- NAVOP_RELEASES -->
 
+## [v0.26.0] - 2026-12-01
+
+#### 更新内容
+
+- 原生 JSON 工具增强：工具箱提供内置 JSON 入口，新增「压缩」（只移除空白、不改动任何数据）、「精简数组」（树中只保留每个数组的首项，不修改原文）、「转义 / 反转义」严格 JSON 字符串字面量，并支持按字段名搜索、显示匹配计数与上一个 / 下一个跳转。
+- SFTP 支持服务端打包下载：选中多个文件或目录后可「下载为 tar.gz」，服务端生成临时归档后走现有传输队列下载，完成即清理；复用当前 SSH 会话，不再触发二次 MFA，FTP 连接不提供该操作。
+- 终端侧边栏的扩展面板支持原地放大：标题栏放大按钮让面板铺满终端内容区（右侧仅保留工具条），仍是同一个页面实例与连接，不重连、不新开页签；切换或关闭面板时自动还原。
+- 本地目录 / 开发目录安装的 NSH 扩展首次打开时，高风险权限（shell、网络等）与剪贴板能力需逐条确认，批准结果写入磁盘并跨启动留存；批准记录损坏时按未批准处理。
+- 页签选中态强化：活动页签改用 accent 描边与更亮的标题颜色，深色主题下不再与未选中页签混淆。
+- AI 对话的流式输出改为按帧合并刷新，长回复滚动更顺滑；工作台会话侧栏补全键盘操作。
+
+#### 修复与优化
+
+- 扩展升级不再重复申请权限：批准身份只认扩展 id 与排序后的高风险权限集合（不含版本号），权限没变就沿用已有批准，只有新增高风险权限才重新确认。
+- 修复终端命令历史混入 `#1795775464` 这类 bash 时间戳标记行的问题：本地与 SSH 历史解析都跳过标记行，并在导入时清理旧版本已写入的标记。
+- 修复表头列宽拖动时列宽在指针两侧来回抖动的问题（一次 40px 拖动会变成 80px），改为按拖动起点锚定宽度；Redis 值表同步修复。
+- 修复 AI 工作台侧栏点开会话就把它顶到「刚刚」并重排列表的问题：被动落盘不再刷新更新时间；侧栏同时恢复「执行中」指示，后台并行会话也能实时更新。
+- 修复 AI 会话发送后草稿蓝点残留。
+- 修复扩展市场「有更新」筛选点击无反应，以及「全部」无法退出过滤的问题。
+- 修复导入连接弹窗内容超出窗口时按钮与状态行被截断的问题：正文改为滚动区、状态行固定在底部；v3 迁移包缺密码时直接聚焦密码框并说明原因，JSON 解析失败会带出行列位置。
+- 终端扩展面板打开时携带所属终端的 session / connection 信息，多 SSH 会话下不再落到别的连接。
+- 终端侧边栏的字体大小、滚屏历史行数、tmux socket 以及各面板搜索框改用终端主题配色，浅色应用主题配深色终端时不再看不清输入内容。
+- 扩展面板的放大 / 还原按钮改用成对的 maximize-2 / minimize-2 图标，提示框跟随终端配色。
+- Codex ACP 会话首轮不再误报「此前的上下文不再可用」：没有 rollout 时静默新建，同时把 codex-acp 预设升级到 2.12.1。
+- 升级 GPUI Fast / GPUI Kit 组件与 Rust 工具链到 1.100.0，并修复 Windows 窗口句柄导入与旧版 Rust 编译兼容。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.26.0) 下载桌面端安装包。
+
+---
+
+#### What's New
+
+- The native JSON tool is now stronger: the toolbox exposes a built-in JSON entry with Minify (removes whitespace without changing any value), Simplify arrays (shows only the first item of each array in the tree without modifying the source), Escape / Unescape for strict JSON string literals, and field-name search with match counts and previous / next navigation.
+- SFTP gains server-side archive downloads: select several files or directories and choose "Download as tar.gz"; the server builds a temporary archive, the existing transfer queue downloads it, and the archive is cleaned up afterwards. The current SSH session is reused, so no second MFA prompt, and the action is hidden for FTP connections.
+- Terminal sidebar extension panels can now be maximized in place: the maximize button fills the terminal content area (leaving only the toolbar on the right) while staying on the same page instance and connection — no reconnect and no extra tab — and the panel restores automatically when switching or closing.
+- The first time an NSH extension installed from a local or development directory is opened, its high-risk permissions (shell, network, and so on) and clipboard access must be confirmed item by item; approvals are persisted across launches, and a damaged approval record is treated as not approved.
+- Selected tabs are easier to spot: the active tab now uses accent-colored borders and a brighter title color instead of blending into unselected tabs in dark themes.
+- AI chat streaming output is now flushed once per frame for smoother scrolling on long replies, and the workbench session sidebar has fuller keyboard support.
+
+#### Fixes and Improvements
+
+- Extension upgrades no longer re-request permissions: approval identity is now the extension id plus the sorted set of high-risk permissions (the version is excluded), so an upgrade keeps the existing approval when the capability set is unchanged and only new high-risk permissions trigger a new prompt.
+- Fixed bash timestamp marker lines such as `#1795775464` showing up in terminal command history: local and SSH history parsing now skip them, and markers already stored by older versions are cleaned up on import.
+- Fixed table header column widths jittering back and forth around the pointer while dragging (a 40px drag used to move the column by 80px); the width is now anchored to the drag start, and the same fix is applied to Redis value tables.
+- Fixed opening a session in the AI workbench sidebar bumping it to "just now" and reordering the list: passive saves no longer touch the updated time; the sidebar also shows the running indicator again, including for parallel background sessions.
+- Fixed the draft dot lingering after an AI message was sent.
+- Fixed the extension marketplace "Updates only" filter doing nothing when clicked, and "All" being unable to leave that filter.
+- Fixed the import-connection dialog clipping its buttons and status line when the content is taller than the window: the body scrolls while the status line stays pinned at the bottom; a v3 bundle without a password now focuses the password field with an explanation, and JSON parse failures report their line and column.
+- Terminal extension panels now open with their terminal's session and connection context, so they no longer land on a different connection when several SSH sessions are open.
+- Terminal sidebar font size, scrollback lines, tmux socket and the search fields in every panel now use the terminal palette, so inline inputs stay readable when a light app theme meets a dark terminal theme.
+- The extension panel maximize / restore buttons use the matching maximize-2 / minimize-2 icons, and their tooltip follows the terminal palette.
+- Codex ACP sessions no longer show a false "previous context is no longer available" alert on the first turn: a session without a rollout starts fresh silently, and the codex-acp preset is bumped to 2.12.1.
+- Upgraded GPUI Fast / GPUI Kit and the Rust toolchain to 1.100.0, and fixed the Windows window-handle import plus older-Rust compilation compatibility.
+
 ## [v0.24.5] - 2026-11-30
 
 #### 更新内容
