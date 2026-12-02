@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use super::{Cancel, Confirm, clear_button};
-use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use gpui::{
     App, AppContext, ClickEvent, Context, ElementId, Empty, Entity, EventEmitter, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _,
@@ -18,16 +18,6 @@ use gpui_component::{
 };
 use one_assets::IconName;
 use rust_i18n::t;
-
-fn calendar_date(date: NaiveDate) -> Option<jiff::civil::Date> {
-    let year = i16::try_from(date.year()).ok()?;
-    jiff::civil::Date::new(year, date.month() as i8, date.day() as i8).ok()
-}
-
-fn chrono_date(date: jiff::civil::Date) -> NaiveDate {
-    NaiveDate::from_ymd_opt(date.year().into(), date.month() as u32, date.day() as u32)
-        .expect("jiff 日期可以转换为 chrono 日期")
-}
 
 const CONTEXT: &'static str = "DateTimePicker";
 pub(crate) fn init(cx: &mut App) {
@@ -84,7 +74,7 @@ impl DateTimePickerState {
             |this, _, ev: &CalendarEvent, window, cx| match ev {
                 CalendarEvent::Selected(date) => {
                     if let Date::Single(Some(d)) = date {
-                        this.update_date(chrono_date(*d), window, cx);
+                        this.update_date(*d, window, cx);
                     }
                 }
             },
@@ -158,7 +148,7 @@ impl DateTimePickerState {
             self.minute = dt.minute();
             self.second = dt.second();
             self.calendar.update(cx, |view, cx| {
-                view.set_date(Date::Single(calendar_date(dt.date())), window, cx);
+                view.set_date(Date::Single(Some(dt.date())), window, cx);
             });
         } else {
             self.hour = 0;
@@ -184,7 +174,7 @@ impl DateTimePickerState {
         };
         self.datetime = Some(NaiveDateTime::new(date, time));
         self.calendar.update(cx, |view, cx| {
-            view.set_date(Date::Single(calendar_date(date)), window, cx);
+            view.set_date(Date::Single(Some(date)), window, cx);
         });
         cx.notify();
     }

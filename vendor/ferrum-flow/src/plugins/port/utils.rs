@@ -41,7 +41,7 @@ pub fn port_screen_big_bounds(
 pub fn filled_disc_path(
     center: Point<Pixels>,
     radius: Pixels,
-) -> Result<Path, anyhow::Error> {
+) -> Result<Path<Pixels>, anyhow::Error> {
     let r: f32 = radius.into();
     let cx: f32 = center.x.into();
     let cy: f32 = center.y.into();
@@ -62,7 +62,7 @@ pub fn edge_bezier(
     end_poisition: PortPosition,
     end: Point<Pixels>,
     viewport: &Viewport,
-) -> Result<Path, anyhow::Error> {
+) -> Result<Path<Pixels>, anyhow::Error> {
     let control_a = viewport.edge_control_point(start, start_position);
     let control_b = viewport.edge_control_point(end, end_poisition);
     let mut line = PathBuilder::stroke(px(1.0));

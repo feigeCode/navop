@@ -395,6 +395,14 @@ pub struct RedisCliElementImpl {
     cell_width: Pixels,
 }
 
+impl IntoElement for RedisCliElementImpl {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
 impl Element for RedisCliElementImpl {
     type RequestLayoutState = ();
     type PrepaintState = CliLayout;

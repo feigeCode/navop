@@ -6089,6 +6089,14 @@ struct ResizeEventHandler {
     view: Entity<SqlEditorTab>,
 }
 
+impl IntoElement for ResizeEventHandler {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
 impl Element for ResizeEventHandler {
     type RequestLayoutState = ();
     type PrepaintState = ();

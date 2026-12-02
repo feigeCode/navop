@@ -663,6 +663,14 @@ pub struct PrepaintState {
     hitbox: Hitbox,
 }
 
+impl IntoElement for BlockTextElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
 impl Element for BlockTextElement {
     type RequestLayoutState = Rc<RefCell<Option<Vec<WrappedLine>>>>;
     type PrepaintState = PrepaintState;

@@ -2281,13 +2281,13 @@ impl Render for SettingsPanel {
             Some(state) => state,
             None => {
                 let state = cx.new(|cx| {
-                    SettingsState::with_selected_index(
+                    SettingsState::new(
+                        window,
+                        cx,
                         SelectIndex {
                             page_ix: initial_page_ix,
                             ..Default::default()
                         },
-                        window,
-                        cx,
                     )
                 });
                 self.settings_state = Some(state.clone());
@@ -2301,7 +2301,7 @@ impl Render for SettingsPanel {
             Settings::new(settings_id)
                 .with_size(self.size)
                 .with_group_variant(self.group_variant)
-                .state(&settings_state)
+                .with_state(settings_state)
                 .pages(self.pages.clone())
                 .when(self.external_categories, |this| {
                     this.sidebar_size_range(px(0.)..px(0.))
