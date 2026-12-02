@@ -127,6 +127,8 @@ pub enum SettingsPanelEvent {
     ResetSessionDefaults,
     /// 字体大小变更
     FontSizeChanged(f32),
+    /// 行高倍率变更
+    LineHeightScaleChanged(f32),
     /// 字体变更
     FontFamilyChanged(String),
     /// 主题变更
@@ -177,6 +179,8 @@ pub enum SettingsPanelEvent {
 pub struct SettingsPanel {
     /// 字体大小输入框状态
     font_size_input_state: Entity<InputState>,
+    /// 行高倍率输入框状态
+    line_height_scale_input_state: Entity<InputState>,
     /// 滚屏历史行数输入框状态
     scrollback_lines_input_state: Entity<InputState>,
     /// 字体选择状态
@@ -185,10 +189,14 @@ pub struct SettingsPanel {
     current_theme: TerminalTheme,
     /// 当前终端字体大小
     font_size: f32,
+    /// 当前终端行高倍率
+    line_height_scale: f32,
     /// 当前终端字体
     font_family: SharedString,
     /// 字体大小输入变更抑制
     suppress_font_size_change: bool,
+    /// 行高倍率输入变更抑制
+    suppress_line_height_scale_change: bool,
     /// 当前滚屏历史保留行数
     scrollback_lines: usize,
     /// 滚屏历史行数输入变更抑制
@@ -269,6 +277,20 @@ impl SettingsPanel {
             state.set_value(&format!("{:.0}", font_size), window, cx);
         });
 
+        let line_height_scale = AppSettings::normalize_terminal_line_height_scale(
+            AppSettings::global(cx).terminal_line_height_scale,
+        );
+        let line_height_scale_input_state = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(AppSettings::DEFAULT_TERMINAL_LINE_HEIGHT_SCALE.to_string())
+                .step(0.05)
+                .min(AppSettings::MIN_TERMINAL_LINE_HEIGHT_SCALE as f64)
+                .max(AppSettings::MAX_TERMINAL_LINE_HEIGHT_SCALE as f64)
+        });
+        line_height_scale_input_state.update(cx, |state: &mut InputState, cx| {
+            state.set_value(format!("{:.2}", line_height_scale), window, cx);
+        });
+
         let scrollback_lines = AppSettings::global(cx).terminal_scrollback_lines;
         let selection_highlight = AppSettings::global(cx).terminal_selection_highlight;
         let show_line_timestamps = AppSettings::global(cx).terminal_show_timestamps;
@@ -340,6 +362,53 @@ impl SettingsPanel {
                     }
                 }
                 _ => {}
+            },
+        ));
+
+        let line_height_scale_entity = line_height_scale_input_state.clone();
+        subscriptions.push(cx.subscribe_in(
+            &line_height_scale_input_state,
+            window,
+            move |this, _state, event: &InputEvent, _window, cx| {
+                if let InputEvent::Change = event {
+                    if this.suppress_line_height_scale_change {
+                        return;
+                    }
+                    let value = line_height_scale_entity.read(cx).value().to_string();
+                    if let Ok(scale) = value.parse::<f32>() {
+                        let scale = AppSettings::normalize_terminal_line_height_scale(scale);
+                        if (this.line_height_scale - scale).abs() < f32::EPSILON {
+                            return;
+                        }
+                        this.line_height_scale = scale;
+                        cx.emit(SettingsPanelEvent::LineHeightScaleChanged(scale));
+                    }
+                }
+            },
+        ));
+
+        let line_height_scale_entity2 = line_height_scale_input_state.clone();
+        subscriptions.push(cx.subscribe_in(
+            &line_height_scale_input_state,
+            window,
+            move |this, _state, event: &NumberInputEvent, window, cx| match event {
+                NumberInputEvent::Step(action) => {
+                    let step = match action {
+                        StepAction::Increment => 0.05,
+                        StepAction::Decrement => -0.05,
+                    };
+                    let scale = AppSettings::normalize_terminal_line_height_scale(
+                        this.line_height_scale + step,
+                    );
+                    if (this.line_height_scale - scale).abs() < f32::EPSILON {
+                        return;
+                    }
+                    this.line_height_scale = scale;
+                    line_height_scale_entity2.update(cx, |state: &mut InputState, cx| {
+                        state.set_value(format!("{:.2}", scale), window, cx);
+                    });
+                    cx.emit(SettingsPanelEvent::LineHeightScaleChanged(scale));
+                }
             },
         ));
 
@@ -463,12 +532,15 @@ impl SettingsPanel {
 
         Self {
             font_size_input_state,
+            line_height_scale_input_state,
             scrollback_lines_input_state,
             font_select_state,
             current_theme: initial_theme.clone(),
             font_size,
+            line_height_scale,
             font_family: initial_font_family,
             suppress_font_size_change: false,
+            suppress_line_height_scale_change: false,
             scrollback_lines,
             suppress_scrollback_lines_change: false,
             cursor_blink: false,
@@ -516,6 +588,25 @@ impl SettingsPanel {
             state.set_value(&format!("{:.0}", font_size), window, cx);
         });
         self.suppress_font_size_change = false;
+        cx.notify();
+    }
+
+    pub fn set_line_height_scale(
+        &mut self,
+        scale: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scale = AppSettings::normalize_terminal_line_height_scale(scale);
+        if (self.line_height_scale - scale).abs() < f32::EPSILON {
+            return;
+        }
+        self.line_height_scale = scale;
+        self.suppress_line_height_scale_change = true;
+        self.line_height_scale_input_state.update(cx, |state, cx| {
+            state.set_value(format!("{:.2}", scale), window, cx);
+        });
+        self.suppress_line_height_scale_change = false;
         cx.notify();
     }
 
@@ -1069,6 +1160,31 @@ impl SettingsPanel {
                             .appearance(false)
                             .text_color(fg)
                             .suffix(div().text_xs().text_color(muted_fg).child("px")),
+                    ),
+            )
+            // 行高
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(muted_fg)
+                            .child(t!("Settings.line_height_scale").to_uppercase()),
+                    )
+                    .child(
+                        NumberInput::new(&self.line_height_scale_input_state)
+                            .small()
+                            .appearance(false)
+                            .text_color(fg)
+                            .suffix(div().text_xs().text_color(muted_fg).child("×")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(t!("Settings.line_height_scale_help")),
                     ),
             )
             // 字体选择

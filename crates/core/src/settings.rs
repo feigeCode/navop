@@ -1573,6 +1573,9 @@ pub struct AppSettings {
     pub custom_fonts: Vec<CustomFont>,
     #[serde(default = "default_terminal_font_size")]
     pub terminal_font_size: f64,
+    /// 终端行高相对字号的倍率，1.0 为紧凑，1.4 为默认值。
+    #[serde(default = "default_terminal_line_height_scale")]
+    pub terminal_line_height_scale: f32,
     #[serde(default = "default_terminal_scrollback_lines")]
     pub terminal_scrollback_lines: usize,
     #[serde(default = "default_true")]
@@ -2104,6 +2107,10 @@ fn default_terminal_font_size() -> f64 {
     15.0
 }
 
+fn default_terminal_line_height_scale() -> f32 {
+    AppSettings::DEFAULT_TERMINAL_LINE_HEIGHT_SCALE
+}
+
 fn default_terminal_scrollback_lines() -> usize {
     AppSettings::DEFAULT_TERMINAL_SCROLLBACK_LINES
 }
@@ -2173,6 +2180,7 @@ impl Default for AppSettings {
             terminal_font_family: default_monospace_font_family(),
             custom_fonts: Vec::new(),
             terminal_font_size: default_terminal_font_size(),
+            terminal_line_height_scale: default_terminal_line_height_scale(),
             terminal_scrollback_lines: default_terminal_scrollback_lines(),
             terminal_auto_copy: default_true(),
             terminal_enable_autocomplete: default_true(),
@@ -2308,6 +2316,9 @@ impl Global for AppSettings {}
 impl AppSettings {
     pub const MIN_WINDOW_OPACITY: f32 = 0.5;
     pub const MAX_WINDOW_OPACITY: f32 = 1.0;
+    pub const DEFAULT_TERMINAL_LINE_HEIGHT_SCALE: f32 = 1.4;
+    pub const MIN_TERMINAL_LINE_HEIGHT_SCALE: f32 = 1.0;
+    pub const MAX_TERMINAL_LINE_HEIGHT_SCALE: f32 = 2.5;
     pub const DEFAULT_TERMINAL_SCROLLBACK_LINES: usize = 100_000;
     pub const MIN_TERMINAL_SCROLLBACK_LINES: usize = 1_000;
     pub const MAX_TERMINAL_SCROLLBACK_LINES: usize = 1_000_000;
@@ -2421,6 +2432,17 @@ impl AppSettings {
         )
     }
 
+    pub fn normalize_terminal_line_height_scale(scale: f32) -> f32 {
+        if scale.is_finite() {
+            scale.clamp(
+                Self::MIN_TERMINAL_LINE_HEIGHT_SCALE,
+                Self::MAX_TERMINAL_LINE_HEIGHT_SCALE,
+            )
+        } else {
+            Self::DEFAULT_TERMINAL_LINE_HEIGHT_SCALE
+        }
+    }
+
     pub fn normalize_terminal_suggestion_popup_opacity(opacity: f32) -> f32 {
         if opacity.is_finite() {
             opacity.clamp(
@@ -2433,6 +2455,8 @@ impl AppSettings {
     }
 
     pub fn normalize_terminal_settings(&mut self) {
+        self.terminal_line_height_scale =
+            Self::normalize_terminal_line_height_scale(self.terminal_line_height_scale);
         self.terminal_scrollback_lines =
             Self::normalize_terminal_scrollback_lines(self.terminal_scrollback_lines);
         self.terminal_suggestion_popup_opacity = Self::normalize_terminal_suggestion_popup_opacity(
@@ -4992,6 +5016,57 @@ mod tests {
         settings.terminal_suggestion_popup_opacity = 3.0;
         settings.normalize_terminal_settings();
         assert_eq!(1.0, settings.terminal_suggestion_popup_opacity);
+    }
+
+    #[test]
+    fn terminal_line_height_scale_defaults_and_normalizes() {
+        let settings = AppSettings::default();
+
+        assert_eq!(
+            AppSettings::DEFAULT_TERMINAL_LINE_HEIGHT_SCALE,
+            settings.terminal_line_height_scale
+        );
+
+        let mut settings = AppSettings {
+            terminal_line_height_scale: 0.5,
+            ..AppSettings::default()
+        };
+        settings.normalize_terminal_settings();
+        assert_eq!(
+            AppSettings::MIN_TERMINAL_LINE_HEIGHT_SCALE,
+            settings.terminal_line_height_scale
+        );
+
+        let mut settings = AppSettings {
+            terminal_line_height_scale: 3.0,
+            ..AppSettings::default()
+        };
+        settings.normalize_terminal_settings();
+        assert_eq!(
+            AppSettings::MAX_TERMINAL_LINE_HEIGHT_SCALE,
+            settings.terminal_line_height_scale
+        );
+
+        let mut settings = AppSettings {
+            terminal_line_height_scale: f32::NAN,
+            ..AppSettings::default()
+        };
+        settings.normalize_terminal_settings();
+        assert_eq!(
+            AppSettings::DEFAULT_TERMINAL_LINE_HEIGHT_SCALE,
+            settings.terminal_line_height_scale
+        );
+    }
+
+    #[test]
+    fn legacy_app_settings_receive_default_terminal_line_height_scale() {
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({"locale": "zh-CN"}))
+            .expect("旧版设置应能反序列化");
+
+        assert_eq!(
+            AppSettings::DEFAULT_TERMINAL_LINE_HEIGHT_SCALE,
+            settings.terminal_line_height_scale
+        );
     }
 
     #[test]

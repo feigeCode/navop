@@ -754,6 +754,14 @@ Settings:
     en: Font Family
     zh-CN: 字体
     zh-HK: 字體
+  line_height_scale:
+    en: Line Height
+    zh-CN: 行高
+    zh-HK: 行高
+  line_height_scale_help:
+    en: Multiplier from 1.0 to 2.5; the default is 1.4.
+    zh-CN: 相对字号的倍率，范围 1.0–2.5，默认 1.4。
+    zh-HK: 相對於字號的倍率，範圍 1.0–2.5，預設 1.4。
   font_family_placeholder:
     en: Select font...
     zh-CN: 选择字体...

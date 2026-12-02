@@ -788,6 +788,8 @@ pub enum TerminalSidebarEvent {
     PanelChanged(Option<SidebarPanel>),
     /// 字体大小变更
     FontSizeChanged(f32),
+    /// 行高倍率变更
+    LineHeightScaleChanged(f32),
     /// 字体变更
     FontFamilyChanged(String),
     /// 主题变更
@@ -1370,6 +1372,9 @@ impl TerminalSidebar {
                 }
                 settings_panel::SettingsPanelEvent::FontSizeChanged(size) => {
                     cx.emit(TerminalSidebarEvent::FontSizeChanged(*size));
+                }
+                settings_panel::SettingsPanelEvent::LineHeightScaleChanged(scale) => {
+                    cx.emit(TerminalSidebarEvent::LineHeightScaleChanged(*scale));
                 }
                 settings_panel::SettingsPanelEvent::FontFamilyChanged(family) => {
                     cx.emit(TerminalSidebarEvent::FontFamilyChanged(family.clone()));
@@ -2148,6 +2153,17 @@ impl TerminalSidebar {
     pub fn set_font_size(&mut self, font_size: f32, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_panel.update(cx, |panel, cx| {
             panel.set_font_size(font_size, window, cx);
+        });
+    }
+
+    pub fn set_line_height_scale(
+        &mut self,
+        scale: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_panel.update(cx, |panel, cx| {
+            panel.set_line_height_scale(scale, window, cx);
         });
     }
 

@@ -18,6 +18,7 @@ use one_core::settings::AppSettings;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TerminalSessionOverrides {
     pub font_size: Option<f32>,
+    pub line_height_scale: Option<f32>,
     pub font_family: Option<String>,
     pub theme: Option<String>,
     pub scrollback_lines: Option<usize>,
@@ -47,6 +48,7 @@ impl TerminalSessionOverrides {
     /// 已经脱离全局默认值的项数，用于侧边栏展示「N 项会话覆盖」。
     pub fn overridden_count(&self) -> usize {
         usize::from(self.font_size.is_some())
+            + usize::from(self.line_height_scale.is_some())
             + usize::from(self.font_family.is_some())
             + usize::from(self.theme.is_some())
             + usize::from(self.scrollback_lines.is_some())
@@ -77,6 +79,9 @@ impl TerminalSessionOverrides {
         let mut settings = base.clone();
         if let Some(value) = self.font_size {
             settings.font_size = value;
+        }
+        if let Some(value) = self.line_height_scale {
+            settings.line_height_scale = AppSettings::normalize_terminal_line_height_scale(value);
         }
         if let Some(value) = self.font_family.as_ref() {
             settings.font_family = value.clone();
@@ -215,11 +220,18 @@ mod tests {
     #[test]
     fn overrides_are_normalized_when_merged() {
         let base = base_settings();
-        let mut overrides = TerminalSessionOverrides::default();
-        overrides.scrollback_lines = Some(usize::MAX);
-        overrides.suggestion_popup_opacity = Some(-1.0);
+        let overrides = TerminalSessionOverrides {
+            line_height_scale: Some(9.0),
+            scrollback_lines: Some(usize::MAX),
+            suggestion_popup_opacity: Some(-1.0),
+            ..TerminalSessionOverrides::default()
+        };
 
         let merged = overrides.merged_into(&base);
+        assert_eq!(
+            AppSettings::MAX_TERMINAL_LINE_HEIGHT_SCALE,
+            merged.line_height_scale
+        );
         assert_eq!(
             AppSettings::normalize_terminal_scrollback_lines(usize::MAX),
             merged.scrollback_lines
@@ -228,6 +240,21 @@ mod tests {
             AppSettings::normalize_terminal_suggestion_popup_opacity(-1.0),
             merged.suggestion_popup_opacity
         );
+    }
+
+    #[test]
+    fn line_height_scale_can_be_overridden_per_session() {
+        let base = base_settings();
+        let overrides = TerminalSessionOverrides {
+            line_height_scale: Some(1.7),
+            ..TerminalSessionOverrides::default()
+        };
+
+        let merged = overrides.merged_into(&base);
+
+        assert_eq!(1.7, merged.line_height_scale);
+        assert_eq!(base.line_height_scale, base_settings().line_height_scale);
+        assert_eq!(1, overrides.overridden_count());
     }
 
     #[test]
