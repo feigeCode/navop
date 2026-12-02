@@ -543,6 +543,22 @@ SSH:
     en: The address, port, username and credentials above are the bastion login. The bastion proxies the session to the asset below; the login name is rendered as user#account#asset.
     zh-CN: 上方地址、端口、用户名与认证即堡垒机登录信息，由堡垒机把会话代理到下方填写的资产；登录名按 用户名#账号#资产 渲染。
     zh-HK: 上方地址、端口、用戶名與認證即堡壘機登錄信息，由堡壘機把會話代理到下方填寫的資產；登錄名按 用戶名#賬號#資產 渲染。
+  bastion_type:
+    en: Bastion Type
+    zh-CN: 堡垒机类型
+    zh-HK: 堡壘機類型
+  bastion_type_jumpserver:
+    en: JumpServer
+    zh-CN: JumpServer
+    zh-HK: JumpServer
+  bastion_type_h3c:
+    en: H3C SecPath Audit
+    zh-CN: H3C SecPath 运维审计
+    zh-HK: H3C SecPath 運維審計
+  bastion_direct_hint_h3c:
+    en: The address, port, username and credentials above are the H3C SecPath login. The bastion proxies the session to the asset below; the login name is rendered as user/asset-address/asset-account.
+    zh-CN: 上方地址、端口、用户名与认证即 H3C SecPath 运维审计登录信息，由堡垒机把会话代理到下方填写的资产；登录名按 用户名/资产地址/资产账号 渲染。
+    zh-HK: 上方地址、端口、用戶名與認證即 H3C SecPath 運維審計登錄信息，由堡壘機把會話代理到下方填寫的資產；登錄名按 用戶名/資產地址/資產賬號 渲染。
   bastion_host:
     en: Bastion Host
     zh-CN: 堡垒机地址
@@ -576,14 +592,22 @@ SSH:
     en: Bastion Asset ID
     zh-CN: 堡垒机资产 ID
     zh-HK: 堡壘機資產 ID
+  bastion_asset_address:
+    en: Asset Address
+    zh-CN: 资产地址
+    zh-HK: 資產地址
   bastion_asset_placeholder:
-    en: Asset ID on the bastion host, e.g. 0e85eca7-...
-    zh-CN: 堡垒机上的资产 ID，如 0e85eca7-...
-    zh-HK: 堡壘機上的資產 ID，如 0e85eca7-...
+    en: Asset ID or address on the bastion host, e.g. 0e85eca7-... or 10.0.0.8
+    zh-CN: 堡垒机上的资产 ID 或地址，如 0e85eca7-... 或 10.0.0.8
+    zh-HK: 堡壘機上的資產 ID 或地址，如 0e85eca7-... 或 10.0.0.8
   bastion_account:
     en: Bastion Asset Account
     zh-CN: 资产登录账号
     zh-HK: 資產登錄賬號
+  bastion_account_h3c:
+    en: Asset Account
+    zh-CN: 资产账号
+    zh-HK: 資產賬號
   bastion_account_placeholder:
     en: Login account on the asset, e.g. root
     zh-CN: 资产上的登录账号，如 root
