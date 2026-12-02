@@ -5032,7 +5032,7 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.12.0"
-source = "git+https://github.com/feigeCode/gpui-kit?rev=f622e7dc349b6edf634d8eecd90100e49d2d0ad9#f622e7dc349b6edf634d8eecd90100e49d2d0ad9"
+source = "git+https://github.com/feigeCode/gpui-kit?rev=9bdf7ac1332dd25ef2e53126d3fd954864beace1#9bdf7ac1332dd25ef2e53126d3fd954864beace1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -5075,7 +5075,7 @@ dependencies = [
 [[package]]
 name = "gpui-component"
 version = "0.12.0"
-source = "git+https://github.com/feigeCode/gpui-kit?rev=f622e7dc349b6edf634d8eecd90100e49d2d0ad9#f622e7dc349b6edf634d8eecd90100e49d2d0ad9"
+source = "git+https://github.com/feigeCode/gpui-kit?rev=9bdf7ac1332dd25ef2e53126d3fd954864beace1#9bdf7ac1332dd25ef2e53126d3fd954864beace1"
 dependencies = [
  "anyhow",
  "core-text",
@@ -5128,7 +5128,7 @@ dependencies = [
 [[package]]
 name = "gpui-component-macros"
 version = "0.12.0"
-source = "git+https://github.com/feigeCode/gpui-kit?rev=f622e7dc349b6edf634d8eecd90100e49d2d0ad9#f622e7dc349b6edf634d8eecd90100e49d2d0ad9"
+source = "git+https://github.com/feigeCode/gpui-kit?rev=9bdf7ac1332dd25ef2e53126d3fd954864beace1#9bdf7ac1332dd25ef2e53126d3fd954864beace1"
 dependencies = [
  "proc-macro-crate 3.5.0",
  "proc-macro2",
@@ -5588,7 +5588,7 @@ source = "git+https://github.com/feigeCode/gpui-fast.git?branch=release%2Fv0.1.2
 [[package]]
 name = "gpui-kit"
 version = "0.12.0"
-source = "git+https://github.com/feigeCode/gpui-kit?rev=f622e7dc349b6edf634d8eecd90100e49d2d0ad9#f622e7dc349b6edf634d8eecd90100e49d2d0ad9"
+source = "git+https://github.com/feigeCode/gpui-kit?rev=9bdf7ac1332dd25ef2e53126d3fd954864beace1#9bdf7ac1332dd25ef2e53126d3fd954864beace1"
 dependencies = [
  "gpui-base",
  "gpui-component",
@@ -5603,7 +5603,7 @@ dependencies = [
 [[package]]
 name = "gpui-kit-assets"
 version = "0.12.0"
-source = "git+https://github.com/feigeCode/gpui-kit?rev=f622e7dc349b6edf634d8eecd90100e49d2d0ad9#f622e7dc349b6edf634d8eecd90100e49d2d0ad9"
+source = "git+https://github.com/feigeCode/gpui-kit?rev=9bdf7ac1332dd25ef2e53126d3fd954864beace1#9bdf7ac1332dd25ef2e53126d3fd954864beace1"
 dependencies = [
  "anyhow",
  "gpui-fast",
@@ -5734,7 +5734,7 @@ dependencies = [
 [[package]]
 name = "gpui-webview"
 version = "0.12.0"
-source = "git+https://github.com/feigeCode/gpui-kit?rev=f622e7dc349b6edf634d8eecd90100e49d2d0ad9#f622e7dc349b6edf634d8eecd90100e49d2d0ad9"
+source = "git+https://github.com/feigeCode/gpui-kit?rev=9bdf7ac1332dd25ef2e53126d3fd954864beace1#9bdf7ac1332dd25ef2e53126d3fd954864beace1"
 dependencies = [
  "anyhow",
  "gdkx11",

@@ -729,3 +729,35 @@ hover popover、touch-selection 编辑菜单，以及 GPUI 自己的 `prompt`。
 **遗留的小口径**：tooltip 也走 `deferred`，鼠标停在带 tooltip 的控件上会短暂 cloak 一次。  
 远端桌面不会消失（合成 visual 一直挂着，见 §11.2），只是那一瞬间鼠标命中回到 GPUI。  
 若实际观感不合适，退路仍是 §9.5 的「浮层改成独立顶层窗口」。
+
+### 11.9 v0.26.0 回归：常驻空通知层让 cloak 永不解除（2026-12-02）
+
+`has_deferred_content` 的判据是"这一帧有 deferred 绘制条目"，而不是"屏幕上真有浮层"。
+`gpui::deferred` **即使子树为空也会注册绘制条目**，所以任何常驻挂载的浮层都会让这个
+标志恒真，按需 cloak 就退化成永久 cloak —— 又回到 §9 的"能画不能点"。
+
+v0.26.0 的 gpui-kit 升级（提交 `6deeaf8e4`）正好踩中：kit 0.12 的
+`WindowState::notification_layer` 无条件返回 `Some(deferred(...))`，而 `Root` 每帧都挂它。
+
+| 版本            | 钉住的 gpui-kit                            | 通知层实现                    | 空闲时的 `has_deferred_content()` |
+| ------------- | ---------------------------------------- | ------------------------- | ----------------------------- |
+| v0.24.5       | `6280be26`（kit 0.9）                      | 普通 `div()`，根文件里没有 `deferred(` | `false`                       |
+| v0.26.0       | `f622e7dc`（kit 0.12）                     | 无条件 `Some(deferred(...))` | **恒为 `true`**                 |
+
+后果与症状完全吻合：原生 RDP 子窗口每帧都被 cloak，`cloak=true` 再也不回 `false`；
+cloak 破坏命中测试但不影响键盘焦点，于是"鼠标不能操作，键盘可以"（§9.4 的判据）。
+
+修复分两处：
+
+- gpui-kit fork 分支 `port-ce-generic-to-main` 提交 `9bdf7ac1`
+  （`root: skip mounting the empty notification layer`）：没有通知时返回 `None`，
+  与 `sheet_layer` / `dialog_layer` 的空态早退一致；并加两条测试
+  （`idle_notification_layer_is_not_mounted`、`notification_layer_mounts_with_a_notification`）。
+- navop `Cargo.toml` 五个 gpui-kit 依赖同步钉到 `9bdf7ac1`；回归测试
+  `crates/remote_desktop_view/src/view/deferred_content_tests.rs`
+  （`idle_component_root_window_reports_no_deferred_content`）断言空闲窗口
+  `!window.has_deferred_content()` —— 在 `f622e7dc` 上失败、在 `9bdf7ac1` 上通过。
+
+**口径修正**：§11.1 的"`deferred_draws` 非空 ⟺ 这一帧画了浮层"只对**按需挂载**的浮层成立。
+以后新增任何常驻浮层，都必须自带"空态不挂载 / 不 deferred"的早退，否则会悄悄把
+原生 RDP 的鼠标打死。

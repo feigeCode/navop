@@ -2538,6 +2538,10 @@ pub fn init(cx: &mut App) {
 pub fn refresh_keybindings(_cx: &mut App) {}
 
 #[cfg(test)]
+#[path = "view/deferred_content_tests.rs"]
+mod deferred_content_tests;
+
+#[cfg(test)]
 #[path = "view/render_contract_tests.rs"]
 mod render_contract_tests;
 
