@@ -339,6 +339,7 @@ mod tests {
 
         let settings = compact(include_str!("settings_panel.rs"));
         assert!(settings.contains("TerminalNumberInput::new(&self.font_size_input_state"));
+        assert!(settings.contains("TerminalNumberInput::new(&self.line_height_scale_input_state"));
         assert!(settings.contains("TerminalNumberInput::new(&self.scrollback_lines_input_state"));
         assert!(settings.contains("TerminalInput::new(&self.tmux_socket_input_state"));
 

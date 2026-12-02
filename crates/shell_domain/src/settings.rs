@@ -82,6 +82,7 @@ fn terminal_appearance_group(cx: &mut App, defaults: &AppSettings) -> SettingGro
         .items(vec![
             font_family_item(cx, defaults),
             font_size_item(defaults),
+            line_height_scale_item(defaults),
             theme_item(defaults),
             bool_item(
                 "cursor_blink",
@@ -316,6 +317,30 @@ fn font_size_item(defaults: &AppSettings) -> SettingItem {
         .default_value(defaults.terminal_font_size),
     )
     .description(t!("Settings.terminal.font_size_description").to_string())
+}
+
+/// 终端行高相对字号的倍率；1.0 为紧凑，1.4 为默认值。
+fn line_height_scale_item(defaults: &AppSettings) -> SettingItem {
+    let options = NumberFieldOptions {
+        min: AppSettings::MIN_TERMINAL_LINE_HEIGHT_SCALE as f64,
+        max: AppSettings::MAX_TERMINAL_LINE_HEIGHT_SCALE as f64,
+        step: 0.05,
+    };
+    SettingItem::new(
+        t!("Settings.terminal.line_height_scale"),
+        SettingField::number_input(
+            options,
+            |cx: &App| AppSettings::global(cx).terminal_line_height_scale as f64,
+            |value: f64, cx: &mut App| {
+                AppSettings::update_and_save(cx, |settings| {
+                    settings.terminal_line_height_scale =
+                        AppSettings::normalize_terminal_line_height_scale(value as f32);
+                });
+            },
+        )
+        .default_value(defaults.terminal_line_height_scale as f64),
+    )
+    .description(t!("Settings.terminal.line_height_scale_description").to_string())
 }
 
 /// 终端配色：渲染成一排主题卡片，与应用外观页的调色板同构。
@@ -780,5 +805,14 @@ mod tests {
             picker.contains("TerminalTheme::all(cx.theme())"),
             "主题列表必须来自 TerminalTheme::all，与应用主题联动"
         );
+    }
+
+    #[test]
+    fn terminal_appearance_exposes_line_height_scale() {
+        let source = include_str!("settings.rs");
+
+        assert!(source.contains("fn line_height_scale_item("));
+        assert!(source.contains("terminal_line_height_scale"));
+        assert!(source.contains("Settings.terminal.line_height_scale"));
     }
 }

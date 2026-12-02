@@ -245,7 +245,12 @@ impl TerminalView {
 
     /// 设置行高比例
     pub fn set_line_height_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
-        self.line_height_scale = scale.clamp(1.0, 2.5);
+        let scale = AppSettings::normalize_terminal_line_height_scale(scale);
+        if (self.line_height_scale - scale).abs() < f32::EPSILON {
+            return;
+        }
+        self.session_overrides.line_height_scale = Some(scale);
+        self.line_height_scale = scale;
         self.line_height = self.font_size * self.line_height_scale;
         self.last_size = None;
         cx.notify();

@@ -243,6 +243,14 @@ Settings:
       en: Terminal font size, between 8 and 32.
       zh-CN: 终端字体大小，范围 8–32。
       zh-HK: 終端字體大小，範圍 8–32。
+    line_height_scale:
+      en: Line Height
+      zh-CN: 行高
+      zh-HK: 行高
+    line_height_scale_description:
+      en: Line height multiplier between 1.0 and 2.5. The default is 1.4; larger values add more spacing.
+      zh-CN: 行高相对字号的倍率，范围 1.0–2.5。默认 1.4，数值越大行距越宽。
+      zh-HK: 行高相對於字號的倍率，範圍 1.0–2.5。預設 1.4，數值越大行距越寬。
     scrollback_lines:
       en: Scrollback Lines
       zh-CN: 回滚行数

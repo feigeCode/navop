@@ -75,8 +75,8 @@ use crate::sidebar::{
 };
 use crate::terminal_element::{LineMargin, RenderCache, TerminalElement};
 use crate::theme::{
-    DEFAULT_LINE_HEIGHT_SCALE, MAX_FONT_SIZE, MIN_FONT_SIZE, TerminalTheme, default_font_fallbacks,
-    default_monospace_font, normalize_terminal_primary_font, terminal_cell_width_from_advances,
+    MAX_FONT_SIZE, MIN_FONT_SIZE, TerminalTheme, default_font_fallbacks, default_monospace_font,
+    normalize_terminal_primary_font, terminal_cell_width_from_advances,
 };
 use crate::view::block_selection::{
     BlockSelection, block_selection_text_from_rows, should_start_block_selection,
