@@ -4,6 +4,44 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 
 <!-- NAVOP_RELEASES -->
 
+## [v0.26.1] - 2026-12-02
+
+#### 更新内容
+
+- 本次为稳定性修复版本，未引入新功能。
+
+#### 修复与优化
+
+- 修复用中文标题新建文本笔记时闪退的问题：标题以中文等多字节字符开头、且没有手动带 `.txt` 后缀时，点「确定」会让整个应用退出；现在会正常生成文件名并创建笔记。
+- 修复重启后恢复的数据库标签连接失败（28P01）的问题：恢复标签时会像正常打开一样先解析运行时凭据，密钥 / 密码引用不再被原样交给会话。
+- 修复执行 SQL 或切换 schema 后会话一直被标记为「占用」、以及关闭数据库标签时可能长时间等待的问题：执行结束即释放会话占用，关闭会话改为并发断开，并对等待连接锁和断连本身分别限时，驱动卡死时也能及时关掉标签。
+- 修复原生 RDP 连接空闲时鼠标失效（键盘仍可用）的问题：空闲窗口不再被误判为有浮层内容，鼠标命中测试恢复正常。
+- 修复 SSH 登录时首屏 MOTD / 登录欢迎信息在 shell 集成 Bootstrap 阶段被吞掉的问题。
+- 修复 SQL 编辑器在子查询中无法补全表字段的问题。
+- 数据库连接表单在「堡垒机直连」时，把用户名 / 密码标签改为「堡垒机账号」「堡垒机密码」，避免被误认为目标资产凭据。
+- 修复 AI Agent 在计划未完成时把文字预告当成最终答复、剩余步骤不再执行的问题：现在会自动续跑未完成步骤，连续两次纯文本空转后暂停并展示剩余步骤，不会无限请求或伪报完成。
+- 快速 SSH 的提示文案明确了自定义端口写法（`ssh -p 2222 user@host` 或 `ssh user@host:2222`），用非默认端口建立的临时连接名称也会带上端口，便于区分。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.26.1) 下载桌面端安装包。
+
+---
+
+#### What's New
+
+- This is a stability release with no new features.
+
+#### Fixes and Improvements
+
+- Fixed a crash when creating a text note with a Chinese title: a title starting with a multi-byte character and without an explicit `.txt` suffix used to quit the whole app on confirm; the file name is now generated normally.
+- Fixed restored database tabs failing to connect after a restart (28P01): tab restore now resolves runtime credentials the same way a normal open does, instead of passing raw repository parameters to the session.
+- Fixed sessions staying marked in use after running SQL or switching schema, and database tabs sometimes taking a long time to close: the session claim is released when execution finishes, closing disconnects sessions concurrently, and both the lock wait and the disconnect are bounded so a stuck driver no longer blocks closing a tab.
+- Fixed the mouse becoming unresponsive (while the keyboard still worked) on idle native RDP connections: idle windows are no longer misdetected as having deferred overlay content, restoring hit testing.
+- Fixed the login MOTD / welcome banner being swallowed during the shell-integration bootstrap phase on SSH connections.
+- Fixed table field completion inside subqueries in the SQL editor.
+- The connection form now labels the username / password fields as "Bastion account" / "Bastion password" when using direct bastion mode, so they are not mistaken for target asset credentials.
+- Fixed the AI Agent treating a text-only preview as the final answer while plan steps remain: it now continues unfinished steps automatically, pauses after two consecutive no-tool turns and shows the remaining steps instead of looping or reporting false success.
+- Quick SSH hints now spell out the custom-port syntax (`ssh -p 2222 user@host` or `ssh user@host:2222`), and temporary connections created on a non-default port include the port in their name.
+
 ## [v0.26.0] - 2026-12-01
 
 #### 更新内容
