@@ -164,90 +164,79 @@ jobs:
           # predate the runner image, and the Mesa stack it may need is a
           # separate dependency archive rather than a second app package.
           #
-          # 三个产品共用同一份矩阵字段：product 是 cargo 包名（-p），
-          # binary 是产物二进制名，archive 是自更新器直连的 target-triple
-          # 资产名（{binary}-{target}.tar.gz|.zip），bundle_name 是 macOS
-          # .app 目录名，portable_marker 是便携版标记文件名。全量与独立
-          # 产品同 tag 发布，公开产物名统一 {product}-{version}-{label}。
-          macos_arm64='{"target":"aarch64-apple-darwin","os":"macos-latest","product":"navop","binary":"navop","archive":"navop-aarch64-apple-darwin.tar.gz","public_label":"macos-arm64","bundle_name":"Navop","portable_marker":"navop.portable","arm_linux":false,"windows_native_rdp":false}'
-          macos_x64='{"target":"x86_64-apple-darwin","os":"macos-15-intel","product":"navop","binary":"navop","archive":"navop-x86_64-apple-darwin.tar.gz","public_label":"macos-x64","bundle_name":"Navop","portable_marker":"navop.portable","arm_linux":false,"windows_native_rdp":false}'
-          linux_x64='{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-latest","product":"navop","binary":"navop","archive":"navop-x86_64-unknown-linux-gnu.tar.gz","public_label":"linux-x64","bundle_name":"Navop","portable_marker":"navop.portable","arm_linux":false,"windows_native_rdp":false}'
-          linux_arm64='{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","product":"navop","binary":"navop","archive":"navop-aarch64-unknown-linux-gnu.tar.gz","public_label":"linux-arm64","bundle_name":"Navop","portable_marker":"navop.portable","arm_linux":true,"windows_native_rdp":false}'
-          windows_x64='{"target":"x86_64-pc-windows-msvc","os":"windows-latest","product":"navop","binary":"navop.exe","archive":"navop-x86_64-pc-windows-msvc.zip","public_label":"windows-x64","bundle_name":"Navop","portable_marker":"navop.portable","arm_linux":false,"windows_native_rdp":true,"windows_arch":"x64"}'
-          windows_x86='{"target":"i686-pc-windows-msvc","os":"windows-latest","product":"navop","binary":"navop.exe","archive":"navop-i686-pc-windows-msvc.zip","public_label":"win32","bundle_name":"Navop","portable_marker":"navop.portable","arm_linux":false,"windows_native_rdp":true,"windows_arch":"x86"}'
-          # 独立产品只覆盖主力平台（无 linux-arm64 / win32），对齐原
-          # standalone-products.yml 的平台面；win32 的 shell-plugins 依赖
-          # 仅支持 64 位，等独立产品需要 32 位时再单独评估。
-          shell_macos_arm64='{"target":"aarch64-apple-darwin","os":"macos-latest","product":"navop-shell","binary":"navop-shell","archive":"navop-shell-aarch64-apple-darwin.tar.gz","public_label":"macos-arm64","bundle_name":"Navop Shell","portable_marker":"navop-shell.portable","arm_linux":false,"windows_native_rdp":false}'
-          shell_macos_x64='{"target":"x86_64-apple-darwin","os":"macos-15-intel","product":"navop-shell","binary":"navop-shell","archive":"navop-shell-x86_64-apple-darwin.tar.gz","public_label":"macos-x64","bundle_name":"Navop Shell","portable_marker":"navop-shell.portable","arm_linux":false,"windows_native_rdp":false}'
-          shell_linux_x64='{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-latest","product":"navop-shell","binary":"navop-shell","archive":"navop-shell-x86_64-unknown-linux-gnu.tar.gz","public_label":"linux-x64","bundle_name":"Navop Shell","portable_marker":"navop-shell.portable","arm_linux":false,"windows_native_rdp":false}'
-          shell_windows_x64='{"target":"x86_64-pc-windows-msvc","os":"windows-latest","product":"navop-shell","binary":"navop-shell.exe","archive":"navop-shell-x86_64-pc-windows-msvc.zip","public_label":"windows-x64","bundle_name":"Navop Shell","portable_marker":"navop-shell.portable","arm_linux":false,"windows_native_rdp":true,"windows_arch":"x64"}'
-          data_macos_arm64='{"target":"aarch64-apple-darwin","os":"macos-latest","product":"navop-data","binary":"navop-data","archive":"navop-data-aarch64-apple-darwin.tar.gz","public_label":"macos-arm64","bundle_name":"Navop Data","portable_marker":"navop-data.portable","arm_linux":false,"windows_native_rdp":false}'
-          data_macos_x64='{"target":"x86_64-apple-darwin","os":"macos-15-intel","product":"navop-data","binary":"navop-data","archive":"navop-data-x86_64-apple-darwin.tar.gz","public_label":"macos-x64","bundle_name":"Navop Data","portable_marker":"navop-data.portable","arm_linux":false,"windows_native_rdp":false}'
-          data_linux_x64='{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-latest","product":"navop-data","binary":"navop-data","archive":"navop-data-x86_64-unknown-linux-gnu.tar.gz","public_label":"linux-x64","bundle_name":"Navop Data","portable_marker":"navop-data.portable","arm_linux":false,"windows_native_rdp":false}'
-          data_windows_x64='{"target":"x86_64-pc-windows-msvc","os":"windows-latest","product":"navop-data","binary":"navop-data.exe","archive":"navop-data-x86_64-pc-windows-msvc.zip","public_label":"windows-x64","bundle_name":"Navop Data","portable_marker":"navop-data.portable","arm_linux":false,"windows_native_rdp":true,"windows_arch":"x64"}'
+          # 每个矩阵项对应一个 runner；products 是按依赖顺序排列的空格分隔包名。
+          # 各产品在同一 target 下依次编译，复用依赖缓存但不合并 Cargo features，
+          # 三个 bin 仍按各自 Product 身份和领域注册表装配、分别打包。
+          all_products="navop navop-shell navop-data"
+          standalone_products="navop-shell navop-data"
+          full_product="navop"
+          macos_arm64='{"target":"aarch64-apple-darwin","os":"macos-latest","public_label":"macos-arm64","arm_linux":false,"windows_arch":""}'
+          macos_x64='{"target":"x86_64-apple-darwin","os":"macos-15-intel","public_label":"macos-x64","arm_linux":false,"windows_arch":""}'
+          linux_x64='{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-latest","public_label":"linux-x64","arm_linux":false,"windows_arch":""}'
+          linux_arm64='{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","public_label":"linux-arm64","arm_linux":true,"windows_arch":""}'
+          windows_x64='{"target":"x86_64-pc-windows-msvc","os":"windows-latest","public_label":"windows-x64","arm_linux":false,"windows_arch":"x64"}'
+          windows_x86='{"target":"i686-pc-windows-msvc","os":"windows-latest","public_label":"win32","arm_linux":false,"windows_arch":"x86"}'
 
           case "$RELEASE_PLATFORM" in
             all)
-              full_matrix="[$macos_arm64,$macos_x64,$linux_x64,$linux_arm64,$windows_x64,$windows_x86]"
-              standalone_matrix="[$shell_macos_arm64,$shell_macos_x64,$shell_linux_x64,$shell_windows_x64,$data_macos_arm64,$data_macos_x64,$data_linux_x64,$data_windows_x64]"
+              platforms=("$macos_arm64" "$macos_x64" "$linux_x64" "$linux_arm64" "$windows_x64" "$windows_x86")
               ;;
-            macos-arm64)
-              full_matrix="[$macos_arm64]"
-              standalone_matrix="[$shell_macos_arm64,$data_macos_arm64]"
-              ;;
-            macos-x64)
-              full_matrix="[$macos_x64]"
-              standalone_matrix="[$shell_macos_x64,$data_macos_x64]"
-              ;;
-            linux-x64)
-              full_matrix="[$linux_x64]"
-              standalone_matrix="[$shell_linux_x64,$data_linux_x64]"
-              ;;
-            linux-arm64)
-              full_matrix="[$linux_arm64]"
-              standalone_matrix=""
-              ;;
-            windows-x64)
-              full_matrix="[$windows_x64]"
-              standalone_matrix="[$shell_windows_x64,$data_windows_x64]"
-              ;;
-            windows-x86)
-              full_matrix="[$windows_x86]"
-              standalone_matrix=""
-              ;;
+            macos-arm64) platforms=("$macos_arm64") ;;
+            macos-x64) platforms=("$macos_x64") ;;
+            linux-x64) platforms=("$linux_x64") ;;
+            linux-arm64) platforms=("$linux_arm64") ;;
+            windows-x64) platforms=("$windows_x64") ;;
+            windows-x86) platforms=("$windows_x86") ;;
             *) echo "::error::Unsupported platform: $RELEASE_PLATFORM"; exit 1 ;;
           esac
 
           case "$RELEASE_PRODUCTS" in
-            full)
-              matrix="$full_matrix"
-              ;;
+            full) selected_products="$full_product" ;;
             standalone)
-              if [ -z "$standalone_matrix" ]; then
+              if [ "$RELEASE_PLATFORM" = "linux-arm64" ] || [ "$RELEASE_PLATFORM" = "windows-x86" ]; then
                 echo "::error::Standalone products are not built for platform: $RELEASE_PLATFORM"
                 exit 1
               fi
-              matrix="$standalone_matrix"
+              selected_products="$standalone_products"
               ;;
-            all)
-              if [ -n "$standalone_matrix" ]; then
-                # 两个 JSON 数组拼成一个：各去掉一层方括号后以逗号相连。
-                # 不能用 `tr ' ' ','` 拼接：`bundle_name` 里带空格（"Navop Shell"），
-                # 那样会把空格也换成逗号，macOS 产物目录变成 `Navop,Shell.app`，
-                # 后续 `tar` 找不到包。方括号用参数展开去掉，其余字节原样保留。
-                combined="${full_matrix%]},${standalone_matrix#\[}"
-                matrix="$combined"
-              else
-                matrix="$full_matrix"
-              fi
-              ;;
+            all) selected_products="$all_products" ;;
             *) echo "::error::Unsupported products selection: $RELEASE_PRODUCTS"; exit 1 ;;
           esac
+
+          # 独立产品只发布 macOS(arm64/x64)、Linux(x64)、Windows(x64)。
+          # 选 all 时不要把这两个只做全量的平台也算进去，否则会把一次
+          # standalone 发布在 linux-arm64 / win32 上白建一个全量包。
+          if [ "$RELEASE_PRODUCTS" = "standalone" ] && [ "$RELEASE_PLATFORM" = "all" ]; then
+            platforms=("$macos_arm64" "$macos_x64" "$linux_x64" "$windows_x64")
+          fi
+
+          entries=()
+          for platform in "${platforms[@]}"; do
+            products="$selected_products"
+            case "$platform" in
+              *'"public_label":"linux-arm64"'*|*'"public_label":"win32"'*)
+                # 这两个平台历史上只发布全量包（32 位 Windows 编不了
+                # shell-plugins，linux-arm64 没有独立产品的发布渠道）。
+                if [ "$RELEASE_PRODUCTS" = "all" ]; then
+                  products="$full_product"
+                fi
+                ;;
+            esac
+            has_full=false
+            has_standalone=false
+            case " $products " in
+              *" navop "*) has_full=true ;;
+            esac
+            case " $products " in
+              *" navop-shell "*|*" navop-data "*) has_standalone=true ;;
+            esac
+            entries+=("${platform%?},\"products\":\"${products}\",\"has_full\":${has_full},\"has_standalone\":${has_standalone}}")
+          done
+          matrix="[$(IFS=,; echo "${entries[*]}")]"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build (${{ matrix.product }} / ${{ matrix.target }})
+    name: Build (${{ matrix.public_label }} / ${{ matrix.products }})
     needs: prepare
     strategy:
       fail-fast: false
@@ -385,10 +374,9 @@ jobs:
         run: |
           VERSION="${{ needs.prepare.outputs.tag }}"
           echo "ONETCLI_VERSION=${VERSION#v}" >> "$GITHUB_ENV"
-          # 公开产物名统一 {product}-{version}-{label}：全量保持
-          # navop-{version}-{label} 不变，独立产品自带 navop-shell- /
-          # navop-data- 前缀，与全量在 Release 资产列表里天然分流。
-          echo "PUBLIC_BASENAME=${{ matrix.product }}-${VERSION#v}-${{ matrix.public_label }}" >> "$GITHUB_ENV"
+          # 公开产物名统一 {product}-{version}-{label}。全量安装器步骤使用
+          # PUBLIC_BASENAME；其余步骤在各产品循环内计算 public_basename。
+          echo "PUBLIC_BASENAME=navop-${VERSION#v}-${{ matrix.public_label }}" >> "$GITHUB_ENV"
 
       - name: Verify secrets are set
         shell: bash
@@ -405,7 +393,7 @@ jobs:
             exit 1
           fi
 
-      - name: Build release binary
+      - name: Build release binaries (Unix)
         if: runner.os != 'Windows'
         shell: bash
         env:
@@ -429,42 +417,33 @@ jobs:
           echo "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}"
           echo "CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-}"
           echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-}"
-          # 三个平台交付同一个形态：关闭窗口即销毁（`remove_window()`）。
-          #
-          # 这里曾经给 x86_64-apple-darwin 打开 `macos-touchbar-window-hide`（关闭即隐藏），
-          # 用来绕开带 Touch Bar 的 Mac 上关闭窗口闪退（navop#262 / #308 / #314）。上游 zed#65186
-          # 修掉了根因（accesskit 换成普通 Adapter，不再动态替换内容视图的类），该修复随
-          # gpui-pre fork-0.3.124 进来，所以这个开关重新关掉。
-          #
-          # 机制本身保留在代码里（`crate::window_close::HIDE_WINDOWS_ON_CLOSE`）：万一上游修复在
-          # 真机上被否证，重新在这里给对应 target 打开这个 feature 即可，代码不用改
-          # （写法见 `crates/core/Cargo.toml` 的 feature 注释）。完整背景见
-          # docs/macos-memory-investigation.md §10。
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            # The glibc 2.28 target is what makes the single Linux package run on
-            # hosts that predate the runner image; the dependency archive is
-            # built against the same baseline.
-            #
-            # No platform overrides the feature set: the default set is the one
-            # shape all three platforms ship, and it leaves `embedded-webview`
-            # out (see crates/navop_app/Cargo.toml). The HTML preview host on Linux is
-            # WebKitGTK 4.1, which cannot be provided with the package, and an
-            # in-app HTML preview that works on two platforms but not the third
-            # is not worth a second shape to test and release.
-            #
-            # 三个 app crate 都依赖 main（default-features=false + 显式
-            # feature 列表），feature 形态由各 apps/*/Cargo.toml 固定，
-            # 这里只换 -p 包名即可构建对应产品。
-            cargo zigbuild \
-              --release \
-              -p ${{ matrix.product }} \
-              --target "${{ matrix.target }}.2.28"
-          else
-            cargo build --release -p ${{ matrix.product }} --target "${{ matrix.target }}"
-          fi
-          test -x "target/${{ matrix.target }}/release/${{ matrix.binary }}"
-          # 体积回归在日志里可见（fat LTO + panic=abort 后约 107MiB）
-          ls -lh "target/${{ matrix.target }}/release/${{ matrix.binary }}"
+          # 三个 app crate 都依赖 navop_app（default-features=false + 显式
+          # feature 列表）。逐包构建保留各产品的 feature 边界，避免 Cargo 把
+          # 全量产品的 database 等特性合并进独立产品；相同依赖仍复用缓存。
+          read -r -a products <<< '${{ matrix.products }}'
+          for product in "${products[@]}"; do
+            if [ "${{ runner.os }}" = "Linux" ]; then
+              # The glibc 2.28 target is what makes the single Linux package run on
+              # hosts that predate the runner image; the dependency archive is
+              # built against the same baseline.
+              #
+              # No platform overrides the feature set: the default set is the one
+              # shape all three platforms ship, and it leaves `embedded-webview`
+              # out (see crates/navop_app/Cargo.toml). The HTML preview host on Linux is
+              # WebKitGTK 4.1, which cannot be provided with the package, and an
+              # in-app HTML preview that works on two platforms but not the third
+              # is not worth a second shape to test and release.
+              cargo zigbuild \
+                --release \
+                -p "$product" \
+                --target "${{ matrix.target }}.2.28"
+            else
+              cargo build --release -p "$product" --target "${{ matrix.target }}"
+            fi
+            test -x "target/${{ matrix.target }}/release/${product}"
+            # 体积回归在日志里可见（fat LTO + panic=abort）。
+            ls -lh "target/${{ matrix.target }}/release/${product}"
+          done
 
       - name: Build release binary (Windows)
         if: runner.os == 'Windows'
@@ -514,25 +493,30 @@ jobs:
           # 这是唯一一处显式写 feature 列表的地方，内容是「默认集减去 shell-plugins」，
           # 所以不要在这里补回 `embedded-webview`：默认集本身已经不带它了
           # （见 crates/navop_app/Cargo.toml），补回来会让 win32 成为唯一的另一种形态。
-          # 这两组开关只服务全量产品（`apps/navop` 会把它们转发给 `navop_app`）；
-          # 独立产品的特性集写在自己的 Cargo.toml 里（`default-features = false`），
-          # 给它们传同样的 feature 名会直接报「package does not contain these features」。
-          $features = if ("${{ matrix.product }}" -ne "navop") {
-            @()
-          } elseif ($target -eq "i686-pc-windows-msvc") {
-            @("--no-default-features", "--features", "wasm-components,windows-native-rdp")
-          } else {
-            @("--features", "windows-native-rdp")
-          }
-          cargo build `
-            --release `
-            -p ${{ matrix.product }} `
-            @features `
-            --target $target
+          # 这些开关只服务全量包，独立包只跟随自己的默认特性。逐包调用 Cargo
+          # 可防止全量产品的 features 合并进独立产品。
+          $products = "${{ matrix.products }}".Split(" ", [StringSplitOptions]::RemoveEmptyEntries)
+          foreach ($product in $products) {
+            $features = if ($product -ne "navop") {
+              @()
+            } elseif ($target -eq "i686-pc-windows-msvc") {
+              @("--no-default-features", "--features", "navop/wasm-components,navop/windows-native-rdp")
+            } else {
+              @("--features", "navop/windows-native-rdp")
+            }
+            cargo build `
+              --release `
+              -p $product `
+              @features `
+              --target $target
+            if ($LASTEXITCODE -ne 0) {
+              throw "Cargo build failed for $product with exit code $LASTEXITCODE"
+            }
 
-          $binary = "target\$target\release\${{ matrix.binary }}"
-          if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
-            throw "Release binary was not created: '$binary'"
+            $binary = "target\$target\release\$product.exe"
+            if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
+              throw "Release binary was not created: '$binary'"
+            }
           }
 
       - name: Validate Windows executable manifest
@@ -543,17 +527,24 @@ jobs:
           # exe 会因为静态导入 comctl32!TaskDialogIndirect 而直接以
           # STATUS_ENTRYPOINT_NOT_FOUND / 0xC0000139 退出（弹「无法定位程序输入点」），
           # 编译期没有任何信号，所以必须在打包前对真实产物校验一次。
-          node script/validate-windows-exe.mjs `
-            "target/${{ matrix.target }}/release/${{ matrix.binary }}"
+          foreach ($product in "${{ matrix.products }}".Split(" ", [StringSplitOptions]::RemoveEmptyEntries)) {
+            node script/validate-windows-exe.mjs `
+              "target/${{ matrix.target }}/release/$product.exe"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Executable manifest validation failed for $product"
+            }
+          }
 
       - name: Verify Linux glibc baseline
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          script/check-linux-glibc-baseline.sh \
-            "target/${{ matrix.target }}/release/${{ matrix.binary }}" \
-            "2.28"
+          for binary in ${{ matrix.products }}; do
+            script/check-linux-glibc-baseline.sh \
+              "target/${{ matrix.target }}/release/${binary}" \
+              "2.28"
+          done
 
       - name: Save shared Cargo inputs
         if: >-
@@ -581,87 +572,109 @@ jobs:
         shell: bash
         run: sccache --show-stats || true
 
-      - name: Create macOS app bundle
+      - name: Create macOS app bundles and packages
         if: runner.os == 'macOS'
         run: |
+          set -euo pipefail
           chmod +x script/bundle-macos.sh
           chmod +x script/bundle-macos-dmg.sh
-          script/bundle-macos.sh ${{ matrix.target }} ${{ matrix.product }}
-          # 释放磁盘：release target 目录很大，DMG 制作（在 target/ 下写入镜像）
+          for product in ${{ matrix.products }}; do
+            script/bundle-macos.sh "${{ matrix.target }}" "$product"
+          done
+          # 释放磁盘：release target 目录很大，三份 DMG 制作（在 target/ 下写入镜像）
           # 会因 runner 空间不足而失败（hdiutil: No space left on device）。
           df -h
           rm -rf target/release/deps target/release/build target/release/incremental target/release/.fingerprint
           rm -rf "target/${{ matrix.target }}/release/deps" "target/${{ matrix.target }}/release/build" "target/${{ matrix.target }}/release/incremental" "target/${{ matrix.target }}/release/.fingerprint"
           df -h
-          script/bundle-macos-dmg.sh ${{ matrix.target }} ${{ matrix.product }}
-          tar czf ${{ matrix.archive }} -C target "${{ matrix.bundle_name }}.app"
-          cp "${{ matrix.archive }}" "${PUBLIC_BASENAME}.tar.gz"
-          mv "${{ matrix.binary }}-${{ matrix.target }}.dmg" "${PUBLIC_BASENAME}.dmg"
+          mkdir -p updater-artifacts
+          for product in ${{ matrix.products }}; do
+            case "$product" in
+              navop) bundle_name="Navop" ;;
+              navop-shell) bundle_name="Navop Shell" ;;
+              navop-data) bundle_name="Navop Data" ;;
+              *) echo "::error::Unsupported product: $product"; exit 1 ;;
+            esac
+            archive="${product}-${{ matrix.target }}.tar.gz"
+            public_basename="${product}-${ONETCLI_VERSION}-${{ matrix.public_label }}"
+            script/bundle-macos-dmg.sh "${{ matrix.target }}" "$product"
+            tar czf "$archive" -C target "${bundle_name}.app"
+            cp "$archive" updater-artifacts/
+            cp "$archive" "${public_basename}.tar.gz"
+            mv "${product}-${{ matrix.target }}.dmg" "${public_basename}.dmg"
+          done
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ matrix.product }}" = "navop" ]; then
-            # 全量：desktop/mime/icons 在工作流里就地打包。
-            rm -rf package
-            mkdir -p package/usr/bin
-            cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" package/usr/bin/
+          mkdir -p updater-artifacts
+          for product in ${{ matrix.products }}; do
+            archive="${product}-${{ matrix.target }}.tar.gz"
+            public_basename="${product}-${ONETCLI_VERSION}-${{ matrix.public_label }}"
+            if [ "$product" = "navop" ]; then
+              # 全量：desktop/mime/icons 在工作流里就地打包。package 保留给
+              # 后续 deb/rpm/AppImage 安装器步骤复用。
+              rm -rf package
+              mkdir -p package/usr/bin
+              cp "target/${{ matrix.target }}/release/$product" package/usr/bin/
 
-            mkdir -p package/usr/share/applications
-            mkdir -p package/usr/share/mime/packages
-            mkdir -p package/usr/share/icons/hicolor/128x128/apps
-            mkdir -p package/usr/share/icons/hicolor/256x256/apps
-            mkdir -p package/usr/share/icons/hicolor/512x515/apps
-            cp resources/linux/navop.desktop package/usr/share/applications/
-            cp resources/linux/navop.xml package/usr/share/mime/packages/
-            cp resources/linux/navop-128.png package/usr/share/icons/hicolor/128x128/apps/navop.png
-            cp resources/linux/navop-256.png package/usr/share/icons/hicolor/256x256/apps/navop.png
-            cp resources/linux/navop-512.png package/usr/share/icons/hicolor/512x515/apps/navop.png
-            tar \
-              --sort=name \
-              --mtime='UTC 1970-01-01' \
-              --owner=0 \
-              --group=0 \
-              --numeric-owner \
-              -czf "${{ matrix.archive }}" \
-              -C package .
-            cp "${{ matrix.archive }}" "${PUBLIC_BASENAME}.tar.gz"
-          else
-            # 独立产品：desktop/icons 由 package-linux-product.sh 按产品身份
-            # 打包（usr/bin/{binary} + {product}.desktop + 三尺寸 icon），
-            # 产物名通过参数对齐 {product}-{version}-{label} 公开命名。
-            chmod +x script/package-linux-product.sh
-            script/package-linux-product.sh "${{ matrix.product }}" "${{ matrix.target }}" \
-              "${{ matrix.archive }}" "${PUBLIC_BASENAME}.tar.gz" "${PUBLIC_BASENAME}-portable.tar.gz"
-          fi
+              mkdir -p package/usr/share/applications
+              mkdir -p package/usr/share/mime/packages
+              mkdir -p package/usr/share/icons/hicolor/128x128/apps
+              mkdir -p package/usr/share/icons/hicolor/256x256/apps
+              mkdir -p package/usr/share/icons/hicolor/512x515/apps
+              cp resources/linux/navop.desktop package/usr/share/applications/
+              cp resources/linux/navop.xml package/usr/share/mime/packages/
+              cp resources/linux/navop-128.png package/usr/share/icons/hicolor/128x128/apps/navop.png
+              cp resources/linux/navop-256.png package/usr/share/icons/hicolor/256x256/apps/navop.png
+              cp resources/linux/navop-512.png package/usr/share/icons/hicolor/512x515/apps/navop.png
+              tar \
+                --sort=name \
+                --mtime='UTC 1970-01-01' \
+                --owner=0 \
+                --group=0 \
+                --numeric-owner \
+                -czf "$archive" \
+                -C package .
+              cp "$archive" "${public_basename}.tar.gz"
+            else
+              # 独立产品：desktop/icons 由脚本按产品身份打包。
+              chmod +x script/package-linux-product.sh
+              script/package-linux-product.sh "$product" "${{ matrix.target }}" \
+                "$archive" "${public_basename}.tar.gz" "${public_basename}-portable.tar.gz"
+            fi
+            cp "$archive" updater-artifacts/
 
-          # Portable variant: the very same binary plus the marker file the
-          # application looks for next to the executable. With the marker
-          # present Navop keeps config, state and cache under ./data instead of
-          # the host user directories, so the extracted directory can be moved
-          # around as a whole. External dependencies are still required, exactly
-          # like the regular package.
-          # Keep this in sync with PORTABLE_MARKER_FILE in
-          # crates/core/src/app_paths.rs; script/test-release-packaging.mjs
-          # asserts the two never drift apart.
-          PORTABLE_MARKER_FILE="${{ matrix.portable_marker }}"
-          rm -rf portable-package
-          mkdir -p portable-package
-          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" portable-package/
-          : > "portable-package/${PORTABLE_MARKER_FILE}"
-          tar \
-            --sort=name \
-            --mtime='UTC 1970-01-01' \
-            --owner=0 \
-            --group=0 \
-            --numeric-owner \
-            -czf "${PUBLIC_BASENAME}-portable.tar.gz" \
-            -C portable-package .
+            # Portable variant: the very same binary plus the marker file the
+            # application looks for next to the executable. With the marker
+            # present Navop keeps config, state and cache under ./data instead of
+            # the host user directories, so the extracted directory can be moved
+            # around as a whole. External dependencies are still required, exactly
+            # like the regular package.
+            # Keep this in sync with PORTABLE_MARKER_FILE in
+            # crates/core/src/app_paths.rs; script/test-release-packaging.mjs
+            # asserts the two never drift apart.
+            if [ "$product" = "navop" ]; then
+              PORTABLE_MARKER_FILE="$product.portable"
+              rm -rf portable-package
+              mkdir -p portable-package
+              cp "target/${{ matrix.target }}/release/$product" portable-package/
+              : > "portable-package/${PORTABLE_MARKER_FILE}"
+              tar \
+                --sort=name \
+                --mtime='UTC 1970-01-01' \
+                --owner=0 \
+                --group=0 \
+                --numeric-owner \
+                -czf "${public_basename}-portable.tar.gz" \
+                -C portable-package .
+            fi
+          done
 
       - name: Package Linux GPU dependency stack
-        if: runner.os == 'Linux' && matrix.product == 'navop'
+        if: matrix.has_full && runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -671,7 +684,7 @@ jobs:
           # against the same glibc 2.28 baseline as the binary above, because the
           # host loader resolves the collected libraries directly.
           script/package-linux-gpu-stack-docker.sh \
-            --binary "target/${{ matrix.target }}/release/${{ matrix.binary }}" \
+            --binary "target/${{ matrix.target }}/release/navop" \
             --target "${{ matrix.target }}" \
             --output dist-gpu-stack
           # Publish it under the same versioned public name as every other
@@ -679,13 +692,13 @@ jobs:
           cp dist-gpu-stack/navop-gpu-stack-linux-*.tar.gz "${PUBLIC_BASENAME}-gpu-stack.tar.gz"
 
       - name: Install Linux packaging dependencies
-        if: matrix.product == 'navop' && runner.os == 'Linux'
+        if: matrix.has_full && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y rpm
 
       - name: Package Linux installers
-        if: matrix.product == 'navop' && runner.os == 'Linux'
+        if: matrix.has_full && runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -824,17 +837,31 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force package | Out-Null
-          New-Item -ItemType Directory -Force portable-package | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "package/${{ matrix.binary }}"
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "portable-package/${{ matrix.binary }}"
-          # 便携标记文件名按产品身份区分（navop.portable / navop-shell.portable /
-          # navop-data.portable），与 crates/core/src/app_paths.rs 的
-          # PORTABLE_MARKER_FILE 保持一致。
-          Set-Content -Path "portable-package/${{ matrix.portable_marker }}" -Value "" -NoNewline
-          Compress-Archive -Path "package/*" -DestinationPath "${{ matrix.archive }}"
-          Copy-Item "${{ matrix.archive }}" "${env:PUBLIC_BASENAME}.zip"
-          Compress-Archive -Path "portable-package/*" -DestinationPath "${env:PUBLIC_BASENAME}-portable.zip"
+          New-Item -ItemType Directory -Force updater-artifacts | Out-Null
+          foreach ($product in "${{ matrix.products }}".Split(" ", [StringSplitOptions]::RemoveEmptyEntries)) {
+            $binary = "$product.exe"
+            $archive = "$product-${{ matrix.target }}.zip"
+            $publicBasename = "$product-$env:ONETCLI_VERSION-${{ matrix.public_label }}"
+            # 每个产品独占一个目录：同一 job 里全量和独立产品并存时，
+            # 全量 WiX 的 SourceDir 不能指向装着其它产品 exe 的目录。
+            $stageDir = "product-package/$product"
+            if (Test-Path -LiteralPath $stageDir) {
+              Remove-Item -Recurse -Force $stageDir
+            }
+            if (Test-Path -LiteralPath portable-package) {
+              Remove-Item -Recurse -Force portable-package
+            }
+            New-Item -ItemType Directory -Force $stageDir | Out-Null
+            New-Item -ItemType Directory -Force portable-package | Out-Null
+            Copy-Item "target/${{ matrix.target }}/release/$binary" "$stageDir/$binary"
+            Copy-Item "target/${{ matrix.target }}/release/$binary" "portable-package/$binary"
+            # 便携标记文件名按产品身份区分，与 core/src/app_paths.rs 保持一致。
+            Set-Content -Path "portable-package/$product.portable" -Value "" -NoNewline
+            Compress-Archive -Path "$stageDir/*" -DestinationPath "$archive"
+            Copy-Item "$archive" "updater-artifacts/$archive"
+            Copy-Item "$archive" "$publicBasename.zip"
+            Compress-Archive -Path "portable-package/*" -DestinationPath "$publicBasename-portable.zip"
+          }
 
       - name: Install WiX Toolset
         if: runner.os == 'Windows'
@@ -846,7 +873,7 @@ jobs:
           wix extension add -g WixToolset.BootstrapperApplications.wixext/6.0.2
 
       - name: Build Windows installers
-        if: runner.os == 'Windows' && matrix.product == 'navop'
+        if: matrix.has_full && runner.os == 'Windows'
         shell: pwsh
         run: |
           $msiVersion = ($env:ONETCLI_VERSION -split '-')[0]
@@ -859,7 +886,7 @@ jobs:
             -loc installer/windows/navop.wxl `
             -arch ${{ matrix.windows_arch }} `
             -d Version="$msiVersion" `
-            -d SourceDir="${{ github.workspace }}\package" `
+            -d SourceDir="${{ github.workspace }}\product-package\navop" `
             -d IconPath="${{ github.workspace }}\resources\windows\navop.ico" `
             -out "${env:PUBLIC_BASENAME}.msi"
           wix build installer/windows/navop-bundle.wxs `
@@ -871,29 +898,36 @@ jobs:
             -out "${env:PUBLIC_BASENAME}.exe"
 
       - name: Build Windows product installers
-        if: runner.os == 'Windows' && matrix.product != 'navop'
+        if: runner.os == 'Windows' && matrix.has_standalone
         shell: pwsh
         run: |
           # 独立产品用 build-product-installer.ps1（navop-product.wxs +
           # navop-product-bundle.wxs，UpgradeCode 按 Product 固定），产物
           # {Product}-{Version}-{Arch}.msi/.exe 再改名进公开命名。
-          New-Item -ItemType Directory -Force product-package | Out-Null
-          Copy-Item "package/${{ matrix.binary }}" "product-package/${{ matrix.binary }}"
-          # 每个独立产品有自己的 ico，安装包与卸载项都跟着产品身份走。
-          $iconPath = "${{ github.workspace }}\resources\windows\${{ matrix.product }}.ico"
-          ./installer/windows/build-product-installer.ps1 `
-            -Product "${{ matrix.product }}" `
-            -Version "$env:ONETCLI_VERSION" `
-            -SourceDir "${{ github.workspace }}\product-package" `
-            -OutDir "${{ github.workspace }}\dist-product" `
-            -IconPath $iconPath `
-            -Arch "x64"
-          $installerBase = "${{ matrix.product }}-$env:ONETCLI_VERSION-x64"
-          Move-Item "dist-product/$installerBase.msi" "${env:PUBLIC_BASENAME}.msi"
-          Move-Item "dist-product/$installerBase.exe" "${env:PUBLIC_BASENAME}.exe"
+          foreach ($product in "${{ matrix.products }}".Split(" ", [StringSplitOptions]::RemoveEmptyEntries)) {
+            if ($product -eq "navop") {
+              continue
+            }
+            # 每个独立产品有自己的 ico，安装包与卸载项都跟着产品身份走。
+            $iconPath = "${{ github.workspace }}\resources\windows\$product.ico"
+            ./installer/windows/build-product-installer.ps1 `
+              -Product "$product" `
+              -Version "$env:ONETCLI_VERSION" `
+              -SourceDir "${{ github.workspace }}\product-package\$product" `
+              -OutDir "${{ github.workspace }}\dist-product" `
+              -IconPath $iconPath `
+              -Arch "x64"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Installer build failed for $product"
+            }
+            $publicBasename = "$product-$env:ONETCLI_VERSION-${{ matrix.public_label }}"
+            $installerBase = "$product-$env:ONETCLI_VERSION-x64"
+            Move-Item "dist-product/$installerBase.msi" "$publicBasename.msi"
+            Move-Item "dist-product/$installerBase.exe" "$publicBasename.exe"
+          }
 
       - name: Validate Windows MSI metadata
-        if: runner.os == 'Windows' && matrix.product == 'navop'
+        if: matrix.has_full && runner.os == 'Windows'
         shell: pwsh
         run: |
           # validate-windows-msi.ps1 断言的是全量 navop.wxs 的 MSI 表结构
@@ -903,29 +937,30 @@ jobs:
             -Path "${env:PUBLIC_BASENAME}.msi" `
             -ExpectedLanguage 1033
 
-      - name: Upload artifact
+      - name: Upload raw updater archives
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.archive }}
-          path: ${{ matrix.archive }}
+          name: ${{ matrix.public_label }}-updater-archives
+          path: updater-artifacts/*
+          if-no-files-found: error
 
       - name: Upload versioned public package artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.product }}-${{ matrix.public_label }}-packages
+          name: release-${{ matrix.public_label }}-packages
           path: |
-            ${{ matrix.product }}-*-${{ matrix.public_label }}.tar.gz
-            ${{ matrix.product }}-*-${{ matrix.public_label }}-portable.tar.gz
-            ${{ matrix.product }}-*-${{ matrix.public_label }}-gpu-stack.tar.gz
-            ${{ matrix.product }}-*-${{ matrix.public_label }}.dmg
-            ${{ matrix.product }}-*-${{ matrix.public_label }}.zip
-            ${{ matrix.product }}-*-${{ matrix.public_label }}-portable.zip
-            ${{ matrix.product }}-*-${{ matrix.public_label }}.msi
-            ${{ matrix.product }}-*-${{ matrix.public_label }}.exe
+            navop-*-${{ matrix.public_label }}.tar.gz
+            navop-*-${{ matrix.public_label }}-portable.tar.gz
+            navop-*-${{ matrix.public_label }}-gpu-stack.tar.gz
+            navop-*-${{ matrix.public_label }}.dmg
+            navop-*-${{ matrix.public_label }}.zip
+            navop-*-${{ matrix.public_label }}-portable.zip
+            navop-*-${{ matrix.public_label }}.msi
+            navop-*-${{ matrix.public_label }}.exe
           if-no-files-found: error
 
       - name: Upload Linux installer artifacts
-        if: matrix.product == 'navop' && runner.os == 'Linux'
+        if: matrix.has_full && runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           # 每个架构各自一份：deb/rpm/AppImage 都在本 job 里现做。

@@ -21,6 +21,7 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 - 数据库连接表单在「堡垒机直连」时，把用户名 / 密码标签改为「堡垒机账号」「堡垒机密码」，避免被误认为目标资产凭据。
 - 修复 AI Agent 在计划未完成时把文字预告当成最终答复、剩余步骤不再执行的问题：现在会自动续跑未完成步骤，连续两次纯文本空转后暂停并展示剩余步骤，不会无限请求或伪报完成。
 - 快速 SSH 的提示文案明确了自定义端口写法（`ssh -p 2222 user@host` 或 `ssh user@host:2222`），用非默认端口建立的临时连接名称也会带上端口，便于区分。
+- 优化桌面端发布构建：同一平台的全量与独立产品共用一个构建 runner，逐产品编译并复用共享缓存，构建 runner 从 14 个减少至 6 个，保持各产品的依赖与打包边界。
 
 国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.26.1) 下载桌面端安装包。
 
@@ -41,6 +42,7 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 - The connection form now labels the username / password fields as "Bastion account" / "Bastion password" when using direct bastion mode, so they are not mistaken for target asset credentials.
 - Fixed the AI Agent treating a text-only preview as the final answer while plan steps remain: it now continues unfinished steps automatically, pauses after two consecutive no-tool turns and shows the remaining steps instead of looping or reporting false success.
 - Quick SSH hints now spell out the custom-port syntax (`ssh -p 2222 user@host` or `ssh user@host:2222`), and temporary connections created on a non-default port include the port in their name.
+- Optimized desktop release builds: full and standalone products on the same platform now share one build runner while compiling separately and reusing shared caches. Build runners are reduced from 14 to 6, while each product keeps its own dependency and packaging boundaries.
 
 ## [v0.26.0] - 2026-12-01
 
