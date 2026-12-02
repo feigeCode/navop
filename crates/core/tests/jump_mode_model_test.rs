@@ -84,6 +84,22 @@ fn jump_server_user_format_renders_jumpserver_username() {
 }
 
 #[test]
+fn h3c_user_format_renders_user_slash_asset_slash_account() {
+    // H3C SecPath 运维审计直连用户名：{user}/{asset}/{account}。
+    let mut config = base_jump();
+    config.mode = JumpMode::BastionDirect;
+    config.bastion = Some(BastionTarget {
+        asset: "10.0.0.8".to_owned(),
+        account: "root".to_owned(),
+        user_format: BastionUserFormat::H3cSecPath,
+    });
+    assert_eq!(
+        config.bastion_login_username().as_deref(),
+        Some("hufei/10.0.0.8/root")
+    );
+}
+
+#[test]
 fn jump_server_user_format_returns_none_without_bastion_target() {
     // ProxyJump 或漏配 bastion 时不得臆造用户名。
     assert_eq!(base_jump().bastion_login_username(), None);

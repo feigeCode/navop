@@ -287,6 +287,8 @@ pub enum BastionUserFormat {
     /// JumpServer：`{user}#{account}#{asset}`
     #[default]
     JumpServer,
+    /// H3C SecPath 运维审计：`{user}/{asset}/{account}`
+    H3cSecPath,
 }
 
 /// 跳板机连接配置
@@ -317,6 +319,10 @@ impl JumpServerConnectConfig {
             BastionUserFormat::JumpServer => Some(format!(
                 "{}#{}#{}",
                 self.username, self.bastion_account, self.bastion_asset
+            )),
+            BastionUserFormat::H3cSecPath => Some(format!(
+                "{}/{}/{}",
+                self.username, self.bastion_asset, self.bastion_account
             )),
         }
     }

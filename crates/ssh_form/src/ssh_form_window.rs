@@ -37,8 +37,8 @@ use one_core::gpui_tokio::Tokio;
 use one_core::settings::AppSettings;
 use one_core::storage::traits::Repository;
 use one_core::storage::{
-    BastionTarget, FtpParams, JumpMode as StorageJumpMode, JumpServerConfig, PreferredOpenMode,
-    ProxyConfig, ProxyType as StorageProxyType, RemoteFileParams,
+    BastionTarget, BastionUserFormat, FtpParams, JumpMode as StorageJumpMode, JumpServerConfig,
+    PreferredOpenMode, ProxyConfig, ProxyType as StorageProxyType, RemoteFileParams,
     RemoteFileProtocol as StoredRemoteFileProtocol, SSH_ICON_IDS, SftpAccount, SshAccountExpect,
     SshAgentForwardKey, SshAuthMethod, SshElevationExpect, SshParams, StoredConnection,
     StoredTerminalEncoding, StoredTerminalType, Workspace, ssh_os_icon,
@@ -323,6 +323,8 @@ pub struct SshFormWindow {
     bastion_asset_input: Entity<InputState>,
     /// 堡垒机直连模式下的资产登录账号（如 root）。
     bastion_account_input: Entity<InputState>,
+    /// 堡垒机直连的登录名格式预设（JumpServer / H3C SecPath）。
+    bastion_user_format: BastionUserFormat,
     jump_host_input: Entity<InputState>,
     jump_port_input: Entity<InputState>,
     jump_username_input: Entity<InputState>,
@@ -695,6 +697,7 @@ fn load_jump_server_into_form(
     connection_mode: &mut ConnectionMode,
     bastion_asset_input: &Entity<InputState>,
     bastion_account_input: &Entity<InputState>,
+    bastion_user_format: &mut BastionUserFormat,
     jump_credential_reference: &mut Option<one_core::storage::CredentialReference>,
     jump_host_input: &Entity<InputState>,
     jump_port_input: &Entity<InputState>,
@@ -714,6 +717,7 @@ fn load_jump_server_into_form(
     if let Some(ref bastion) = jump.bastion {
         bastion_asset_input.update(cx, |s, cx| s.set_value(&bastion.asset, window, cx));
         bastion_account_input.update(cx, |s, cx| s.set_value(&bastion.account, window, cx));
+        *bastion_user_format = bastion.user_format;
     }
     jump_host_input.update(cx, |s, cx| s.set_value(&jump.host, window, cx));
     jump_port_input.update(cx, |s, cx| s.set_value(&jump.port.to_string(), window, cx));
@@ -1139,6 +1143,7 @@ impl SshFormWindow {
         let mut sudo_password_auto_fill: Option<bool> = None;
         let mut jump_auth_method = AuthMethodSelection::Password;
         let mut connection_mode = ConnectionMode::Direct;
+        let mut bastion_user_format = BastionUserFormat::default();
         // 新建连接向导指定了目标分组时预选该分组（编辑 / 复制连接走下面的回填逻辑）。
         let mut workspace_id: Option<i64> = if is_editing || config.initial_connection.is_some() {
             None
@@ -1295,6 +1300,7 @@ impl SshFormWindow {
                         &mut connection_mode,
                         &bastion_asset_input,
                         &bastion_account_input,
+                        &mut bastion_user_format,
                         &mut jump_credential_reference,
                         &jump_host_input,
                         &jump_port_input,
@@ -1316,6 +1322,7 @@ impl SshFormWindow {
                         &mut ignored_mode,
                         &bastion_asset_input,
                         &bastion_account_input,
+                        &mut bastion_user_format,
                         &mut jump_credential_reference,
                         &jump_host_input,
                         &jump_port_input,
@@ -1561,6 +1568,7 @@ impl SshFormWindow {
             jump_auth_method,
             bastion_asset_input,
             bastion_account_input,
+            bastion_user_format,
             jump_host_input,
             jump_port_input,
             jump_username_input,
@@ -1665,6 +1673,15 @@ impl SshFormWindow {
         cx.notify();
     }
 
+    /// 切换堡垒机直连的登录名格式：只改变用户名渲染规则，保留已填的资产/账号。
+    fn set_bastion_user_format(&mut self, format: BastionUserFormat, cx: &mut Context<Self>) {
+        if self.bastion_user_format == format {
+            return;
+        }
+        self.bastion_user_format = format;
+        cx.notify();
+    }
+
     fn set_jump_auth_method(
         &mut self,
         auth_method: AuthMethodSelection,
@@ -1750,12 +1767,13 @@ impl SshFormWindow {
         Some(BastionTarget {
             asset,
             account,
-            user_format: Default::default(),
+            user_format: self.bastion_user_format,
         })
     }
 
     /// 堡垒机直连模式下的「跳板机配置」：地址/端口/用户名/认证直接取基础信息，
-    /// 只额外挂上资产与账号。登录名在连接时渲染为 `用户#账号#资产`。
+    /// 只额外挂上资产与账号。登录名按所选的堡垒机格式渲染
+    /// （JumpServer `用户#账号#资产` / H3C `用户/资产地址/资产账号`）。
     fn build_bastion_direct_jump_config(
         &self,
         cx: &App,
@@ -3328,6 +3346,21 @@ impl SshFormWindow {
             ConnectionMode::BastionDirect => t!("SSH.bastion_port"),
             _ => t!("SSH.port"),
         };
+        // 堡垒机直连按所选格式切换资产字段语义与登录名提示：
+        // JumpServer 是 `用户#账号#资产`，H3C SecPath 是 `用户/资产地址/资产账号`。
+        let bastion_user_format = self.bastion_user_format;
+        let (bastion_hint, bastion_asset_label, bastion_account_label) = match bastion_user_format {
+            BastionUserFormat::JumpServer => (
+                t!("SSH.bastion_direct_hint").to_string(),
+                t!("SSH.bastion_asset").to_string(),
+                t!("SSH.bastion_account").to_string(),
+            ),
+            BastionUserFormat::H3cSecPath => (
+                t!("SSH.bastion_direct_hint_h3c").to_string(),
+                t!("SSH.bastion_asset_address").to_string(),
+                t!("SSH.bastion_account_h3c").to_string(),
+            ),
+        };
 
         v_flex()
             .w_full()
@@ -3370,19 +3403,49 @@ impl SshFormWindow {
             .child(self.render_form_row(&port_label, self.render_form_input(&self.port_input)))
             .when(connection_mode == ConnectionMode::BastionDirect, |this| {
                 this.child(
+                    self.render_form_row(
+                        &t!("SSH.bastion_type"),
+                        h_flex()
+                            .gap_4()
+                            .flex_wrap()
+                            .child(
+                                Radio::new("bastion-format-jumpserver")
+                                    .label(t!("SSH.bastion_type_jumpserver").to_string())
+                                    .checked(bastion_user_format == BastionUserFormat::JumpServer)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_bastion_user_format(
+                                            BastionUserFormat::JumpServer,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Radio::new("bastion-format-h3c")
+                                    .label(t!("SSH.bastion_type_h3c").to_string())
+                                    .checked(bastion_user_format == BastionUserFormat::H3cSecPath)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_bastion_user_format(
+                                            BastionUserFormat::H3cSecPath,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
+                )
+                .child(
                     h_flex().justify_center().child(
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child(t!("SSH.bastion_direct_hint").to_string()),
+                            .child(bastion_hint),
                     ),
                 )
                 .child(self.render_form_row(
-                    &t!("SSH.bastion_asset"),
+                    &bastion_asset_label,
                     self.render_form_input(&self.bastion_asset_input),
                 ))
                 .child(self.render_form_row(
-                    &t!("SSH.bastion_account"),
+                    &bastion_account_label,
                     self.render_form_input(&self.bastion_account_input),
                 ))
             })

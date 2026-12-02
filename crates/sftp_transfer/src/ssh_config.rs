@@ -161,6 +161,7 @@ pub fn jump_connect_config(jump: &StorageJumpServerConfig) -> JumpServerConnectC
             .as_ref()
             .map(|target| match target.user_format {
                 StorageBastionUserFormat::JumpServer => BastionUserFormat::JumpServer,
+                StorageBastionUserFormat::H3cSecPath => BastionUserFormat::H3cSecPath,
             })
             .unwrap_or_default(),
     }

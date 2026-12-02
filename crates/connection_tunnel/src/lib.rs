@@ -210,6 +210,20 @@ pub struct TunnelJumpConfig {
     /// 堡垒机直连资产登录账号。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bastion_account: Option<String>,
+    /// 堡垒机登录用户名格式预设。缺省 `jump_server`（旧数据）。
+    #[serde(default)]
+    pub bastion_user_format: TunnelBastionUserFormat,
+}
+
+/// 隧道堡垒机用户名格式，与存储层 `BastionUserFormat` 一一对应。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelBastionUserFormat {
+    /// JumpServer：`{user}#{account}#{asset}`
+    #[default]
+    JumpServer,
+    /// H3C SecPath 运维审计：`{user}/{asset}/{account}`
+    H3cSecPath,
 }
 
 /// 隧道跳板工作模式，与存储层 `JumpMode` 一一对应。
@@ -403,7 +417,10 @@ fn tunnel_jump_connect_config(tunnel: &SshTunnelConfig) -> Option<JumpServerConn
         },
         bastion_asset: jump.bastion_asset.clone().unwrap_or_default(),
         bastion_account: jump.bastion_account.clone().unwrap_or_default(),
-        bastion_user_format: BastionUserFormat::JumpServer,
+        bastion_user_format: match jump.bastion_user_format {
+            TunnelBastionUserFormat::JumpServer => BastionUserFormat::JumpServer,
+            TunnelBastionUserFormat::H3cSecPath => BastionUserFormat::H3cSecPath,
+        },
     })
 }
 

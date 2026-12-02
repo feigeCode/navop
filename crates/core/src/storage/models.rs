@@ -830,6 +830,8 @@ pub enum BastionUserFormat {
     /// JumpServer：`{user}#{account}#{asset}`
     #[default]
     JumpServer,
+    /// H3C SecPath 运维审计：`{user}/{asset}/{account}`（资产按地址填写）
+    H3cSecPath,
 }
 
 /// 堡垒机直连目标（`JumpMode::BastionDirect` 时生效）
@@ -876,6 +878,10 @@ impl JumpServerConfig {
             BastionUserFormat::JumpServer => Some(format!(
                 "{}#{}#{}",
                 self.username, bastion.account, bastion.asset
+            )),
+            BastionUserFormat::H3cSecPath => Some(format!(
+                "{}/{}/{}",
+                self.username, bastion.asset, bastion.account
             )),
         }
     }
@@ -1071,6 +1077,18 @@ fn tunnel_jump_from_storage(jump: &JumpServerConfig) -> connection_tunnel::Tunne
         },
         bastion_asset: jump.bastion.as_ref().map(|target| target.asset.clone()),
         bastion_account: jump.bastion.as_ref().map(|target| target.account.clone()),
+        bastion_user_format: jump
+            .bastion
+            .as_ref()
+            .map(|target| match target.user_format {
+                BastionUserFormat::JumpServer => {
+                    connection_tunnel::TunnelBastionUserFormat::JumpServer
+                }
+                BastionUserFormat::H3cSecPath => {
+                    connection_tunnel::TunnelBastionUserFormat::H3cSecPath
+                }
+            })
+            .unwrap_or_default(),
     }
 }
 
