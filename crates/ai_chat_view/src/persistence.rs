@@ -212,7 +212,7 @@ pub fn save_acp_session_with_context(
     };
     let snapshot_json = serde_json::to_string(&snapshot).ok()?;
     let repo = agent_session_repository(cx)?;
-    let saved = if mark_active {
+    let mut saved = if mark_active {
         repo.save_snapshot(uid, &title, &snapshot_json).ok()?
     } else {
         // 被动落盘也不许提时间：内容会变（上下文占用、首次归属），但「点开看一眼」
@@ -226,6 +226,12 @@ pub fn save_acp_session_with_context(
     // 只是看一眼，不是活跃，不能因此把它顶到列表最前面。
     if mark_active && let Ok(Some(row)) = repo.get_by_uid(uid) {
         let _ = repo.update(&row);
+        // `update` 会把 updated_at 顶到当前，这里必须返回更新后的行：跨秒时返回
+        // 旧时间会让调用方以为「同一轮对话再次活跃」没有生效（Windows CI 上
+        // `save_snapshot` 与 `update` 跨秒即触发）。
+        if let Ok(Some(refreshed)) = repo.get_by_uid(uid) {
+            saved = refreshed;
+        }
     }
     Some((saved.title, saved.updated_at))
 }
