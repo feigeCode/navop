@@ -1344,7 +1344,7 @@ impl SshBackend {
                 let was_injecting = shell_integration.is_injecting();
                 let (data, integration_ready) = match shell_integration.filter_output(data) {
                     FilteredShellOutput::Suppressed => continue,
-                    FilteredShellOutput::BootstrapReady => {
+                    FilteredShellOutput::BootstrapReady { data } => {
                         shell_integration_timeout.take();
                         if let Err(error) =
                             send_terminal_data(&mut channel, shell_integration.injection_command())
@@ -1366,7 +1366,7 @@ impl SshBackend {
                         shell_integration_timeout = Some(Box::pin(tokio::time::sleep(
                             SHELL_INTEGRATION_RUNTIME_TIMEOUT,
                         )));
-                        continue;
+                        (data, ShellIntegrationReady::None)
                     }
                     FilteredShellOutput::Forward { data, ready } => (data, ready),
                 };

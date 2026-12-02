@@ -7,14 +7,18 @@
 //! - 简单问题:模型直接流式回答,不产生任何计划(Tasks 面板保持空)。
 //! - 多步任务:模型自行调用 `update_plan` 维护 checklist,接到输入框上方的 Tasks 面板。
 //!
-//! 循环:流式采样 → 若无工具调用则该文本即最终回答;若有工具调用则逐个执行
+//! 循环:流式采样 → 先结束本次助手 turn，再决定整个 run 是否结束;若有工具调用则逐个执行
 //! (`update_plan` 本地拦截更新计划;其余走 [`ToolRouter`](crate::tools::ToolRouter)),
-//! 把调用与观测写回历史后再次采样(follow-up),直到模型给出最终回答或达上限。
+//! 把调用与观测写回历史后再次采样(follow-up)。计划未完成时纯文本预告会触发有界续跑;
+//! 无计划或计划完成时文本即最终回答。
 
 use crate::error::RuntimeError;
 use crate::ids::{ToolCallId, TurnId};
 use crate::model::{ModelRequest, ModelResponse, ModelStreamEvent};
-use crate::planner::{ensure_user_message, history_to_messages, normalize_system_messages};
+use crate::planner::{
+    Plan, PlanStatus, StepStatus, ensure_user_message, history_to_messages,
+    normalize_system_messages,
+};
 use crate::resource::ResourceContext;
 use crate::risk::RiskLevel;
 use crate::runtime::{
@@ -41,6 +45,8 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 const DEBUG_PREVIEW_CHARS: usize = 1200;
+/// 连续只有文字、计划毫无进展时的续跑上限；真实工具执行会重置计数。
+const MAX_STALLED_PLAN_CONTINUATIONS: usize = 2;
 
 /// codex 风格的统一 Agent 任务。
 #[derive(Default)]
@@ -149,6 +155,7 @@ async fn run_agent_loop(ctx: AgentLoopContext, cancellation: CancellationToken) 
     let dispatch_ctx = dispatch_context(&ctx.session, &ctx.turn_id, &ctx.resources);
     let max_iterations = ctx.services.agent_max_iterations();
     let mut previous_unknown_tool_names = Vec::<String>::new();
+    let mut stalled_plan_continuations = 0;
     for iteration in 0..max_iterations {
         if cancellation.is_cancelled() {
             return TaskOutcome::Cancelled;
@@ -254,7 +261,8 @@ async fn run_agent_loop(ctx: AgentLoopContext, cancellation: CancellationToken) 
         );
         log_model_response(iteration, &response);
 
-        // 无工具调用:本次文本即最终回答(增量已流式发出,这里落历史并发完整消息)。
+        // 先结束本次助手 turn，再决定整个 run 是否结束（与 Pi 的 finishTurn 调度类似）。
+        // 计划未完成时，“接下来执行……”只是中途说明，不能代替真实工具调用。
         if response.tool_calls.is_empty() {
             let answer = response.text.unwrap_or_default();
             ctx.session.record_assistant_message_with_reasoning(
@@ -262,10 +270,45 @@ async fn run_agent_loop(ctx: AgentLoopContext, cancellation: CancellationToken) 
                 answer.clone(),
                 reasoning,
             );
+            if let Some(plan) = ctx
+                .session
+                .current_plan()
+                .filter(|plan| !plan.steps.is_empty() && plan.status == PlanStatus::Running)
+            {
+                if stalled_plan_continuations >= MAX_STALLED_PLAN_CONTINUATIONS {
+                    let answer = incomplete_plan_answer(&plan, &answer);
+                    // TurnCompleted.answer 不直接生成消息；必须走统一的助手消息通道，
+                    // 否则暂停说明只会出现在 API 返回值里，聊天界面看不到。
+                    ctx.session
+                        .record_assistant_message(&ctx.turn_id, answer.clone());
+                    return TaskOutcome::Completed {
+                        answer: Some(answer),
+                    };
+                }
+                stalled_plan_continuations += 1;
+                let pending_steps = pending_steps_text(&plan);
+                tracing::info!(
+                    iteration = iteration + 1,
+                    continuation = stalled_plan_continuations,
+                    pending_steps,
+                    "Agent 计划未推进,自动继续"
+                );
+                // 内部上下文走 HistoryItem::System，不伪装成新的用户输入或 UI 气泡。
+                ctx.session.record_system_message(format!(
+                    "[运行时自动继续：这是内部调度指令，不是用户新指令，也不要求用户回复]\n\
+                     你刚才只输出了文字而没有调用工具，但计划尚未完成：\n{pending_steps}\n\
+                     现在必须直接调用工具，执行仍待完成的实际步骤，不要再次只预告“接下来”要做什么。\n\
+                     若遇到不可自行处理的错误，调用工具如实记录并说明原因；不要凭空声称步骤已经完成。\n\
+                     确实完成全部实际步骤后，先用 update_plan 将全部步骤标为 completed，再给出最终答复。"
+                ));
+                continue;
+            }
             return TaskOutcome::Completed {
                 answer: Some(answer),
             };
         }
+        // 有实际工具调用便退出“纯文本空转”路径，后续工具结果仍按正常循环推进。
+        stalled_plan_continuations = 0;
 
         if ctx.task_kind == TaskKind::Ask {
             return TaskOutcome::Failed {
@@ -896,6 +939,27 @@ fn llm_tool_call_id(call: &llm_connector::types::ToolCall) -> ToolCallId {
     } else {
         ToolCallId::from_string(call.id.clone())
     }
+}
+
+fn pending_steps_text(plan: &Plan) -> String {
+    plan.steps
+        .iter()
+        .filter(|step| !matches!(step.status, StepStatus::Completed))
+        .map(|step| format!("- [{:?}] {}", step.status, step.title))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn incomplete_plan_answer(plan: &Plan, answer: &str) -> String {
+    let prefix = if answer.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{answer}\n\n")
+    };
+    format!(
+        "{prefix}自动续跑后计划仍未完成，已暂停，未将任务标记为成功。\n待完成步骤：\n{}\n请检查工具执行结果后继续，或明确调整剩余计划。",
+        pending_steps_text(plan)
+    )
 }
 
 struct ExecutableCallBatch {

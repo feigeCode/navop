@@ -254,8 +254,9 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
-    # fat LTO + codegen-units=1 让链接阶段更慢（Windows x64 基线已 64min），一律给 180min
-    timeout-minutes: 180
+    # fat LTO + codegen-units=1 让链接阶段更慢（Windows x64 基线已 64min）；
+    # macOS arm64 全量产品冷构建会贴近 3h 上限（v0.26.0 实测超时），一律给 300min。
+    timeout-minutes: 300
 
     steps:
       - uses: actions/checkout@v7
@@ -795,7 +796,21 @@ jobs:
           curl -L -o "linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage" \
             "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage"
           chmod +x "linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage"
-          VERSION="${PACKAGE_VERSION}" APPIMAGE_EXTRACT_AND_RUN=1 "./linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage" \
+          # appimagetool 默认自己再去 GitHub 下载 type2 runtime，runner 共享 IP 被限流时
+          # 会拿到 618 直接失败。这里显式预下载（带重试）并用 LDAI_RUNTIME_FILE 交给
+          # linuxdeploy-plugin-appimage，绕开 appimagetool 的内部下载。
+          RUNTIME_FILE="runtime-${LINUXDEPLOY_ARCH}"
+          for attempt in 1 2 3 4 5; do
+            if curl -fL --retry 3 --retry-delay 5 --retry-all-errors -o "${RUNTIME_FILE}" \
+              "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-${LINUXDEPLOY_ARCH}"; then
+              break
+            fi
+            echo "::warning::AppImage runtime download attempt ${attempt} failed, retrying"
+            sleep $((attempt * 10))
+          done
+          test -s "${RUNTIME_FILE}"
+          chmod +x "${RUNTIME_FILE}"
+          VERSION="${PACKAGE_VERSION}" LDAI_RUNTIME_FILE="${PWD}/${RUNTIME_FILE}" APPIMAGE_EXTRACT_AND_RUN=1 "./linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage" \
             --appdir Navop.AppDir \
             --executable Navop.AppDir/usr/bin/navop \
             --desktop-file resources/linux/navop.desktop \

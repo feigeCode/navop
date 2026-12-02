@@ -3328,6 +3328,14 @@ impl SshFormWindow {
             ConnectionMode::BastionDirect => t!("SSH.bastion_port"),
             _ => t!("SSH.port"),
         };
+        let username_label = match connection_mode {
+            ConnectionMode::BastionDirect => t!("SSH.bastion_username"),
+            _ => t!("SSH.username"),
+        };
+        let password_label = match connection_mode {
+            ConnectionMode::BastionDirect => t!("SSH.bastion_password"),
+            _ => t!("SSH.password"),
+        };
 
         v_flex()
             .w_full()
@@ -3396,7 +3404,7 @@ impl SshFormWindow {
             .when(!username_from_keychain, |form| {
                 form.child(
                     self.render_form_row(
-                        &t!("SSH.username"),
+                        &username_label,
                         h_flex()
                             .w_full()
                             .items_center()
@@ -3448,7 +3456,7 @@ impl SshFormWindow {
                 |this| {
                     this.child(
                         self.render_form_row(
-                            &t!("SSH.password"),
+                            &password_label,
                             h_flex()
                                 .w_full()
                                 .items_center()
@@ -3494,7 +3502,7 @@ impl SshFormWindow {
                 |this| {
                     this.child(
                         self.render_form_row(
-                            &t!("SSH.password"),
+                            &password_label,
                             h_flex()
                                 .w_full()
                                 .items_center()

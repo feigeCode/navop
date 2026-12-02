@@ -120,8 +120,9 @@ impl ContextInferrer {
             return SqlContextInfo::default();
         }
 
-        // Track parenthesis depth for subquery/function detection
-        let mut paren_depth = 0;
+        // Track unmatched parentheses so the innermost one can tell us whether the
+        // cursor is in a subquery or in a function argument list.
+        let mut paren_stack = Vec::new();
         let mut last_keyword: Option<SqlKeyword> = None;
         let mut in_subquery = false;
 
@@ -135,20 +136,17 @@ impl ContextInferrer {
         let current_stmt_tokens = &tokens_before[stmt_start_idx..];
 
         // Analyze tokens in current statement
-        for token in current_stmt_tokens.iter() {
+        for (index, token) in current_stmt_tokens.iter().enumerate() {
             match &token.kind {
                 SqlTokenKind::LParen => {
-                    paren_depth += 1;
-                    // Check if this starts a subquery (SELECT after paren)
+                    paren_stack.push(index);
                 }
                 SqlTokenKind::RParen => {
-                    if paren_depth > 0 {
-                        paren_depth -= 1;
-                    }
+                    paren_stack.pop();
                 }
                 SqlTokenKind::Keyword(kw) => {
                     last_keyword = Some(kw.clone());
-                    if paren_depth > 0 && matches!(kw, SqlKeyword::Select) {
+                    if !paren_stack.is_empty() && matches!(kw, SqlKeyword::Select) {
                         in_subquery = true;
                     }
                 }
@@ -156,8 +154,16 @@ impl ContextInferrer {
             }
         }
 
-        // Determine context based on last significant tokens
-        let context = Self::determine_context(current_stmt_tokens, paren_depth);
+        let paren_depth = paren_stack.len() as i32;
+        let (context_tokens, context_paren_depth) = paren_stack
+            .last()
+            .copied()
+            .filter(|index| Self::paren_starts_subquery(current_stmt_tokens, *index))
+            .map(|index| (&current_stmt_tokens[index + 1..], 0))
+            .unwrap_or((current_stmt_tokens, paren_depth));
+
+        // Determine context based on the innermost subquery/function scope.
+        let context = Self::determine_context(context_tokens, context_paren_depth);
 
         SqlContextInfo {
             context,
@@ -165,6 +171,27 @@ impl ContextInferrer {
             last_keyword,
             in_subquery,
         }
+    }
+
+    /// Whether an opening parenthesis starts a query expression rather than a
+    /// function/column list. CTE bodies also begin with a query expression.
+    fn paren_starts_subquery(tokens: &[&SqlToken], open_index: usize) -> bool {
+        tokens
+            .get(open_index + 1..)
+            .and_then(|tokens| {
+                tokens.iter().find(|token| {
+                    !matches!(
+                        token.kind,
+                        SqlTokenKind::Whitespace
+                            | SqlTokenKind::LineComment
+                            | SqlTokenKind::BlockComment
+                            | SqlTokenKind::Eof
+                    )
+                })
+            })
+            .is_some_and(|token| {
+                token.is_keyword_of(SqlKeyword::Select) || token.is_keyword_of(SqlKeyword::With)
+            })
     }
 
     /// Resolve a dot-prefix alias to its table name using the symbol table.
@@ -645,6 +672,50 @@ mod tests {
         assert_eq!(
             infer_context("SELECT MAX(id, ", 15),
             SqlContext::FunctionArgs
+        );
+    }
+
+    #[test]
+    fn test_subquery_keeps_table_name_context() {
+        let sql = "SELECT * FROM fee_payment_list WHERE payment_id IN \
+                   (SELECT id FROM fee";
+
+        assert_eq!(
+            infer_context(sql, sql.len()),
+            SqlContext::TableName,
+            "FROM inside an IN subquery should complete table names"
+        );
+    }
+
+    #[test]
+    fn test_exists_subquery_keeps_condition_context() {
+        let sql = "SELECT * FROM fee_payment_list pl WHERE EXISTS \
+                   (SELECT 1 FROM fee_payment p WHERE p.tenant_id = '219194' AND p.";
+
+        assert_eq!(
+            infer_context(sql, sql.len()),
+            SqlContext::DotColumn("fee_payment".to_string()),
+            "dot completion inside an EXISTS subquery should resolve the inner alias"
+        );
+
+        let sql_without_dot = "SELECT * FROM fee_payment_list pl WHERE EXISTS \
+                               (SELECT 1 FROM fee_payment p WHERE p.tenant_id = '219194' AND ";
+        assert_eq!(
+            infer_context(sql_without_dot, sql_without_dot.len()),
+            SqlContext::Condition,
+            "keywords and columns after AND inside an EXISTS subquery should use Condition context"
+        );
+    }
+
+    #[test]
+    fn test_function_args_inside_subquery_remain_function_args() {
+        let sql = "SELECT * FROM users u WHERE EXISTS \
+                   (SELECT 1 FROM orders o WHERE COUNT(";
+
+        assert_eq!(
+            infer_context(sql, sql.len()),
+            SqlContext::FunctionArgs,
+            "a function nested inside a subquery should still use FunctionArgs context"
         );
     }
 

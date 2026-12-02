@@ -163,7 +163,12 @@ async fn live_ssh_runtime_injection_completes_without_remote_writes() -> Result<
         }
         match integration.filter_output(data) {
             FilteredShellOutput::Suppressed => continue,
-            FilteredShellOutput::BootstrapReady => {
+            FilteredShellOutput::BootstrapReady { data } => {
+                let text = String::from_utf8_lossy(&data);
+                assert!(
+                    !text.contains("__ONETCLI_RUNTIME_SETUP_1"),
+                    "Bootstrap 回显不得泄漏到转发输出: {text:?}"
+                );
                 use ssh::SshChannel as _;
                 channel
                     .send_data(integration.injection_command())
@@ -242,7 +247,7 @@ async fn live_ssh_runtime_injection_completes_without_remote_writes() -> Result<
                     }
                 }
             }
-            FilteredShellOutput::Suppressed | FilteredShellOutput::BootstrapReady => {}
+            FilteredShellOutput::Suppressed | FilteredShellOutput::BootstrapReady { .. } => {}
         }
     }
     assert_eq!(

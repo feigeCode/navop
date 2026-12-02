@@ -2040,13 +2040,13 @@ test("Windows release validates the MSI installer with the shared validator", ()
   assert.match(validator, /\$value = \[string\]\$record\.StringData\(1\)/);
 });
 
-test("release builds use fat LTO with panic=abort and a flat 180min timeout", () => {
+test("release builds use fat LTO with panic=abort and a flat 300min timeout", () => {
   const release = read(".github/workflows/release.yml");
   assert.doesNotMatch(release, /^\s+CARGO_PROFILE_RELEASE_LTO:\s/m);
   assert.doesNotMatch(release, /^\s+CARGO_PROFILE_RELEASE_CODEGEN_UNITS:\s/m);
   assert.match(release, /export CARGO_PROFILE_RELEASE_LTO=thin/);
   assert.match(release, /export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16/);
-  assert.match(release, /timeout-minutes: 180/);
+  assert.match(release, /timeout-minutes: 300/);
 
   const cargo = read("Cargo.toml");
   assert.match(cargo, /\[profile\.release\][\s\S]*?lto = "fat"/);
