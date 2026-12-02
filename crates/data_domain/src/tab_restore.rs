@@ -145,7 +145,9 @@ fn find_connection(
 ) -> Option<StoredConnection> {
     let repository = connection_repository(cx)?;
     let connection = repository.get(connection_id).ok().flatten()?;
-    (connection.connection_type == connection_type).then_some(connection)
+    (connection.connection_type == connection_type)
+        .then_some(connection)
+        .and_then(|connection| resolve_runtime_connection(repository.as_ref(), connection))
 }
 
 /// 工作区标签里的兄弟连接；顺序沿用仓库顺序（恢复时不再重排）。
@@ -165,7 +167,28 @@ fn workspace_connections(
             candidate.connection_type == connection_type
                 && candidate.workspace_id == Some(workspace_id)
         })
+        .filter_map(|connection| resolve_runtime_connection(repository.as_ref(), connection))
         .collect()
+}
+
+/// 恢复标签会直接注册数据库连接配置，因此必须像正常打开时一样先解析凭据引用；
+/// 否则会把仓库里的原始参数交给会话，表现为恢复后立刻 28P01。
+fn resolve_runtime_connection(
+    repository: &ConnectionRepository,
+    connection: StoredConnection,
+) -> Option<StoredConnection> {
+    match repository.resolve_runtime_connection(&connection) {
+        Ok(connection) => Some(connection),
+        Err(error) => {
+            tracing::warn!(
+                connection_id = ?connection.id,
+                connection_name = %connection.name,
+                %error,
+                "无法解析恢复标签引用的凭据，跳过该连接"
+            );
+            None
+        }
+    }
 }
 
 fn workspace_of(workspace_id: i64, cx: &App) -> Option<Workspace> {
@@ -257,6 +280,22 @@ mod tests {
                 "database-tab-"
             ),
             None
+        );
+    }
+
+    #[test]
+    fn restored_connections_are_resolved_before_registering_the_runtime_config() {
+        let source = include_str!("tab_restore.rs");
+        let helper = concat!("fn resolve_", "runtime_connection(");
+        let used = concat!("resolve_", "runtime_connection(repository.as_ref(), connection)");
+
+        assert!(
+            source.contains(helper),
+            "恢复器必须集中定义运行时凭据解析入口"
+        );
+        assert!(
+            source.matches(used).count() >= 2,
+            "单连接和工作区恢复中的每个连接都必须解析运行时凭据"
         );
     }
 }

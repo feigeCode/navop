@@ -578,18 +578,28 @@ impl ConnectionSession {
     }
 
     async fn close(&self) {
-        let mut connection = self.lock_connection().await;
-        let disconnect = connection.disconnect();
-        let outcome = tokio::time::timeout(network_deadline::DISCONNECT_TIMEOUT, disconnect).await;
+        self.close_with_timeout(network_deadline::DISCONNECT_TIMEOUT)
+            .await;
+    }
+
+    /// 关闭必须同时限制“等连接锁”和“断连”两段。
+    ///
+    /// 查询取消、驱动卡死或任务边界出错时，连接锁可能一直不释放；只给
+    /// `disconnect()` 加超时仍会让关页签/退出无限等待。session 已从池中摘除，
+    /// 超时后放弃优雅断开是安全的，socket 会随最后一个引用被 drop。
+    async fn close_with_timeout(&self, timeout: Duration) {
+        let closing = async {
+            let mut connection = self.lock_connection().await;
+            connection.disconnect().await
+        };
+        let outcome = tokio::time::timeout(timeout, closing).await;
         match outcome {
             Ok(Ok(())) => info!("Closed session: {}", self.session_id),
             Ok(Err(e)) => error!("Failed to disconnect session {}: {}", self.session_id, e),
-            // 死连接的优雅断开不会回包：放弃等待，锁随 guard drop 释放，
-            // socket 由驱动在 drop 时强制回收。
             Err(_) => warn!(
-                "Disconnect of session {} timed out after {}s; abandoning graceful close",
+                "Close of session {} timed out after {}s; abandoning graceful close",
                 self.session_id,
-                network_deadline::DISCONNECT_TIMEOUT.as_secs()
+                timeout.as_secs_f32()
             ),
         }
     }
@@ -1078,8 +1088,11 @@ impl ConnectionManager {
             config_id
         );
 
-        for session in session_list.iter() {
-            session.close().await;
+        let mut closes = tokio::task::JoinSet::new();
+        for session in session_list {
+            closes.spawn(async move { session.close().await });
+        }
+        while closes.join_next().await.is_some() {
         }
     }
 
@@ -2293,16 +2306,23 @@ impl GlobalDbState {
             .await
             .ok_or_else(|| anyhow::anyhow!("Session not found: {}", session_id))?;
         let plugin = self.get_plugin(&config.database_type)?;
-        let mut guard = self
-            .connection_manager
-            .get_session_connection(session_id)
-            .await?;
-        let conn = guard
-            .connection()
-            .ok_or_else(|| anyhow::anyhow!("Session connection not found"))?;
-        conn.execute(plugin.as_ref(), script, opts.clone())
+        let result = {
+            let mut guard = self
+                .connection_manager
+                .get_session_connection(session_id)
+                .await?;
+            let conn = guard
+                .connection()
+                .ok_or_else(|| anyhow::anyhow!("Session connection not found"))?;
+            conn.execute(plugin.as_ref(), script, opts.clone())
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e))
+        };
+        self.connection_manager
+            .release_session(session_id)
             .await
-            .map_err(|e| anyhow::anyhow!("{}", e))
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        result
     }
 
     /// 就地重建一条会话的物理连接（会话 id 不变）。
@@ -2418,7 +2438,7 @@ impl GlobalDbState {
         schema: String,
     ) -> anyhow::Result<()> {
         require_tokio_runtime("database session schema switch")?;
-        {
+        let result = {
             let mut guard = self
                 .connection_manager
                 .get_session_connection(&session_id)
@@ -2428,8 +2448,13 @@ impl GlobalDbState {
                 .ok_or_else(|| anyhow::anyhow!("Session connection not found"))?;
             conn.switch_schema(&schema)
                 .await
-                .map_err(|error| anyhow::anyhow!("{}", error))?;
-        }
+                .map_err(|error| anyhow::anyhow!("{}", error))
+        };
+        self.connection_manager
+            .release_session(&session_id)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        result?;
         // 记住对齐过的 schema：会话断连重连后要在新连接上重放，
         // 否则未限定表名的查询会退回服务端默认 schema（issue #433 的同一类问题）。
         if let Some(session) = self.connection_manager.find_session(&session_id).await {
@@ -5932,15 +5957,14 @@ mod tests {
         let config = test_config("conn1");
         let session_id = "conn1:session:test".to_string();
         let executed_sql = Arc::new(StdMutex::new(Vec::new()));
-        let session = ConnectionSession::new(
+        let session = Arc::new(ConnectionSession::new(
             Box::new(MockConnection::with_executed_sql(
                 config.clone(),
                 executed_sql.clone(),
             )),
             session_id.clone(),
             false,
-        );
-        session.mark_in_use();
+        ));
         state
             .connection_manager
             .sessions
@@ -5948,7 +5972,7 @@ mod tests {
             .await
             .entry(config.id.clone())
             .or_default()
-            .push(Arc::new(session));
+            .push(session.clone());
 
         let result = state
             .execute_session(session_id.clone(), "select 1".to_string(), None)
@@ -5963,6 +5987,10 @@ mod tests {
                 .get_session_config(&session_id)
                 .await
                 .is_some()
+        );
+        assert!(
+            !session.in_use(),
+            "executing a statement must release the session's in-flight claim"
         );
     }
 
@@ -6522,15 +6550,14 @@ mod tests {
         let config = test_config("conn1");
         let session_id = "conn1:session:test".to_string();
         let switched_schemas = Arc::new(StdMutex::new(Vec::new()));
-        let session = ConnectionSession::new(
+        let session = Arc::new(ConnectionSession::new(
             Box::new(MockConnection::with_switched_schemas(
                 config.clone(),
                 switched_schemas.clone(),
             )),
             session_id.clone(),
             false,
-        );
-        session.mark_in_use();
+        ));
         state
             .connection_manager
             .sessions
@@ -6538,7 +6565,7 @@ mod tests {
             .await
             .entry(config.id.clone())
             .or_default()
-            .push(Arc::new(session));
+            .push(session.clone());
 
         state
             .switch_session_schema(session_id, "analytics".to_string())
@@ -6548,6 +6575,10 @@ mod tests {
         assert_eq!(
             vec!["analytics".to_string()],
             *switched_schemas.lock().unwrap()
+        );
+        assert!(
+            !session.in_use(),
+            "switching schema must release the session's in-flight claim"
         );
     }
 
@@ -6644,6 +6675,27 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(20), session.close())
             .await
             .expect("closing a dead socket must be bounded");
+    }
+
+    /// 查询仍占用连接锁时，关闭也必须整体有界，不能只限制 disconnect 本身。
+    #[tokio::test]
+    async fn close_times_out_while_connection_lock_is_still_held() {
+        let config = test_config("busy-close");
+        let session = ConnectionSession::new(
+            Box::new(MockConnection::new(config, false)),
+            "busy-close:session:1".to_string(),
+            false,
+        );
+        let guard = session.lock_connection().await;
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            session.close_with_timeout(Duration::from_millis(50)),
+        )
+        .await
+        .expect("close must time out even when the connection lock is held");
+
+        drop(guard);
     }
 
     #[tokio::test]

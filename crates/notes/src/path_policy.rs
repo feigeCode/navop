@@ -50,7 +50,11 @@ pub(crate) fn document_file_name(name: &str, format: crate::DocumentFormat) -> R
 
 fn strip_suffix_ignore_ascii_case<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
     let prefix_len = value.len().checked_sub(suffix.len())?;
-    value[prefix_len..]
+    // 按字节长度回退时，切点可能落在多字节字符中间（如中文名「笔记」按
+    // `.txt` 回退到第 2 个字节）。`get` 对非字符边界返回 None，此时本来
+    // 也不可能是该后缀，按「没有后缀」处理；直接索引会 panic 并 abort。
+    value
+        .get(prefix_len..)?
         .eq_ignore_ascii_case(suffix)
         .then(|| &value[..prefix_len])
 }
@@ -101,6 +105,40 @@ mod tests {
     fn document_file_name_rejects_a_suffix_of_another_format() {
         assert!(document_file_name("Guide.md", DocumentFormat::Text).is_err());
         assert!(document_file_name("Guide.txt", DocumentFormat::Markdown).is_err());
+    }
+
+    #[test]
+    fn document_file_name_supports_multi_byte_names() {
+        // 中文名的字节长度与后缀长度不整除时，回退切点会落在字符中间；这里
+        // 必须按「没有后缀」处理，不能 panic（release 下 panic=abort 会闪退）。
+        assert_eq!(
+            "笔记.txt",
+            document_file_name("笔记", DocumentFormat::Text).unwrap()
+        );
+        assert_eq!(
+            "测试文档.txt",
+            document_file_name("测试文档", DocumentFormat::Text).unwrap()
+        );
+        assert_eq!(
+            "a中.txt",
+            document_file_name("a中", DocumentFormat::Text).unwrap()
+        );
+        assert_eq!(
+            "说明.md",
+            document_file_name("说明", DocumentFormat::Markdown).unwrap()
+        );
+        assert_eq!(
+            "笔记2.md",
+            document_file_name("笔记2", DocumentFormat::Markdown).unwrap()
+        );
+        assert_eq!(
+            "笔记.txt",
+            document_file_name("笔记.txt", DocumentFormat::Text).unwrap()
+        );
+        assert_eq!(
+            "笔记.md",
+            document_file_name("笔记.md", DocumentFormat::Markdown).unwrap()
+        );
     }
 
     #[test]
