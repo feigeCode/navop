@@ -1793,16 +1793,15 @@ impl NavopApp {
             tab_container: tab_container.clone(),
         });
 
-        // issue #112 第 1 点：重启后恢复上次的标签页。
-        // 快照里只保存能由领域 TabRestorer 重建的标签，恢复出的标签走后台打开，
-        // 由 `app_kit::tabs` 在下一个窗口周期统一接管。
-        app_kit::tabs::install(tab_container.clone(), window, cx);
         let tab_container_clone = tab_container.clone();
         let home_page = cx.new(|cx| HomePage::new(tab_container_clone, window, cx));
         cx.set_global(GlobalHomePage {
             home_page: home_page.clone(),
             home_tab_id: layout.home_tab_id.to_owned(),
         });
+        // issue #112 第 1 点：重启后恢复上次的标签页。
+        // 启动锁开启时先不恢复，等主密钥解锁并重新加载连接后再安装。
+        home_page.update(cx, |home, cx| home.install_tab_restore(window, cx));
         let home_for_startup_prompt = home_page.clone();
         window.defer(cx, move |window, cx| {
             home_for_startup_prompt.update(cx, |home, cx| {
@@ -2555,7 +2554,8 @@ mod tests {
                     .next()
             })
             .expect("application constructor");
-        assert!(constructor.contains("app_kit::tabs::install(tab_container.clone(), window, cx)"));
+        assert!(constructor.contains("home.install_tab_restore(window, cx)"));
+        assert!(!constructor.contains("app_kit::tabs::install(tab_container.clone(), window, cx)"));
     }
 
     #[test]

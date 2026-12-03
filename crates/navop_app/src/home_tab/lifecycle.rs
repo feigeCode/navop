@@ -136,6 +136,7 @@ impl HomePage {
             logging_in: false,
             auth_error: None,
             master_key_unlock_prompt_pending: false,
+            tab_restore_installed: false,
             master_key_dialog_open: false,
             connection_double_click: Default::default(),
             team_permissions: TeamPermissionSnapshot::from_persisted_user_id(persisted_user_id),
@@ -272,6 +273,19 @@ impl HomePage {
         page
     }
 
+    /// 主密钥就绪后再恢复标签。
+    ///
+    /// 启动锁开启时，首帧不能先恢复数据库标签：连接仓库此时尚未解密，恢复出的
+    /// 数据库会话会带着空密码注册并持续失败。解锁流程会在重新加载连接列表后
+    /// 调用本方法；未启用启动锁时由应用构造阶段直接调用。
+    pub(crate) fn install_tab_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_restore_installed || self.saved_connections_locked() {
+            return;
+        }
+        app_kit::tabs::install(self.tab_container.clone(), window, cx);
+        self.tab_restore_installed = true;
+    }
+
     /// 复制出的终端标签由 TabContainer 内部克隆创建，需补上 OpenSftp / SaveAsConnection 的响应。
     #[cfg(feature = "shell")]
     pub(super) fn subscribe_terminal_workspace_events(
@@ -357,5 +371,26 @@ mod tests {
         assert!(constructor.contains("master_key_policy.forget_persisted_key"));
         assert!(constructor.contains("master_key_policy.restore_from_storage"));
         assert!(constructor.contains("master_key_policy.prompt_for_unlock"));
+    }
+
+    #[test]
+    fn tab_restore_waits_until_saved_connections_are_unlocked() {
+        let source = include_str!("lifecycle.rs");
+        let method = concat!("pub(crate) fn install_", "tab_restore(");
+        let guard = concat!(
+            "if self.tab_",
+            "restore_installed || self.saved_connections_locked()"
+        );
+        let install = concat!(
+            "app_kit::tabs::install(self.tab_",
+            "container.clone(), window, cx)"
+        );
+
+        assert!(source.contains(method));
+        assert!(
+            source.contains(guard),
+            "标签恢复必须先确认主密钥已解锁，并保证只安装一次"
+        );
+        assert!(source.contains(install));
     }
 }
