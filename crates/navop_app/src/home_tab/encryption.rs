@@ -155,12 +155,15 @@ impl HomePage {
                 })
                 .on_close({
                     let view_for_sync = view.clone();
-                    move |_window, _result, cx| {
+                    move |_event, window, cx| {
                         view_for_sync.update(cx, |this, cx| {
                             this.master_key_dialog_open = false;
                             if crypto::has_master_key() {
                                 // 密钥已就绪后刷新连接列表，修复启动时序导致的空密码回显
                                 this.load_connections(cx);
+                                // 启动锁场景下标签恢复被推迟到这里；必须等连接列表
+                                // 按可用主密钥重新解密后再恢复，否则会注册空密码会话。
+                                this.install_tab_restore(window, cx);
                                 // 把当前密钥版本同步到云端，其他设备据此识别
                                 // "云端密钥被改过"而不是"自己输错了"
                                 crate::master_key_flow::report_key_version_to_cloud(cx);
@@ -343,6 +346,31 @@ mod tests {
         assert!(dialog.contains("crypto::verify_and_set_master_key_for_session"));
         // 启动锁下改密钥同样只留在内存：编排里按 master_key_on_startup_required 分流
         assert!(flow.contains("crypto::change_master_key_for_session"));
+    }
+
+    #[test]
+    fn unlocking_master_key_installs_deferred_tab_restore_after_reloading_connections() {
+        let source = include_str!("encryption.rs");
+        let dialog = source
+            .split("pub(super) fn show_encryption_key_dialog(")
+            .nth(1)
+            .and_then(|source| {
+                source
+                    .split("pub(crate) fn show_change_master_key_dialog(")
+                    .next()
+            })
+            .expect("show_encryption_key_dialog source");
+        let reload = dialog
+            .find("this.load_connections(cx)")
+            .expect("unlock close handler must reload decrypted connections");
+        let restore = dialog
+            .find("this.install_tab_restore(window, cx)")
+            .expect("unlock close handler must install deferred tab restore");
+
+        assert!(
+            reload < restore,
+            "恢复标签必须在连接列表重新解密加载之后启动"
+        );
     }
 
     #[test]
