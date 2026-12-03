@@ -4,6 +4,50 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 
 <!-- NAVOP_RELEASES -->
 
+## [v0.26.2] - 2026-12-03
+
+#### 更新内容
+
+- 终端支持调整行高：可在终端设置中调整行间距，长输出或大字号场景下行数展示更紧凑。
+- 临时连接的 SSH 终端也能被侧边栏 AI 发现，临时排障会话不再从 AI 上下文中消失。
+
+#### 修复与优化
+
+- 修复 PostgreSQL 整库 / schema 转储后导入失败（`relation ... does not exist`，SQLSTATE 42P01）的问题：SQL 格式导出前按外键依赖对表做稳定拓扑排序，父表先建；外键依赖查询失败时保持原顺序，环形外键按原序兜底。
+- 补齐 SQLite、SQL Server、Oracle 的外键元数据查询，转储排序对新增引擎同样生效；MySQL / PostgreSQL 复用已有实现，SQL Server 的建表与依赖查询共用同一段 SQL。
+- 修复布尔值导出在部分外部驱动方言下生成不兼容字面量的问题：现在按驱动方言输出。
+- 修复启动锁解锁后恢复数据库标签失败的问题：恢复流程会等待启动锁释放，再重建标签连接。
+- 修复部分驱动不支持多行 `VALUES` 时导入 / 插入报错的问题：按驱动能力生成单行或多行 INSERT。
+- 修复 ACP 新建对话的地址分配：打开历史会话不再覆盖当前会话的地址。
+- 修复 SSH 登录 MOTD / 欢迎信息在命令回显之后才到达时被吞掉的问题。
+- 修复扩展 `shell:exec` 权限过高的问题，降为普通权限；同时修复 macOS 非规范路径（如符号链接、尾随斜杠）下的 `fs` 授权判定。
+- 修复首页分组筛选在部分布局下不可见、行为不一致的问题。
+- 对象页签的行数列表头标注为「估算值」，避免与精确计数混淆。
+- 优化发布构建：同一平台的全量与独立产品共用一个 runner，构建 runner 从 14 个减少至 6 个。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.26.2) 下载桌面端安装包。
+
+---
+
+#### What's New
+
+- Terminal line height is now adjustable: tweak line spacing in terminal settings to show more rows in long-output or large-font scenarios.
+- Temporary SSH terminals are now discoverable by the sidebar AI, so ad-hoc troubleshooting sessions no longer disappear from AI context.
+
+#### Fixes and Improvements
+
+- Fixed PostgreSQL full-database / schema dumps failing to import with `relation ... does not exist` (SQLSTATE 42P01): SQL exports now run a stable topological sort over foreign-key dependencies so parent tables are created first; if the dependency query fails the original order is kept, and cyclic foreign keys fall back to the original order.
+- Added foreign-key metadata for SQLite, SQL Server and Oracle, so dump ordering applies to those engines too; MySQL and PostgreSQL reuse their existing queries, and SQL Server now shares one SQL statement between DDL export and dependency lookup.
+- Fixed booleans being exported with literals unsupported by some external driver dialects: the literal now follows the driver dialect.
+- Fixed database tab restore failing after the startup lock is released: restore now waits for the lock before reconnecting tabs.
+- Fixed imports / inserts failing on drivers that do not support multi-row `VALUES`: INSERT statements are now built as single- or multi-row according to driver capability.
+- Fixed ACP new-conversation address allocation: opening a historical conversation no longer overwrites the current conversation's address.
+- Fixed the SSH login MOTD / welcome banner being swallowed when it arrives after the command echo.
+- Fixed the extension `shell:exec` permission being too broad by demoting it to a normal permission; also fixed `fs` authorization for non-canonical macOS paths (symbolic links, trailing slashes).
+- Fixed the home page group filter being invisible or inconsistent across layouts.
+- The row count column header on object tabs is now labeled as an estimate to avoid confusion with exact counts.
+- Optimized release builds: full and standalone products on the same platform share one runner, reducing build runners from 14 to 6.
+
 ## [v0.26.1] - 2026-12-02
 
 #### 更新内容
