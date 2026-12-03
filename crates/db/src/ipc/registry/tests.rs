@@ -363,13 +363,14 @@ fn relative_entry_command_falls_back_to_exe_sibling() {
 #[test]
 fn parses_top_level_capabilities() {
     let manifest: IpcDriverManifest = serde_json::from_str(
-        r#"{"id":"demo","name":"Demo","entry":{"command":"python3"},"transport":{"name":"demo.sock"},"dialect":{"supports_schema":false},"capabilities":{"supports_schema":true,"supports_views":false,"supports_functions":true}}"#,
+        r#"{"id":"demo","name":"Demo","entry":{"command":"python3"},"transport":{"name":"demo.sock"},"dialect":{"supports_schema":false},"capabilities":{"supports_schema":true,"supports_views":false,"supports_multi_row_values":true,"supports_functions":true}}"#,
     )
     .unwrap();
 
     let capabilities = manifest.effective_capabilities();
     assert!(capabilities.supports_schema);
     assert!(!capabilities.supports_views);
+    assert!(capabilities.supports_multi_row_values);
     assert!(capabilities.supports_functions);
 }
 

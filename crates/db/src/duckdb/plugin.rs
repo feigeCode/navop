@@ -503,6 +503,10 @@ fn build_duckdb_ui_manifest() -> DatabaseUiManifest {
         .unwrap_or_else(|_| "onetcli_default.duckdb".to_string());
 
     DatabaseUiManifest {
+        capabilities: DatabaseUiCapabilities {
+            supports_multi_row_values: true,
+            ..DatabaseUiCapabilities::default()
+        },
         forms: vec![
             duckdb_connection_form(&default_db_path),
             duckdb_database_form(false),
@@ -826,7 +830,10 @@ impl DatabasePlugin for DuckDbPlugin {
     }
 
     fn capabilities(&self) -> DatabaseCapabilities {
-        DatabaseUiCapabilities::default()
+        DatabaseUiCapabilities {
+            supports_multi_row_values: true,
+            ..DatabaseUiCapabilities::default()
+        }
     }
 
     fn ui_manifest(&self) -> DatabaseUiManifest {
