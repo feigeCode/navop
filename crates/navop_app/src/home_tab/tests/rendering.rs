@@ -1190,3 +1190,58 @@ fn home_sidebar_brand_area_renders_the_navop_logo() {
         "logo 资源要真正注册进 AppAssets，否则运行时只会渲染空白"
     );
 }
+
+/// 分组筛选生效时必须在标题行点明筛选范围并可一键清除。
+///
+/// 否则从「连接管理」页点分组卡片进来、再切到卡片/列表布局时，列表会只剩一个分组，
+/// 而工具栏只把漏斗按钮高亮，用户无法判断「分组去哪了」。
+#[test]
+fn home_heading_surfaces_and_clears_the_active_group_filter() {
+    let content = include_str!("../content.rs");
+
+    assert!(
+        content
+            .matches(".children(self.render_group_filter_chip(cx))")
+            .count()
+            >= 2,
+        "内容标题行与连接管理页标题行都要挂分组筛选提示条"
+    );
+    assert!(content.contains("home-group-filter-chip"));
+    assert!(content.contains("Home.group_filter_active"));
+    assert!(
+        content.contains("home.clear_workspace_filter(cx)"),
+        "提示条点击必须直接清除筛选，而不是跳走"
+    );
+    assert!(
+        content.contains("fn group_filter_label"),
+        "单选显示分组名、多选显示数量，避免提示条刷屏"
+    );
+}
+
+/// 树形布局跟随卡片/列表的分组筛选，首屏概览与停靠树保持全量。
+#[test]
+fn home_tree_layout_follows_the_group_filter() {
+    let tree = include_str!("../../persistent_connection_sidebar/tree.rs");
+    assert!(
+        tree.contains("let group_filter = if self.home_embedded && !self.home_navigation_layout"),
+        "只有首页树形布局跟随分组筛选"
+    );
+    assert!(tree.contains("home.filtered_workspace_ids.clone()"));
+    assert!(
+        tree.contains("group_filter.contains(&id)"),
+        "被筛掉的分组连同其连接一起隐藏，不能落进「未分组」桶"
+    );
+
+    let content = include_str!("../content.rs");
+    let count = content
+        .split("fn filtered_connection_count")
+        .nth(1)
+        .expect("tree heading count exists")
+        .split("fn group_filter_label")
+        .next()
+        .expect("count has an end marker");
+    assert!(
+        count.contains("self.filtered_workspace_ids"),
+        "标题计数要与树里实际渲染的分组一致"
+    );
+}
