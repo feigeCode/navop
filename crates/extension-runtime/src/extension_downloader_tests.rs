@@ -416,7 +416,7 @@ fn install_from_staging_generic_rejects_composite_high_risk_permissions() {
             "name": "Shell Runner",
             "version": "1.0.0",
             "engines": { "onetcli": ">=0.0.0" },
-            "permissions": ["shell:exec"]
+            "permissions": ["fs:write:/etc/hosts"]
         }"#,
     )
     .unwrap();
@@ -435,7 +435,7 @@ fn install_from_staging_with_permission_approval_allows_high_risk_composite() {
     let root = tmp.path().join("extensions");
     let staging = tmp.path().join("staging");
     fs::create_dir_all(&staging).unwrap();
-    write_composite_manifest(&staging, "acme.shell", r#""shell:exec""#);
+    write_composite_manifest(&staging, "acme.shell", r#""fs:write:/etc/hosts""#);
     let mut registry = ExtensionRegistry::new(root.clone());
     registry.register_provider(Arc::new(CompositeExtensionProvider));
 
