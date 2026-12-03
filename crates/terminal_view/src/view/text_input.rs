@@ -303,10 +303,19 @@ impl TerminalView {
             "terminal key event"
         );
 
-        if modifiers.control && !modifiers.alt && !modifiers.platform && key == "r" {
+        // 历史命令搜索浮层：走快捷键配置（默认 ctrl-alt-r，不与 shell 原生 Ctrl+R 冲突；
+        // 用户可在快捷键设置里改成 Ctrl+R 或其它任意按键，也可以清空禁用）。
+        let history_search_shortcuts = shortcuts_for(
+            cx,
+            action_id::TERMINAL_HISTORY_SEARCH,
+            &[TERMINAL_HISTORY_SEARCH_SHORTCUT],
+        );
+        if keystroke_matches_shortcuts(&event.keystroke, &history_search_shortcuts) {
             if self.start_history_search(cx) {
                 return;
             }
+        } else if modifiers.control && !modifiers.alt && !modifiers.platform && key == "r" {
+            self.dismiss_history_prompt();
         }
 
         if self.history_prompt.mode() == HistoryPromptMode::Search {
@@ -347,11 +356,20 @@ impl TerminalView {
             }
         }
 
+        let accept_next_word_shortcuts = shortcuts_for(
+            cx,
+            action_id::TERMINAL_ACCEPT_NEXT_WORD,
+            TERMINAL_ACCEPT_NEXT_WORD_DEFAULTS,
+        );
+        if keystroke_matches_shortcuts(&event.keystroke, &accept_next_word_shortcuts)
+            && self.try_accept_next_word_history_prompt(cx)
+        {
+            return;
+        }
+
         if modifiers.control && !modifiers.alt && !modifiers.platform {
             match key {
                 "u" | "c" => self.clear_history_prompt(),
-                // Ctrl+Right: 逐词接受建议
-                "right" if self.try_accept_next_word_history_prompt(cx) => return,
                 _ if should_dismiss_history_prompt_for_keystroke(&event.keystroke) => {
                     self.dismiss_history_prompt();
                 }
@@ -398,10 +416,6 @@ impl TerminalView {
                 }
             }
         } else if modifiers.alt && !modifiers.control && !modifiers.platform {
-            // Alt+F: 逐词接受建议（emacs 风格）
-            if key == "f" && self.try_accept_next_word_history_prompt(cx) {
-                return;
-            }
             self.dismiss_history_prompt();
         } else {
             self.dismiss_history_prompt();

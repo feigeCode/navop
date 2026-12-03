@@ -38,6 +38,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod blink_cursor;
 pub(crate) mod block_selection;
 mod history_prompt_rules;
+mod keychain_prompt;
 mod mouse_input;
 mod paste_safety;
 mod workspace_support;
@@ -95,8 +96,8 @@ use history_prompt_rules::{
     terminal_history_scope,
 };
 use mouse_input::{
-    encode_mouse_modifiers, mouse_button_code, mouse_button_report, mouse_reporting_enabled,
-    mouse_wheel_report, sgr_mouse_mode_enabled,
+    encode_mouse_modifiers, is_link_click, mouse_button_code, mouse_button_report,
+    mouse_reporting_enabled, mouse_wheel_report, sgr_mouse_mode_enabled,
     should_defer_inline_history_prompt_input_to_text_system, should_defer_sgr_left_press,
     should_extend_selection_on_shift_click, should_scroll_to_bottom_on_user_input,
     should_start_selection_from_pending_sgr_press, take_whole_scroll_lines,
@@ -194,6 +195,10 @@ mod x11_status;
 mod zmodem_picker;
 
 use actions::*;
+pub(crate) use actions::{
+    SplitClosePane, SplitDown, SplitFocusNext, SplitFocusPrevious, SplitResetRatio,
+    SplitResizeDecrease, SplitResizeIncrease, SplitRight,
+};
 #[cfg(test)]
 use clipboard_image::join_paste_as_single_line;
 use command_bar::{TerminalCommandBar, TerminalCommandBarConfig, TerminalCommandBarEvent};
@@ -201,10 +206,11 @@ pub(crate) use command_bar_model::quick_command_executes_on_click;
 use helpers::*;
 use init_config::TerminalViewInit;
 use keybindings::{
-    TERMINAL_CLEAR_SCREEN_SHORTCUT, TERMINAL_CONTEXT, TERMINAL_COPY_SHORTCUT,
-    TERMINAL_PASTE_SHORTCUT, TERMINAL_SEARCH_CONTEXT, TERMINAL_SELECT_ALL_SHORTCUT,
-    TERMINAL_TOGGLE_VI_MODE_SHORTCUT, is_terminal_action_shortcut, terminal_paste_defaults,
-    terminal_search_shortcut_label, terminal_shortcut_label,
+    TERMINAL_ACCEPT_NEXT_WORD_DEFAULTS, TERMINAL_CLEAR_SCREEN_SHORTCUT, TERMINAL_CONTEXT,
+    TERMINAL_COPY_SHORTCUT, TERMINAL_HISTORY_SEARCH_SHORTCUT, TERMINAL_PASTE_SHORTCUT,
+    TERMINAL_SEARCH_CONTEXT, TERMINAL_SELECT_ALL_SHORTCUT, TERMINAL_TOGGLE_VI_MODE_SHORTCUT,
+    is_terminal_action_shortcut, terminal_paste_defaults, terminal_search_shortcut_label,
+    terminal_shortcut_label,
 };
 pub use keybindings::{init, refresh_keybindings};
 pub use recording_playback_config::RecordingPlaybackViewConfig;
@@ -241,6 +247,8 @@ pub struct TerminalView {
     ssh_tool_panels_pending: bool,
     /// 本地工作区文件编辑器（仅本地终端）
     workspace_editor: Option<Entity<WorkspaceEditor>>,
+    /// 远程文件嵌入式编辑器（SSH 终端侧栏，按需创建）
+    remote_editor: Option<Entity<remote_file_editor::RemoteFileEditorWindow>>,
     /// 终端底部命令输入栏
     command_bar: Entity<TerminalCommandBar>,
     sidebar_toolbar: Entity<TerminalSidebarToolbar>,
@@ -351,6 +359,8 @@ pub struct TerminalView {
     /// 当前正在加载目录候选的父目录
     cd_completion_loading_parent: Option<String>,
     credential_capture: Option<credential_capture::CredentialCapture>,
+    /// 终端交互凭据提示的自动填写与钥匙串选择浮窗状态。
+    keychain_prompt: keychain_prompt::KeychainPromptState,
     /// 当前已打开系统选择器的 ZMODEM 请求 ID，用于去重和拒绝过期结果。
     zmodem_picker_request_id: Option<u64>,
     /// 已桥接到全局后台任务面板、尚未收到终态的 ZMODEM 传输任务。

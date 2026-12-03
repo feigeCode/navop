@@ -672,8 +672,15 @@ fn collect_list_item_region(lines: &[String], start: usize, marker_indent_column
         }
 
         let (indent_columns, _) = leading_indent_columns_and_bytes(line);
-        if indent_columns > marker_indent_columns || pending_blank_lines == 0 {
+        if indent_columns > marker_indent_columns {
             pending_blank_lines = 0;
+            index += 1;
+            continue;
+        }
+
+        // CommonMark 懒续行只适用于普通文本行；顶格出现的块级起始（如 ``` 代码块、
+        // 标题、引用、分隔线等）应终止当前列表项，交给外层按独立根块解析。
+        if pending_blank_lines == 0 && !looks_like_root_block_start(lines, index) {
             index += 1;
             continue;
         }
@@ -928,7 +935,10 @@ impl Editor {
         cx: &mut Context<Self>,
         markdown: &str,
     ) -> Vec<Entity<super::Block>> {
-        let lines = markdown
+        // 统一将 CRLF（`\r\n`）和孤立 CR（`\r`）规范化为 LF，避免 `\r` 残留在行尾
+        // 导致块解析（列表、代码块、标题等）或文本渲染出现异常。
+        let normalized = markdown.replace("\r\n", "\n").replace('\r', "\n");
+        let lines = normalized
             .split('\n')
             .map(ToOwned::to_owned)
             .collect::<Vec<_>>();
@@ -3975,6 +3985,31 @@ mod tests {
             assert_eq!(visible[0].entity.read(cx).kind(), BlockKind::Paragraph);
             assert_eq!(visible[0].entity.read(cx).display_text(), "");
             assert_eq!(editor.document.markdown_text(cx), "");
+        });
+    }
+
+    #[gpui::test]
+    async fn crlf_document_with_numbered_items_and_fences_renders_cleanly(cx: &mut TestAppContext) {
+        let source = "\r\n1. 下载CI包\r\n./download_ci.sh\r\n```\r\n#!/bin/bash\r\necho hi\r\n```\r\n2. 安装KMD\r\n```\r\ninsmod mtgpu.ko\r\n```\r\n";
+        let editor = cx.new(|cx| Editor::from_markdown(cx, source.to_string(), None));
+
+        editor.update(cx, |editor, cx| {
+            let visible = editor.document.visible_blocks();
+            for item in visible {
+                let text = item.entity.read(cx).display_text();
+                assert!(
+                    !text.contains('\r'),
+                    "block text should not retain CR: {text:?}"
+                );
+            }
+            let code_blocks = visible
+                .iter()
+                .filter(|item| matches!(item.entity.read(cx).kind(), BlockKind::CodeBlock { .. }))
+                .count();
+            assert_eq!(
+                code_blocks, 2,
+                "列表项后紧跟的顶格围栏代码块（含 CRLF）都应识别为独立 CodeBlock"
+            );
         });
     }
 }

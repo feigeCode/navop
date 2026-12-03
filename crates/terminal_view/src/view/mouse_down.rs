@@ -8,6 +8,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let accepts_live_input = self.accepts_live_terminal_input(cx);
+        self.mouse_state.link_press_consumed = false;
         if !self.has_blocking_auth_prompt(cx) {
             window.focus(&self.focus_handle, cx);
         }
@@ -32,6 +33,15 @@ impl TerminalView {
                 position: event.position,
                 modifiers: event.modifiers,
             });
+            return;
+        }
+        // 鼠标报告模式下，平台修饰键 + 单击留给终端自己打开链接/本地路径：这类点击
+        // 否则会原样报给 tmux、vim 等程序，链接永远点不开。没命中链接时照常报告。
+        if mouse_reporting_enabled(mode)
+            && is_link_click(event.button, event.modifiers)
+            && self.open_link_at(event.position, event.modifiers, cx)
+        {
+            self.mouse_state.link_press_consumed = true;
             return;
         }
         // 鼠标报告模式下把按钮按下事件交给 TUI，跳过 selection/URL/dismiss
@@ -71,27 +81,7 @@ impl TerminalView {
             return;
         }
 
-        let screen_line = point.line.0 as usize;
-        let column = point.column.0;
-        let line_text = self.get_addon_line_text(screen_line, column, cx);
-        let is_local =
-            self.terminal.read(cx).live_connection_kind() == Some(TerminalConnectionKind::Local);
-        let consumed = {
-            let mut open_url = |url: &str| cx.open_url(url);
-            let mut context = TerminalAddonMouseContext::new(
-                line_text.screen_line,
-                line_text.column,
-                &line_text.text,
-                event.modifiers,
-                event.position,
-                is_local,
-                self.local_working_dir.as_deref(),
-                &mut open_url,
-            );
-            self.addon_manager.dispatch_mouse_down(&mut context)
-        };
-
-        if consumed {
+        if self.open_link_at(event.position, event.modifiers, cx) {
             if cleared_block_selection {
                 cx.notify();
             }
@@ -131,6 +121,33 @@ impl TerminalView {
 
         self.mouse_state.selecting = true;
         cx.notify();
+    }
+
+    /// 把按下交给链接类 addon：平台修饰键 + 单击命中链接或本地路径时打开它，返回是否命中。
+    fn open_link_at(
+        &mut self,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let point = self.pixel_to_point(position, self.terminal_bounds, cx);
+        let screen_line = point.line.0 as usize;
+        let column = point.column.0;
+        let line_text = self.get_addon_line_text(screen_line, column, cx);
+        let is_local =
+            self.terminal.read(cx).live_connection_kind() == Some(TerminalConnectionKind::Local);
+        let mut open_url = |url: &str| cx.open_url(url);
+        let mut context = TerminalAddonMouseContext::new(
+            line_text.screen_line,
+            line_text.column,
+            &line_text.text,
+            modifiers,
+            position,
+            is_local,
+            self.local_working_dir.as_deref(),
+            &mut open_url,
+        );
+        self.addon_manager.dispatch_mouse_down(&mut context)
     }
 
     pub(super) fn handle_middle_mouse_down(

@@ -368,3 +368,76 @@ fn reopening_a_file_keeps_unsaved_edits(cx: &mut TestAppContext) {
     assert!(dirty);
     let _ = std::fs::remove_file(path);
 }
+
+#[gpui::test]
+fn toggling_the_active_file_closes_it_and_hides_the_editor(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        notes::init(cx);
+    });
+    let first = test_file_path_with_extension("rs");
+    let second = test_file_path_with_extension("txt");
+    std::fs::write(&first, "fn first() {}\n").unwrap();
+    std::fs::write(&second, "second\n").unwrap();
+    let (window, editor) = open_test_editor(cx);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let visibility_events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let events_sink = visibility_events.clone();
+    let _subscription = cx.update(|_, cx| {
+        cx.subscribe(&editor, move |_, event: &WorkspaceEditorEvent, _| {
+            if let WorkspaceEditorEvent::VisibilityChanged(visible) = event {
+                events_sink.borrow_mut().push(*visible);
+            }
+        })
+    });
+
+    // 第一次点击打开第一个文件。
+    let opened = cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.toggle_file(first.clone(), window, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert!(opened);
+    assert!(editor.read_with(&cx, |editor, _| editor.has_open_tabs()));
+
+    // 再点同一个已激活文件：关闭它并隐藏编辑器，恢复底层视图。
+    let opened_again = cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.toggle_file(first.clone(), window, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert!(!opened_again);
+    assert!(!editor.read_with(&cx, |editor, _| editor.has_open_tabs()));
+    assert_eq!(*visibility_events.borrow(), vec![true, false]);
+
+    // 多个文件打开时，点击非当前激活文件只切回聚焦，不关闭；再点一次才关掉它。
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            assert!(editor.toggle_file(first.clone(), window, cx));
+            assert!(editor.toggle_file(second.clone(), window, cx));
+        });
+    });
+    cx.run_until_parked();
+    let switched = cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.toggle_file(first.clone(), window, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert!(switched, "点击后台已打开文件应切到前台而不是关闭");
+    assert_eq!(2, editor.read_with(&cx, |editor, _| editor.tabs.len()));
+
+    let closed = cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.toggle_file(first.clone(), window, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert!(!closed, "再次点击当前激活文件应关闭它");
+    assert_eq!(1, editor.read_with(&cx, |editor, _| editor.tabs.len()));
+
+    let _ = std::fs::remove_file(first);
+    let _ = std::fs::remove_file(second);
+}

@@ -22,6 +22,7 @@ pub fn remote_file_editor_setting_group(
     let editors = installed_editors(cx);
     let mut items = vec![
         remote_file_editor_mode::open_mode_item(default_settings),
+        remote_file_editor_mode::built_in_presentation_item(default_settings),
         default_editor_item(default_settings, &editors),
         auto_upload_item(default_settings),
         conflict_check_item(default_settings),

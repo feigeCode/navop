@@ -209,6 +209,7 @@ pub(crate) fn build_ai_workbench_shell(
                         shell.reveal_panel(WorkbenchPanelKind::Review, cx);
                     });
                 }
+                WorkspaceExplorerEvent::FileRowClicked(_) => {}
                 // 某一轮留下了整轮 diff：把「哪些轮有审阅入口」的全量列表转给聊天
                 // 面板，它据此决定轮次页脚要不要摆「查看改动」。
                 WorkspaceExplorerEvent::ReviewsChanged {

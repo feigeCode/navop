@@ -27,8 +27,8 @@ fn successful_session_is_notified_once_per_ready_transition() {
     let ready = X11ForwardingStatus::External {
         server: "127.0.0.1:0".into(),
     };
-    let notice = take_session_notice(&mut notified, true, Some(&ready))
-        .expect("成功连接必须给出一次轻提示");
+    let notice =
+        take_session_notice(&mut notified, true, Some(&ready)).expect("成功连接必须给出一次轻提示");
     assert!(notice.contains("127.0.0.1:0"));
     assert!(take_session_notice(&mut notified, true, Some(&ready)).is_none());
 

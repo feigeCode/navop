@@ -2927,6 +2927,47 @@ mod tests {
         );
     }
 
+    /// Ctrl+← 按词移动、Ctrl+Shift+← 按词选择是 composer 的基本编辑快捷键，必须落到
+    /// 编辑器自己的按键绑定上，不能被输入卡片其它地方的按键处理抢走。
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn composer_control_shortcuts_edit_by_word(cx: &mut TestAppContext) {
+        const TYPED: &str = "alpha beta";
+        const SECOND_WORD_START: usize = "alpha ".len();
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::init(cx);
+        });
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            AgentInputLayoutRoot::with_composer_context(px(1100.0), window, cx)
+        });
+        let cx: &mut VisualTestContext = cx;
+        let state = root.read_with(cx, |root, cx| root.input.read(cx).input_state.clone());
+        root.update_in(cx, |root, window, cx| {
+            let input = root.input.clone();
+            input.update(cx, |input, cx| input.focus_input(window, cx));
+        });
+
+        let cursor = |cx: &mut VisualTestContext| cx.update(|_, cx| state.read(cx).cursor());
+        let selection =
+            |cx: &mut VisualTestContext| cx.update(|_, cx| state.read(cx).selected_range());
+
+        cx.simulate_input(TYPED);
+        assert_eq!(cursor(cx), TYPED.len());
+
+        cx.simulate_keystrokes("ctrl-left");
+        assert_eq!(cursor(cx), SECOND_WORD_START, "Ctrl+← 应回到上一个词的开头");
+        assert!(selection(cx).is_empty(), "Ctrl+← 只移动光标");
+
+        cx.simulate_keystrokes("ctrl-shift-left");
+        assert_eq!(
+            selection(cx),
+            0..SECOND_WORD_START,
+            "Ctrl+Shift+← 应选中前一个词"
+        );
+    }
+
     /// 侧栏被拖窄时这一行仍留在同一行：靠收缩 + 截断消化，绝不把发送按钮挤出卡片。
     #[gpui::test]
     fn composer_row_truncates_instead_of_pushing_the_send_button_out(cx: &mut TestAppContext) {

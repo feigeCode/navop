@@ -57,19 +57,29 @@ fn restore_terminal(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Arc<dyn TabContentView>> {
+    let snapshot = app_kit::tabs::take_tab_snapshot(state.id.as_ref());
     match state.from.as_ref() {
         // 本地终端的 id 形如 `terminal-{millis}`，没有连接可查。
         "home" => {
             let config = local_config_from_settings(AppSettings::global(cx), None).ok()?;
             let view = cx.new(|cx| TerminalWorkspace::new_with_index(config, None, window, cx));
+            if let Some(snapshot) = snapshot.as_deref() {
+                view.update(cx, |ws, cx| ws.restore_plain_text_snapshot(snapshot, cx));
+            }
             Some(Arc::new(view))
         }
         "ssh" => {
             let connection = lookup_connection(state.id.as_ref(), &["ssh-terminal-"], cx)?;
+            // 恢复标签页时同样需要解析运行时凭据（密钥库/加密密码等），
+            // 否则直接拿着未解密的连接记录去建连会触发密码认证失败。
+            let connection = resolve_credentials(&connection, cx).unwrap_or(connection);
             let sync_path = AppSettings::global(cx).terminal_sync_path_with_terminal;
             let terminal = cx.new(|cx| {
                 TerminalWorkspace::new_ssh_with_index(connection, None, window, cx, None, sync_path)
             });
+            if let Some(snapshot) = snapshot.as_deref() {
+                terminal.update(cx, |ws, cx| ws.restore_plain_text_snapshot(snapshot, cx));
+            }
             subscribe_terminal_events(&terminal, window, cx);
             Some(Arc::new(terminal))
         }
@@ -77,12 +87,19 @@ fn restore_terminal(
             let connection = lookup_connection(state.id.as_ref(), &["serial-terminal-"], cx)?;
             let view =
                 cx.new(|cx| TerminalWorkspace::new_serial_with_index(connection, None, window, cx));
+            if let Some(snapshot) = snapshot.as_deref() {
+                view.update(cx, |ws, cx| ws.restore_plain_text_snapshot(snapshot, cx));
+            }
             Some(Arc::new(view))
         }
         "telnet" => {
             let connection = lookup_connection(state.id.as_ref(), &["telnet-terminal-"], cx)?;
+            let connection = resolve_credentials(&connection, cx).unwrap_or(connection);
             let view =
                 cx.new(|cx| TerminalWorkspace::new_telnet_with_index(connection, None, window, cx));
+            if let Some(snapshot) = snapshot.as_deref() {
+                view.update(cx, |ws, cx| ws.restore_plain_text_snapshot(snapshot, cx));
+            }
             Some(Arc::new(view))
         }
         _ => None,
@@ -95,6 +112,7 @@ fn restore_sftp(
     cx: &mut App,
 ) -> Option<Arc<dyn TabContentView>> {
     let connection = lookup_connection(state.id.as_ref(), &["sftp-"], cx)?;
+    let connection = resolve_credentials(&connection, cx).unwrap_or(connection);
     let sftp = cx.new(|cx| SftpView::new_with_index(connection, None, window, cx));
     let window_handle = window.window_handle();
     cx.subscribe(&sftp, move |_, event: &SftpViewEvent, cx| {

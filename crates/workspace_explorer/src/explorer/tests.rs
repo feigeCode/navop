@@ -362,14 +362,11 @@ fn a_new_session_reviews_nothing_after_a_restart(cx: &mut TestAppContext) {
     let (events, subscription) = cx.update(|cx| {
         let events = Rc::new(RefCell::new(Vec::new()));
         let collected = events.clone();
-        let subscription = cx.subscribe(
-            &explorer,
-            move |_, event: &WorkspaceExplorerEvent, _| {
-                if let WorkspaceExplorerEvent::TurnReviewCaptured { session_id, .. } = event {
-                    collected.borrow_mut().push(session_id.clone());
-                }
-            },
-        );
+        let subscription = cx.subscribe(&explorer, move |_, event: &WorkspaceExplorerEvent, _| {
+            if let WorkspaceExplorerEvent::TurnReviewCaptured { session_id, .. } = event {
+                collected.borrow_mut().push(session_id.clone());
+            }
+        });
         (events, subscription)
     });
 
@@ -423,10 +420,7 @@ fn a_new_session_reviews_nothing_after_a_restart(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-fn open_explorer(
-    cx: &mut TestAppContext,
-    root: &std::path::Path,
-) -> Entity<WorkspaceExplorer> {
+fn open_explorer(cx: &mut TestAppContext, root: &std::path::Path) -> Entity<WorkspaceExplorer> {
     let root = root.to_path_buf();
     let explorer = cx.update(|cx| {
         let theme = test_theme();

@@ -387,10 +387,9 @@ impl std::fmt::Debug for TabContentEvent {
         match self {
             Self::StateChanged => formatter.write_str("StateChanged"),
             Self::ContentChanged => formatter.write_str("ContentChanged"),
-            Self::Attention(attention) => formatter
-                .debug_tuple("Attention")
-                .field(attention)
-                .finish(),
+            Self::Attention(attention) => {
+                formatter.debug_tuple("Attention").field(attention).finish()
+            }
             Self::SourceChanged { from } => formatter
                 .debug_struct("SourceChanged")
                 .field("from", from)
@@ -719,6 +718,23 @@ pub trait TabContent: EventEmitter<TabContentEvent> + Render + Focusable {
     fn unlock_session(&mut self, password_hash: &str, cx: &mut Context<Self>) -> bool {
         false
     }
+
+    /// 尝试把拖到本标签页上的另一个标签合并为当前窗口内的分屏。
+    /// 返回 `Ok(())` 表示已合并（调用方不再归还源标签）；返回 `Err(tab)` 表示不支持合并，交由调用方继续常规排序。
+    fn try_merge_tab_as_split(
+        &mut self,
+        tab: TabItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), TabItem> {
+        Err(tab)
+    }
+
+    /// 退出前为重启恢复捕获一份轻量内容快照（例如终端最近的纯文本输出）。
+    /// 返回 `None` 表示该标签不需要或当前不适合保存内容快照。
+    fn capture_session_snapshot(&self, cx: &App) -> Option<String> {
+        None
+    }
 }
 
 // ============================================================================
@@ -789,6 +805,19 @@ pub trait TabContentView: 'static + Send + Sync {
 
     fn unlock_session(&self, password_hash: &str, cx: &mut App) -> bool {
         false
+    }
+
+    fn try_merge_tab_as_split(
+        &self,
+        tab: TabItem,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<(), TabItem> {
+        Err(tab)
+    }
+
+    fn capture_session_snapshot(&self, cx: &App) -> Option<String> {
+        None
     }
 }
 
@@ -933,6 +962,19 @@ impl<T: TabContent> TabContentView for Entity<T> {
     fn unlock_session(&self, password_hash: &str, cx: &mut App) -> bool {
         let password_hash = password_hash.to_string();
         self.update(cx, |this, cx| this.unlock_session(&password_hash, cx))
+    }
+
+    fn try_merge_tab_as_split(
+        &self,
+        tab: TabItem,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<(), TabItem> {
+        self.update(cx, |this, cx| this.try_merge_tab_as_split(tab, window, cx))
+    }
+
+    fn capture_session_snapshot(&self, cx: &App) -> Option<String> {
+        self.read(cx).capture_session_snapshot(cx)
     }
 
     fn subscribe_events(
@@ -2076,7 +2118,8 @@ impl TabContainer {
         let window_is_active = window.is_window_active();
 
         if !tab_is_active {
-            self.attention_tabs.insert(tab_id.clone(), attention.clone());
+            self.attention_tabs
+                .insert(tab_id.clone(), attention.clone());
             cx.notify();
         }
 
@@ -4964,15 +5007,102 @@ impl TabContainer {
                                                     source.take_tab(from_idx, window, cx)
                                                 });
                                                 if let Some(tab) = moved {
-                                                    this.subscribe_tab_content(&tab, window, cx);
-                                                    this.tabs.insert(to_idx, tab);
-                                                    this.set_active_index(to_idx, window, cx);
-                                                    cx.emit(TabContainerEvent::LayoutChanged);
-                                                    cx.notify();
+                                                    if let Some(target_content) = this
+                                                        .tabs
+                                                        .get(to_idx)
+                                                        .map(|t| t.content().clone())
+                                                    {
+                                                        match target_content
+                                                            .try_merge_tab_as_split(
+                                                                tab, window, cx,
+                                                            ) {
+                                                            Ok(()) => {
+                                                                this.set_active_index(
+                                                                    to_idx, window, cx,
+                                                                );
+                                                                cx.emit(
+                                                                    TabContainerEvent::LayoutChanged,
+                                                                );
+                                                                cx.notify();
+                                                                return;
+                                                            }
+                                                            Err(returned_tab) => {
+                                                                this.subscribe_tab_content(
+                                                                    &returned_tab,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                                this.tabs
+                                                                    .insert(to_idx, returned_tab);
+                                                                this.set_active_index(
+                                                                    to_idx, window, cx,
+                                                                );
+                                                                cx.emit(
+                                                                    TabContainerEvent::LayoutChanged,
+                                                                );
+                                                                cx.notify();
+                                                            }
+                                                        }
+                                                    } else {
+                                                        this.subscribe_tab_content(
+                                                            &tab, window, cx,
+                                                        );
+                                                        this.tabs.insert(to_idx, tab);
+                                                        this.set_active_index(to_idx, window, cx);
+                                                        cx.emit(TabContainerEvent::LayoutChanged);
+                                                        cx.notify();
+                                                    }
                                                 }
                                             } else if from_idx != to_idx {
-                                                this.move_tab(from_idx, to_idx, cx);
-                                                this.set_active_index(to_idx, window, cx);
+                                                // 拖到另一个标签页上时，优先尝试自动合并为分屏；
+                                                // 若目标/源标签不支持分屏合并，再回退为常规排序。
+                                                let target_content = this
+                                                    .tabs
+                                                    .get(to_idx)
+                                                    .map(|t| t.content().clone());
+                                                if let Some(target_content) = target_content
+                                                    && let Some(source_tab) =
+                                                        this.take_tab(from_idx, window, cx)
+                                                {
+                                                    match target_content.try_merge_tab_as_split(
+                                                        source_tab, window, cx,
+                                                    ) {
+                                                        Ok(()) => {
+                                                            let adjusted_target =
+                                                                if from_idx < to_idx {
+                                                                    to_idx.saturating_sub(1)
+                                                                } else {
+                                                                    to_idx
+                                                                };
+                                                            if adjusted_target < this.tabs.len() {
+                                                                this.set_active_index(
+                                                                    adjusted_target,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                            cx.emit(
+                                                                TabContainerEvent::LayoutChanged,
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                        Err(returned_tab) => {
+                                                            let insert_at =
+                                                                from_idx.min(this.tabs.len());
+                                                            this.subscribe_tab_content(
+                                                                &returned_tab,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                            this.tabs
+                                                                .insert(insert_at, returned_tab);
+                                                            this.move_tab(from_idx, to_idx, cx);
+                                                            this.set_active_index(
+                                                                to_idx, window, cx,
+                                                            );
+                                                        }
+                                                    }
+                                                }
                                             } else {
                                                 this.set_active_index(to_idx, window, cx);
                                             }

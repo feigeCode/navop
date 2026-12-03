@@ -29,6 +29,9 @@ pub enum WorkspaceExplorerEvent {
     /// 用户请求查看一个文档（点开文件或 Git 变更）。宿主工作台借此把
     /// 审阅面板带到前台——Explorer 只知道编辑器实体，不知道落位布局。
     DocumentRequested,
+    /// 用户点击了文件树中的文件行（携带路径）。宿主可按配置决定在嵌入式编辑器
+    /// 切换还是在独立浮窗打开。
+    FileRowClicked(std::path::PathBuf),
     /// 某个会话「可以回滚到的轮次」列表发生变化：快照刚锚定成功，或回滚后把
     /// 后续轮次截掉了。
     ///

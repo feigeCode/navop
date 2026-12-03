@@ -15,13 +15,14 @@ use crate::sidebar::tool_dock::{
 };
 use crate::view::TerminalWorkspaceSidebarSnapshot;
 
-const TERMINAL_PANE_MIN_WIDTH: Pixels = px(240.0);
-const TERMINAL_PANE_MIN_HEIGHT: Pixels = px(160.0);
+pub(super) const TERMINAL_PANE_MIN_WIDTH: Pixels = px(240.0);
+pub(super) const TERMINAL_PANE_MIN_HEIGHT: Pixels = px(160.0);
 impl TerminalWorkspace {
     pub(super) fn render_node(
         &mut self,
         node: &TerminalSplitNode,
         path: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
@@ -33,13 +34,76 @@ impl TerminalWorkspace {
             } => {
                 let id =
                     SharedString::from(format!("terminal-split-group-{}-{path}", split_id.value()));
+                let settings = one_core::settings::AppSettings::global(cx);
+                let configured_ratio = if *axis == Axis::Horizontal {
+                    settings.terminal_horizontal_split_ratio
+                } else {
+                    settings.terminal_vertical_split_ratio
+                };
+                let initial_ratio = (configured_ratio
+                    != one_core::settings::DEFAULT_TERMINAL_SPLIT_RATIO)
+                    .then_some(configured_ratio);
                 // 尺寸由工作区自己持有,不依赖窗口的元素缓存:否则切标签页后
                 // 元素被卸载,再切回来窗格尺寸会退回默认均分。
-                let state = self.split_sizing.state(
+                let state = self.split_sizing.state_with_ratio(
                     *split_id,
                     children.iter().map(TerminalSplitNode::child_id).collect(),
+                    initial_ratio,
                     cx,
                 );
+                // 首次布局完成后，`ResizableState::sizes()` 拿到真实像素尺寸，
+                // 在下一帧按用户设置的默认比例（如 3:7）调整分隔线。
+                if self.split_sizing.has_pending_initial_ratio(*split_id) {
+                    let sizes_ready = state.read(cx).sizes().len() == 2
+                        && (state.read(cx).sizes()[0] + state.read(cx).sizes()[1]) > px(0.0);
+                    let split_id = *split_id;
+                    let axis = *axis;
+                    let state_for_ratio = state.clone();
+                    let workspace = cx.entity().downgrade();
+                    let min_size = if axis == Axis::Horizontal {
+                        TERMINAL_PANE_MIN_WIDTH
+                    } else {
+                        TERMINAL_PANE_MIN_HEIGHT
+                    };
+                    if sizes_ready {
+                        if let Some(ratio) = self.split_sizing.take_pending_initial_ratio(split_id)
+                        {
+                            window.defer(cx, move |window, cx| {
+                                super::split_sizing::TerminalSplitSizing::apply_ratio(
+                                    &state_for_ratio,
+                                    ratio,
+                                    min_size,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    } else {
+                        window.defer(cx, move |window, cx| {
+                            let _ = workspace.update(cx, |this, cx| {
+                                let ready = state_for_ratio.read(cx).sizes().len() == 2
+                                    && (state_for_ratio.read(cx).sizes()[0]
+                                        + state_for_ratio.read(cx).sizes()[1])
+                                        > px(0.0);
+                                if ready {
+                                    if let Some(ratio) =
+                                        this.split_sizing.take_pending_initial_ratio(split_id)
+                                    {
+                                        super::split_sizing::TerminalSplitSizing::apply_ratio(
+                                            &state_for_ratio,
+                                            ratio,
+                                            min_size,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                } else {
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }
+                }
                 let mut group = (if *axis == Axis::Horizontal {
                     h_resizable(id)
                 } else {
@@ -56,7 +120,7 @@ impl TerminalWorkspace {
                     group = group.child(
                         resizable_panel()
                             .size_range(min_size..Pixels::MAX)
-                            .child(self.render_node(child, &child_path, cx)),
+                            .child(self.render_node(child, &child_path, window, cx)),
                     );
                 }
                 group.into_any_element()
@@ -168,7 +232,7 @@ impl TerminalWorkspace {
 }
 
 impl Render for TerminalWorkspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let target = self.active_pane_id;
         let snapshot = self
             .panes
@@ -178,6 +242,6 @@ impl Render for TerminalWorkspace {
             .as_ref()
             .map(|snapshot| snapshot.layout.clone())
             .unwrap_or_default();
-        self.render_workspace(layout, snapshot, cx)
+        self.render_workspace(layout, snapshot, window, cx)
     }
 }

@@ -5,6 +5,29 @@ pub enum TabCycleDirection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabMoveDirection {
+    Left,
+    Right,
+}
+
+/// 计算当前普通标签向左/右移动一位后的目标索引。
+/// 固定标签不可移动，且首尾不回绕（已在最左/最右时返回 `None`）。
+pub fn tab_index_after_move(
+    active_index: usize,
+    tab_count: usize,
+    pinned_tab_active: bool,
+    direction: TabMoveDirection,
+) -> Option<usize> {
+    if pinned_tab_active || tab_count < 2 || active_index >= tab_count {
+        return None;
+    }
+    match direction {
+        TabMoveDirection::Left => active_index.checked_sub(1),
+        TabMoveDirection::Right => (active_index + 1 < tab_count).then_some(active_index + 1),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveTabSlot {
     Pinned(usize),
     Regular(usize),

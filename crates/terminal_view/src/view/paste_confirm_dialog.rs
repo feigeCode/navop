@@ -15,6 +15,10 @@ use gpui_component::input::{Textarea, TextareaState};
 use std::time::Duration;
 
 const LINE_BY_LINE_INTERVAL: Duration = Duration::from_millis(80);
+/// 预览编辑框内容很少时保留的行数。
+pub(super) const PREVIEW_MIN_ROWS: usize = 4;
+/// 预览编辑框最多长到这么多行，更长的内容在框内滚动。
+pub(super) const PREVIEW_MAX_ROWS: usize = 12;
 
 fn line_by_line_payloads(text: &str) -> Vec<Vec<u8>> {
     text.lines()
@@ -72,7 +76,11 @@ impl PasteConfirmKind {
 }
 
 /// 编辑面板：标题行（含行数与字符数）加可编辑的多行正文。
-fn paste_edit_panel(editor: &Entity<TextareaState>, summary: &str, cx: &App) -> Div {
+///
+/// 正文的高度只由编辑器自己的行数决定（[`PREVIEW_MIN_ROWS`] ~ [`PREVIEW_MAX_ROWS`] 行，
+/// 超出后在框内滚动）。外层容器或编辑器一旦写死像素高度，两者就对不上：编辑器按内容
+/// 长高后不受容器裁剪，会画到下面的「合并为单行粘贴 / 逐行发送」按钮上。
+pub(super) fn paste_edit_panel(editor: &Entity<TextareaState>, summary: &str, cx: &App) -> Div {
     v_flex()
         .gap_2()
         .min_h_0()
@@ -94,8 +102,7 @@ fn paste_edit_panel(editor: &Entity<TextareaState>, summary: &str, cx: &App) -> 
         .child(
             div()
                 .id("paste-preview")
-                .max_h(px(220.0))
-                .child(Textarea::new(editor).h(px(180.0)).w_full()),
+                .child(Textarea::new(editor).w_full()),
         )
 }
 
@@ -189,7 +196,8 @@ impl TerminalView {
         let disable_setting = kind.disable_setting();
         let view = cx.entity().clone();
         let editor = cx.new(|cx| {
-            let mut state = TextareaState::new(window, cx).auto_grow(4, 12);
+            let mut state =
+                TextareaState::new(window, cx).auto_grow(PREVIEW_MIN_ROWS, PREVIEW_MAX_ROWS);
             state.set_value(text.clone(), window, cx);
             state
         });

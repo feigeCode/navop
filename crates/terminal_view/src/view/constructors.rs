@@ -105,6 +105,16 @@ impl TerminalView {
         Self::new_ssh_with_index(conn, None, window, cx, None, true)
     }
 
+    pub fn capture_plain_text_snapshot(&self, max_lines: usize, cx: &App) -> Option<String> {
+        self.terminal.read(cx).snapshot_recent_plain_text(max_lines)
+    }
+
+    pub fn restore_plain_text_snapshot(&self, snapshot: &str, cx: &mut Context<Self>) {
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.restore_session_snapshot(snapshot, cx);
+        });
+    }
+
     pub fn new_ssh_with_index(
         conn: StoredConnection,
         tab_index: Option<usize>,

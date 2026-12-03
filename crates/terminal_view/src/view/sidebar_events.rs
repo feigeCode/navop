@@ -368,16 +368,64 @@ impl TerminalView {
             TerminalSidebarEvent::TmuxSelectWindow(window_id) => {
                 self.select_tmux_target(window_id.clone(), None, window, cx);
             }
-            TerminalSidebarEvent::TmuxSelectPane {
-                window_id,
-                pane_id,
-            } => {
-                self.select_tmux_target(
-                    window_id.clone(),
-                    Some(pane_id.clone()),
-                    window,
-                    cx,
-                );
+            TerminalSidebarEvent::TmuxSelectPane { window_id, pane_id } => {
+                self.select_tmux_target(window_id.clone(), Some(pane_id.clone()), window, cx);
+            }
+            TerminalSidebarEvent::ToggleEmbeddedRemoteEditor(request) => {
+                let editor = if let Some(editor) = self.remote_editor.clone() {
+                    editor
+                } else {
+                    let created = cx.new(remote_file_editor::RemoteFileEditorWindow::new_embedded);
+                    let sub = cx.subscribe_in(
+                        &created,
+                        window,
+                        |this, _, event: &remote_file_editor::RemoteFileEditorEvent, window, cx| {
+                            if matches!(
+                                event,
+                                remote_file_editor::RemoteFileEditorEvent::VisibilityChanged(false)
+                            ) {
+                                this.focus_terminal(window, cx);
+                            }
+                            if matches!(
+                                event,
+                                remote_file_editor::RemoteFileEditorEvent::VisibilityChanged(_)
+                            ) {
+                                cx.emit(TabContentEvent::StateChanged);
+                                cx.notify();
+                            }
+                        },
+                    );
+                    self._subscriptions.push(sub);
+                    self.remote_editor = Some(created.clone());
+                    created
+                };
+                editor.update(cx, |editor, cx| {
+                    editor.toggle_file(
+                        request.remote_path.clone(),
+                        request.client.clone(),
+                        request.on_remote_changed.clone(),
+                        window,
+                        cx,
+                    );
+                });
+                cx.notify();
+            }
+            TerminalSidebarEvent::LocalFileRowClicked(path) => {
+                let presentation = AppSettings::current(cx)
+                    .remote_file_editor
+                    .built_in_presentation;
+                if presentation == one_core::settings::BuiltInEditorPresentation::FloatingWindow {
+                    let theme = crate::sidebar::workspace_theme_from_terminal_colors(
+                        &self.current_theme.colors(),
+                        cx.theme(),
+                    );
+                    toggle_floating_local_editor(path.clone(), theme, cx);
+                } else if let Some(editor) = self.workspace_editor.clone() {
+                    editor.update(cx, |editor, cx| {
+                        editor.toggle_file(path.clone(), window, cx);
+                    });
+                    cx.notify();
+                }
             }
         }
     }
@@ -542,6 +590,111 @@ impl TerminalView {
     pub(super) fn search_backward_internal(&mut self, cx: &mut Context<Self>) {
         self.enqueue_terminal_search(TerminalSearchDirection::Backward, cx);
     }
+}
+
+#[derive(Clone)]
+struct LocalEditorWindowRef {
+    window: gpui::AnyWindowHandle,
+    view: gpui::WeakEntity<WorkspaceEditor>,
+}
+
+static LOCAL_EDITOR_WINDOW: std::sync::OnceLock<std::sync::Mutex<Option<LocalEditorWindowRef>>> =
+    std::sync::OnceLock::new();
+
+fn local_editor_window_slot() -> &'static std::sync::Mutex<Option<LocalEditorWindowRef>> {
+    LOCAL_EDITOR_WINDOW.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn current_local_editor_window() -> Option<LocalEditorWindowRef> {
+    local_editor_window_slot().lock().ok()?.clone()
+}
+
+fn set_local_editor_window(window: LocalEditorWindowRef) {
+    if let Ok(mut slot) = local_editor_window_slot().lock() {
+        *slot = Some(window);
+    }
+}
+
+fn clear_local_editor_window() {
+    if let Ok(mut slot) = local_editor_window_slot().lock() {
+        *slot = None;
+    }
+}
+
+/// 切换独立浮窗中的本地文件：
+/// - 浮窗已存在时，若当前激活标签正是该文件则关闭该标签（最后一个标签时同步关闭浮窗）；
+///   否则复用同一浮窗打开或聚焦该文件。
+/// - 浮窗置顶显示，点击主窗口其他区域时不会被盖住，仅在再次点击本文件名或手动关闭时关闭。
+fn toggle_floating_local_editor(
+    path: std::path::PathBuf,
+    theme: workspace_explorer::WorkspaceTheme,
+    cx: &mut App,
+) {
+    if let Some(existing) = current_local_editor_window() {
+        let updated = cx.update_window(existing.window, |_, window, cx| {
+            existing
+                .view
+                .update(cx, |editor, cx| {
+                    editor.set_theme(theme, cx);
+                    let opened = editor.toggle_file(path.clone(), window, cx);
+                    if opened {
+                        let title = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        window.set_window_title(&title);
+                        window.activate_window();
+                    } else if !editor.has_open_tabs() {
+                        clear_local_editor_window();
+                        window.remove_window();
+                    }
+                })
+                .is_ok()
+        });
+        match updated {
+            Ok(true) => return,
+            Ok(false) | Err(_) => clear_local_editor_window(),
+        }
+    }
+
+    let title = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    one_core::popup_window::open_popup_window(
+        one_core::popup_window::PopupWindowOptions::new(title)
+            .size(960.0, 720.0)
+            .min_width(640.0)
+            .min_height(480.0)
+            .always_on_top(true),
+        move |window, cx| {
+            let editor = cx.new(move |_| WorkspaceEditor::new(theme));
+            let window_handle = window.window_handle();
+            cx.subscribe(
+                &editor,
+                move |_, event: &workspace_explorer::WorkspaceEditorEvent, cx| {
+                    if matches!(
+                        event,
+                        workspace_explorer::WorkspaceEditorEvent::VisibilityChanged(false)
+                    ) {
+                        clear_local_editor_window();
+                        let _ = cx.update_window(window_handle, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                },
+            )
+            .detach();
+            set_local_editor_window(LocalEditorWindowRef {
+                window: window_handle,
+                view: editor.downgrade(),
+            });
+            editor.update(cx, |editor, cx| editor.open_file(path, window, cx));
+            editor
+        },
+        None,
+        cx,
+    );
 }
 
 #[cfg(test)]
