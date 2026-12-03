@@ -1601,6 +1601,13 @@ impl DatabasePlugin for ExternalDatabasePlugin {
         column: Option<&ColumnInfo>,
     ) -> String {
         let Some(database_type) = self.driver.dialect.compatible_database_type.as_ref() else {
+            if let (Some(column), TableCellValue::Text(value)) = (column, value) {
+                if self.is_boolean_type(&column.data_type.to_ascii_uppercase()) {
+                    if let Some(boolean) = crate::sql_literal::parse_boolean(value) {
+                        return self.format_boolean_value(if boolean { "true" } else { "false" });
+                    }
+                }
+            }
             return crate::sql_literal::format_table_value_for_database(
                 &self.name(),
                 value,
@@ -3116,6 +3123,65 @@ mod tests {
                 &TableCellValue::Text("1' OR 1=1".to_string()),
                 Some(&column_info("payload", "blob", false)),
             )
+        );
+    }
+
+    #[test]
+    fn external_driver_formats_typed_boolean_values_with_dialect_literals() {
+        let mut driver = driver_manifest("gbase8s", true, "gbase8s.connection");
+        driver.dialect.bool_true = "'t'".to_string();
+        driver.dialect.bool_false = "'f'".to_string();
+        driver.dialect.identifier_quote_left = String::new();
+        driver.dialect.identifier_quote_right = Some(String::new());
+        let plugin = ExternalDatabasePlugin::for_driver(driver);
+        let column = column_info("menu_check_strictly", "BOOLEAN", false);
+
+        for value in ["true", "t", "1"] {
+            assert_eq!(
+                "'t'",
+                plugin.format_table_change_value(&TableCellValue::Text(value.to_string()), Some(&column))
+            );
+        }
+        for value in ["false", "f", "0"] {
+            assert_eq!(
+                "'f'",
+                plugin.format_table_change_value(&TableCellValue::Text(value.to_string()), Some(&column))
+            );
+        }
+        assert_eq!(
+            "'unexpected'",
+            plugin.format_table_change_value(&TableCellValue::Text("unexpected".to_string()), Some(&column))
+        );
+        assert_eq!(
+            "'true'",
+            plugin.format_table_change_value(
+                &TableCellValue::Text("true".to_string()),
+                Some(&column_info("remark", "VARCHAR(20)", false)),
+            )
+        );
+
+        let query_result = QueryResult {
+            sql: "SELECT menu_check_strictly, dept_check_strictly FROM sys_role".to_string(),
+            columns: vec!["menu_check_strictly".to_string(), "dept_check_strictly".to_string()],
+            column_meta: vec![
+                crate::executor::QueryColumnMeta::new("menu_check_strictly", "BOOLEAN"),
+                crate::executor::QueryColumnMeta::new("dept_check_strictly", "BOOLEAN"),
+            ],
+            rows: vec![vec![Some("true".to_string()), Some("false".to_string())]],
+            binary_cells: vec![],
+            elapsed_ms: 1,
+            ..Default::default()
+        };
+        let output = crate::import_export::formats::sql_export::render_insert_statements(
+            &plugin,
+            "sys_role",
+            &query_result,
+            1,
+        )
+        .expect("typed external-driver result should render");
+        assert_eq!(
+            "INSERT INTO sys_role (menu_check_strictly, dept_check_strictly) VALUES ('t', 'f');\n",
+            output
         );
     }
 
