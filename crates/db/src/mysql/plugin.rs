@@ -243,6 +243,7 @@ fn build_mysql_ui_manifest() -> DatabaseUiManifest {
         capabilities: DatabaseUiCapabilities {
             supports_schema: false,
             uses_schema_as_database: false,
+            supports_multi_row_values: true,
             supports_views: true,
             supports_materialized_views: false,
             supports_indexes: true,
@@ -2104,6 +2105,7 @@ impl DatabasePlugin for MySqlPlugin {
 
     fn capabilities(&self) -> DatabaseCapabilities {
         DatabaseUiCapabilities {
+            supports_multi_row_values: true,
             supports_functions: true,
             supports_procedures: true,
             supports_triggers: true,

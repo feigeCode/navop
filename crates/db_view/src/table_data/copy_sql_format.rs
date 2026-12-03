@@ -37,11 +37,21 @@ fn format_insert(context: CopyFormatContext<'_>) -> String {
             format!("({})", values.join(", "))
         })
         .collect::<Vec<_>>();
-    format!(
-        "INSERT INTO {table} ({}) VALUES\n{};",
-        columns.join(", "),
-        values.join(",\n")
-    )
+    let columns = columns.join(", ");
+    let format_statement =
+        |values: &str| format!("INSERT INTO {table} ({columns}) VALUES\n{values};");
+    if context
+        .plugin
+        .is_none_or(|plugin| plugin.capabilities().supports_multi_row_values)
+    {
+        format_statement(&values.join(",\n"))
+    } else {
+        values
+            .iter()
+            .map(|values| format_statement(values))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 fn format_update(context: CopyFormatContext<'_>) -> String {
