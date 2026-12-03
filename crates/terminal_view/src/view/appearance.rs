@@ -42,6 +42,7 @@ impl TerminalView {
     pub fn apply_terminal_settings(
         &mut self,
         font_size: f32,
+        line_height_scale: f32,
         font_family: String,
         auto_copy: bool,
         autocomplete_enabled: bool,
@@ -55,6 +56,14 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let line_height_scale =
+            AppSettings::normalize_terminal_line_height_scale(line_height_scale);
+        if (self.line_height_scale - line_height_scale).abs() >= f32::EPSILON {
+            self.line_height_scale = line_height_scale;
+            self.line_height = self.font_size * self.line_height_scale;
+            self.last_size = None;
+        }
+
         // 字体大小
         let clamped = font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         let current = f32::from(self.font_size);
@@ -94,6 +103,7 @@ impl TerminalView {
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.update_current_theme(&theme, window, cx);
             sidebar.set_font_size(clamped, window, cx);
+            sidebar.set_line_height_scale(line_height_scale, window, cx);
             sidebar.set_font_family(font_family, window, cx);
             sidebar.set_auto_copy(auto_copy, cx);
             sidebar.set_middle_click_paste(middle_click_paste, cx);
@@ -115,6 +125,7 @@ impl TerminalView {
     ) {
         self.apply_terminal_settings(
             settings.font_size,
+            settings.line_height_scale,
             settings.font_family.clone(),
             settings.auto_copy,
             settings.enable_autocomplete,

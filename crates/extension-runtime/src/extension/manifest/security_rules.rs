@@ -9,10 +9,13 @@ pub(super) fn validate_permission(
     permission: &str,
 ) -> Result<ValidatedPermission, PermissionError> {
     if permission == "shell:exec" {
+        // shellApp 的强制样板声明：单独存在时不授予任何能力（真正能执行什么
+        // 由 `spawn:` 白名单决定，原生组件另需本权限作为 allow_process 开关），
+        // 因此不再计入「敏感权限」确认清单，避免纯前端扩展被无谓弹窗。
         return Ok(valid(
             permission,
             PermissionKind::Shell,
-            PermissionRisk::High,
+            PermissionRisk::Normal,
         ));
     }
     if permission.starts_with("fs:") {

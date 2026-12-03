@@ -33,59 +33,37 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
-      product_matrix: ${{ steps.products.outputs.product_matrix }}
 
     steps:
-      - name: Resolve requested platforms
+      # 一项矩阵 = 一个 runner：该平台/目标的测试、三个产品的构建形态检查、
+      # webview 变体与 Windows 探针都在这个 runner 内顺序执行，共享同一份
+      # 依赖、target 目录和 sccache —— 与 release.yml 的「按平台一个 runner、
+      # products 在 runner 内循环」保持一致。原来是 test / product-check /
+      # webview-check / windows-rdp-probe 各占 runner，bootstrap、NASM 和
+      # sccache 每次都要重装一遍，PR 上光装依赖就要多等好几分钟。
+      #
+      # Windows 的 x64 / x86 是两个独立目标，各自独占 runner（同 release 的
+      # windows-x64 / win32）：x86 只做 navop 的构建形态检查、不跑测试
+      # （script/test-windows.ps1 固定 `vcvarsall x64` + `cargo test --all`）。
+      - name: Resolve platform matrix
         id: matrix
         env:
           REQUESTED_PLATFORM: ${{ inputs.platform }}
         run: |
           set -euo pipefail
           platform="${REQUESTED_PLATFORM:-all}"
-          linux='{"target":"x86_64-unknown-linux-gnu","run_on":"ubuntu-latest","platform":"linux"}'
-          windows='{"target":"x86_64-pc-windows-msvc","run_on":"windows-2022","platform":"windows"}'
-          macos='{"target":"aarch64-apple-darwin","run_on":"macos-26","platform":"macos"}'
+          macos_arm64='{"target":"aarch64-apple-darwin","os":"macos-26","public_label":"macos-arm64","platform":"macos","products":"navop navop-shell navop-data","tests":"true"}'
+          linux_x64='{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-latest","public_label":"linux-x64","platform":"linux","products":"navop navop-shell navop-data","tests":"true"}'
+          windows_x64='{"target":"x86_64-pc-windows-msvc","os":"windows-2022","public_label":"windows-x64","platform":"windows","products":"navop navop-shell navop-data","tests":"true"}'
+          windows_x86='{"target":"i686-pc-windows-msvc","os":"windows-2022","public_label":"windows-x86","platform":"windows","products":"navop","tests":"false"}'
           case "$platform" in
-            all) matrix="[$macos,$linux,$windows]" ;;
-            linux) matrix="[$linux]" ;;
-            windows) matrix="[$windows]" ;;
-            macos) matrix="[$macos]" ;;
+            all) matrix="[$macos_arm64,$linux_x64,$windows_x64,$windows_x86]" ;;
+            macos) matrix="[$macos_arm64]" ;;
+            linux) matrix="[$linux_x64]" ;;
+            windows) matrix="[$windows_x64,$windows_x86]" ;;
             *) echo "::error::Unsupported platform: $platform"; exit 1 ;;
           esac
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-
-      # 产品检查是「一个产品 × 一个目标」一条，矩阵项比测试矩阵多得多，
-      # 所以单独按 REQUESTED_PLATFORM 裁剪，让 workflow_dispatch 选单个平台时
-      # 只跑该平台的三条。
-      - name: Resolve product check matrix
-        id: products
-        env:
-          REQUESTED_PLATFORM: ${{ inputs.platform }}
-        run: |
-          set -euo pipefail
-          platform="${REQUESTED_PLATFORM:-all}"
-          navop_linux='{"product":"navop","target":"x86_64-unknown-linux-gnu","run_on":"ubuntu-latest","platform":"linux","args":""}'
-          navop_macos='{"product":"navop","target":"aarch64-apple-darwin","run_on":"macos-26","platform":"macos","args":""}'
-          navop_win_x64='{"product":"navop","target":"x86_64-pc-windows-msvc","run_on":"windows-2022","platform":"windows","args":"--features windows-native-rdp"}'
-          navop_win_x86='{"product":"navop","target":"i686-pc-windows-msvc","run_on":"windows-2022","platform":"windows","args":"--no-default-features --features wasm-components,windows-native-rdp"}'
-          shell_linux='{"product":"navop-shell","target":"x86_64-unknown-linux-gnu","run_on":"ubuntu-latest","platform":"linux","args":""}'
-          shell_macos='{"product":"navop-shell","target":"aarch64-apple-darwin","run_on":"macos-26","platform":"macos","args":""}'
-          shell_win='{"product":"navop-shell","target":"x86_64-pc-windows-msvc","run_on":"windows-2022","platform":"windows","args":""}'
-          data_linux='{"product":"navop-data","target":"x86_64-unknown-linux-gnu","run_on":"ubuntu-latest","platform":"linux","args":""}'
-          data_macos='{"product":"navop-data","target":"aarch64-apple-darwin","run_on":"macos-26","platform":"macos","args":""}'
-          data_win='{"product":"navop-data","target":"x86_64-pc-windows-msvc","run_on":"windows-2022","platform":"windows","args":""}'
-          linux="[$navop_linux,$shell_linux,$data_linux]"
-          macos="[$navop_macos,$shell_macos,$data_macos]"
-          windows="[$navop_win_x64,$navop_win_x86,$shell_win,$data_win]"
-          case "$platform" in
-            all) product_matrix="[$navop_linux,$navop_macos,$navop_win_x64,$navop_win_x86,$shell_linux,$shell_macos,$shell_win,$data_linux,$data_macos,$data_win]" ;;
-            linux) product_matrix="$linux" ;;
-            windows) product_matrix="$windows" ;;
-            macos) product_matrix="$macos" ;;
-            *) echo "::error::Unsupported platform: $platform"; exit 1 ;;
-          esac
-          echo "product_matrix=$product_matrix" >> "$GITHUB_OUTPUT"
 
   # 发布 PR 只改 CHANGELOG + 版本号，跑全平台测试没有意义：这一层只做分类，
   # 并在判定为发布改动时就地校验 changelog 与版本号；其余 PR 照旧跑全量测试。
@@ -112,18 +90,27 @@ jobs:
             echo "release_only=false" >> "$GITHUB_OUTPUT"
           fi
 
+  # 每个平台/目标一个 job：顺序跑「测试 → 三个产品的构建形态检查 →
+  # embedded-webview 变体 → Windows 探针」，共享同一份依赖解析、NASM、
+  # MSVC 环境与 sccache，省掉每个 job 重新 bootstrap / 装 sccache 的开销。
+  # 三个产品都带同一个 `--target`，因此落在同一个 `target/<triple>/` 目录，
+  # 第二个、第三个产品只重编与自身 feature 相关的编译单元。
+  #
   # PR 快车道：Linux 跑完整 `cargo test --all`；macOS / Windows 的 workspace
   # 只做 `cargo check --workspace --all-targets`（含测试目标），不链接、不跑测试。
   # 完整三平台测试在 push main 与 workflow_dispatch 时执行。
-  test:
-    name: Test (${{ matrix.platform }}, ${{ matrix.target }})
+  build:
+    name: CI (${{ matrix.public_label }})
     needs: [prepare, classify]
     if: ${{ needs.classify.outputs.release_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
-    runs-on: ${{ matrix.run_on }}
+    runs-on: ${{ matrix.os }}
+    # 测试与三个产品的构建形态检查串行执行，最长的是 macOS 全量测试（约 35min）
+    # 加上三个产品 check；冷启动 sccache 也在这个预算里。
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v7
       # gpui 单个 crate 的 rustc 命令行在 Windows 上约 35K 字符（大量
@@ -148,7 +135,7 @@ jobs:
           $nasmDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           nasm -v
       - name: Test release packaging
-        if: ${{ matrix.run_on == 'ubuntu-latest' }}
+        if: ${{ matrix.platform == 'linux' }}
         run: node --test script/test-release-packaging.mjs
       # 跟随上游 GPUI 使用 Rust 1.100；Windows 保留短构建路径，避免触发
       # CreateProcess 的 32,767 字符上限。
@@ -159,7 +146,7 @@ jobs:
           toolchain: 1.100.0
           cache: false
       # sccache 只是构建加速器：GitHub Release CDN 偶发 504 会让下载安装失败，
-      # 此时必须退化成无缓存构建，而不是让整个测试 job 失败。
+      # 此时必须退化成无缓存构建，而不是让整个 job 失败。
       - name: Setup sccache
         id: sccache
         uses: mozilla-actions/sccache-action@v0.0.10
@@ -208,274 +195,131 @@ jobs:
       - name: Install lrzsz on macOS
         if: ${{ matrix.platform == 'macos' }}
         run: brew list lrzsz >/dev/null 2>&1 || brew install lrzsz
+      # extension 的契约测试要调用 `wasm-tools` 二进制；只有真正跑 `cargo test --all`
+      # 的 runner 才需要它（linux 始终跑；macOS / Windows x64 仅在非 PR 时跑）。
       - name: Cache wasm-tools
-        if: ${{ matrix.platform == 'linux' || github.event_name != 'pull_request' }}
+        if: ${{ matrix.tests == 'true' && (matrix.platform == 'linux' || github.event_name != 'pull_request') }}
         uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/wasm-tools*
           key: wasm-tools-1.251.0-${{ runner.os }}
       - name: Install wasm-tools
-        if: ${{ matrix.platform == 'linux' || github.event_name != 'pull_request' }}
+        if: ${{ matrix.tests == 'true' && (matrix.platform == 'linux' || github.event_name != 'pull_request') }}
         shell: bash
         run: |
           set -euo pipefail
           wasm-tools --version >/dev/null 2>&1 || cargo install wasm-tools --locked --version 1.251.0
+      - name: Configure MSVC environment
+        if: ${{ matrix.platform == 'windows' }}
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ contains(matrix.target, 'i686') && 'x86' || 'x64' }}
       - name: Test Linux
         if: ${{ matrix.platform == 'linux' }}
         run: |
           cargo test --all
-      - name: Configure MSVC environment (PR check)
-        if: ${{ matrix.platform == 'windows' && github.event_name == 'pull_request' }}
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
       # PR 快车道：macOS / Windows 的 workspace 只编译（含测试目标），不链接、不跑测试。
       # 完整测试仍在 Linux 以及 push main / 手动触发时跑三平台。
       - name: Check the workspace (PR fast lane)
-        if: ${{ github.event_name == 'pull_request' && matrix.platform != 'linux' }}
+        if: ${{ github.event_name == 'pull_request' && matrix.platform != 'linux' && matrix.tests == 'true' }}
         run: cargo check --workspace --all-targets
       - name: Test Windows
-        if: ${{ matrix.platform == 'windows' && github.event_name != 'pull_request' }}
+        if: ${{ matrix.platform == 'windows' && matrix.tests == 'true' && github.event_name != 'pull_request' }}
         shell: pwsh
         run: ./script/test-windows.ps1
       - name: Test MacOS
         if: ${{ matrix.platform == 'macos' && github.event_name != 'pull_request' }}
         run: |
           cargo test --all
+      # 发版矩阵（.github/workflows/release.yml）是「一个产品 × 一个目标」各自编译：
+      # 每个 runner 只带自己那一个产品，extension-runtime 之类共享 crate 的 feature
+      # 就按该产品的特性集求值。而 `cargo test --all` 会把整个 workspace 的特性
+      # 合并求值，于是「某个产品单独构建时这段代码没有调用者 / 这个 feature 不存在」
+      # 这类问题只有在发版时才炸：beta.1 的 `navop ... does not contain these
+      # features`、beta.2 的 navop-data 未门控终端视图、beta.3 的 install_flow
+      # 死代码都是这一类。
+      #
+      # 这里沿用 release.yml 的 products 列表，在同一 runner 内逐产品 check，
+      # 参数也抄自 release.yml 的构建步骤（独立产品不传 feature；navop 的 win32 是
+      # 「默认集减去 shell-plugins」）。只把 `cargo build --release` 换成
+      # `cargo check`：feature 门控、未使用导入、死代码在 check 阶段就会带着
+      # `-D warnings` 报错，代价比完整构建小一个量级。
+      # 覆盖 linux x64 / macOS arm64 / Windows x64（+ navop 的 win32）这几个
+      # 真正出过问题的形态；macOS x64 与 linux arm64 只是同一份代码换目标，暂不重复。
+      #
+      # Windows 必须走 PowerShell：Git Bash 的 PATH 里 `link.exe` 是 GNU coreutils
+      # 的 `link`，会把 MSVC 的链接器盖掉（报 `/usr/bin/link: extra operand`）。
+      # `shell:` 不支持 matrix 上下文（GitHub 报 Unrecognized named-value:
+      # 'matrix'），所以按平台拆成两步，各自写死 shell。
+      - name: Check product build shapes (Windows)
+        if: ${{ matrix.platform == 'windows' }}
+        env:
+          PRODUCTS: ${{ matrix.products }}
+          TARGET: ${{ matrix.target }}
+        shell: pwsh
+        run: |
+          $products = $env:PRODUCTS.Split(" ", [StringSplitOptions]::RemoveEmptyEntries)
+          foreach ($product in $products) {
+            $cargoArgs = @()
+            if ($product -eq "navop") {
+              if ($env:TARGET -eq "i686-pc-windows-msvc") {
+                $cargoArgs = @("--no-default-features", "--features", "wasm-components,windows-native-rdp")
+              }
+              else {
+                $cargoArgs = @("--features", "windows-native-rdp")
+              }
+            }
+            Write-Host "::group::cargo check -p $product --target $env:TARGET"
+            cargo check --locked -p $product --target $env:TARGET @cargoArgs
+            $exitCode = $LASTEXITCODE
+            Write-Host "::endgroup::"
+            if ($exitCode -ne 0) {
+              throw "cargo check failed for $product with exit code $exitCode"
+            }
+          }
+      - name: Check product build shapes (Unix)
+        if: ${{ matrix.platform != 'windows' }}
+        env:
+          PRODUCTS: ${{ matrix.products }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r -a products <<< "$PRODUCTS"
+          for product in "${products[@]}"; do
+            echo "::group::cargo check -p $product --target ${{ matrix.target }}"
+            cargo check --locked -p "$product" --target "${{ matrix.target }}"
+            echo "::endgroup::"
+          done
+      # 默认构建（三平台一致）不带 `embedded-webview`：它的宿主 WebView 在 Linux 上
+      # 无法随发布包提供（原因见 crates/navop_app/Cargo.toml）。`cargo test --all` 编的正是
+      # 这个默认形态，所以「显式打开该 feature」的那一半反而没有地方会编到 —— 顺带在
+      # Linux runner 上补一次 check，免得它悄悄腐烂到有人真要用时才发现。
+      # 依赖 `script/bootstrap` 装上的 webkit2gtk-4.1 开发包。
+      - name: Check the opt-in embedded webview feature
+        if: ${{ matrix.platform == 'linux' }}
+        run: |
+          set -euo pipefail
+          cargo check -p ai_chat_view --features embedded-webview --tests
+          cargo check -p navop_app --features embedded-webview
+      # 探针只验证 Windows 打包形态，PR 阶段交给上面的构建形态检查；完整探针留在
+      # main / 手动触发。禁用 sccache：探针用 MSVC 生成的 ATL shim 走 cargo 构建，
+      # 保持与独立 job 时期相同的无包装器环境。
+      - name: Build Windows RDP toolchain probe
+        if: ${{ matrix.platform == 'windows' && github.event_name != 'pull_request' }}
+        shell: pwsh
+        env:
+          RUSTC_WRAPPER: ""
+        run: >-
+          ./script/build-windows-rdp-probe.ps1
+          -Target "${{ matrix.target }}"
       - name: Show sccache statistics
         if: always()
         shell: bash
         run: sccache --show-stats || true
 
-  # 默认构建（三平台一致）不带 `embedded-webview`：它的宿主 WebView 在 Linux 上
-  # 无法随发布包提供（原因见 crates/navop_app/Cargo.toml）。`cargo test --all` 编的正是这个
-  # 默认形态，所以「显式打开该 feature」的那一半反而没有地方会编到 —— 单独一个 job
-  # 补一次 check，免得它悄悄腐烂到有人真要用时才发现；独立成 job 是为了和上面的
-  # 全量测试并行，不占关键路径。
-  # 本 job 依赖 `script/install-linux.sh` 装上的 webkit2gtk-4.1 开发包。
-  webview-check:
-    name: Linux opt-in features
-    needs: [classify]
-    if: ${{ needs.classify.outputs.release_only != 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      # 跟随上游 GPUI 使用 Rust 1.100；Windows 保留短构建路径，避免触发
-      # CreateProcess 的 32,767 字符上限。
-      - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: 1.100.0
-          cache: false
-      - name: Setup sccache
-        id: sccache
-        uses: mozilla-actions/sccache-action@v0.0.10
-        continue-on-error: true
-      - name: Initialize sccache
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ steps.sccache.outcome }}" != "success" ]; then
-            echo "::warning::sccache 安装失败，本次构建退化为无编译器缓存"
-            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          # GHA cache 后端偶发 ServerBusy（例如 "Egress is over the account
-          # limit."），sccache 启动失败时降级为无缓存构建，避免 job 直接挂掉。
-          sccache_started=0
-          for attempt in 1 2 3; do
-            if sccache --start-server; then sccache_started=1; break; fi
-            echo "::warning::sccache 启动失败（第 $attempt 次），10 秒后重试"
-            sleep 10
-          done
-          if [ "$sccache_started" != "1" ]; then
-            echo "::warning::sccache 缓存后端不可用，本次构建退化为无编译器缓存"
-            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          sccache --zero-stats
-      - name: Restore shared Cargo inputs
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-          key: navop-cargo-inputs-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            navop-cargo-inputs-v1-${{ runner.os }}-
-      - name: Install system dependencies
-        run: script/bootstrap
-      - name: Check the opt-in embedded webview feature
-        run: |
-          set -euo pipefail
-          cargo check -p ai_chat_view --features embedded-webview --tests
-          cargo check -p navop_app --features embedded-webview
-
-  # 发版矩阵（.github/workflows/release.yml）是「一个产品 × 一个目标」各自编译：
-  # 每个 job 只带自己那一个产品，extension-runtime 之类共享 crate 的 feature 就按
-  # 该产品的特性集求值。而 `cargo test --all` 会把整个 workspace 的特性合并求值，
-  # 于是「某个产品单独构建时这段代码没有调用者 / 这个 feature 不存在」这类问题
-  # 只有在发版时才炸：beta.1 的 `navop ... does not contain these features`、
-  # beta.2 的 navop-data 未门控终端视图、beta.3 的 install_flow 死代码都是这一类。
-  #
-  # 这里按发版矩阵逐产品、逐目标编译一次，参数抄自 release.yml 的构建步骤
-  # （独立产品不传 feature；navop 的 win32 是「默认集减去 shell-plugins」）。
-  # 只把 `cargo build --release` 换成 `cargo check`：feature 门控、未使用导入、
-  # 死代码在 check 阶段就会带着 `-D warnings` 报错，代价比完整构建小一个量级。
-  # 覆盖 linux x64 / macOS arm64 / Windows x64（+ navop 的 win32）这几个
-  # 真正出过问题的形态；macOS x64 与 linux arm64 只是同一份代码换目标，暂不重复。
-  product-check:
-    name: Build shape (${{ matrix.product }} / ${{ matrix.target }})
-    needs: [prepare, classify]
-    if: ${{ needs.classify.outputs.release_only != 'true' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.prepare.outputs.product_matrix) }}
-    runs-on: ${{ matrix.run_on }}
-    steps:
-      - uses: actions/checkout@v7
-      # 同 test job：gpui 的 rustc 命令行在 Windows 上超过 32,767 字符上限，
-      # 冷编译会以 `os error 206` 失败，这里也把 target 目录换到短路径。
-      - name: Shorten Windows build paths
-        if: ${{ matrix.platform == 'windows' }}
-        shell: pwsh
-        run: echo "CARGO_TARGET_DIR=D:\t" >> $env:GITHUB_ENV
-      - name: Install NASM
-        if: ${{ matrix.platform == 'windows' }}
-        shell: pwsh
-        run: |
-          choco install nasm --no-progress --yes
-          $nasmDir = Join-Path $env:ProgramFiles "NASM"
-          $nasmExe = Join-Path $nasmDir "nasm.exe"
-          if (-not (Test-Path -LiteralPath $nasmExe -PathType Leaf)) {
-            throw "NASM executable was not found at '$nasmExe'"
-          }
-          $env:Path = "$nasmDir;$env:Path"
-          $nasmDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          nasm -v
-      - name: Configure MSVC environment
-        if: ${{ matrix.platform == 'windows' }}
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: ${{ contains(matrix.target, 'i686') && 'x86' || 'x64' }}
-      # 跟随上游 GPUI 使用 Rust 1.100；Windows 保留短构建路径，避免触发
-      # CreateProcess 的 32,767 字符上限。
-      - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          target: ${{ matrix.target }}
-          toolchain: 1.100.0
-          cache: false
-      - name: Setup sccache
-        id: sccache
-        uses: mozilla-actions/sccache-action@v0.0.10
-        continue-on-error: true
-      - name: Initialize sccache
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ steps.sccache.outcome }}" != "success" ]; then
-            echo "::warning::sccache 安装失败，本次构建退化为无编译器缓存"
-            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          # GHA cache 后端偶发 ServerBusy（例如 "Egress is over the account
-          # limit."），sccache 启动失败时降级为无缓存构建，避免 job 直接挂掉。
-          sccache_started=0
-          for attempt in 1 2 3; do
-            if sccache --start-server; then sccache_started=1; break; fi
-            echo "::warning::sccache 启动失败（第 $attempt 次），10 秒后重试"
-            sleep 10
-          done
-          if [ "$sccache_started" != "1" ]; then
-            echo "::warning::sccache 缓存后端不可用，本次构建退化为无编译器缓存"
-            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          sccache --show-stats || true
-      - name: Restore shared Cargo inputs
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-          key: navop-cargo-inputs-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            navop-cargo-inputs-v1-${{ runner.os }}-
-            release-cargo-inputs-${{ runner.os }}-${{ matrix.target }}-
-      - name: Install system dependencies
-        if: ${{ matrix.platform != 'windows' }}
-        run: script/bootstrap
-      # Windows 必须走 PowerShell：Git Bash 的 PATH 里 `link.exe` 是 GNU coreutils 的
-      # `link`，会把 MSVC 的链接器盖掉（报 `/usr/bin/link: extra operand`）。
-      # `shell:` 不支持 matrix 上下文（GitHub 报 Unrecognized named-value: 'matrix'），
-      # 所以按平台拆成两步，各自写死 shell。
-      - name: Check the product build shape (Windows)
-        if: ${{ matrix.platform == 'windows' }}
-        shell: pwsh
-        run: cargo check --locked -p ${{ matrix.product }} --target ${{ matrix.target }} ${{ matrix.args }}
-      - name: Check the product build shape
-        if: ${{ matrix.platform != 'windows' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo check --locked -p ${{ matrix.product }} --target ${{ matrix.target }} ${{ matrix.args }}
-
-  windows-rdp-probe:
-    name: Windows RDP probe (${{ matrix.target }})
-    needs: [classify]
-    # 探针只验证 Windows 打包形态，PR 阶段交给 product-check；完整探针留在 main / 手动。
-    if: >-
-      ${{
-        github.event_name != 'pull_request' &&
-        (inputs.platform == '' ||
-         inputs.platform == 'all' ||
-         inputs.platform == 'windows') &&
-        needs.classify.outputs.release_only != 'true'
-      }}
-    runs-on: windows-2022
-    env:
-      RUSTC_WRAPPER: ""
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          - x86_64-pc-windows-msvc
-          - i686-pc-windows-msvc
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install NASM
-        shell: pwsh
-        run: |
-          choco install nasm --no-progress --yes
-          $nasmDir = Join-Path $env:ProgramFiles "NASM"
-          $nasmExe = Join-Path $nasmDir "nasm.exe"
-          if (-not (Test-Path -LiteralPath $nasmExe -PathType Leaf)) {
-            throw "NASM executable was not found at '$nasmExe'"
-          }
-          $env:Path = "$nasmDir;$env:Path"
-          $nasmDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          nasm -v
-      # 跟随上游 GPUI 使用 Rust 1.100；Windows 保留短构建路径，避免触发
-      # CreateProcess 的 32,767 字符上限。
-      - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          target: ${{ matrix.target }}
-          toolchain: 1.100.0
-          cache: false
-      - name: Build ATL/MSVC probe
-        shell: pwsh
-        run: >-
-          ./script/build-windows-rdp-probe.ps1
-          -Target "${{ matrix.target }}"
-
   ci-gate:
     name: CI gate
-    needs: [prepare, classify, test, product-check, webview-check, windows-rdp-probe]
+    needs: [prepare, classify, build]
     if: always()
     runs-on: ubuntu-latest
     steps:

@@ -4,12 +4,13 @@ pub const SHELL_INTEGRATION_FAILED_MARKER: &[u8] = b"\x1b]1337;ShellIntegrationF
 const SHELL_INTEGRATION_BOOTSTRAP_MARKER: &[u8] = b"\x1b]1337;ShellIntegrationBootstrap=1\x07";
 pub(crate) const SHELL_INTEGRATION_BOOTSTRAP_COMMAND: &[u8] = b" _ONETCLI_RUNTIME_SETUP=1; : __ONETCLI_RUNTIME_SETUP_1; [[ -n \"${ZSH_VERSION:-}\" ]] && eval 'zshaddhistory_functions+=(__onetcli_suppress_runtime_history); __onetcli_suppress_runtime_history() { [[ \"${1:-}\" == *__ONETCLI_RUNTIME_SETUP_1* ]] && return 1; return 0 }'; printf '\\033]1337;ShellIntegrationBootstrap=1\\007'\r";
 
-/// 注入命令回显的开头（[`runtime_shell_integration_command`] 以空格开头）。
+/// 完整注入命令回显的开头（[`runtime_shell_integration_command`] 以空格开头）。
 ///
-/// 握手静默期里，PTY 会先把我们注入的那整行命令回显出来，然后才执行它。回显
-/// 前面的内容才是真正的首屏输出（pam_motd 打印的登录 banner / 欢迎信息），
-/// 它只是在静默期里被连带吞掉了；握手完成时可以按这个前缀切出来还回去。
+/// 完整注入阶段，PTY 会先把我们注入的那整行命令回显出来，然后才执行它。回显
+/// 前面可能还有握手期间尚未转发的真实首屏输出，完成时可以按这个前缀切出来还回去。
 const RUNTIME_SETUP_ECHO_PREFIX: &[u8] = b" _ONETCLI_RUNTIME_SETUP=1";
+/// 注入命令里的私有哨兵；只用于逐行剔掉命令回显，不依赖提示符或前导空格。
+const RUNTIME_SETUP_COMMAND_SENTINEL: &[u8] = b"__ONETCLI_RUNTIME_SETUP_1";
 
 /// 最后一个完整行的结束位置；末尾没有换行的半行（注入前的旧提示符）会被丢掉。
 fn last_complete_line_end(bytes: &[u8]) -> usize {
@@ -20,7 +21,7 @@ fn last_complete_line_end(bytes: &[u8]) -> usize {
         .unwrap_or(0)
 }
 
-/// 从静默缓冲中切出 bootstrap/注入命令回显之前的真实首屏输出。
+/// 从完整注入命令的静默缓冲中切出回显之前的真实首屏输出。
 /// 回显前的半行旧提示符会被丢掉；缓冲已截断时不做不完整还原。
 fn restore_pre_echo_output(suppressed: &[u8], marker_start: usize, overflowed: bool) -> Vec<u8> {
     if overflowed {
@@ -32,6 +33,26 @@ fn restore_pre_echo_output(suppressed: &[u8], marker_start: usize, overflowed: b
             suppressed[..keep].to_vec()
         })
         .unwrap_or_default()
+}
+
+/// Bootstrap 阶段恢复首屏输出，只剔除命令回显所在行。
+///
+/// PTY 可能在 shell 启动脚本打印 MOTD 之前就回显 Bootstrap 命令，也可能因远端
+/// `stty -echo` 完全不回显。首屏内容因此既可能出现在回显前，也可能出现在回显后；
+/// 不能只按回显位置截断，否则 Ubuntu 的 MOTD 仍会被吞掉（issue #673）。
+fn restore_bootstrap_output(suppressed: &[u8], marker_start: usize, overflowed: bool) -> Vec<u8> {
+    if overflowed {
+        return Vec::new();
+    }
+    let complete_end = last_complete_line_end(&suppressed[..marker_start]);
+    let complete_output = &suppressed[..complete_end];
+    let mut restored = Vec::with_capacity(complete_output.len());
+    for line in complete_output.split_inclusive(|byte| *byte == b'\n') {
+        if find_subslice(line, RUNTIME_SETUP_COMMAND_SENTINEL).is_none() {
+            restored.extend_from_slice(line);
+        }
+    }
+    restored
 }
 
 fn ansi_c_quote(input: &str) -> String {
@@ -261,7 +282,7 @@ impl RuntimeShellIntegration {
                 else {
                     return FilteredShellOutput::Suppressed;
                 };
-                let data = restore_pre_echo_output(suppressed, marker_start, *overflowed);
+                let data = restore_bootstrap_output(suppressed, marker_start, *overflowed);
                 self.phase = RuntimeShellIntegrationPhase::BootstrapReady;
                 FilteredShellOutput::BootstrapReady { data }
             }
@@ -736,6 +757,54 @@ mod tests {
                 b"user@host:~$  _ONETCLI_RUNTIME_SETUP=1; : __ONETCLI_RUNTIME_SETUP_1; printf \
                   '\\033]1337;ShellIntegrationBootstrap=1\\007'\r\n\
                   \x1b]1337;ShellIntegrationBootstrap=1\x07"
+                    .to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn bootstrap_restore_keeps_motd_that_arrives_after_command_echo() {
+        let mut integration = RuntimeShellIntegration::new(true);
+        integration.begin_bootstrap();
+
+        let motd = b"Welcome to Ubuntu 24.04.5 LTS (GNU/Linux 7.0.0-44-generic x86_64)\r\n\
+                     \r\n\
+                     26 updates can be applied immediately.\r\n\
+                     Last login: Thu Dec  3 09:01:15 2026 from 127.0.0.1\r\n";
+        // The PTY can echo the bootstrap command immediately, before shell startup
+        // scripts finish printing MOTD. Only the echoed command itself must be
+        // suppressed; legitimate first-screen output after it must survive.
+        assert_eq!(
+            FilteredShellOutput::BootstrapReady {
+                data: motd.to_vec()
+            },
+            integration.filter_output(
+                b"user@host:~$  _ONETCLI_RUNTIME_SETUP=1; : __ONETCLI_RUNTIME_SETUP_1; printf \
+                  '\\033]1337;ShellIntegrationBootstrap=1\\007'\r\n\
+                  Welcome to Ubuntu 24.04.5 LTS (GNU/Linux 7.0.0-44-generic x86_64)\r\n\
+                  \r\n\
+                  26 updates can be applied immediately.\r\n\
+                  Last login: Thu Dec  3 09:01:15 2026 from 127.0.0.1\r\n\
+                  user@host:~$ \x1b]1337;ShellIntegrationBootstrap=1\x07"
+                    .to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn bootstrap_restore_keeps_motd_when_shell_does_not_echo_command() {
+        let mut integration = RuntimeShellIntegration::new(true);
+        integration.begin_bootstrap();
+
+        assert_eq!(
+            FilteredShellOutput::BootstrapReady {
+                data: b"Welcome to Ubuntu 24.04.5 LTS\r\nLast login: Thu Dec  3 09:01:15 2026\r\n"
+                    .to_vec()
+            },
+            integration.filter_output(
+                b"Welcome to Ubuntu 24.04.5 LTS\r\n\
+                  Last login: Thu Dec  3 09:01:15 2026\r\n\
+                  user@host:~$ \x1b]1337;ShellIntegrationBootstrap=1\x07"
                     .to_vec()
             )
         );

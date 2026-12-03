@@ -71,7 +71,13 @@ fn live_terminal_session_id(
     let kind = kind?;
     match kind {
         TerminalConnectionKind::Local => Some(format!("local-terminal-{nonce}")),
-        TerminalConnectionKind::Ssh => connection_id.map(|id| format!("ssh-terminal-{id}-{nonce}")),
+        // 临时连接（主页快速连接、`jms://` 跳板机接管）没有保存的连接 id，但它同样是
+        // 一个正在使用的 SSH 终端；只有给出唯一会话 id 才能被 AI 工具发现，否则侧边栏
+        // AI 在会话列表里看不到这台机器，只能去读资源池里别的终端。
+        TerminalConnectionKind::Ssh => Some(match connection_id {
+            Some(id) => format!("ssh-terminal-{id}-{nonce}"),
+            None => format!("ssh-terminal-temp-{nonce}"),
+        }),
         TerminalConnectionKind::Serial | TerminalConnectionKind::Telnet => None,
     }
 }
@@ -809,6 +815,35 @@ mod tests {
         assert_eq!(
             "local-terminal-00000000-0000-0000-0000-000000000000",
             session_id
+        );
+    }
+
+    #[test]
+    fn temporary_ssh_terminal_without_a_saved_connection_id_is_exposed_to_ai_tools() {
+        let session_id =
+            live_terminal_session_id(Some(TerminalConnectionKind::Ssh), None, Uuid::nil())
+                .expect("临时连接的 SSH 终端也应暴露给 AI 工具");
+        let same_shape =
+            live_terminal_session_id(Some(TerminalConnectionKind::Ssh), None, Uuid::nil())
+                .expect("临时连接的 SSH 终端也应暴露给 AI 工具");
+        let another_nonce = live_terminal_session_id(
+            Some(TerminalConnectionKind::Ssh),
+            None,
+            Uuid::from_u128(0xdead_beef),
+        )
+        .expect("临时连接的 SSH 终端也应暴露给 AI 工具");
+
+        assert_eq!(
+            "ssh-terminal-temp-00000000-0000-0000-0000-000000000000",
+            session_id
+        );
+        assert_eq!(session_id, same_shape, "同一 nonce 的会话 id 必须稳定");
+        assert_ne!(session_id, another_nonce, "不同终端不能共用会话 id");
+
+        assert_eq!(
+            "ssh-terminal-42-00000000-0000-0000-0000-000000000000",
+            live_terminal_session_id(Some(TerminalConnectionKind::Ssh), Some(42), Uuid::nil())
+                .expect("保存连接的会话 id 格式保持不变")
         );
     }
 

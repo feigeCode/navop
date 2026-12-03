@@ -214,6 +214,47 @@ fn agent_theme_from_terminal_theme(
     )
 }
 
+/// 侧边栏 AI 用连接资源建模的前提：连接有稳定 id，能被工具按资源 id 寻址。
+///
+/// 临时连接（主页快速连接、`jms://` 跳板机接管）没有 id，资源 id 会退化成
+/// `unknown`；此时必须改用正在使用的终端资源，否则 AI 拿到的是一个不可寻址的
+/// 连接，只能去资源池里读别的终端，把别人的机器当成当前机器。
+fn sidebar_ai_saved_connection(
+    stored_connection: Option<&StoredConnection>,
+) -> Option<&StoredConnection> {
+    stored_connection.filter(|connection| connection.id.is_some())
+}
+
+/// 侧边栏 AI 这一轮用哪种资源作为默认目标。分支顺序就是优先级，单独建模是为了
+/// 让「临时连接优先用终端」这条规则能被测试钉住，而不是埋在 `if let` 链里。
+#[derive(Debug)]
+pub(crate) enum SidebarAiTarget<'a> {
+    /// 有稳定 id 的保存连接：按连接建模，活动终端由刷新器挂到连接旁边。
+    SavedConnection(&'a StoredConnection),
+    /// 没有稳定 id 的临时连接、或本地终端：按正在使用的终端建模。
+    LiveTerminal(agent_runtime::ResourceRef),
+    /// 临时连接但终端资源缺失（终端已断开）：退回连接建模，至少保留连接信息。
+    TemporaryConnection(&'a StoredConnection),
+    /// 既没有连接也没有终端：空面板。
+    Empty,
+}
+
+fn sidebar_ai_target<'a>(
+    stored_connection: Option<&'a StoredConnection>,
+    terminal_resource: Option<agent_runtime::ResourceRef>,
+) -> SidebarAiTarget<'a> {
+    match (
+        sidebar_ai_saved_connection(stored_connection),
+        terminal_resource,
+        stored_connection,
+    ) {
+        (Some(connection), _, _) => SidebarAiTarget::SavedConnection(connection),
+        (None, Some(resource), _) => SidebarAiTarget::LiveTerminal(resource),
+        (None, None, Some(connection)) => SidebarAiTarget::TemporaryConnection(connection),
+        (None, None, None) => SidebarAiTarget::Empty,
+    }
+}
+
 fn build_terminal_ai_context(
     current_connection: &StoredConnection,
     all_connections: &[StoredConnection],
@@ -789,6 +830,8 @@ pub enum TerminalSidebarEvent {
     PanelChanged(Option<SidebarPanel>),
     /// 字体大小变更
     FontSizeChanged(f32),
+    /// 行高倍率变更
+    LineHeightScaleChanged(f32),
     /// 字体变更
     FontFamilyChanged(String),
     /// 主题变更
@@ -1249,33 +1292,41 @@ impl TerminalSidebar {
         // 连接模式下 AI 的默认目标是连接；记下它的资源 id，刷新器据此把
         // 正在使用的这台终端挂到连接旁边（见 `live_terminal_resource_refresher`）。
         let mut ai_connection_resource: Option<String> = None;
-        let ai_chat_panel = if let Some(connection) = stored_connection.as_ref() {
-            let connections = load_terminal_ai_connections(cx);
-            let ai_access_levels = ai_chat_view::load_ai_access_levels(cx);
-            let (scope, catalog, mentions) =
-                build_terminal_ai_context(connection, &connections, &ai_access_levels);
-            ai_connection_resource = scope
-                .default_target
-                .as_ref()
-                .map(|target| target.resource_id.as_str().to_string());
-            cx.new(|cx| {
-                DefaultAgentChatPanel::new_sidebar_with_scope_and_catalog(
-                    scope, catalog, mentions, window, cx,
-                )
-            })
-        } else if let Some(terminal_resource) = terminal_ai_resource {
-            let connections = load_terminal_ai_connections(cx);
-            let ai_access_levels = ai_chat_view::load_ai_access_levels(cx);
-            let (scope, catalog, mentions) =
-                build_live_terminal_ai_context(terminal_resource, &connections, &ai_access_levels);
-            cx.new(|cx| {
-                DefaultAgentChatPanel::new_sidebar_with_scope_and_catalog(
-                    scope, catalog, mentions, window, cx,
-                )
-            })
-        } else {
-            cx.new(|cx| DefaultAgentChatPanel::new(window, cx))
-        };
+        let ai_chat_panel =
+            match sidebar_ai_target(stored_connection.as_ref(), terminal_ai_resource.clone()) {
+                // 保存连接与临时连接的兜底都按连接建模；活动终端由刷新器补上。
+                SidebarAiTarget::SavedConnection(connection)
+                | SidebarAiTarget::TemporaryConnection(connection) => {
+                    let connections = load_terminal_ai_connections(cx);
+                    let ai_access_levels = ai_chat_view::load_ai_access_levels(cx);
+                    let (scope, catalog, mentions) =
+                        build_terminal_ai_context(connection, &connections, &ai_access_levels);
+                    ai_connection_resource = scope
+                        .default_target
+                        .as_ref()
+                        .map(|target| target.resource_id.as_str().to_string());
+                    cx.new(|cx| {
+                        DefaultAgentChatPanel::new_sidebar_with_scope_and_catalog(
+                            scope, catalog, mentions, window, cx,
+                        )
+                    })
+                }
+                SidebarAiTarget::LiveTerminal(terminal_resource) => {
+                    let connections = load_terminal_ai_connections(cx);
+                    let ai_access_levels = ai_chat_view::load_ai_access_levels(cx);
+                    let (scope, catalog, mentions) = build_live_terminal_ai_context(
+                        terminal_resource,
+                        &connections,
+                        &ai_access_levels,
+                    );
+                    cx.new(|cx| {
+                        DefaultAgentChatPanel::new_sidebar_with_scope_and_catalog(
+                            scope, catalog, mentions, window, cx,
+                        )
+                    })
+                }
+                SidebarAiTarget::Empty => cx.new(|cx| DefaultAgentChatPanel::new(window, cx)),
+            };
 
         // 终端侧栏拿不到 AI 工作台那份宿主数据源（它长在 `WorkbenchShell` 上），
         // 不注入的话底栏只剩一颗空的「选择工作区」，分支与 Worktree 永远不出现。
@@ -1373,6 +1424,9 @@ impl TerminalSidebar {
                 }
                 settings_panel::SettingsPanelEvent::FontSizeChanged(size) => {
                     cx.emit(TerminalSidebarEvent::FontSizeChanged(*size));
+                }
+                settings_panel::SettingsPanelEvent::LineHeightScaleChanged(scale) => {
+                    cx.emit(TerminalSidebarEvent::LineHeightScaleChanged(*scale));
                 }
                 settings_panel::SettingsPanelEvent::FontFamilyChanged(family) => {
                     cx.emit(TerminalSidebarEvent::FontFamilyChanged(family.clone()));
@@ -2199,6 +2253,17 @@ impl TerminalSidebar {
         });
     }
 
+    pub fn set_line_height_scale(
+        &mut self,
+        scale: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_panel.update(cx, |panel, cx| {
+            panel.set_line_height_scale(scale, window, cx);
+        });
+    }
+
     pub fn set_font_family(
         &mut self,
         font_family: SharedString,
@@ -2857,11 +2922,11 @@ impl Render for TerminalSidebar {
 #[cfg(test)]
 mod tests {
     use super::{
-        SidebarPanel, TerminalToolDockState, activate_extension_panel,
+        SidebarAiTarget, SidebarPanel, TerminalToolDockState, activate_extension_panel,
         agent_theme_from_terminal_theme, build_live_terminal_ai_context, build_terminal_ai_context,
-        extension_panel_placement_key, take_placement_for_extension,
-        terminal_ai_system_instruction, terminal_sidebar_available_panels,
-        workspace_theme_from_terminal_colors,
+        extension_panel_placement_key, sidebar_ai_saved_connection, sidebar_ai_target,
+        take_placement_for_extension, terminal_ai_system_instruction,
+        terminal_sidebar_available_panels, workspace_theme_from_terminal_colors,
     };
     use crate::sidebar::extension_panel_state::ExtensionPanelEntry;
     use crate::sidebar::extension_panels::ExtensionPanelSpec;
@@ -2940,6 +3005,70 @@ mod tests {
         // 收缩时移除不再可用的面板
         assert!(dock.update_available_panels([SidebarPanel::Settings]));
         assert_eq!(vec![SidebarPanel::Settings], dock.panels);
+    }
+
+    #[test]
+    fn temporary_connection_is_not_used_as_a_sidebar_ai_connection_target() {
+        let mut temporary =
+            stored_connection(0, "comi-Harbor-10.241.4.160", ConnectionType::SshSftp);
+        temporary.id = None;
+        let saved = stored_connection(42, "prod", ConnectionType::SshSftp);
+
+        assert!(
+            sidebar_ai_saved_connection(Some(&temporary)).is_none(),
+            "临时连接没有稳定 id，不能作为侧边栏 AI 的默认目标"
+        );
+        assert_eq!(
+            Some(42),
+            sidebar_ai_saved_connection(Some(&saved)).and_then(|connection| connection.id)
+        );
+        assert!(sidebar_ai_saved_connection(None).is_none());
+    }
+
+    #[test]
+    fn sidebar_ai_prefers_the_live_terminal_over_a_temporary_connection() {
+        let mut temporary =
+            stored_connection(0, "comi-Harbor-10.241.4.160", ConnectionType::SshSftp);
+        temporary.id = None;
+        let saved = stored_connection(42, "prod", ConnectionType::SshSftp);
+        let live_terminal = || {
+            ResourceRef::new(
+                "ssh-terminal-temp-1",
+                ResourceKind::Terminal,
+                "comi-Harbor-10.241.4.160",
+            )
+        };
+
+        // 临时连接没有稳定 id，按连接建模只会得到不可寻址的 `unknown` 目标；
+        // 必须把正在使用的终端作为默认目标，AI 才会读这台机器。
+        assert!(
+            matches!(
+                sidebar_ai_target(Some(&temporary), Some(live_terminal())),
+                SidebarAiTarget::LiveTerminal(resource)
+                    if resource.id.as_str() == "ssh-terminal-temp-1"
+            ),
+            "临时连接必须走实时终端上下文"
+        );
+        // 保存连接仍按连接建模，活动终端由刷新器挂到连接旁边。
+        assert!(
+            matches!(
+                sidebar_ai_target(Some(&saved), Some(live_terminal())),
+                SidebarAiTarget::SavedConnection(connection) if connection.id == Some(42)
+            ),
+            "保存连接仍以连接为默认目标"
+        );
+        // 终端资源没注册成功（已断开）时才退回临时连接的连接资源。
+        assert!(
+            matches!(
+                sidebar_ai_target(Some(&temporary), None),
+                SidebarAiTarget::TemporaryConnection(_)
+            ),
+            "终端缺失时回退到连接资源"
+        );
+        assert!(matches!(
+            sidebar_ai_target(None, None),
+            SidebarAiTarget::Empty
+        ));
     }
 
     #[test]

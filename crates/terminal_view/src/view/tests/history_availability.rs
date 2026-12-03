@@ -177,6 +177,38 @@ fn suggestion_popup_opacity_travels_from_the_settings_panel_to_the_dropdown() {
 }
 
 #[test]
+fn line_height_scale_travels_from_both_settings_surfaces_to_the_renderer() {
+    let panel = include_str!("../../sidebar/settings_panel.rs");
+    assert!(panel.contains("LineHeightScaleChanged"));
+    assert!(panel.contains("line_height_scale_input_state"));
+    assert!(panel.contains("Settings.line_height_scale"));
+
+    let sidebar = include_str!("../../sidebar/mod.rs");
+    assert!(sidebar.contains("SettingsPanelEvent::LineHeightScaleChanged"));
+    assert!(sidebar.contains("TerminalSidebarEvent::LineHeightScaleChanged"));
+
+    let events = include_str!("../sidebar_events.rs");
+    assert!(events.contains("TerminalSidebarEvent::LineHeightScaleChanged("));
+    assert!(events.contains("overrides.line_height_scale = Some(scale);"));
+
+    let preferences = include_str!("../preferences.rs");
+    assert!(preferences.contains("pub fn set_line_height_scale("));
+
+    let settings = include_str!("../../settings.rs");
+    assert!(settings.contains("settings.terminal_line_height_scale = next.line_height_scale;"));
+
+    let appearance = include_str!("../appearance.rs");
+    assert!(appearance.contains("line_height_scale: f32,"));
+    assert!(appearance.contains("self.line_height_scale ="));
+
+    let renderer = include_str!("../../terminal_element.rs");
+    assert!(renderer.contains("self.font_size * self.line_height_scale"));
+
+    let shell_settings = include_str!("../../../../shell_domain/src/settings.rs");
+    assert!(shell_settings.contains("line_height_scale_item(defaults)"));
+}
+
+#[test]
 fn history_prompt_overlay_bounds_reset_origin_for_local_overlay_positioning() {
     let terminal_bounds = Bounds::new(Point::new(px(96.0), px(144.0)), size(px(800.0), px(280.0)));
 

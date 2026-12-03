@@ -1354,6 +1354,57 @@ impl DatabasePlugin for SqlitePlugin {
         }
     }
 
+    async fn list_foreign_keys(
+        &self,
+        connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<String>,
+        table: &str,
+    ) -> Result<Vec<ForeignKeyDefinition>> {
+        // SQLite 没有 information_schema，用 PRAGMA 读取；列序为
+        // id, seq, table, from, to, on_update, on_delete, match。
+        let query = format!("PRAGMA foreign_key_list('{}')", table.replace('\'', "''"));
+        let result = connection
+            .query(&query)
+            .await
+            .map_err(|e| anyhow::anyhow!("Query failed: {}", e))?;
+        let query_result = match result {
+            SqlResult::Query(query_result) => query_result,
+            SqlResult::Error(sql_error_info) => {
+                return Err(anyhow::anyhow!("Query failed: {}", sql_error_info.message));
+            }
+            SqlResult::Exec(_) => return Ok(Vec::new()),
+        };
+
+        let text = |row_index: usize, column_index: usize| {
+            crate::metadata_read::metadata_text(&query_result, row_index, column_index, "utf8mb4")
+        };
+        let mut foreign_keys: Vec<ForeignKeyDefinition> = Vec::new();
+        for row_index in 0..query_result.rows.len() {
+            let id = text(row_index, 0)?.unwrap_or_default();
+            let column = text(row_index, 3)?;
+            // `REFERENCES parent` 省略被引用列时 `to` 为 NULL，隐式指向父表主键；
+            // 回填同位置的 `from` 列名，保证 ref_columns 与 columns 等长、不错位。
+            let ref_column = text(row_index, 4)?.or_else(|| column.clone());
+            if let Some(existing) = foreign_keys.iter_mut().find(|fk| fk.name == id) {
+                // 同一约束的多列按 seq 顺序追加。
+                existing.columns.extend(column);
+                existing.ref_columns.extend(ref_column);
+                continue;
+            }
+            foreign_keys.push(ForeignKeyDefinition {
+                name: id,
+                columns: column.into_iter().collect(),
+                ref_table: text(row_index, 2)?.unwrap_or_default(),
+                ref_schema: None,
+                ref_columns: ref_column.into_iter().collect(),
+                on_delete: text(row_index, 6)?.unwrap_or_else(|| "NO ACTION".to_string()),
+                on_update: text(row_index, 5)?.unwrap_or_else(|| "NO ACTION".to_string()),
+            });
+        }
+        Ok(foreign_keys)
+    }
+
     async fn export_table_create_sql(
         &self,
         connection: &dyn DbConnection,
@@ -1969,6 +2020,104 @@ mod tests {
             .disconnect()
             .await
             .expect("sqlite should disconnect");
+    }
+
+    #[tokio::test]
+    async fn list_foreign_keys_groups_composite_constraints() {
+        let (_temp_dir, connection) = create_connection().await;
+        connection
+            .query(
+                "CREATE TABLE parent (
+                    tenant_id INTEGER NOT NULL,
+                    id INTEGER NOT NULL,
+                    PRIMARY KEY (tenant_id, id)
+                );",
+            )
+            .await
+            .expect("parent table creation should succeed");
+        connection
+            .query(
+                "CREATE TABLE child (
+                    tenant_id INTEGER NOT NULL,
+                    id INTEGER NOT NULL,
+                    parent_id INTEGER NOT NULL,
+                    PRIMARY KEY (tenant_id, id),
+                    CONSTRAINT fk_child_parent FOREIGN KEY (tenant_id, parent_id)
+                        REFERENCES parent (tenant_id, id) ON DELETE CASCADE
+                );",
+            )
+            .await
+            .expect("child table creation should succeed");
+
+        let foreign_keys = create_plugin()
+            .list_foreign_keys(&connection, "main", None, "child")
+            .await
+            .expect("foreign key listing should succeed");
+
+        assert_eq!(foreign_keys.len(), 1);
+        assert_eq!(foreign_keys[0].columns, vec!["tenant_id", "parent_id"]);
+        assert_eq!(foreign_keys[0].ref_table, "parent");
+        assert_eq!(foreign_keys[0].ref_columns, vec!["tenant_id", "id"]);
+        assert_eq!(foreign_keys[0].on_delete, "CASCADE");
+        assert_eq!(foreign_keys[0].on_update, "NO ACTION");
+        assert!(foreign_keys[0].ref_schema.is_none());
+    }
+
+    #[tokio::test]
+    async fn list_foreign_keys_fills_implicit_referenced_columns() {
+        let (_temp_dir, connection) = create_connection().await;
+        connection
+            .query("CREATE TABLE parent (id INTEGER PRIMARY KEY);")
+            .await
+            .expect("parent table creation should succeed");
+        connection
+            .query(
+                "CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent);",
+            )
+            .await
+            .expect("child table creation should succeed");
+
+        let foreign_keys = create_plugin()
+            .list_foreign_keys(&connection, "main", None, "child")
+            .await
+            .expect("foreign key listing should succeed");
+
+        assert_eq!(foreign_keys.len(), 1);
+        assert_eq!(foreign_keys[0].columns, vec!["parent_id"]);
+        // `to` 列为 NULL 时回填同位置的 `from` 列，保证与 columns 等长。
+        assert_eq!(foreign_keys[0].ref_columns, vec!["parent_id"]);
+        assert_eq!(foreign_keys[0].ref_table, "parent");
+    }
+
+    #[tokio::test]
+    async fn export_ordering_places_referenced_tables_first() {
+        let (_temp_dir, connection) = create_connection().await;
+        connection
+            .query("CREATE TABLE parent (id INTEGER PRIMARY KEY);")
+            .await
+            .expect("parent table creation should succeed");
+        connection
+            .query(
+                "CREATE TABLE child (
+                    id INTEGER PRIMARY KEY,
+                    parent_id INTEGER REFERENCES parent (id)
+                );",
+            )
+            .await
+            .expect("child table creation should succeed");
+
+        let plugin = create_plugin();
+        let tables = vec!["child".to_string(), "parent".to_string()];
+        let ordered = crate::import_export::formats::sql_table_order::order_tables_by_foreign_keys(
+            &plugin,
+            &connection,
+            "main",
+            None,
+            &tables,
+        )
+        .await;
+
+        assert_eq!(ordered, vec!["parent".to_string(), "child".to_string()]);
     }
 
     #[tokio::test]

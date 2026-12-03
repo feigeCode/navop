@@ -305,6 +305,101 @@ async fn mssql_export_query_rows(
     }
 }
 
+fn mssql_referential_action_label(action: &str) -> String {
+    action.trim().replace('_', " ")
+}
+
+/// `sys.foreign_keys` 明细查询（列顺序：约束名、列序号、列名、引用 schema、引用表、
+/// 引用列、删除动作、更新动作）。导出建表与 `list_foreign_keys` 共用，避免两处漂移。
+fn mssql_foreign_keys_sql(
+    database_identifier: &str,
+    schema_literal: &str,
+    table_literal: &str,
+) -> String {
+    format!(
+        r#"
+        SELECT
+            fk.name AS constraint_name,
+            fkc.constraint_column_id,
+            pc.name AS column_name,
+            rs.name AS referenced_schema,
+            rt.name AS referenced_table,
+            rc.name AS referenced_column,
+            fk.delete_referential_action_desc AS on_delete,
+            fk.update_referential_action_desc AS on_update
+        FROM [{database_identifier}].sys.foreign_keys fk
+        INNER JOIN [{database_identifier}].sys.tables pt
+            ON pt.object_id = fk.parent_object_id
+        INNER JOIN [{database_identifier}].sys.schemas ps
+            ON ps.schema_id = pt.schema_id
+        INNER JOIN [{database_identifier}].sys.foreign_key_columns fkc
+            ON fkc.constraint_object_id = fk.object_id
+        INNER JOIN [{database_identifier}].sys.columns pc
+            ON pc.object_id = fkc.parent_object_id
+            AND pc.column_id = fkc.parent_column_id
+        INNER JOIN [{database_identifier}].sys.tables rt
+            ON rt.object_id = fk.referenced_object_id
+        INNER JOIN [{database_identifier}].sys.schemas rs
+            ON rs.schema_id = rt.schema_id
+        INNER JOIN [{database_identifier}].sys.columns rc
+            ON rc.object_id = fkc.referenced_object_id
+            AND rc.column_id = fkc.referenced_column_id
+        WHERE ps.name = N'{schema_literal}'
+            AND pt.name = N'{table_literal}'
+        ORDER BY fk.name, fkc.constraint_column_id
+        "#
+    )
+}
+
+fn parse_mssql_foreign_keys(rows: Vec<Vec<Option<String>>>) -> Vec<ForeignKeyDefinition> {
+    let mut foreign_keys: Vec<ForeignKeyDefinition> = Vec::new();
+    for row in rows {
+        let name = mssql_export_row_value(&row, 0).unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let index = match foreign_keys
+            .iter()
+            .position(|foreign_key| foreign_key.name == name)
+        {
+            Some(index) => index,
+            None => {
+                let referenced_schema = mssql_export_row_value(&row, 3)
+                    .unwrap_or_default()
+                    .to_string();
+                foreign_keys.push(ForeignKeyDefinition {
+                    name: name.to_string(),
+                    columns: Vec::new(),
+                    ref_table: mssql_export_row_value(&row, 4)
+                        .unwrap_or_default()
+                        .to_string(),
+                    ref_schema: Some(referenced_schema).filter(|schema| !schema.is_empty()),
+                    ref_columns: Vec::new(),
+                    on_delete: mssql_referential_action_label(
+                        mssql_export_row_value(&row, 6).unwrap_or_default(),
+                    ),
+                    on_update: mssql_referential_action_label(
+                        mssql_export_row_value(&row, 7).unwrap_or_default(),
+                    ),
+                });
+                foreign_keys.len() - 1
+            }
+        };
+
+        foreign_keys[index].columns.push(
+            mssql_export_row_value(&row, 2)
+                .unwrap_or_default()
+                .to_string(),
+        );
+        foreign_keys[index].ref_columns.push(
+            mssql_export_row_value(&row, 5)
+                .unwrap_or_default()
+                .to_string(),
+        );
+    }
+    foreign_keys
+}
+
 fn mssql_comment_operation(original: &str, new: &str) -> Option<&'static str> {
     if original == new {
         None
@@ -1664,39 +1759,8 @@ impl DatabasePlugin for MsSqlPlugin {
         );
         let key_rows = mssql_export_query_rows(connection, &keys_sql).await?;
 
-        let foreign_keys_sql = format!(
-            r#"
-            SELECT
-                fk.name AS constraint_name,
-                fkc.constraint_column_id,
-                pc.name AS column_name,
-                rs.name AS referenced_schema,
-                rt.name AS referenced_table,
-                rc.name AS referenced_column,
-                fk.delete_referential_action_desc AS on_delete,
-                fk.update_referential_action_desc AS on_update
-            FROM [{database_identifier}].sys.foreign_keys fk
-            INNER JOIN [{database_identifier}].sys.tables pt
-                ON pt.object_id = fk.parent_object_id
-            INNER JOIN [{database_identifier}].sys.schemas ps
-                ON ps.schema_id = pt.schema_id
-            INNER JOIN [{database_identifier}].sys.foreign_key_columns fkc
-                ON fkc.constraint_object_id = fk.object_id
-            INNER JOIN [{database_identifier}].sys.columns pc
-                ON pc.object_id = fkc.parent_object_id
-                AND pc.column_id = fkc.parent_column_id
-            INNER JOIN [{database_identifier}].sys.tables rt
-                ON rt.object_id = fk.referenced_object_id
-            INNER JOIN [{database_identifier}].sys.schemas rs
-                ON rs.schema_id = rt.schema_id
-            INNER JOIN [{database_identifier}].sys.columns rc
-                ON rc.object_id = fkc.referenced_object_id
-                AND rc.column_id = fkc.referenced_column_id
-            WHERE ps.name = N'{schema_literal}'
-                AND pt.name = N'{table_literal}'
-            ORDER BY fk.name, fkc.constraint_column_id
-            "#
-        );
+        let foreign_keys_sql =
+            mssql_foreign_keys_sql(&database_identifier, &schema_literal, &table_literal);
         let foreign_key_rows = mssql_export_query_rows(connection, &foreign_keys_sql).await?;
 
         let checks_sql = format!(
@@ -2164,6 +2228,27 @@ impl DatabasePlugin for MsSqlPlugin {
             db_node_type: DbNodeType::Index,
             title: t!("ObjectView.named.indexes", table = table).to_string(),
         })
+    }
+
+    async fn list_foreign_keys(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<String>,
+        table: &str,
+    ) -> Result<Vec<ForeignKeyDefinition>> {
+        let schema = schema
+            .as_deref()
+            .map(str::trim)
+            .filter(|schema| !schema.is_empty())
+            .unwrap_or("dbo");
+        let database_identifier = database.replace(']', "]]");
+        let schema_literal = schema.replace('\'', "''");
+        let table_literal = table.replace('\'', "''");
+        let sql = mssql_foreign_keys_sql(&database_identifier, &schema_literal, &table_literal);
+
+        let rows = mssql_export_query_rows(connection, &sql).await?;
+        Ok(parse_mssql_foreign_keys(rows))
     }
 
     async fn list_views(
@@ -3918,6 +4003,28 @@ mod tests {
             .find(|query| query.contains("i.is_unique_constraint = 0"))
             .expect("ordinary index metadata query should be executed");
         assert!(index_query.contains("i.is_primary_key = 0"));
+    }
+
+    #[tokio::test]
+    async fn list_foreign_keys_groups_columns_by_constraint() {
+        let connection = ExportDdlConnection::new();
+        let foreign_keys = create_plugin()
+            .list_foreign_keys(&connection, "salesdb", Some("app".to_string()), "orders")
+            .await
+            .expect("SQL Server foreign keys should load");
+
+        assert_eq!(1, foreign_keys.len());
+        let foreign_key = &foreign_keys[0];
+        assert_eq!("FK_orders_customer", foreign_key.name);
+        assert_eq!(vec!["tenant_id", "order_id"], foreign_key.columns);
+        assert_eq!(Some("crm"), foreign_key.ref_schema.as_deref());
+        assert_eq!("customers", foreign_key.ref_table);
+        assert_eq!(
+            vec!["tenant_id", "customer_order_id"],
+            foreign_key.ref_columns
+        );
+        assert_eq!("CASCADE", foreign_key.on_delete);
+        assert_eq!("NO ACTION", foreign_key.on_update);
     }
 
     #[test]

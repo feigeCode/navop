@@ -2395,6 +2395,8 @@ impl DatabasePlugin for PostgresPlugin {
         table: &str,
     ) -> Result<Vec<ForeignKeyDefinition>> {
         let schema_val = schema.unwrap_or_else(|| "public".to_string());
+        // `unnest(...) WITH ORDINALITY` 在部分 PostgreSQL 兼容发行版（海量/Vastbase）
+        // 的扩展协议 Prepare 阶段会被拒绝，这里改用 `generate_subscripts` 保持可移植。
         let sql = format!(
             "SELECT \
                 c.conname AS constraint_name, \
@@ -2417,30 +2419,28 @@ impl DatabasePlugin for PostgresPlugin {
                     WHEN 'n' THEN 'SET NULL' \
                     WHEN 'd' THEN 'SET DEFAULT' \
                     ELSE '' \
-                END AS on_update, \
-                keys.ordinality \
+                END AS on_update \
              FROM pg_catalog.pg_constraint c \
              JOIN pg_catalog.pg_class source ON source.oid = c.conrelid \
              JOIN pg_catalog.pg_namespace source_ns ON source_ns.oid = source.relnamespace \
              JOIN pg_catalog.pg_class target ON target.oid = c.confrelid \
              JOIN pg_catalog.pg_namespace target_ns ON target_ns.oid = target.relnamespace \
-             JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY \
-                AS keys(source_attnum, target_attnum, ordinality) ON TRUE \
+             JOIN LATERAL generate_subscripts(c.conkey, 1) AS keys(position) ON TRUE \
              JOIN pg_catalog.pg_attribute source_att \
                 ON source_att.attrelid = source.oid \
-               AND source_att.attnum = keys.source_attnum \
+               AND source_att.attnum = c.conkey[keys.position] \
                AND source_att.attnum > 0 \
                AND NOT source_att.attisdropped \
              JOIN pg_catalog.pg_attribute target_att \
                 ON target_att.attrelid = target.oid \
-               AND target_att.attnum = keys.target_attnum \
+               AND target_att.attnum = c.confkey[keys.position] \
                AND target_att.attnum > 0 \
                AND NOT target_att.attisdropped \
              WHERE c.contype = 'f' \
                AND source_ns.nspname = '{}' \
                AND source.relname = '{}' \
                AND source.relkind IN ('r', 'p') \
-             ORDER BY c.conname, keys.ordinality",
+             ORDER BY c.conname, keys.position",
             schema_val.replace('\'', "''"),
             table.replace('\'', "''")
         );
@@ -4193,7 +4193,8 @@ mod tests {
                 .expect("queries mutex poisoned")
                 .push(query.to_string());
 
-            let rows = if query.contains("WITH ORDINALITY") && query.contains("c.contype = 'f'") {
+            let rows = if query.contains("generate_subscripts") && query.contains("c.contype = 'f'")
+            {
                 vec![
                     vec![
                         Some("fk_order_items_order".to_string()),
@@ -4203,7 +4204,6 @@ mod tests {
                         Some("tenant_id".to_string()),
                         Some("CASCADE".to_string()),
                         Some("RESTRICT".to_string()),
-                        Some("1".to_string()),
                     ],
                     vec![
                         Some("fk_order_items_order".to_string()),
@@ -4213,7 +4213,6 @@ mod tests {
                         Some("id".to_string()),
                         Some("CASCADE".to_string()),
                         Some("RESTRICT".to_string()),
-                        Some("2".to_string()),
                     ],
                 ]
             } else if query.contains("col_description(a.attrelid, a.attnum)") {
@@ -4919,8 +4918,8 @@ mod tests {
             .into_iter()
             .find(|query| query.contains("c.contype = 'f'"))
             .expect("foreign key metadata query");
-        assert!(query.contains("WITH ORDINALITY"));
-        assert!(query.contains("ORDER BY c.conname, keys.ordinality"));
+        assert!(query.contains("generate_subscripts(c.conkey, 1)"));
+        assert!(query.contains("ORDER BY c.conname, keys.position"));
     }
 
     #[tokio::test]

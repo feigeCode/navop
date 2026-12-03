@@ -502,6 +502,18 @@ Home:
     en: "Sorted by last used · not affected by group filter"
     zh-CN: "按最近使用排序 · 不受分组筛选影响"
     zh-HK: "按最近使用排序 · 不受分組篩選影響"
+  group_filter_active:
+    en: "Group filter: %{groups}"
+    zh-CN: "分组筛选：%{groups}"
+    zh-HK: "分組篩選：%{groups}"
+  group_filter_multi:
+    en: "%{count} groups"
+    zh-CN: "%{count} 个分组"
+    zh-HK: "%{count} 個分組"
+  group_filter_clear_tooltip:
+    en: "Clear group filter"
+    zh-CN: "清除分组筛选"
+    zh-HK: "清除分組篩選"
   workbench_title:
     en: "Workbench"
     zh-CN: "工作台"

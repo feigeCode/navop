@@ -137,9 +137,10 @@ Injecting ──ready marker──► Integrated                │
 - `WaitingForFirstOutput` 的首段输出可能只是 PAM/登录 banner，此时 PTY 仍可能处于非行编辑态；
   直接发送 6KB 集成脚本会被拆行或进入 `>` 续行。先发几十字节 Bootstrap 命令，等 marker
   证明交互 shell 已真正执行命令，再发送完整脚本；
-- Bootstrap 阶段会暂存输出；收到 bootstrap marker 时必须恢复命令回显之前的完整首屏行
-  （例如 Ubuntu 的 `pam_motd` 内容），只丢弃旧提示符残行和内部命令回显，否则会出现
-  “只显示 Last login、看不到 MOTD”（issue #657）；
+- Bootstrap 阶段会暂存输出；收到 bootstrap marker 时必须保留完整首屏行（例如 Ubuntu
+  的 `pam_motd` 内容），只逐行剔掉内部命令回显和末尾未完成的提示符残行。PTY 可能在
+  MOTD 前就回显 Bootstrap 命令，远端也可能设置 `stty -echo` 完全不回显，因此不能假设
+  首屏一定位于回显之前；否则仍会出现“只显示 Last login、看不到 MOTD”（issue #657/#673）；
 - `Injecting` 期间所有输出进 `suppressed` 缓冲（上限 64KB，防止挂死 shell 无限撑内存）；
 - 在缓冲中跨 chunk 搜索 `ShellIntegrationReady=1` / `ShellIntegrationFailed=1`；
   ready 后恢复转发，failed 则立即丢弃注入回显并降级 Plain；

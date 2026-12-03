@@ -2018,7 +2018,7 @@ test("Windows release validates the MSI installer with the shared validator", ()
   assert.match(validator, /\$value = \[string\]\$record\.StringData\(1\)/);
 });
 
-test("release builds use fat LTO with panic=abort and a flat 300min timeout", () => {
+test("release builds use fat LTO with panic=abort and a 300min platform timeout", () => {
   const release = read(".github/workflows/release.yml");
   assert.doesNotMatch(release, /^\s+CARGO_PROFILE_RELEASE_LTO:\s/m);
   assert.doesNotMatch(release, /^\s+CARGO_PROFILE_RELEASE_CODEGEN_UNITS:\s/m);
@@ -2481,13 +2481,33 @@ test("Windows build-shape checks run in a developer PowerShell", () => {
   // 于是 cargo check 编到 build script 时全挂（`/usr/bin/link: extra operand`）。
   // `shell:` 不支持 matrix 上下文（Unrecognized named-value: 'matrix'），
   // 所以 Windows 单独一步写死 pwsh，其余平台仍是 bash。
+  // 每个平台一个 runner 后，产品列表经 matrix.products 传进 runner，在 step 内循环。
+  const windowsShape = workflowStep(ci, "Check product build shapes (Windows)");
   assert.match(
-    ci,
-    /- name: Check the product build shape \(Windows\)\n\s+if: \$\{\{ matrix\.platform == 'windows' \}\}\n\s+shell: pwsh\n\s+run: cargo check --locked/,
+    windowsShape,
+    /if: \$\{\{ matrix\.platform == 'windows' \}\}\n\s+env:\n\s+PRODUCTS: \$\{\{ matrix\.products \}\}/,
+  );
+  assert.match(windowsShape, /shell: pwsh/);
+  assert.match(
+    windowsShape,
+    /\$env:PRODUCTS\.Split\(" ", \[StringSplitOptions\]::RemoveEmptyEntries\)/,
   );
   assert.match(
-    ci,
-    /- name: Check the product build shape\n\s+if: \$\{\{ matrix\.platform != 'windows' \}\}\n\s+shell: bash\n/,
+    windowsShape,
+    /cargo check --locked -p \$product --target \$env:TARGET @cargoArgs/,
+  );
+  assert.match(windowsShape, /if \(\$exitCode -ne 0\)/);
+
+  const unixShape = workflowStep(ci, "Check product build shapes (Unix)");
+  assert.match(
+    unixShape,
+    /if: \$\{\{ matrix\.platform != 'windows' \}\}\n\s+env:\n\s+PRODUCTS: \$\{\{ matrix\.products \}\}/,
+  );
+  assert.match(unixShape, /shell: bash/);
+  assert.match(unixShape, /read -r -a products <<< "\$PRODUCTS"/);
+  assert.match(
+    unixShape,
+    /cargo check --locked -p "\$product" --target "\$\{\{ matrix\.target \}\}"/,
   );
   assert.doesNotMatch(ci, /shell: \$\{\{ matrix\./);
 });

@@ -44,7 +44,7 @@ impl TerminalView {
         let default_font_size = px(TERMINAL_RESET_FONT_SIZE);
         let default_font_family: SharedString = default_monospace_font().into();
         let default_font_fallbacks = default_font_fallbacks();
-        let default_line_height_scale = DEFAULT_LINE_HEIGHT_SCALE;
+        let default_line_height_scale = initial_settings.line_height_scale;
         let (ssh_config, ssh_session_manager) = if live_ssh_feature_supported(live_connection_kind)
         {
             let terminal = terminal.read(cx);

@@ -170,7 +170,16 @@ impl FormatHandler for SqlFormatHandler {
     ) -> Result<ExportResult> {
         let start = Instant::now();
         let mut total_rows = 0u64;
-        let total_tables = config.tables.len();
+        // CREATE TABLE 内联外键，子表先建会引用不存在的父表，因此先按外键依赖排序。
+        let tables = super::sql_table_order::order_tables_by_foreign_keys(
+            plugin,
+            connection,
+            &config.database,
+            config.schema.as_deref(),
+            &config.tables,
+        )
+        .await;
+        let total_tables = tables.len();
         let is_streaming = progress_tx.is_some();
 
         let send_progress = |event: ExportProgressEvent| {
@@ -188,7 +197,7 @@ impl FormatHandler for SqlFormatHandler {
             header
         };
 
-        for (index, table) in config.tables.iter().enumerate() {
+        for (index, table) in tables.iter().enumerate() {
             send_progress(ExportProgressEvent::TableStart {
                 table: table.clone(),
                 table_index: index,

@@ -671,7 +671,8 @@ impl HomePage {
                         .text_color(cx.theme().muted_foreground)
                         .child(t!("Home.connection_count", count = count).to_string()),
                 )
-                .child(self.render_connection_type_filter_bar(window, cx)),
+                .child(self.render_connection_type_filter_bar(window, cx))
+                .children(self.render_group_filter_chip(cx)),
         );
         if count == 0 {
             body = body.child(self.render_empty_home(cx));
@@ -870,6 +871,7 @@ impl HomePage {
             )
             // 类型筛选平铺在标题右侧；空间不足时由筛选条自行收入「更多」。
             .child(self.render_connection_type_filter_bar(window, cx))
+            .children(self.render_group_filter_chip(cx))
             .when(show_group_menu, |row| {
                 // 展开/折叠命令归类进「分组」菜单，不再各占一个工具栏按钮（redesign §2.3/§4.3）。
                 row.child(self.render_group_menu(cx))
@@ -895,12 +897,62 @@ impl HomePage {
             .into_any_element()
     }
 
-    /// Tree 布局标题行的连接计数：与树一致，只按类型筛选与搜索词过滤。
+    /// Tree 布局标题行的连接计数：与树一致，按类型筛选、搜索词与分组筛选过滤。
     fn filtered_connection_count(&self, query: &str) -> usize {
+        let known: HashSet<i64> = self.workspaces.iter().filter_map(|w| w.id).collect();
         self.connections
             .iter()
             .filter(|conn| self.match_connection_type(conn) && self.match_connection(conn, query))
+            .filter(|conn| {
+                self.filtered_workspace_ids.is_empty()
+                    || conn.workspace_id.is_none_or(|id| {
+                        !known.contains(&id) || self.filtered_workspace_ids.contains(&id)
+                    })
+            })
             .count()
+    }
+
+    /// 当前分组筛选的展示文案：单选显示分组名，多选显示数量。
+    fn group_filter_label(&self) -> Option<String> {
+        if self.filtered_workspace_ids.is_empty() {
+            return None;
+        }
+        let names = self
+            .workspaces
+            .iter()
+            .filter(|workspace| {
+                workspace
+                    .id
+                    .is_some_and(|id| self.filtered_workspace_ids.contains(&id))
+            })
+            .map(|workspace| workspace.name.clone())
+            .collect::<Vec<_>>();
+        Some(match names.as_slice() {
+            [name] => name.clone(),
+            names => t!("Home.group_filter_multi", count = names.len()).to_string(),
+        })
+    }
+
+    /// 分组筛选激活时常驻标题行的提示条：点明当前筛选范围，点击即清除。
+    fn render_group_filter_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let label = self.group_filter_label()?;
+        let view = cx.entity();
+        Some(
+            h_flex()
+                .flex_shrink_0()
+                .child(
+                    Button::new("home-group-filter-chip")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Close)
+                        .label(t!("Home.group_filter_active", groups = label).to_string())
+                        .tooltip(t!("Home.group_filter_clear_tooltip").to_string())
+                        .on_click(move |_, _, cx| {
+                            view.update(cx, |home, cx| home.clear_workspace_filter(cx));
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_group_menu(&self, cx: &Context<Self>) -> AnyElement {

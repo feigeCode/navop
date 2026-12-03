@@ -92,7 +92,7 @@ fn composite_tarball_bytes() -> Vec<u8> {
             "name": "Shell Runner",
             "version": "1.0.0",
             "engines": { "onetcli": ">=0.0.0" },
-            "permissions": ["shell:exec"]
+            "permissions": ["fs:write:/etc/hosts"]
         }"#,
     );
     let encoder = archive.into_inner().unwrap();

@@ -216,6 +216,12 @@ impl TerminalView {
             TerminalSidebarEvent::FontSizeChanged(size) => {
                 self.set_font_size(*size, cx);
             }
+            TerminalSidebarEvent::LineHeightScaleChanged(scale) => {
+                let scale = *scale;
+                self.update_session_overrides(window, cx, move |overrides| {
+                    overrides.line_height_scale = Some(scale);
+                });
+            }
             TerminalSidebarEvent::FontFamilyChanged(family) => {
                 let family = family.clone();
                 self.update_session_overrides(window, cx, move |overrides| {

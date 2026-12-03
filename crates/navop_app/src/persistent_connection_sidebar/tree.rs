@@ -149,10 +149,24 @@ impl PersistentConnectionSidebar {
             .filter(|workspace| workspace.sidebar_collapsed)
             .filter_map(|workspace| workspace.id)
             .collect::<std::collections::HashSet<_>>();
+        // Tree 布局与卡片/列表共用工具栏的分组筛选；主页首屏概览与停靠树保持全量。
+        let group_filter = if self.home_embedded && !self.home_navigation_layout {
+            home.filtered_workspace_ids.clone()
+        } else {
+            std::collections::HashSet::new()
+        };
+        let known_workspace_ids = home
+            .workspaces
+            .iter()
+            .filter_map(|workspace| workspace.id)
+            .collect::<std::collections::HashSet<_>>();
         let mut workspaces = home
             .workspaces
             .iter()
             .enumerate()
+            .filter(|(_, workspace)| {
+                group_filter.is_empty() || workspace.id.is_none_or(|id| group_filter.contains(&id))
+            })
             .filter_map(|(position, workspace)| {
                 Some(WorkspaceNodeInput {
                     id: workspace.id?,
@@ -173,6 +187,13 @@ impl PersistentConnectionSidebar {
             .iter()
             .filter(|connection| {
                 crate::home_tab::connection_filter::match_connection_type(&type_filter, connection)
+            })
+            // 被分组筛选排除的连接不再落进「未分组」桶；孤儿连接仍按未分组展示。
+            .filter(|connection| {
+                group_filter.is_empty()
+                    || connection.workspace_id.is_none_or(|id| {
+                        !known_workspace_ids.contains(&id) || group_filter.contains(&id)
+                    })
             })
             .filter_map(|connection| {
                 let id = connection.id?;
