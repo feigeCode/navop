@@ -549,6 +549,7 @@ pub struct SshBackend {
     transfer_cancellation: ActiveTransferCancellation,
     /// 本终端会话的 X11 请求结果；不写入共享 SSH transport。
     x11_status: Option<ssh::X11ForwardingStatus>,
+    history_client: Option<Arc<tokio::sync::Mutex<ssh::RusshClient>>>,
 }
 
 pub struct SshBackendConnect {
@@ -756,6 +757,12 @@ async fn send_init_commands<C: SshChannel + ?Sized>(
 }
 
 impl SshBackend {
+    pub(crate) fn take_history_client(
+        &mut self,
+    ) -> Option<Arc<tokio::sync::Mutex<ssh::RusshClient>>> {
+        self.history_client.take()
+    }
+
     /// 用户显式触发的一次性远端清理操作。
     ///
     /// 卸载需要单独打开 exec channel，因此不能隐式塞进禁用 Shell 集成的连接流程；
@@ -777,7 +784,7 @@ impl SshBackend {
         result.map_err(add_connect_error_context)
     }
 
-    /// 真机集成测试入口：探测 + 建立裸交互 channel，返回是否请求运行时注入。
+    /// 真机集成测试入口：建立交互 channel 后探测，返回是否请求运行时注入。
     pub async fn establish_channel_for_test(
         session_manager: &Arc<SshSessionManager>,
         pty_config: &PtyConfig,
@@ -795,11 +802,9 @@ impl SshBackend {
             disable_shell_integration,
         )
         .await
-        .map(
-            |(client, channel, shell_integration_requested, _x11_status)| {
-                (client, channel, shell_integration_requested)
-            },
-        )
+        .map(|(client, channel, probe_support, _x11_status)| {
+            (client, channel, probe_support == Some(true))
+        })
     }
 
     pub async fn connect(request: SshBackendConnect) -> anyhow::Result<Self> {
@@ -856,15 +861,14 @@ impl SshBackend {
             );
         }
         let setup_started_at = Instant::now();
-        let (client, mut channel, shell_integration_requested, x11_status) =
-            Self::establish_channel(
-                &session_manager,
-                &pty_config,
-                connection_id,
-                disable_shell_integration,
-            )
-            .await
-            .map_err(add_connect_error_context)?;
+        let (client, mut channel, probe_support, x11_status) = Self::establish_channel(
+            &session_manager,
+            &pty_config,
+            connection_id,
+            disable_shell_integration,
+        )
+        .await
+        .map_err(add_connect_error_context)?;
         tracing::debug!(
             target: "terminal.ssh.setup",
             connection_id,
@@ -874,7 +878,9 @@ impl SshBackend {
         // Keep the exact transport generation with the actor so any late
         // failure report cannot invalidate a replacement published by another
         // shared consumer.
+        let history_client = probe_support.is_some().then(|| client.clone());
         let transport_client = client;
+        let shell_integration_requested = probe_support == Some(true);
 
         // 运行时 Shell Integration 会在首段有效输出后注入；裸终端可立即处理初始化命令。
         let pending_init = init_commands;
@@ -1584,12 +1590,13 @@ impl SshBackend {
             performance_metrics,
             transfer_cancellation,
             x11_status,
+            history_client,
         })
     }
 
     /// 获取一个 interactive channel，封装了"channel open 失败时失效当前 transport
     /// generation，退避后以单个裸交互 channel 重连"的有界重试逻辑。
-    /// Shell integration 通过运行时注入生效，这里只返回"是否请求了集成"。
+    /// 探测结果为 None 时，连接按单通道使用，不再额外打开远端历史通道。
     async fn establish_channel(
         session_manager: &Arc<SshSessionManager>,
         pty_config: &PtyConfig,
@@ -1598,7 +1605,7 @@ impl SshBackend {
     ) -> anyhow::Result<(
         Arc<tokio::sync::Mutex<ssh::RusshClient>>,
         ssh::RusshChannel,
-        bool,
+        Option<bool>,
         Option<ssh::X11ForwardingStatus>,
     )> {
         Self::establish_channel_with_manager(
@@ -1618,7 +1625,7 @@ impl SshBackend {
     ) -> anyhow::Result<(
         Arc<tokio::sync::Mutex<M::Client>>,
         <M::Client as SshClient>::Channel,
-        bool,
+        Option<bool>,
         Option<ssh::X11ForwardingStatus>,
     )> {
         let mut attempt = 0usize;
@@ -1626,55 +1633,24 @@ impl SshBackend {
         loop {
             let client = session_manager.client().await?;
 
-            let mut probe_killed_transport = false;
             let result = {
                 let mut guard = client.lock().await;
-                let shell_integration_requested = if plain_channel_only {
-                    false
-                } else {
-                    let requested =
-                        Self::probe_shell_integration_support(&mut *guard, connection_id).await;
-                    // 受限设备（如仅允许单个会话的嵌入式防火墙/交换机）会在探测
-                    // 通道上直接回 SSH_MSG_DISCONNECT，把整个传输层掐断。此时再
-                    // 在死 transport 上开交互通道只会得到 SendError，因此探测后
-                    // 必须先确认传输层仍然存活，死了就走降级重连。
-                    if !guard.is_connected() {
-                        probe_killed_transport = true;
-                        tracing::warn!(
-                            target: "terminal.ssh.setup",
-                            connection_id,
-                            "shell integration 探测导致传输层断开（受限设备），重建连接并跳过探测"
-                        );
-                    }
-                    requested
-                };
-                if probe_killed_transport {
-                    Err(anyhow::anyhow!(
-                        "SSH transport disconnected during shell integration probe"
-                    ))
-                } else {
-                    Self::prepare_plain_ssh_channel(&mut *guard, pty_config)
-                        .await
-                        .map(|(channel, x11_status)| {
-                            (channel, shell_integration_requested, x11_status)
-                        })
-                }
+                Self::prepare_ssh_channel(
+                    &mut *guard,
+                    pty_config,
+                    connection_id,
+                    plain_channel_only,
+                )
+                .await
             };
 
-            // 受限设备可能在「探测通道之后、交互通道打开时」才把传输层捆断：russh 会报
-            // `Error::Disconnect` / 死 transport 上的 `Error::SendError`，而此时
-            // `is_connected()` 可能仍是 true（设备的 SSH_MSG_DISCONNECT 还没落到本地状态），
-            // 单看 `probe_killed_transport` 会漏判——这正是同一台设备「有时连上、有时直接
-            // 报 Disconnected」的竞态来源。此类错误因此与 channel open 被拒同等处理：失效
-            // 该 transport generation，并用单个裸交互 channel 重连一次（重连时跳过探测）。
             match result {
-                Ok((channel, shell_integration_requested, x11_status)) => {
-                    return Ok((client, channel, shell_integration_requested, x11_status));
+                Ok((channel, probe_support, x11_status)) => {
+                    return Ok((client, channel, probe_support, x11_status));
                 }
                 Err(err)
                     if attempt < DEGRADED_RECONNECT_BACKOFFS.len()
-                        && (probe_killed_transport
-                            || is_channel_open_failure(&err)
+                        && (is_channel_open_failure(&err)
                             || is_transport_disconnect_failure(&err)) =>
                 {
                     let invalidated = session_manager.invalidate_client(&client).await;
@@ -1685,7 +1661,6 @@ impl SshBackend {
                         target: "terminal.ssh.connect",
                         attempt,
                         invalidated,
-                        probe_killed_transport,
                         backoff = ?backoff,
                         error = %err,
                         "SSH session channel 建立失败，退避后以单个裸交互 channel 重连（跳过 shell integration 探测）"
@@ -1700,77 +1675,60 @@ impl SshBackend {
         }
     }
 
-    async fn prepare_plain_ssh_channel<C: SshClient>(
+    async fn prepare_ssh_channel<C: SshClient>(
         client: &mut C,
         pty_config: &PtyConfig,
-    ) -> anyhow::Result<(C::Channel, Option<ssh::X11ForwardingStatus>)> {
+        connection_id: Option<i64>,
+        plain_channel_only: bool,
+    ) -> anyhow::Result<(C::Channel, Option<bool>, Option<ssh::X11ForwardingStatus>)> {
         let mut channel = client.open_channel().await?;
-        let x11_status = Self::start_interactive_shell(client, &mut channel, pty_config).await?;
-        Ok((channel, x11_status))
+        channel.request_pty(pty_config).await?;
+        let x11_status = Self::maybe_request_x11_forwarding(client, &mut channel).await;
+        Self::maybe_request_agent_forwarding(client, &mut channel).await;
+        if plain_channel_only {
+            channel.request_shell().await?;
+            return Ok((channel, None, x11_status));
+        }
+        // 先执行非交互 exec 可能导致 OpenSSH 清空 PAM 登录消息。
+        // 等服务端确认交互式 Shell 已启动后，再打开探测通道。
+        if !channel.request_shell_with_reply().await? {
+            return Ok((channel, None, x11_status));
+        }
+
+        let result =
+            Self::probe_shell_integration_support(client, SHELL_INTEGRATION_PROBE_TIMEOUT).await;
+        if !client.is_connected() {
+            anyhow::bail!("SSH transport disconnected during shell integration probe");
+        }
+        let probe_support = match result {
+            Ok(supported) => Some(supported),
+            Err(error) if is_transport_disconnect_failure(&error) => return Err(error),
+            Err(error) => {
+                // MaxSessions=1 的服务端可能拒绝探测通道，已建立的交互通道仍可使用。
+                tracing::warn!(
+                    target: "terminal.ssh.setup",
+                    connection_id,
+                    error = %format!("{error:#}"),
+                    "shell integration 探测失败，继续使用裸终端"
+                );
+                None
+            }
+        };
+        Ok((channel, probe_support, x11_status))
     }
 
-    /// 通过独立 exec channel 只读探测登录 shell 是否支持运行时注入。
-    /// 任何失败（open 失败 / 探测出错 / 超时）都只记 warn 日志并返回 `false`，
-    /// 不阻断 SSH 连接，也不向远端写入任何文件。
     async fn probe_shell_integration_support<C: SshClient>(
         client: &mut C,
-        connection_id: Option<i64>,
-    ) -> bool {
-        Self::probe_shell_integration_support_with_timeout(
-            client,
-            connection_id,
-            SHELL_INTEGRATION_PROBE_TIMEOUT,
-        )
-        .await
-    }
-
-    async fn probe_shell_integration_support_with_timeout<C: SshClient>(
-        client: &mut C,
-        connection_id: Option<i64>,
         timeout: Duration,
-    ) -> bool {
-        let mut probe_channel = match client.open_channel().await {
-            Ok(ch) => ch,
-            Err(err) => {
-                tracing::warn!(
-                    target: "terminal.ssh.setup",
-                    connection_id,
-                    error = %err,
-                    "打开 shell integration 探测通道失败，降级为无 integration 模式"
-                );
-                return false;
-            }
-        };
-
-        let probe_future = Self::run_shell_integration_probe(&mut probe_channel);
-        let result = match tokio::time::timeout(timeout, probe_future).await {
-            Ok(r) => r,
-            Err(_) => {
-                tracing::warn!(
-                    target: "terminal.ssh.setup",
-                    connection_id,
-                    timeout_secs = timeout.as_secs(),
-                    "shell integration 探测超时，降级为无 integration 模式"
-                );
-                let _ = probe_channel.close().await;
-                return false;
-            }
-        };
+    ) -> anyhow::Result<bool> {
+        let mut probe_channel = client.open_channel().await?;
+        let result = tokio::time::timeout(
+            timeout,
+            Self::run_shell_integration_probe(&mut probe_channel),
+        )
+        .await;
         let _ = probe_channel.close().await;
-
-        match result {
-            Ok(supported) => supported,
-            Err(err) => {
-                tracing::warn!(
-                    target: "terminal.ssh.setup",
-                    connection_id,
-                    error = %err,
-                    "shell integration 探测失败，降级为无 integration 模式（终端仍可使用，\
-                     但无 prompt hook / 命令记录）"
-                );
-                false
-            }
-        }
+        result.context("timed out waiting for the SSH shell integration probe")?
     }
 
     async fn uninstall_shell_integration_for_client<C: SshClient>(
@@ -1852,18 +1810,6 @@ impl SshBackend {
         }
     }
 
-    async fn start_interactive_shell<C: SshClient>(
-        client: &C,
-        channel: &mut C::Channel,
-        pty_config: &PtyConfig,
-    ) -> anyhow::Result<Option<ssh::X11ForwardingStatus>> {
-        channel.request_pty(pty_config).await?;
-        let x11_status = Self::maybe_request_x11_forwarding(client, channel).await;
-        Self::maybe_request_agent_forwarding(client, channel).await;
-        channel.request_shell().await?;
-        Ok(x11_status)
-    }
-
     /// 连接启用了 X11 转发时在 pty 之后、shell 之前发送 x11-req。
     /// 服务端拒绝只降级当前会话，并把检查项暴露给会话信息面板。
     async fn maybe_request_x11_forwarding<C: SshClient>(
@@ -1899,7 +1845,7 @@ impl SshBackend {
     }
 
     /// 连接启用了 ForwardAgent 时在 pty 之后、shell 之前发送 auth-agent-req。
-    /// 服务端拒绝（如 sshd 未开 AllowAgentForwarding）只告警降级，不影响终端使用。
+    /// 本地发送失败只告警，不影响终端使用。
     async fn maybe_request_agent_forwarding<C: SshClient>(client: &C, channel: &mut C::Channel) {
         if !client.forward_agent() {
             return;
@@ -1908,7 +1854,7 @@ impl SshBackend {
             tracing::warn!(
                 target: "terminal.ssh.agent",
                 error = %error,
-                "服务端拒绝 ForwardAgent 请求，本会话停用 agent 转发"
+                "ForwardAgent 请求发送失败，本会话停用 agent 转发"
             );
         }
     }
@@ -1955,6 +1901,7 @@ mod tests {
             performance_metrics: Arc::new(TerminalPerformanceMetrics::enabled()),
             transfer_cancellation: ActiveTransferCancellation::default(),
             x11_status,
+            history_client: None,
         }
     }
 
@@ -2207,6 +2154,7 @@ mod tests {
             performance_metrics: metrics.clone(),
             transfer_cancellation: ActiveTransferCancellation::default(),
             x11_status: None,
+            history_client: None,
         };
 
         TerminalBackend::write(&backend, b"direct".to_vec());
@@ -2317,6 +2265,11 @@ mod tests {
                 ));
             }
             Ok(())
+        }
+
+        async fn request_shell_with_reply(&mut self) -> Result<bool> {
+            self.request_shell().await?;
+            Ok(true)
         }
 
         async fn set_env(&mut self, _name: &str, _value: &str) -> Result<()> {
@@ -2737,73 +2690,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn establish_channel_reconnects_with_one_plain_channel_after_russh_open_failure() {
-        let (probe_channel, probe_state) = MockChannel::new(
-            [
-                ChannelEvent::Data(b"__ONETCLI_SHELL_SUPPORTED__=1\n".to_vec()),
-                ChannelEvent::Close,
-            ],
-            false,
-        );
-        let first_client = MockClient::new_with_open_error(
-            [probe_channel],
-            "Failed to open channel (AdministrativelyProhibited)",
-        );
+    async fn establish_channel_skips_auxiliary_channels_when_integration_is_disabled() {
+        let (channel, state) = MockChannel::new([], false);
+        let client = MockClient::new_disconnected_on_open_error([channel], "Disconnected");
+        let manager = MockSessionManager::new([client]);
 
-        let (fallback_channel, fallback_state) = MockChannel::new([], false);
-        let second_client = MockClient::new([fallback_channel]);
-        let manager = MockSessionManager::new([first_client, second_client]);
+        let (_client, _channel, probe_support, _x11_status) =
+            SshBackend::establish_channel_with_manager(&manager, &PtyConfig::default(), None, true)
+                .await
+                .expect("disabled integration must use only one session channel");
 
-        let (_client, _channel, shell_integration_requested, _x11_status) =
-            SshBackend::establish_channel_with_manager(
-                &manager,
-                &PtyConfig::default(),
-                Some(42),
-                false,
-            )
-            .await
-            .expect("russh open channel 错误后应以单通道模式重连");
-
-        assert!(
-            !shell_integration_requested,
-            "单通道降级后不能继续等待 OSC Shell Integration 信号"
-        );
+        assert_eq!(probe_support, None);
+        assert_eq!(manager.invalidation_count(), 0);
         assert_eq!(
-            manager.invalidation_count(),
-            1,
-            "首次失败后只应失效发生错误的 transport generation"
-        );
-        assert_eq!(
-            recorded_ops(&probe_state),
-            vec![ChannelOp::Exec, ChannelOp::Close],
-            "首次连接仍按默认配置尝试 integration 探测"
-        );
-        assert_eq!(
-            recorded_ops(&fallback_state),
-            vec![ChannelOp::RequestPty, ChannelOp::RequestShell],
-            "重连后必须把唯一 channel 直接用于交互 shell"
+            recorded_ops(&state),
+            vec![ChannelOp::RequestPty, ChannelOp::RequestShell]
         );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn establish_channel_reconnects_when_interactive_open_reports_disconnect() {
-        // 设备在探测通道之后才把传输层捆断：`is_connected()` 可能还没更新（用
-        // `new_with_open_error` 而非 `new_disconnected_on_open_error`），于是探测只降级，
-        // 真正失败的是交互通道 open，且错误是 russh 的 `Disconnected`。
-        let (probe_channel, probe_state) = MockChannel::new(
-            [
-                ChannelEvent::Data(b"__ONETCLI_SHELL_SUPPORTED__=1\n".to_vec()),
-                ChannelEvent::Close,
-            ],
-            false,
+    async fn establish_channel_keeps_shell_when_server_rejects_the_probe_channel() {
+        let (interactive_channel, interactive_state) = MockChannel::new([], false);
+        let client = MockClient::new_with_open_error(
+            [interactive_channel],
+            "Failed to open channel (AdministrativelyProhibited)",
         );
-        let first_client = MockClient::new_with_open_error([probe_channel], "Disconnected");
+        let manager = MockSessionManager::new([client]);
 
-        let (fallback_channel, fallback_state) = MockChannel::new([], false);
-        let second_client = MockClient::new([fallback_channel]);
-        let manager = MockSessionManager::new([first_client, second_client]);
-
-        let (_client, _channel, shell_integration_requested, _x11_status) =
+        let (_client, _channel, probe_support, _x11_status) =
             SshBackend::establish_channel_with_manager(
                 &manager,
                 &PtyConfig::default(),
@@ -2811,21 +2725,45 @@ mod tests {
                 false,
             )
             .await
-            .expect("交互通道 open 报 Disconnected 时应失效重建，而不是直接失败");
+            .expect("MaxSessions=1 时应保留已建立的交互通道");
 
-        assert!(
-            !shell_integration_requested,
-            "传输层断开后重连必须以纯裸终端模式建立交互通道"
+        assert_eq!(probe_support, None);
+        assert_eq!(manager.invalidation_count(), 0);
+        assert_eq!(
+            recorded_ops(&interactive_state),
+            vec![ChannelOp::RequestPty, ChannelOp::RequestShell]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn establish_channel_reconnects_when_probe_open_reports_disconnect() {
+        // 收到断开错误时，is_connected() 可能仍返回 true。
+        let (interactive_channel, interactive_state) = MockChannel::new([], false);
+        let first_client = MockClient::new_with_open_error([interactive_channel], "Disconnected");
+
+        let (fallback_channel, fallback_state) = MockChannel::new([], false);
+        let second_client = MockClient::new([fallback_channel]);
+        let manager = MockSessionManager::new([first_client, second_client]);
+
+        let (_client, _channel, probe_support, _x11_status) =
+            SshBackend::establish_channel_with_manager(
+                &manager,
+                &PtyConfig::default(),
+                Some(42),
+                false,
+            )
+            .await
+            .expect("探测通道 open 报 Disconnected 时应失效重建");
+
+        assert_eq!(probe_support, None);
         assert_eq!(
             manager.invalidation_count(),
             1,
             "应失效报 Disconnected 的 transport generation"
         );
         assert_eq!(
-            recorded_ops(&probe_state),
-            vec![ChannelOp::Exec, ChannelOp::Close],
-            "首次连接仍按默认配置尝试 integration 探测"
+            recorded_ops(&interactive_state),
+            vec![ChannelOp::RequestPty, ChannelOp::RequestShell]
         );
         assert_eq!(
             recorded_ops(&fallback_state),
@@ -2838,13 +2776,15 @@ mod tests {
     async fn establish_channel_reconnects_with_one_plain_channel_when_probe_kills_transport() {
         // 模拟华为 USG 等受限设备：探测通道 open 直接被设备回
         // SSH_MSG_DISCONNECT，传输层被一起掐断。
-        let first_client = MockClient::new_disconnected_on_open_error([], "Disconnected");
+        let (interactive_channel, _) = MockChannel::new([], false);
+        let first_client =
+            MockClient::new_disconnected_on_open_error([interactive_channel], "Disconnected");
 
         let (fallback_channel, fallback_state) = MockChannel::new([], false);
         let second_client = MockClient::new([fallback_channel]);
         let manager = MockSessionManager::new([first_client, second_client]);
 
-        let (_client, _channel, shell_integration_requested, _x11_status) =
+        let (_client, _channel, probe_support, _x11_status) =
             SshBackend::establish_channel_with_manager(
                 &manager,
                 &PtyConfig::default(),
@@ -2854,10 +2794,7 @@ mod tests {
             .await
             .expect("探测断开传输层后应以单裸通道模式重连成功");
 
-        assert!(
-            !shell_integration_requested,
-            "传输层被探测掐断后重连，必须以纯裸终端模式建立交互通道"
-        );
+        assert_eq!(probe_support, None);
         assert_eq!(
             manager.invalidation_count(),
             1,
@@ -2881,14 +2818,15 @@ mod tests {
             ],
             false,
         );
-        let mut first_client = MockClient::new([probe_channel]);
+        let (interactive_channel, _) = MockChannel::new([], false);
+        let mut first_client = MockClient::new([interactive_channel, probe_channel]);
         first_client.connected = false;
 
         let (fallback_channel, fallback_state) = MockChannel::new([], false);
         let second_client = MockClient::new([fallback_channel]);
         let manager = MockSessionManager::new([first_client, second_client]);
 
-        let (_client, _channel, shell_integration_requested, _x11_status) =
+        let (_client, _channel, probe_support, _x11_status) =
             SshBackend::establish_channel_with_manager(
                 &manager,
                 &PtyConfig::default(),
@@ -2898,7 +2836,7 @@ mod tests {
             .await
             .expect("探测期间传输层断开后应以单裸通道模式重连成功");
 
-        assert!(!shell_integration_requested);
+        assert_eq!(probe_support, None);
         assert_eq!(
             recorded_ops(&probe_state),
             vec![ChannelOp::Exec, ChannelOp::Close],
@@ -2926,7 +2864,7 @@ mod tests {
         let third_client = MockClient::new([interactive_channel]);
         let manager = MockSessionManager::new([first_client, second_client, third_client]);
 
-        let (_client, _channel, shell_integration_requested, _x11_status) =
+        let (_client, _channel, probe_support, _x11_status) =
             SshBackend::establish_channel_with_manager(
                 &manager,
                 &PtyConfig::default(),
@@ -2936,7 +2874,7 @@ mod tests {
             .await
             .expect("退避重试应在设备回收旧会话后建立交互通道");
 
-        assert!(!shell_integration_requested);
+        assert_eq!(probe_support, None);
         assert_eq!(
             manager.invalidation_count(),
             2,
@@ -2987,7 +2925,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn establish_channel_reports_shell_integration_requested_after_supported_probe() {
+    async fn establish_channel_starts_interactive_shell_before_probe_and_preserves_motd() {
         let (probe_channel, probe_state) = MockChannel::new(
             [
                 ChannelEvent::Data(b"__ONETCLI_SHELL_SUPPORTED__=1\n".to_vec()),
@@ -2995,11 +2933,13 @@ mod tests {
             ],
             false,
         );
-        let (interactive_channel, interactive_state) = MockChannel::new([], false);
+        let motd = b"Welcome to Ubuntu\r\nLast login: today\r\n";
+        let (interactive_channel, interactive_state) =
+            MockChannel::new([ChannelEvent::Data(motd.to_vec())], false);
         let manager =
-            MockSessionManager::new([MockClient::new([probe_channel, interactive_channel])]);
+            MockSessionManager::new([MockClient::new([interactive_channel, probe_channel])]);
 
-        let (_client, _channel, shell_integration_requested, _x11_status) =
+        let (_client, mut channel, probe_support, _x11_status) =
             SshBackend::establish_channel_with_manager(
                 &manager,
                 &PtyConfig::default(),
@@ -3007,12 +2947,9 @@ mod tests {
                 false,
             )
             .await
-            .expect("支持的 shell 应通过只读探测后建立交互通道");
+            .expect("交互通道应先于只读探测建立");
 
-        assert!(
-            shell_integration_requested,
-            "探测到 bash/zsh 后应请求运行时注入"
-        );
+        assert_eq!(probe_support, Some(true), "bash/zsh 应请求运行时注入");
         assert_eq!(
             recorded_ops(&probe_state),
             vec![ChannelOp::Exec, ChannelOp::Close],
@@ -3022,6 +2959,7 @@ mod tests {
             recorded_ops(&interactive_state),
             vec![ChannelOp::RequestPty, ChannelOp::RequestShell]
         );
+        assert!(matches!(channel.recv().await, Some(ChannelEvent::Data(data)) if data == motd));
         assert_eq!(manager.invalidation_count(), 0);
     }
 
@@ -3033,9 +2971,9 @@ mod tests {
         );
         let (interactive_channel, interactive_state) = MockChannel::new([], false);
         let manager =
-            MockSessionManager::new([MockClient::new([probe_channel, interactive_channel])]);
+            MockSessionManager::new([MockClient::new([interactive_channel, probe_channel])]);
 
-        let (_client, _channel, shell_integration_requested, _x11_status) =
+        let (_client, _channel, probe_support, _x11_status) =
             SshBackend::establish_channel_with_manager(
                 &manager,
                 &PtyConfig::default(),
@@ -3045,9 +2983,10 @@ mod tests {
             .await
             .expect("不支持的 shell 仍应建立交互通道");
 
-        assert!(
-            !shell_integration_requested,
-            "ash/fish/受限 CLI 不能注入 bash/zsh 语法脚本"
+        assert_eq!(
+            probe_support,
+            Some(false),
+            "不支持注入的 shell 仍可读取历史"
         );
         assert_eq!(
             recorded_ops(&probe_state),
@@ -3069,13 +3008,10 @@ mod tests {
         );
         let mut client = MockClient::new([probe_channel]);
 
-        let res = SshBackend::probe_shell_integration_support_with_timeout(
-            &mut client,
-            Some(42),
-            Duration::from_millis(1),
-        )
-        .await;
-        assert!(!res, "探测超时后应降级为不注入");
+        let res =
+            SshBackend::probe_shell_integration_support(&mut client, Duration::from_millis(1))
+                .await;
+        assert!(res.is_err(), "探测超时后应降级为不注入");
     }
 
     #[tokio::test]
@@ -3288,6 +3224,7 @@ mod tests {
             performance_metrics: Arc::new(TerminalPerformanceMetrics::enabled()),
             transfer_cancellation: transfer_cancellation.clone(),
             x11_status: None,
+            history_client: None,
         };
 
         let first = transfer_cancellation.begin();
