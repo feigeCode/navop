@@ -2760,10 +2760,15 @@ fn build_is_windows_hosted_msvc_only_and_ci_runs_host_tests() {
             "windows-rdp-probe.exe",
         ],
     );
+    // Windows 的测试、构建形态检查与 ATL/MSVC 探针都落在同一个按平台的 build
+    // runner 上：矩阵项用 `os` 字段钉住 windows-2022 hosted runner，x64 / x86
+    // 各占一条（x86 只做构建形态检查，不跑 `script/test-windows.ps1`）。
     assert_contains_all(
         ".github/workflows/ci.yml",
         &[
-            "\"run_on\":\"windows-2022\"",
+            "\"os\":\"windows-2022\"",
+            "\"public_label\":\"windows-x64\"",
+            "\"public_label\":\"windows-x86\"",
             "run: ./script/test-windows.ps1",
             "choco install nasm --no-progress --yes",
             "nasm -v",
@@ -2771,8 +2776,8 @@ fn build_is_windows_hosted_msvc_only_and_ci_runs_host_tests() {
     );
     assert_tokens_in_scope(
         ".github/workflows/ci.yml",
-        "  test:",
-        "  windows-rdp-probe:",
+        "  build:",
+        "  ci-gate:",
         &[
             "- uses: actions/checkout@v7",
             "- name: Install NASM",
@@ -2784,34 +2789,35 @@ fn build_is_windows_hosted_msvc_only_and_ci_runs_host_tests() {
             "run: ./script/test-windows.ps1",
         ],
     );
-    // The ATL/MSVC probe is its own job so the Windows workspace test job stays short;
-    // it must still gate CI and cover both probe architectures.
+    // ATL/MSVC 探针从独立 job 并入按平台的 build runner：只在 Windows 行、
+    // 非 PR 事件执行，仍受 CI gate 约束，并覆盖矩阵里的两个 Windows 目标。
     assert_tokens_in_scope(
         ".github/workflows/ci.yml",
-        "  windows-rdp-probe:",
+        "  build:",
         "  ci-gate:",
         &[
-            "- uses: actions/checkout@v7",
-            "- name: Install NASM",
-            "choco install nasm --no-progress --yes",
-            "$nasmDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append",
-            "- name: Setup Rust toolchain",
-            "- name: Build ATL/MSVC probe",
+            "- name: Build Windows RDP toolchain probe",
+            "if: ${{ matrix.platform == 'windows' && github.event_name != 'pull_request' }}",
             "-Target \"${{ matrix.target }}\"",
         ],
     );
     assert_contains_all(
         ".github/workflows/ci.yml",
-        &["needs: [prepare, classify, test, product-check, webview-check, windows-rdp-probe]"],
+        &["needs: [prepare, classify, build]"],
     );
-    // 产品构建形态检查（product-check）要有东西可跑：矩阵来自 prepare 的输出，
-    // 每个条目真正执行 `cargo check --locked -p <product> --target <target>`。
+    // 产品构建形态检查不再单开 job，而是在同一个 runner 内按矩阵项的 products
+    // 字段循环，逐个执行 `cargo check --locked -p <product> --target <target>`；
+    // Windows 的 feature 参数与 release.yml 保持一致。
     assert_contains_all(
         ".github/workflows/ci.yml",
         &[
-            "name: Build shape (${{ matrix.product }} / ${{ matrix.target }})",
-            "include: ${{ fromJSON(needs.prepare.outputs.product_matrix) }}",
-            "cargo check --locked -p ${{ matrix.product }} --target ${{ matrix.target }}",
+            "PRODUCTS: ${{ matrix.products }}",
+            "- name: Check product build shapes (Windows)",
+            "cargo check --locked -p $product --target $env:TARGET @cargoArgs",
+            "\"--no-default-features\", \"--features\", \"wasm-components,windows-native-rdp\"",
+            "\"--features\", \"windows-native-rdp\"",
+            "- name: Check product build shapes (Unix)",
+            "cargo check --locked -p \"$product\" --target \"${{ matrix.target }}\"",
         ],
     );
     assert_contains_all(
@@ -2845,7 +2851,7 @@ fn release_only_pull_requests_skip_the_platform_matrix() {
     assert_tokens_in_scope(
         ci,
         "  classify:",
-        "  test:",
+        "  build:",
         &[
             "release_only: ${{ steps.check.outputs.release_only }}",
             "- uses: actions/checkout@v7",
@@ -2855,12 +2861,38 @@ fn release_only_pull_requests_skip_the_platform_matrix() {
             "echo \"release_only=false\" >> \"$GITHUB_OUTPUT\"",
         ],
     );
+    // 平台矩阵只由 build job 消费，并且该 job 仍受 release_only 门控。
     assert_contains_all(
         ci,
         &[
             "needs: [prepare, classify]",
             "if: ${{ needs.classify.outputs.release_only != 'true' }}",
-            "needs: [classify]",
+        ],
+    );
+    assert_eq!(
+        read(ci)
+            .matches("include: ${{ fromJSON(needs.prepare.outputs.matrix) }}")
+            .count(),
+        1,
+        "{ci} must consume the platform matrix from exactly one job"
+    );
+    assert_excludes_all(
+        ci,
+        &[
+            "  test:\n",
+            "  product-check:",
+            "  webview-check:",
+            "  windows-rdp-probe:",
+        ],
+    );
+    // `ci-gate` 仍是唯一 required check：它依赖 build，并且无论 build 跑没跑
+    // 都要评估失败/取消。
+    assert_contains_all(
+        ci,
+        &[
+            "needs: [prepare, classify, build]",
+            "if: always()",
+            "One or more CI jobs failed",
         ],
     );
     // The classifier must keep the release diff allow-list and validate the
