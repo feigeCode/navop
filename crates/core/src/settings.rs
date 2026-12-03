@@ -870,6 +870,25 @@ impl AiChatSettings {
             .map(String::as_str)
     }
 
+    /// 找出**已经挂在某条内置会话上**的协议会话 id。
+    ///
+    /// 「打开历史会话」要判断这条是不是已经有一条本地会话指向它：是就切过去，
+    /// 不是才另开一条新会话。`agent_id` 参与匹配：同一个协议 id 在不同 agent 下
+    /// 互不相干。
+    pub fn local_session_for_acp_session(
+        &self,
+        agent_id: &str,
+        acp_session_id: &str,
+    ) -> Option<&str> {
+        if agent_id.is_empty() || acp_session_id.is_empty() {
+            return None;
+        }
+        self.acp_sessions.iter().find_map(|(uid, agents)| {
+            (agents.get(agent_id).map(String::as_str) == Some(acp_session_id))
+                .then_some(uid.as_str())
+        })
+    }
+
     /// 记录一个工作区：去重、置顶、限长，并同步 `last_workspace_root`。
     pub fn remember_workspace_root(&mut self, root: &std::path::Path) {
         let root = root.to_path_buf();
@@ -4838,6 +4857,43 @@ mod tests {
             Some("new"),
             settings.remembered_acp_session("session-a", "agent")
         );
+    }
+
+    #[test]
+    fn finds_the_local_session_that_already_owns_a_protocol_session() {
+        let mut settings = AiChatSettings::default();
+        settings.remember_acp_session("session-a", "agent-1", "acp-session-1");
+        settings.remember_acp_session("session-b", "agent-1", "acp-session-2");
+        settings.remember_acp_session("session-c", "agent-2", "acp-session-1");
+
+        // 同一条协议会话只认自己 agent 下那条内置会话：两个 agent 的 id 空间
+        // 是分开的。
+        assert_eq!(
+            Some("session-a"),
+            settings.local_session_for_acp_session("agent-1", "acp-session-1")
+        );
+        assert_eq!(
+            Some("session-b"),
+            settings.local_session_for_acp_session("agent-1", "acp-session-2")
+        );
+        assert_eq!(
+            Some("session-c"),
+            settings.local_session_for_acp_session("agent-2", "acp-session-1")
+        );
+        // 没记过 / 空值都不该命中。
+        assert_eq!(
+            None,
+            settings.local_session_for_acp_session("agent-1", "acp-session-9")
+        );
+        assert_eq!(
+            None,
+            settings.local_session_for_acp_session("agent-2", "acp-session-2")
+        );
+        assert_eq!(
+            None,
+            settings.local_session_for_acp_session("", "acp-session-1")
+        );
+        assert_eq!(None, settings.local_session_for_acp_session("agent-1", ""));
     }
 
     #[test]

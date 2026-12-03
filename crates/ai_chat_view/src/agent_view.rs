@@ -2711,6 +2711,11 @@ impl AgentChatView {
         let stale: Vec<String> = self
             .running_sessions
             .iter()
+            // ACP 的「驱动侧是否空闲」只回答连接**当前**协议会话：后台会话的轮次
+            // 映射不到它身上，拿它去判会把别人的状态清掉、把地址写错。
+            .filter(|session_uid| {
+                self.backend != Backend::Acp || session_uid.as_str() == self.current_session
+            })
             .filter(|session_uid| self.driver_reports_idle(session_uid))
             .cloned()
             .collect();
@@ -3736,6 +3741,11 @@ impl AgentChatView {
             }
             return disposition;
         }
+        // 连接的协议会话可能已经切到另一条会话上（后台轮次还在飞、用户刚切回来）：
+        // 此刻 `try_prompt` 会把内容发进别人的会话。等重开把指针搬回来再发。
+        if !self.acp_session_points_at(session_uid, cx) {
+            return SubmissionStart::RetryLater;
+        }
         let event_session_id = self
             .acp
             .as_ref()
@@ -3796,6 +3806,35 @@ impl AgentChatView {
         });
         cx.notify();
         SubmissionStart::Started
+    }
+
+    /// 连接此刻的协议会话是不是就是这条内置会话指向的那一条。
+    ///
+    /// 一条内置会话 = 一条协议会话之后，连接上只会有一个「当前」协议会话；切会话、
+    /// 开新对话都会把它搬走。搬走期间这条会话自己排队的提交不能直接发。
+    ///
+    /// 没记过地址（刚接上、还没建会话）时不阻挡：那种情况由握手/`session/new`
+    /// 去定地址。
+    fn acp_session_points_at(&self, session_uid: &str, cx: &mut Context<Self>) -> bool {
+        let (Some(acp), Some(agent_id)) = (self.acp.as_ref(), self.current_acp_id.as_ref()) else {
+            return false;
+        };
+        let runtime_reference = self
+            .runtime
+            .session(&SessionId::from_string(session_uid.to_string()))
+            .and_then(|session| session.acp_ref());
+        let remembered = match runtime_reference {
+            Some(reference) => Some(reference.session_id),
+            None => AppSettings::current(cx)
+                .ai_chat
+                .remembered_acp_session(session_uid, agent_id)
+                .map(str::to_string),
+        };
+        let Some(expected) = remembered else {
+            return true;
+        };
+        let current = acp.protocol_session_id();
+        current.is_empty() || current == expected
     }
 
     fn start_local_submission(
@@ -4495,7 +4534,10 @@ impl AgentChatView {
         }
         // ACP 会话的历史仍然归外部 agent，但侧栏得留着这一行，而且每轮结束
         // 都算一次「有过动静」，不然这段对话会永远沉在列表底部。
-        if backend == Backend::Acp && is_real_terminal {
+        //
+        // 只对**当前**会话落盘：`persist_acp_session` 记的是连接当前的协议会话，
+        // 后台轮次结束时指针可能已经指向新会话，拿它去写旧 uid 会把地址写错。
+        if backend == Backend::Acp && is_real_terminal && is_current_session {
             self.persist_acp_session(&session_uid, true, cx);
         }
         if advances_queue {
@@ -4503,7 +4545,12 @@ impl AgentChatView {
                 Backend::Local => {
                     self.start_next_pending(&session_uid, cx);
                 }
-                Backend::Acp => self.advance_acp_pending_after_terminal(&session_uid, cx),
+                // 排队提交属于连接当前的协议会话：后台会话的终态不推进队列，
+                // 否则会把它的排队发进当前会话。
+                Backend::Acp if is_current_session => {
+                    self.advance_acp_pending_after_terminal(&session_uid, cx)
+                }
+                Backend::Acp => {}
             }
         }
         cx.notify();
@@ -6019,110 +6066,11 @@ impl AgentChatView {
 
     fn new_session(&mut self, cx: &mut Context<Self>) {
         self.history_popover_open = false;
-        // ACP 后端:会话由外部 agent 管理,这里仅做视觉重置(清空转录)。
+        // ACP 后端：会话由外部 agent 管理。这里必须开一条**新**内置会话，
+        // 不能复用当前 uid 再换指针——那样记忆表一 `insert` 就把上一段对话的
+        // 地址顶掉了，列表、快照、切回全都找不回来（详见 `new_acp_conversation`）。
         if self.backend == Backend::Acp {
-            // 正在跑的轮次不取消：转入后台继续跑，输出继续落进这个会话的转录缓存。
-            // 用户点「新建对话」意图是开新话题，不是杀掉正在生成的回答。
-            for owner in self.acp_turn_owners.iter_mut() {
-                if owner.session_uid == self.current_session {
-                    owner.backgrounded = true;
-                }
-            }
-            let session_uid = self.current_session.clone();
-            let Some(agent_id) = self.current_acp_id.clone() else {
-                self.transcript.clear();
-                self.transcript
-                    .push_system(t!("AgentUi.acp_not_connected").to_string());
-                cx.notify();
-                return;
-            };
-            let transition_phase = self.acp_session_transition_phase(&session_uid);
-            if transition_phase == Some(AcpSessionTransitionPhase::Creating) {
-                return;
-            }
-            let retrying_failed_transition =
-                transition_phase == Some(AcpSessionTransitionPhase::Failed);
-            let Some(mut acp) = self.acp.take() else {
-                self.transcript.clear();
-                self.transcript
-                    .push_system(t!("AgentUi.acp_not_connected").to_string());
-                cx.notify();
-                return;
-            };
-            if !retrying_failed_transition {
-                self.pending_submissions.clear_session(&session_uid);
-            }
-            // 屏上转录交给缓存：后台轮次的后续输出靠它接住，不能随 visual reset 丢掉。
-            // 来源记成 agent 那侧：同一条 uid 接下来是**新**协议会话的内容，这份旧转录
-            // 不能被当成「本地历史」摆出来（见 `acp_cached_transcripts`）。
-            let mut stashed = AgentTranscript::new();
-            stashed.set_resource_context(&self.resources);
-            let transcript = std::mem::replace(&mut self.transcript, stashed);
-            self.cache_agent_session_transcript(session_uid.clone(), transcript);
-            self.set_session_running(&session_uid, false, cx);
-            self.set_composers_running(false, cx);
-            self.trim_session_transcripts();
-            self.sync_pending_preview(cx);
-            let operation =
-                self.begin_acp_session_transition(agent_id.clone(), session_uid.clone());
-            self.transcript.clear();
-            self.transcript
-                .push_system(t!("AgentUi.creating_acp_session").to_string());
-            self.set_composers_running(true, cx);
-            self.sync_pending_preview(cx);
-            self.request_scroll_to_bottom();
-            cx.notify();
-            let workspace_root = self.workspace_root.clone();
-            cx.spawn(async move |this, cx| {
-                let result = acp.create_session(workspace_root).await;
-                let _ = this.update(cx, |this, cx| {
-                    if !this.is_current_acp_session_transition(operation, &agent_id, &session_uid) {
-                        return;
-                    }
-                    this.set_composers_running(false, cx);
-                    this.acp = Some(acp);
-                    this.transcript.clear();
-                    let protocol_session_id =
-                        this.acp.as_ref().map(|acp| acp.protocol_session_id());
-                    match result {
-                        Ok(_) => {
-                            this.clear_acp_session_transition(operation);
-                            // 新建出来的会话也是这个内置会话「当前指向」的那条，
-                            // 下次重连要回到它，而不是再开一条空的。
-                            if let Some(protocol_session_id) = protocol_session_id.as_deref() {
-                                this.remember_acp_protocol_session(
-                                    &session_uid,
-                                    &agent_id,
-                                    protocol_session_id,
-                                    cx,
-                                );
-                            }
-                            // 刚建好的会话要立刻出现在会话列表里：以前只有手动点刷新
-                            // 或重连才会拉列表，用户会以为压根没建成。
-                            this.reload_acp_sessions(cx);
-                            // 后台轮次还在飞时不推进队列：`start_next_pending` 先看
-                            // running_sessions，还在跑就直接 Blocked；终态后
-                            // `advance_acp_pending_after_terminal` 会补发。
-                            this.start_next_pending(&session_uid, cx);
-                        }
-                        Err(err) => {
-                            this.mark_acp_session_transition_failed(
-                                operation,
-                                &agent_id,
-                                &session_uid,
-                            );
-                            this.transcript.push_system(
-                                t!("AgentUi.create_acp_session_failed", error = err).to_string(),
-                            );
-                        }
-                    }
-                    this.request_scroll_to_bottom();
-                    this.sync_pending_preview(cx);
-                    this.sync_composer(cx);
-                    cx.notify();
-                });
-            })
-            .detach();
+            self.new_acp_conversation(cx);
             return;
         }
         // 已经站在**当前工作区的一张白纸**上：「新建会话」不该再 produce 第二张
