@@ -10,6 +10,7 @@ pub mod json;
 mod json_import;
 pub mod sql;
 pub(crate) mod sql_export;
+pub(crate) mod sql_table_order;
 pub mod txt;
 pub mod xml;
 mod xml_codec;
