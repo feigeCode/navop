@@ -18,6 +18,7 @@ use db::{
     GlobalDbState, normalize_rows_per_statement,
 };
 use one_core::settings::AppSettings;
+use one_core::storage::DatabaseType;
 use rust_i18n::t;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -41,6 +42,7 @@ pub struct SqlDumpView {
     table: Option<String>,
     output_path: PathBuf,
     mode: SqlDumpMode,
+    supports_multi_row_values: bool,
     /// 每一条 INSERT 语句合并的数据行数，默认取上次导出时使用的值。
     rows_per_statement: Entity<InputState>,
 
@@ -68,11 +70,21 @@ pub struct SqlDumpViewParams {
     pub table: Option<String>,
     pub output_path: PathBuf,
     pub mode: SqlDumpMode,
+    pub database_type: DatabaseType,
 }
 
 impl SqlDumpView {
     pub fn new(params: SqlDumpViewParams, window: &mut Window, cx: &mut App) -> Entity<Self> {
-        let rows_per_statement = AppSettings::current(cx).sql_export_rows_per_statement;
+        let supports_multi_row_values = cx
+            .try_global::<GlobalDbState>()
+            .and_then(|state| state.get_plugin(&params.database_type).ok())
+            .is_some_and(|plugin| plugin.capabilities().supports_multi_row_values);
+        let saved_rows_per_statement = AppSettings::current(cx).sql_export_rows_per_statement;
+        let rows_per_statement = if supports_multi_row_values {
+            normalize_rows_per_statement(saved_rows_per_statement)
+        } else {
+            1
+        };
         cx.new(|cx| Self {
             connection_id: params.connection_id,
             server_info: params.server_info,
@@ -81,9 +93,9 @@ impl SqlDumpView {
             table: params.table,
             output_path: params.output_path,
             mode: params.mode,
+            supports_multi_row_values,
             rows_per_statement: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(normalize_rows_per_statement(rows_per_statement).to_string())
+                InputState::new(window, cx).default_value(rows_per_statement.to_string())
             }),
 
             logs: cx.new(|_| Vec::new()),
@@ -163,16 +175,22 @@ impl SqlDumpView {
         }
 
         let rows_input = self.rows_per_statement.read(cx).value().to_string();
-        let rows_per_statement = Self::resolve_rows_per_statement(&rows_input);
+        let rows_per_statement = if self.supports_multi_row_values {
+            Self::resolve_rows_per_statement(&rows_input)
+        } else {
+            1
+        };
         // 把规整后的值回写输入框：界面上显示的就是本次导出真正生效的值。
         if rows_input != rows_per_statement.to_string() {
             let normalized = rows_per_statement.to_string();
             self.rows_per_statement
                 .update(cx, |input, cx| input.set_value(normalized, window, cx));
         }
-        AppSettings::update_and_save(cx, |settings| {
-            settings.sql_export_rows_per_statement = rows_per_statement;
-        });
+        if self.supports_multi_row_values {
+            AppSettings::update_and_save(cx, |settings| {
+                settings.sql_export_rows_per_statement = rows_per_statement;
+            });
+        }
 
         self.is_running.update(cx, |r, cx| {
             *r = true;
@@ -559,6 +577,7 @@ impl Clone for SqlDumpView {
             table: self.table.clone(),
             output_path: self.output_path.clone(),
             mode: self.mode,
+            supports_multi_row_values: self.supports_multi_row_values,
             rows_per_statement: self.rows_per_statement.clone(),
             logs: self.logs.clone(),
             scroll_handle: self.scroll_handle.clone(),
@@ -640,7 +659,7 @@ impl Render for SqlDumpView {
                                 )
                                 .child(
                                     Input::new(&self.rows_per_statement)
-                                        .disabled(is_running)
+                                        .disabled(is_running || !self.supports_multi_row_values)
                                         .w(px(ROWS_PER_STATEMENT_INPUT_WIDTH)),
                                 ),
                         )

@@ -334,6 +334,7 @@ fn build_sqlite_ui_manifest() -> DatabaseUiManifest {
 
     DatabaseUiManifest {
         capabilities: DatabaseUiCapabilities {
+            supports_multi_row_values: true,
             supports_auto_increment: true,
             ..DatabaseUiCapabilities::default()
         },
@@ -637,6 +638,7 @@ impl DatabasePlugin for SqlitePlugin {
 
     fn capabilities(&self) -> DatabaseCapabilities {
         DatabaseUiCapabilities {
+            supports_multi_row_values: true,
             supports_auto_increment: true,
             ..DatabaseUiCapabilities::default()
         }

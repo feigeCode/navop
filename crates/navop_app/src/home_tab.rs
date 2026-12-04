@@ -257,6 +257,8 @@ pub struct HomePage {
     auth_error: Option<String>,
     /// 启动恢复主密钥失败后，在首帧延迟弹出解锁对话框。
     master_key_unlock_prompt_pending: bool,
+    /// 主密钥就绪后才安装标签恢复；避免用未解密的连接配置恢复数据库标签。
+    tab_restore_installed: bool,
     /// 防止主密钥对话框被启动提示和用户点击重复打开。
     master_key_dialog_open: bool,
     /// 卡片 / 连接行的双击判定：只认同一元素上紧邻的两次点击，

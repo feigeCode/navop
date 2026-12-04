@@ -225,6 +225,36 @@ fn mysql_insert_uses_typed_bit_and_string_literals() {
 }
 
 #[test]
+fn oracle_insert_uses_one_statement_per_row() {
+    let manager = DbManager::default();
+    let plugin = manager.get_plugin(&DatabaseType::Oracle).unwrap();
+    let data = vec![
+        vec![Some("1".into()), Some("alice".into())],
+        vec![Some("2".into()), Some("bob".into())],
+    ];
+    let columns = vec!["id".into(), "name".into()];
+    let metadata = TableMetadata::new("users")
+        .with_columns(columns.clone())
+        .with_column_meta(vec![
+            column("id", "NUMBER"),
+            column("name", "VARCHAR2(100)"),
+        ]);
+
+    let sql = CopyFormatter::format(
+        CopyFormat::SqlInsert,
+        sql_context((&data, &columns, &metadata), plugin.as_ref()),
+    );
+
+    assert_eq!(
+        concat!(
+            "INSERT INTO \"users\" (\"id\", \"name\") VALUES\n(1, 'alice');\n",
+            "INSERT INTO \"users\" (\"id\", \"name\") VALUES\n(2, 'bob');",
+        ),
+        sql
+    );
+}
+
+#[test]
 fn mysql_sql_formats_use_binary_sidecar_as_authoritative_bytes() {
     let manager = DbManager::default();
     let plugin = manager.get_plugin(&DatabaseType::MySQL).unwrap();

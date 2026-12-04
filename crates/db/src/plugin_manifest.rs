@@ -30,6 +30,10 @@ impl Default for DatabaseUiManifest {
 pub struct DatabaseUiCapabilities {
     pub supports_schema: bool,
     pub uses_schema_as_database: bool,
+    /// 是否支持 `INSERT ... VALUES (...), (...)` 多行值语法。
+    ///
+    /// 关闭时 SQL 转储与“复制为 INSERT”会退化为一行一条 INSERT。
+    pub supports_multi_row_values: bool,
     pub supports_views: bool,
     /// 是否支持物化视图（PostgreSQL 等）。默认关闭，避免在树中凭空出现空目录。
     pub supports_materialized_views: bool,
@@ -60,6 +64,7 @@ impl Default for DatabaseUiCapabilities {
         Self {
             supports_schema: false,
             uses_schema_as_database: false,
+            supports_multi_row_values: false,
             supports_views: true,
             supports_materialized_views: false,
             supports_indexes: true,
@@ -283,11 +288,29 @@ mod tests {
     fn default_user_capabilities_are_disabled() {
         let capabilities = DatabaseUiCapabilities::default();
 
+        assert!(!capabilities.supports_multi_row_values);
         assert!(!capabilities.supports_users);
         assert!(!capabilities.supports_user_create);
         assert!(!capabilities.supports_user_edit);
         assert!(!capabilities.supports_user_delete);
         assert!(!capabilities.supports_user_privileges);
+    }
+
+    #[test]
+    fn multi_row_values_capability_uses_standard_manifest_key() {
+        let capabilities = DatabaseUiCapabilities {
+            supports_multi_row_values: true,
+            ..DatabaseUiCapabilities::default()
+        };
+
+        let value =
+            serde_json::to_value(&capabilities).expect("capabilities should serialize to JSON");
+
+        assert_eq!(Some(true), value["supports_multi_row_values"].as_bool());
+        assert_eq!(
+            capabilities,
+            serde_json::from_value(value).expect("capabilities should deserialize from JSON")
+        );
     }
 
     #[test]

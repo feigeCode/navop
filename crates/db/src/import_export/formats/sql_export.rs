@@ -24,7 +24,7 @@ pub(super) async fn export_table_data_in_pages(
 ) -> Result<u64> {
     let table_ident =
         plugin.format_export_table_reference(&config.database, config.schema.as_deref(), table);
-    let rows_per_statement = config.rows_per_statement.max(1);
+    let rows_per_statement = effective_rows_per_statement(plugin, config.rows_per_statement);
     let mut offset = 0usize;
     let mut total_rows = 0u64;
     let mut remaining = config.limit;
@@ -97,6 +97,17 @@ fn next_export_page_limit(remaining: Option<usize>, rows_per_statement: usize) -
         .map(|limit| limit.min(page_size))
         .unwrap_or(page_size);
     (page_limit > 0).then_some(page_limit)
+}
+
+fn effective_rows_per_statement<P>(plugin: &P, requested: usize) -> usize
+where
+    P: DatabasePlugin + ?Sized,
+{
+    if plugin.capabilities().supports_multi_row_values {
+        requested.max(1)
+    } else {
+        1
+    }
 }
 
 async fn export_page_select_sql(
@@ -227,7 +238,7 @@ where
         column_meta: &query_result.column_meta,
         cells: &cells,
     };
-    let rows_per_statement = rows_per_statement.max(1);
+    let rows_per_statement = effective_rows_per_statement(plugin, rows_per_statement);
     let row_count = cells.row_count();
     let mut output = String::new();
     let mut batch_start = 0usize;

@@ -112,6 +112,7 @@ fn explicit_tunnel_jump_is_not_overridden() {
         mode: TunnelJumpMode::ProxyJump,
         bastion_asset: None,
         bastion_account: None,
+        bastion_user_format: Default::default(),
     });
 
     // 显式配置优先：隧道自己配了 jump 时不被引用连接覆盖。

@@ -111,7 +111,10 @@ fn tunnel_jump_connect_config(
         },
         bastion_asset: jump.bastion_asset.clone().unwrap_or_default(),
         bastion_account: jump.bastion_account.clone().unwrap_or_default(),
-        bastion_user_format: BastionUserFormat::JumpServer,
+        bastion_user_format: match jump.bastion_user_format {
+            connection_tunnel::TunnelBastionUserFormat::JumpServer => BastionUserFormat::JumpServer,
+            connection_tunnel::TunnelBastionUserFormat::H3cSecPath => BastionUserFormat::H3cSecPath,
+        },
     })
 }
 

@@ -4477,6 +4477,7 @@ impl DatabaseEventHandler {
                                         table: table.clone(),
                                         output_path: output_path.clone(),
                                         mode,
+                                        database_type: config.database_type.clone(),
                                     },
                                     window,
                                     cx,

@@ -610,6 +610,7 @@ fn build_oracle_ui_manifest() -> DatabaseUiManifest {
     DatabaseUiManifest {
         capabilities: DatabaseUiCapabilities {
             uses_schema_as_database: true,
+            supports_multi_row_values: false,
             supports_users: true,
             supports_user_create: true,
             supports_user_edit: true,
@@ -1107,6 +1108,7 @@ impl DatabasePlugin for OraclePlugin {
     fn capabilities(&self) -> DatabaseCapabilities {
         DatabaseUiCapabilities {
             uses_schema_as_database: true,
+            supports_multi_row_values: false,
             supports_sequences: true,
             supports_functions: true,
             supports_procedures: true,
@@ -3806,6 +3808,14 @@ mod tests {
     fn test_capabilities_support_sequences() {
         let plugin = create_plugin();
         assert!(plugin.capabilities().supports_sequences);
+    }
+
+    #[test]
+    fn test_capabilities_do_not_support_multi_row_values() {
+        let plugin = create_plugin();
+
+        assert!(!plugin.capabilities().supports_multi_row_values);
+        assert!(!plugin.ui_manifest().capabilities.supports_multi_row_values);
     }
 
     #[test]

@@ -592,6 +592,7 @@ fn build_postgresql_ui_manifest() -> DatabaseUiManifest {
     DatabaseUiManifest {
         capabilities: DatabaseUiCapabilities {
             supports_schema: true,
+            supports_multi_row_values: true,
             supports_users: true,
             supports_user_create: true,
             supports_user_edit: true,
@@ -1540,6 +1541,7 @@ impl DatabasePlugin for PostgresPlugin {
     fn capabilities(&self) -> DatabaseCapabilities {
         DatabaseUiCapabilities {
             supports_schema: true,
+            supports_multi_row_values: true,
             supports_sequences: true,
             supports_functions: true,
             supports_procedures: true,

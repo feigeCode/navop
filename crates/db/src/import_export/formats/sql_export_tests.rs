@@ -565,6 +565,8 @@ async fn oracle_sql_export_uses_11g_pagination_without_exporting_internal_rownum
     assert!(queries[1].contains("\"__navop_pagination_rownum__\" > 1000"));
     assert!(!output.contains("__navop_pagination_rownum__"));
     assert!(output.contains("INSERT INTO \"APP\".\"USERS\" (\"id\", \"name\")"));
+    assert_eq!(1001, count_insert_statements(&output));
+    assert!(!output.contains("), ("));
 }
 
 #[test]
@@ -845,6 +847,34 @@ fn sql_dump_keeps_one_statement_per_row_when_batch_is_one() {
         concat!(
             "INSERT INTO `single` (`id`, `name`) VALUES (0, 'user0');\n",
             "INSERT INTO `single` (`id`, `name`) VALUES (1, 'user1');\n",
+        ),
+        output
+    );
+}
+
+#[test]
+fn sql_dump_uses_one_statement_per_row_when_multi_row_values_are_unsupported() {
+    let query_result = QueryResult {
+        sql: "SELECT id, name FROM users".to_string(),
+        columns: vec!["id".to_string(), "name".to_string()],
+        column_meta: vec![
+            QueryColumnMeta::new("id", "NUMBER"),
+            QueryColumnMeta::new("name", "VARCHAR2"),
+        ],
+        rows: vec![
+            vec![Some("1".to_string()), Some("alice".to_string())],
+            vec![Some("2".to_string()), Some("bob".to_string())],
+        ],
+        ..Default::default()
+    };
+
+    let output = render_insert_statements(&OraclePlugin::new(), "\"users\"", &query_result, 100)
+        .expect("Oracle query result should render");
+
+    assert_eq!(
+        concat!(
+            "INSERT INTO \"users\" (\"id\", \"name\") VALUES (1, 'alice');\n",
+            "INSERT INTO \"users\" (\"id\", \"name\") VALUES (2, 'bob');\n",
         ),
         output
     );
