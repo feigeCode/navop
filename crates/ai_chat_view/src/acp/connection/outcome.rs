@@ -4,7 +4,7 @@ use rust_i18n::t;
 use crate::acp::state::AcpConnectionPhase;
 use crate::acp::{AcpError, AcpErrorKind};
 
-use super::lifecycle::AcpConnectionLifecycle;
+use super::lifecycle::{AcpConnectionLifecycle, AcpLifecycleParts};
 use super::pending::AcpPendingConnection;
 use super::runner::{ConnectShared, ReadyWait, SpawnedConnection};
 use super::setup::SetupOutcome;
@@ -91,10 +91,10 @@ fn build_pending(
 }
 
 fn build_lifecycle(shared: &ConnectShared, spawned: SpawnedConnection) -> AcpConnectionLifecycle {
-    AcpConnectionLifecycle {
+    AcpConnectionLifecycle::new(AcpLifecycleParts {
         handle: shared.handle.clone(),
         join: spawned.join,
-        shutdown: Some(spawned.shutdown_tx),
+        shutdown_tx: spawned.shutdown_tx,
         state: shared.state.clone(),
         active_turn: shared.active_turn.clone(),
         events_tx: shared.events_tx.clone(),
@@ -104,7 +104,7 @@ fn build_lifecycle(shared: &ConnectShared, spawned: SpawnedConnection) -> AcpCon
             shared.config.name.as_ref(),
             None,
         ),
-    }
+    })
 }
 
 fn abort_with_error(

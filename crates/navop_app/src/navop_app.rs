@@ -279,10 +279,21 @@ fn github_button_handler() -> Arc<dyn Fn(&mut Window, &mut App) + Send + Sync> {
 /// This is intentionally the only production helper that calls `cx.quit()`.
 /// Repeated callers join the same idempotent Native RDP drain and
 /// `SshSessionService::shutdown` lifecycle.
+/// 退出时给 ACP agent 子进程的收尾窗口：关闭信号发出后，agent 还要一点时间
+/// 结束会话并回收自己；`cx.quit()` 不能抢在它前面，否则会留下残留进程。
+const ACP_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+
 pub(crate) fn shutdown_application_resources_and_quit(cx: &mut App, reason: &'static str) {
+    // 先关掉所有仍活跃的 ACP 连接：agent 子进程（codex-acp 等）不随
+    // Navop 主进程退出，必须显式通知它们收尾，否则会在系统里残留。
+    let notified_acp = ai_chat_view::shutdown_all_connections();
     let domain_shutdowns = app_kit::shutdown_domains(cx);
 
     cx.spawn(async move |cx| {
+        // 没有活跃连接时不必白等这个窗口。
+        if notified_acp {
+            cx.background_executor().timer(ACP_SHUTDOWN_GRACE).await;
+        }
         for shutdown in domain_shutdowns {
             shutdown.await;
         }

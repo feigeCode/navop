@@ -105,10 +105,17 @@ impl RedisSidebar {
 
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         let became_active = active && !self.is_active;
+        let became_inactive = !active && self.is_active;
         self.is_active = active;
         if became_active && self.active_panel == Some(SidebarPanel::AiChat) {
             self.ai_chat_panel.update(cx, |panel, cx| {
                 panel.on_sidebar_shown(cx);
+            });
+        }
+        // 整个侧栏隐藏时 AI 面板也不可见了，释放它持有的 ACP 连接。
+        if became_inactive && self.active_panel == Some(SidebarPanel::AiChat) {
+            self.ai_chat_panel.update(cx, |panel, cx| {
+                panel.deactivate(cx);
             });
         }
         cx.notify();
@@ -116,7 +123,14 @@ impl RedisSidebar {
 
     pub fn set_active_panel(&mut self, panel: Option<SidebarPanel>, cx: &mut Context<Self>) {
         if self.active_panel != panel {
+            let was_ai_chat = self.active_panel == Some(SidebarPanel::AiChat);
             self.active_panel = panel;
+            // 离开 AI 面板时释放内层视图，连带关闭它持有的 ACP 连接与 agent 进程。
+            if was_ai_chat && panel != Some(SidebarPanel::AiChat) {
+                self.ai_chat_panel.update(cx, |panel, cx| {
+                    panel.deactivate(cx);
+                });
+            }
             if self.is_active && panel == Some(SidebarPanel::AiChat) {
                 self.ai_chat_panel.update(cx, |panel, cx| {
                     panel.on_sidebar_shown(cx);
@@ -144,6 +158,11 @@ impl RedisSidebar {
             self.active_panel = Some(SidebarPanel::AiChat);
         }
 
+        // 面板可能刚被关闭过（视图已释放），先让它进入展示态：视图为 None
+        // 时会触发重建，消息暂存到 pending_message 后再送达。
+        self.ai_chat_panel.update(cx, |panel, cx| {
+            panel.on_sidebar_shown(cx);
+        });
         self.ai_chat_panel.update(cx, |panel, cx| {
             panel.send_external_message(message, cx);
         });
