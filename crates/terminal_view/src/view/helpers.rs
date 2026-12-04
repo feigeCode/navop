@@ -103,16 +103,20 @@ pub(super) fn normalize_paste_line_endings(text: &str) -> Cow<'_, str> {
 }
 
 pub(super) fn terminal_paste_bytes(text: &str, mode: TermMode) -> Vec<u8> {
+    // 安全检查及预览保留规范化的 LF，仅在写入 PTY 时转换成终端回车字节。
+    // 旧版 ClickHouse/replxx 只把 bracketed paste 中的 CR 转为 SQL 换行；
+    // LF 可能作为控制字符进入查询并引发乱码（issue #683）。
     let text = normalize_paste_line_endings(text);
-    if mode.contains(TermMode::BRACKETED_PASTE) {
-        format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")).into_bytes()
+    let text = if mode.contains(TermMode::BRACKETED_PASTE) {
+        text.replace('\x1b', "")
     } else {
-        // 非 bracketed 程序按字面解释控制字符，粘贴路径过滤掉它们。
-        let text = strip_dangerous_control_chars(text.as_ref());
-        match text {
-            Cow::Borrowed(text) => text.as_bytes().to_vec(),
-            Cow::Owned(text) => text.into_bytes(),
-        }
+        strip_dangerous_control_chars(text.as_ref()).into_owned()
+    };
+    let text = text.replace('\n', "\r");
+    if mode.contains(TermMode::BRACKETED_PASTE) {
+        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+    } else {
+        text.into_bytes()
     }
 }
 
