@@ -97,7 +97,7 @@ pub use ssh::{
 use ssh::{
     ChannelEvent, HostKeyDetails, HostKeyIdentity, HostKeyRejection, HostKeyVerifier,
     KeyboardInteractiveRequest, KeyboardInteractiveResponder, KeyboardInteractiveTarget,
-    SshChannel, SshSessionManager,
+    RusshClient, SshChannel, SshClient, SshSessionManager,
 };
 
 /// Terminal 发出的事件，供 TerminalView 订阅
@@ -1421,19 +1421,12 @@ fn parse_remote_history_output(output: &str) -> Vec<String> {
     commands
 }
 
-/// 连接建立后是否允许读取远端 shell 历史。
-///
-/// 历史读取会在同一个 SSH transport 上额外开一个 exec channel 执行
-/// `sh -lc 'tail -n 512 ...'`。这条副作用独立于 shell integration 探测，所以
-/// 必须自己看用户的「禁用 Shell 集成」开关：受限设备（交换机、防火墙）只接受
-/// 单个裸交互 shell，额外 exec 会被当成非法命令回显并断开连接
-/// （issue #532：锐捷 S6250 经跳板机连接后未输入就连续报 `% Unknown command`）。
-fn remote_shell_history_allowed(disable_shell_integration: bool) -> bool {
-    !disable_shell_integration
-}
-
-async fn load_ssh_history(manager: Arc<SshSessionManager>) -> anyhow::Result<Vec<String>> {
-    let mut channel = manager.open_channel().await?;
+/// 从已经启动交互 Shell 的 SSH 连接读取远端历史。
+async fn load_ssh_history(
+    client: Arc<tokio::sync::Mutex<RusshClient>>,
+) -> anyhow::Result<Vec<String>> {
+    // 使用已启动交互式 Shell 的连接，以免管理器重连后历史读取抢占新连接的首个会话。
+    let mut channel = client.lock().await.open_channel().await?;
     let command = build_remote_history_load_command();
     channel.exec(&command).await?;
 
@@ -3116,8 +3109,12 @@ impl Terminal {
         .detach();
     }
 
-    fn spawn_ssh_history_loader(manager: Arc<SshSessionManager>, cx: &mut Context<Self>) {
-        let task = Tokio::spawn(cx, async move { load_ssh_history(manager).await });
+    fn spawn_ssh_history_loader(
+        client: Arc<tokio::sync::Mutex<RusshClient>>,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let task = Tokio::spawn(cx, load_ssh_history(client));
 
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let history = match task.await {
@@ -3132,6 +3129,9 @@ impl Terminal {
                 }
             };
             let _ = this.update(cx, |terminal, cx| {
+                if !terminal.is_current_connection_generation(generation) {
+                    return;
+                }
                 if history.is_empty() {
                     cx.emit(TerminalModelEvent::ShellHistoryUnavailable);
                 }
@@ -3422,9 +3422,6 @@ impl Terminal {
             .as_ref()
             .and_then(|_| self.derive_shared_session_identity(&config));
 
-        // `spawn_ssh_connect` 会拿走 `config`，门禁必须在移动之前先算好。
-        let load_remote_history = remote_shell_history_allowed(config.disable_shell_integration);
-
         self.ssh_config = Some(config.clone());
         self.ssh_mfa_responder = Some(responder);
         let credential_request_cleared = self.ssh_credential_request.take().is_some();
@@ -3439,7 +3436,6 @@ impl Terminal {
                 event_tx,
                 event_proxy,
                 zmodem_responder,
-                load_remote_history,
                 generation,
                 cx,
             );
@@ -3452,7 +3448,6 @@ impl Terminal {
                 event_tx,
                 event_proxy,
                 zmodem_responder,
-                load_remote_history,
                 generation,
                 cx,
             );
@@ -3474,7 +3469,6 @@ impl Terminal {
         event_tx: UnboundedSender<TerminalEvent>,
         event_proxy: GpuiEventProxy,
         zmodem_responder: ZmodemResponder,
-        load_remote_history: bool,
         generation: u64,
         cx: &mut Context<Self>,
     ) {
@@ -3484,7 +3478,7 @@ impl Terminal {
         self.ssh_session_lease = lease;
         Self::spawn_ssh_connect(
             SshConnectTask {
-                session_manager: session_manager.clone(),
+                session_manager,
                 config,
                 term: self.term.clone(),
                 event_proxy,
@@ -3498,9 +3492,6 @@ impl Terminal {
             },
             cx,
         );
-        if load_remote_history {
-            Self::spawn_ssh_history_loader(session_manager, cx);
-        }
     }
 
     /// 异步获取共享租约，到位后（generation 仍有效）再启动连接任务。
@@ -3514,7 +3505,6 @@ impl Terminal {
         event_tx: UnboundedSender<TerminalEvent>,
         event_proxy: GpuiEventProxy,
         zmodem_responder: ZmodemResponder,
-        load_remote_history: bool,
         generation: u64,
         cx: &mut Context<Self>,
     ) {
@@ -3558,7 +3548,6 @@ impl Terminal {
                     event_tx,
                     event_proxy,
                     zmodem_responder,
-                    load_remote_history,
                     generation,
                     cx,
                 );
@@ -3648,7 +3637,7 @@ impl Terminal {
         }
 
         match result {
-            Ok(Ok(backend)) => {
+            Ok(Ok(mut backend)) => {
                 if !should_install_connected_backend(&self.connection_state) {
                     // worker 已在 backend 安装前上报断开：不得把状态覆盖回 Connected。
                     backend.shutdown();
@@ -3678,7 +3667,11 @@ impl Terminal {
                     pixel_width: 0,
                     pixel_height: 0,
                 });
+                let history_client = backend.take_history_client();
                 self.backend = Some(Box::new(backend));
+                if let Some(client) = history_client {
+                    Self::spawn_ssh_history_loader(client, generation, cx);
+                }
             }
             Ok(Err(e)) => {
                 if let Some(responder) = &self.ssh_mfa_responder {
@@ -4527,6 +4520,11 @@ impl Terminal {
     }
 
     pub fn ssh_session_manager(&self) -> Option<&Arc<SshSessionManager>> {
+        // 侧栏拿到管理器后可能立即启动 SSH 子系统。等交互式 Shell 建立后再提供管理器，
+        // 让登录消息先发给交互通道。
+        if matches!(self.connection_state, ConnectionState::Connecting) {
+            return None;
+        }
         self.ssh_session_manager.as_ref()
     }
 
@@ -5839,7 +5837,7 @@ mod tests {
         is_reconnect_generation, is_ssh_password_prompt, keyboard_interactive_answers_for_terminal,
         REMOTE_HISTORY_SPLIT_MARKER, build_remote_history_load_command, merge_history_matches,
         normalize_history_matches, parse_remote_history_output, parse_stored_telnet_params,
-        receive_terminal_event_for_gpui, recent_text_from_term, remote_shell_history_allowed,
+        receive_terminal_event_for_gpui, recent_text_from_term,
         resolve_default_windows_shell_from_env, resolve_local_working_dir,
         resolve_local_workspace_root, resolve_ssh_connection, send_coalesced_wakeup,
         shell_escape_arg, should_install_connected_backend,
@@ -7508,20 +7506,6 @@ mod tests {
     }
 
     #[test]
-    fn remote_shell_history_is_skipped_when_shell_integration_is_disabled() {
-        assert!(remote_shell_history_allowed(false));
-        assert!(
-            !remote_shell_history_allowed(true),
-            "禁用 Shell 集成就是在声明目标只承受得起裸 shell，额外 exec 必须一起关掉"
-        );
-    }
-
-    /// 回归守卫（issue #532）：禁用 Shell 集成时不得再读远端历史。
-    ///
-    /// 历史读取在同一个 SSH transport 上额外开 exec channel 执行 `sh -lc ...`；
-    /// 锐捷 S6250 这类设备会把它当成非法命令回显并断开连接，现场表现为登录后
-    /// 未输入任何内容就刷 `% Unknown command` / `File failed`。
-    #[test]
     fn empty_shell_history_reports_an_unavailable_hint() {
         // issue #570：堡垒机既没有 shell 集成，也可能读不到历史文件。
         // 这时要发出提示事件，而不是让历史面板静默为空。
@@ -7561,7 +7545,7 @@ mod tests {
     }
 
     #[test]
-    fn ssh_history_loader_is_gated_by_the_shell_integration_setting() {
+    fn ssh_history_loader_runs_only_for_the_connected_transport() {
         let source = include_str!("terminal.rs");
         let production = source.split("mod tests").next().unwrap_or_default();
         assert_eq!(
@@ -7572,24 +7556,18 @@ mod tests {
             "远端历史读取应当只有一个触发点，便于统一受门禁约束"
         );
 
-        let attempt = production
-            .split("fn start_ssh_connection_attempt")
+        let connected = production
+            .split("fn handle_ssh_result")
             .nth(1)
-            .expect("start_ssh_connection_attempt 必须存在");
-        assert!(
-            attempt.contains(
-                "let load_remote_history = remote_shell_history_allowed(config.disable_shell_integration);"
-            ),
-            "门禁必须在 config 被移入连接任务之前由禁用开关算出"
-        );
-        let gated = attempt
-            .split("if load_remote_history")
-            .nth(1)
-            .unwrap_or_default();
-        assert!(
-            gated.contains("Self::spawn_ssh_history_loader("),
-            "历史读取必须包在 load_remote_history 门禁里，不能无条件调用"
-        );
+            .and_then(|handler| handler.split("Ok(Err(e)) =>").next())
+            .expect("handle_ssh_result must handle successful connections");
+        let install = connected
+            .find("self.backend = Some(Box::new(backend));")
+            .expect("install the connected SSH backend");
+        let history = connected
+            .find("Self::spawn_ssh_history_loader(")
+            .expect("load history only after SSH connection succeeds");
+        assert!(install < history);
     }
 
     #[test]

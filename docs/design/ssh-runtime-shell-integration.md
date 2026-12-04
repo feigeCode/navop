@@ -21,9 +21,9 @@
 
 ```
 ┌─ 连接建立 ─────────────────────────────────────────────┐
-│ exec 通道: case $SHELL in *bash*|*zsh*) → 只读探测      │
-│   ├─ 支持   → 交互通道 pty+shell，标记"请求注入"        │
-│   └─ 不支持 → 交互通道 pty+shell，纯裸终端              │
+│ 先建立交互通道 pty+shell，再通过独立 exec 通道探测     │
+│   ├─ 支持 bash/zsh → 请求运行时注入                     │
+│   └─ 不支持或探测失败 → 纯裸终端                        │
 └────────────────────────────────────────────────────────┘
           ↓ 登录 expect 完成，首段有效输出
 ┌─ Bootstrap ───────────────────────────────────────────┐
@@ -99,7 +99,11 @@ __ONETCLI_EXIT=$?; command -v __onetcli_precmd_bash >/dev/null 2>&1 && __onetcli
 case "${SHELL:-}" in *bash*|*zsh*) printf '__ONETCLI_SHELL_SUPPORTED__=1\n';; esac
 ```
 
-- 通过独立 exec 通道执行（SSH exec 经登录 shell 解析，`$SHELL` 与交互 shell 一致）；
+- 交互 Shell 请求获服务端确认后，再通过独立 exec 通道探测 `$SHELL`。等待确认时收到的
+  数据留给终端按原顺序处理。Ubuntu OpenSSH 可能在先处理非交互 exec 时清空 PAM 登录消息，
+  导致交互终端只显示 `Last login`（issue #673）；
+- 远端历史读取在终端连接成功后使用同一 SSH 传输。禁用集成、未收到 Shell 确认或探测通道
+  出错时，跳过历史读取；
 - 完整排空到 Close，避免与服务端 channel 复用竞争；
 - 1s 超时；任何失败只记 warn，降级为不注入，不阻断连接；
 - ash/dash 解析不了 bash 函数语法（实测 `Syntax error: "(" unexpected`），fish 被 `$SHELL` 探测排除——探测是必需的安全门。
@@ -107,13 +111,11 @@ case "${SHELL:-}" in *bash*|*zsh*) printf '__ONETCLI_SHELL_SUPPORTED__=1\n';; es
 #### 受限设备探测断连降级（Issue #183）
 
 华为 USG 等嵌入式网络设备只允许单个 SSH 会话：探测通道本身会触发设备回
-`SSH_MSG_DISCONNECT`，把整个传输层一起掐断（日志表现为 `Disconnected`，随后在死
-transport 上开交互通道报 `Channel send error`）。因此探测返回后必须检查
-`client.is_connected()`：
+`SSH_MSG_DISCONNECT`，把整个传输层一起掐断。探测返回后需要检查连接状态与底层错误：
 
 - 传输层已死 → 失效该 transport generation，重建连接并以
   `plain_channel_only` 模式重试（只开一个交互 channel，跳过探测）；
-- 传输层存活 → 按原有路径继续（探测失败仍只降级不注入）。
+- 传输层存活 → 保留已启动的交互通道，探测失败时按裸终端使用。
 
 兜底之外，连接表单高级设置提供「禁用 Shell 集成」开关（`disable_shell_integration`，
 复用存储模型既有字段），针对网络设备/工控主机显式跳过探测；降级重试后仍被设备

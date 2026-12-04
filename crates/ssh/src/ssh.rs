@@ -482,6 +482,7 @@ impl Default for PtyConfig {
 }
 
 const X11_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const SHELL_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_X11_CHANNELS: usize = 32;
 
 /// 远端明确以 CHANNEL_FAILURE 拒绝 `x11-req`，区别于本地发送失败和等待超时。
@@ -516,6 +517,12 @@ pub trait SshChannel: Send {
     async fn request_pty(&mut self, config: &PtyConfig) -> Result<()>;
     async fn exec(&mut self, command: &str) -> Result<()>;
     async fn request_shell(&mut self) -> Result<()>;
+    /// 在打开辅助通道前先启动交互式 Shell。返回 `false` 表示请求已发出，
+    /// 但尚未确认服务端已接受该请求。
+    async fn request_shell_with_reply(&mut self) -> Result<bool> {
+        self.request_shell().await?;
+        Ok(false)
+    }
     /// 请求 sshd 为该会话启用 X11 转发（`x11-req`）。
     /// 默认实现返回错误，表示该通道实现不支持 X11 转发。
     async fn request_x11_forwarding(&mut self, _request: &ForwardRequest) -> Result<()> {
@@ -3290,6 +3297,7 @@ impl SshClient for RusshClient {
         Ok(RusshChannel {
             channel,
             pending: VecDeque::new(),
+            x11_reply_timed_out: false,
         })
     }
 
@@ -4679,6 +4687,17 @@ mod x11_protocol_tests {
                 Ok(())
             }
         }
+
+        async fn shell_request(
+            &mut self,
+            channel: russh::ChannelId,
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.data(channel, &b"Welcome to Ubuntu\r\n"[..])?;
+            session.extended_data(channel, 1, &b"Last login: today\r\n"[..])?;
+            session.channel_success(channel)?;
+            Ok(())
+        }
     }
 
     async fn connected_channel(
@@ -4742,6 +4761,26 @@ mod x11_protocol_tests {
     }
 
     #[tokio::test]
+    async fn shell_confirmation_preserves_early_terminal_output_in_order() {
+        let (_client, mut channel, server_task) = connected_channel(X11Reply::Ignore).await;
+
+        assert!(channel.request_shell_with_reply().await.unwrap());
+        assert_eq!(
+            channel.pending.len(),
+            2,
+            "shell reply must be consumed first"
+        );
+        assert!(
+            matches!(channel.recv().await, Some(ChannelEvent::Data(data)) if data == b"Welcome to Ubuntu\r\n")
+        );
+        assert!(matches!(
+            channel.recv().await,
+            Some(ChannelEvent::ExtendedData { ext: 1, data }) if data == b"Last login: today\r\n"
+        ));
+        server_task.abort();
+    }
+
+    #[tokio::test]
     async fn channel_failure_rejects_request_and_preserves_prior_data() {
         let (_client, mut channel, server_task) = connected_channel(X11Reply::RejectWithData).await;
 
@@ -4785,15 +4824,20 @@ mod x11_protocol_tests {
     }
 
     #[tokio::test]
-    async fn missing_channel_reply_times_out() {
+    async fn missing_x11_reply_times_out_and_keeps_plain_shell_available() {
         let (_client, mut channel, server_task) = connected_channel(X11Reply::Ignore).await;
 
         tokio::time::pause();
         let result = channel.request_x11_forwarding(&forward_request()).await;
-        server_task.abort();
         tokio::time::resume();
 
         assert!(result.is_err(), "没有 CHANNEL_SUCCESS/FAILURE 必须有界超时");
+        assert!(!channel.request_shell_with_reply().await.unwrap());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), channel.recv()).await,
+            Ok(Some(ChannelEvent::Data(data))) if data == b"Welcome to Ubuntu\r\n"
+        ));
+        server_task.abort();
     }
 
     async fn x11_server_with_handle() -> (
@@ -4895,22 +4939,25 @@ mod x11_protocol_tests {
 
 pub struct RusshChannel {
     channel: Channel<client::Msg>,
-    /// 等待 x11-req 响应期间收到的普通通道事件，按原顺序留给 recv。
+    /// 等待通道请求响应期间收到的普通事件，按原顺序留给 recv。
     pending: VecDeque<ChannelMsg>,
+    x11_reply_timed_out: bool,
 }
 
 impl RusshChannel {
-    async fn wait_for_x11_reply(&mut self) -> Result<()> {
+    async fn wait_for_request_reply(&mut self, request: &str) -> Result<bool> {
         loop {
-            let Some(message) = self.channel.wait().await else {
-                anyhow::bail!("SSH channel ended before the x11-req response");
-            };
+            let message = self
+                .channel
+                .wait()
+                .await
+                .with_context(|| format!("SSH channel ended before the {request} response"))?;
             match message {
-                ChannelMsg::Success => return Ok(()),
-                ChannelMsg::Failure => return Err(anyhow::Error::new(X11RequestRejected)),
+                ChannelMsg::Success => return Ok(true),
+                ChannelMsg::Failure => return Ok(false),
                 ChannelMsg::Close => {
                     self.pending.push_back(ChannelMsg::Close);
-                    anyhow::bail!("SSH channel closed before the x11-req response");
+                    anyhow::bail!("SSH channel closed before the {request} response");
                 }
                 ChannelMsg::Data { .. }
                 | ChannelMsg::ExtendedData { .. }
@@ -4979,6 +5026,26 @@ impl SshChannel for RusshChannel {
         Ok(())
     }
 
+    async fn request_shell_with_reply(&mut self) -> Result<bool> {
+        // 通道响应没有请求 ID，迟到的 x11-req 响应可能会被误判为 Shell 请求的响应。
+        if self.x11_reply_timed_out {
+            self.channel.request_shell(false).await?;
+            return Ok(false);
+        }
+        self.channel.request_shell(true).await?;
+        match tokio::time::timeout(SHELL_REQUEST_TIMEOUT, self.wait_for_request_reply("shell"))
+            .await
+        {
+            Ok(Ok(true)) => Ok(true),
+            Ok(Ok(false)) => anyhow::bail!("remote server rejected the SSH shell request"),
+            Ok(Err(error)) => Err(error),
+            Err(_) => {
+                tracing::warn!("SSH shell request was not acknowledged; using a plain terminal");
+                Ok(false)
+            }
+        }
+    }
+
     async fn request_x11_forwarding(&mut self, request: &ForwardRequest) -> Result<()> {
         self.channel
             .request_x11(
@@ -4989,13 +5056,19 @@ impl SshChannel for RusshChannel {
                 request.screen,
             )
             .await?;
-        tokio::time::timeout(X11_REQUEST_TIMEOUT, self.wait_for_x11_reply())
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out waiting for the x11-req response"))?
+        let reply =
+            tokio::time::timeout(X11_REQUEST_TIMEOUT, self.wait_for_request_reply("x11-req")).await;
+        self.x11_reply_timed_out = reply.is_err();
+        if reply.context("timed out waiting for the x11-req response")?? {
+            Ok(())
+        } else {
+            Err(anyhow::Error::new(X11RequestRejected))
+        }
     }
 
     async fn request_agent_forwarding(&mut self) -> Result<()> {
-        self.channel.agent_forward(true).await?;
+        // ForwardAgent 请求无需服务端回复，以免后续等待 Shell 响应时误读该回复。
+        self.channel.agent_forward(false).await?;
         Ok(())
     }
 
