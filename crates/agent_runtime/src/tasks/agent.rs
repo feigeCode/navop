@@ -48,6 +48,9 @@ const DEBUG_PREVIEW_CHARS: usize = 1200;
 /// 连续只有文字、计划毫无进展时的续跑上限；真实工具执行会重置计数。
 const MAX_STALLED_PLAN_CONTINUATIONS: usize = 2;
 
+/// 连续因输出上限截断而重发工具调用的上限，避免模型在截断边缘反复打转。
+const MAX_TRUNCATED_TOOL_CALL_CONTINUATIONS: usize = 2;
+
 /// codex 风格的统一 Agent 任务。
 #[derive(Default)]
 pub struct AgentTask;
@@ -156,6 +159,7 @@ async fn run_agent_loop(ctx: AgentLoopContext, cancellation: CancellationToken) 
     let max_iterations = ctx.services.agent_max_iterations();
     let mut previous_unknown_tool_names = Vec::<String>::new();
     let mut stalled_plan_continuations = 0;
+    let mut truncated_tool_call_continuations = 0;
     for iteration in 0..max_iterations {
         if cancellation.is_cancelled() {
             return TaskOutcome::Cancelled;
@@ -260,6 +264,12 @@ async fn run_agent_loop(ctx: AgentLoopContext, cancellation: CancellationToken) 
             "Agent 模型响应"
         );
         log_model_response(iteration, &response);
+        if response.truncated && response.tool_calls.is_empty() {
+            tracing::warn!(
+                iteration = iteration + 1,
+                "模型回复达到输出上限(本轮无工具调用),正文可能被截断"
+            );
+        }
 
         // 先结束本次助手 turn，再决定整个 run 是否结束（与 Pi 的 finishTurn 调度类似）。
         // 计划未完成时，“接下来执行……”只是中途说明，不能代替真实工具调用。
@@ -389,6 +399,36 @@ async fn run_agent_loop(ctx: AgentLoopContext, cancellation: CancellationToken) 
             executable_calls.push(call);
         }
         previous_unknown_tool_names = unknown_tool_names;
+
+        // 输出上限截断时参数可能只写了一半:执行它等于拿残缺参数调工具。
+        // 这里不执行,改为把明确的错误观测写回模型,让它用完整参数重发
+        // （对照 pi 的 failToolCallsFromTruncatedMessage）。
+        if response.truncated {
+            truncated_tool_call_continuations += 1;
+            let reason = t!("AgentRuntime.truncated_tool_call").to_string();
+            for call in executable_calls.drain(..).chain(approval_calls.drain(..)) {
+                ctx.session.record_tool_call(&ctx.turn_id, &call);
+                ctx.session.record_observation(
+                    &ctx.turn_id,
+                    ToolObservation::failure(
+                        call.call_id.clone(),
+                        call.tool_name.clone(),
+                        reason.clone(),
+                    ),
+                );
+            }
+            if truncated_tool_call_continuations >= MAX_TRUNCATED_TOOL_CALL_CONTINUATIONS {
+                return TaskOutcome::Failed {
+                    reason: t!(
+                        "AgentRuntime.truncated_tool_calls_exceeded",
+                        count = MAX_TRUNCATED_TOOL_CALL_CONTINUATIONS
+                    )
+                    .to_string(),
+                };
+            }
+            continue;
+        }
+        truncated_tool_call_continuations = 0;
 
         if !approval_calls.is_empty() {
             let first = approval_calls.remove(0);
@@ -639,14 +679,15 @@ async fn sample(
         }
     }
 
-    let (tool_calls, usage) = completed
-        .map(|r| (r.tool_calls, r.usage))
+    let (tool_calls, usage, truncated) = completed
+        .map(|r| (r.tool_calls, r.usage, r.truncated))
         .unwrap_or_default();
     Ok(Some(AgentSample {
         response: ModelResponse {
             text: (!text.is_empty()).then_some(text),
             tool_calls,
             usage,
+            truncated,
         },
         reasoning,
     }))

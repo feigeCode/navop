@@ -8,8 +8,9 @@ use crate::{
     CloseIntercept, RemoteMutationCallback, active_index_after_close, decide_close_intercept,
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext, Context, Entity, InteractiveElement as _, IntoElement,
-    KeyBinding, ParentElement, PromptLevel, Render, Styled, WeakEntity, Window, actions, div, px,
+    AnyWindowHandle, App, AppContext, Context, Entity, EventEmitter, InteractiveElement as _,
+    IntoElement, KeyBinding, ParentElement, PromptLevel, Render, Styled, WeakEntity, Window,
+    actions, div, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Size, WindowExt,
@@ -20,6 +21,7 @@ use gpui_component::{
     tab::{Tab, TabBar},
     v_flex,
 };
+use notes::{NotesView, NotesViewEvent};
 use one_core::{
     gpui_tokio::Tokio,
     keybindings::{action_id, rebind_keybindings, shortcuts_for},
@@ -28,6 +30,7 @@ use one_core::{
 };
 use rust_i18n::t;
 use sftp::{RemoteFileClient, SharedRemoteFileClient};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, Once, OnceLock};
 
 actions!(
@@ -64,6 +67,27 @@ pub fn open_remote_file_editor<T: 'static>(
     on_remote_changed: RemoteMutationCallback,
     cx: &mut Context<T>,
 ) {
+    open_or_toggle_remote_file_editor(remote_path, client, on_remote_changed, false, cx);
+}
+
+/// 切换独立浮窗中的远程文件：若浮窗已打开且当前激活标签正是该文件则关闭该标签
+///（最后一个标签时同步关闭浮窗），否则打开或聚焦该文件。
+pub fn toggle_remote_file_editor<T: 'static>(
+    remote_path: String,
+    client: SharedRemoteFileClient,
+    on_remote_changed: RemoteMutationCallback,
+    cx: &mut Context<T>,
+) {
+    open_or_toggle_remote_file_editor(remote_path, client, on_remote_changed, true, cx);
+}
+
+fn open_or_toggle_remote_file_editor<T: 'static>(
+    remote_path: String,
+    client: SharedRemoteFileClient,
+    on_remote_changed: RemoteMutationCallback,
+    toggle_if_active: bool,
+    cx: &mut Context<T>,
+) {
     init_keybindings(cx);
     cx.spawn(async move |_this, cx| {
         let remote_path_for_log = remote_path.clone();
@@ -72,6 +96,7 @@ pub fn open_remote_file_editor<T: 'static>(
                 remote_path.clone(),
                 client.clone(),
                 on_remote_changed.clone(),
+                toggle_if_active,
                 cx,
             )? {
                 return Ok(());
@@ -79,7 +104,11 @@ pub fn open_remote_file_editor<T: 'static>(
 
             let title = editor_window_title(&remote_path);
             open_popup_window(
-                PopupWindowOptions::new(title).size(960.0, 720.0).min_width(640.0).min_height(480.0),
+                PopupWindowOptions::new(title)
+                    .size(960.0, 720.0)
+                    .min_width(640.0)
+                    .min_height(480.0)
+                    .always_on_top(true),
                 move |window, cx| {
                     let view = cx.new(|cx| {
                         RemoteFileEditorWindow::new(
@@ -115,6 +144,7 @@ fn open_in_existing_window(
     remote_path: String,
     client: SharedRemoteFileClient,
     on_remote_changed: RemoteMutationCallback,
+    toggle_if_active: bool,
     cx: &mut App,
 ) -> anyhow::Result<bool> {
     let Some(editor_window) = current_editor_window() else {
@@ -122,11 +152,19 @@ fn open_in_existing_window(
     };
 
     let result = cx.update_window(editor_window.window, |_, window, cx| {
-        window.activate_window();
         editor_window
             .view
             .update(cx, |this, cx| {
-                this.open_or_focus_tab(remote_path, client, on_remote_changed, window, cx);
+                if toggle_if_active {
+                    let opened =
+                        this.toggle_file(remote_path, client, on_remote_changed, window, cx);
+                    if opened {
+                        window.activate_window();
+                    }
+                } else {
+                    window.activate_window();
+                    this.open_or_focus_tab(remote_path, client, on_remote_changed, window, cx);
+                }
             })
             .is_ok()
     });
@@ -309,6 +347,11 @@ struct RemoteEditorTab {
     remote_path: String,
     display_name: String,
     editor: Option<Entity<EditorState>>,
+    /// 远程 `.md` 文件复用本地同款 `NotesView` 渲染编辑，内容落到 `markdown_temp_path`，
+    /// 保存时自动通过 SFTP 写回远端。
+    markdown: Option<Entity<NotesView>>,
+    markdown_temp_path: Option<PathBuf>,
+    close_after_markdown_save: bool,
     subscriptions: Vec<gpui::Subscription>,
     saved_text: String,
     file_size: usize,
@@ -320,6 +363,14 @@ struct RemoteEditorTab {
     status_message: String,
     load_error: Option<String>,
     on_remote_changed: RemoteMutationCallback,
+}
+
+impl Drop for RemoteEditorTab {
+    fn drop(&mut self) {
+        if let Some(path) = self.markdown_temp_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 impl RemoteEditorTab {
@@ -335,6 +386,9 @@ impl RemoteEditorTab {
             display_name: display_name_from_path(&remote_path),
             remote_path,
             editor: None,
+            markdown: None,
+            markdown_temp_path: None,
+            close_after_markdown_save: false,
             subscriptions: Vec::new(),
             saved_text: String::new(),
             file_size: 0,
@@ -353,6 +407,9 @@ impl RemoteEditorTab {
     }
 
     fn is_dirty(&self, cx: &App) -> bool {
+        if let Some(markdown) = self.markdown.as_ref() {
+            return markdown.read(cx).has_unsaved_changes(cx);
+        }
         self.editor
             .as_ref()
             .map(|editor| editor.read(cx).text() != self.saved_text.as_str())
@@ -360,6 +417,9 @@ impl RemoteEditorTab {
     }
 
     fn policy_label(&self) -> String {
+        if self.markdown.is_some() {
+            return "Markdown".to_string();
+        }
         match self.policy.mode {
             EditorMode::Code => t!("RemoteFileEditor.policy.code").to_string(),
             EditorMode::PlainText => t!("RemoteFileEditor.policy.plain_text").to_string(),
@@ -367,7 +427,42 @@ impl RemoteEditorTab {
     }
 }
 
-struct RemoteFileEditorWindow {
+fn is_markdown_remote_path(remote_path: &str) -> bool {
+    std::path::Path::new(remote_path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+}
+
+fn write_markdown_temp_file(tab_id: u64, remote_path: &str, text: &str) -> anyhow::Result<PathBuf> {
+    let dir = std::env::temp_dir().join("navop-remote-markdown");
+    std::fs::create_dir_all(&dir)?;
+    let safe_name = display_name_from_path(remote_path)
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let file_name = if safe_name.to_ascii_lowercase().ends_with(".md") {
+        format!("{}-{tab_id}-{safe_name}", std::process::id())
+    } else {
+        format!("{}-{tab_id}-{safe_name}.md", std::process::id())
+    };
+    let path = dir.join(file_name);
+    std::fs::write(&path, text)?;
+    Ok(path)
+}
+
+#[derive(Clone, Debug)]
+pub enum RemoteFileEditorEvent {
+    VisibilityChanged(bool),
+}
+
+pub struct RemoteFileEditorWindow {
     tabs: Vec<RemoteEditorTab>,
     active_tab: usize,
     close_prompt_open: bool,
@@ -375,7 +470,11 @@ struct RemoteFileEditorWindow {
     close_window_after_saves: bool,
     next_tab_id: u64,
     prompt_generation: u64,
+    /// `true` 表示以嵌入视图挂载在终端标签页中心区域；`false` 表示独立浮窗。
+    embedded: bool,
 }
+
+impl EventEmitter<RemoteFileEditorEvent> for RemoteFileEditorWindow {}
 
 /// Releases the per-view and per-tab gauges at the true end of the view's
 /// lifetime — including every tab still open when the window is removed
@@ -387,6 +486,51 @@ impl Drop for RemoteFileEditorWindow {
 }
 
 impl RemoteFileEditorWindow {
+    /// 创建一个可嵌入终端标签页中心区域的远程文件编辑器实例。
+    pub fn new_embedded(cx: &mut Context<Self>) -> Self {
+        init_keybindings(cx);
+        diagnostics::record_editor_view_created();
+        Self {
+            tabs: Vec::new(),
+            active_tab: 0,
+            close_prompt_open: false,
+            pending_close_action: None,
+            close_window_after_saves: false,
+            next_tab_id: 1,
+            prompt_generation: 0,
+            embedded: true,
+        }
+    }
+
+    pub fn has_open_tabs(&self) -> bool {
+        !self.tabs.is_empty()
+    }
+
+    /// 嵌入式切换文件：若当前激活标签正是该文件则关闭它（脏文件弹出未保存提示），
+    /// 否则打开或聚焦该文件。返回 `true` 表示打开/聚焦，`false` 表示发起了关闭。
+    pub fn toggle_file(
+        &mut self,
+        remote_path: String,
+        client: SharedRemoteFileClient,
+        on_remote_changed: RemoteMutationCallback,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .active_tab()
+            .is_some_and(|tab| tab.remote_path == remote_path && Arc::ptr_eq(&tab.client, &client))
+        {
+            self.request_close_tab(self.active_tab, window, cx);
+            return false;
+        }
+        let was_empty = self.tabs.is_empty();
+        self.open_or_focus_tab(remote_path, client, on_remote_changed, window, cx);
+        if was_empty && !self.tabs.is_empty() {
+            cx.emit(RemoteFileEditorEvent::VisibilityChanged(true));
+        }
+        true
+    }
+
     fn new(
         remote_path: String,
         client: SharedRemoteFileClient,
@@ -402,6 +546,7 @@ impl RemoteFileEditorWindow {
             close_window_after_saves: false,
             next_tab_id: 1,
             prompt_generation: 0,
+            embedded: false,
         };
         diagnostics::record_editor_view_created();
         this.register_close_guard(window, cx);
@@ -466,6 +611,9 @@ impl RemoteFileEditorWindow {
     }
 
     fn update_window_title(&self, window: &mut Window) {
+        if self.embedded {
+            return;
+        }
         if let Some(tab) = self.active_tab() {
             window.set_window_title(&editor_window_title(&tab.remote_path));
         }
@@ -595,6 +743,63 @@ impl RemoteFileEditorWindow {
             language,
         } = loaded;
 
+        tab.subscriptions.clear();
+        if let Some(old_temp) = tab.markdown_temp_path.take() {
+            let _ = std::fs::remove_file(old_temp);
+        }
+
+        if is_markdown_remote_path(remote_path) {
+            match write_markdown_temp_file(tab_id, remote_path, &text) {
+                Ok(temp_path) => {
+                    let temp_for_view = temp_path.clone();
+                    let markdown =
+                        cx.new(|cx| NotesView::new_for_markdown_file(temp_for_view, window, cx));
+                    let observe = cx.observe(&markdown, |_, _, cx| cx.notify());
+                    let remote_path_owned = remote_path.to_string();
+                    let saved_sub = cx.subscribe_in(
+                        &markdown,
+                        window,
+                        move |this, _, event: &NotesViewEvent, window, cx| {
+                            let NotesViewEvent::FileSaved(saved_path) = event;
+                            let close_after = this
+                                .tab_index_by_identity(tab_id, &remote_path_owned)
+                                .and_then(|idx| this.tabs.get_mut(idx))
+                                .map(|tab| std::mem::take(&mut tab.close_after_markdown_save))
+                                .unwrap_or(false);
+                            this.upload_markdown_temp_file(
+                                tab_id,
+                                &remote_path_owned,
+                                saved_path.clone(),
+                                close_after,
+                                window,
+                                cx,
+                            );
+                        },
+                    );
+                    tab.subscriptions.push(observe);
+                    tab.subscriptions.push(saved_sub);
+                    if index == self.active_tab {
+                        markdown.update(cx, |view, cx| view.focus_active_editor(window, cx));
+                    }
+                    tab.editor = None;
+                    tab.markdown = Some(markdown);
+                    tab.markdown_temp_path = Some(temp_path);
+                    tab.saved_text = text;
+                    tab.file_size = file_size;
+                    tab.policy = policy;
+                    tab.loading = false;
+                    tab.saving = false;
+                    tab.load_error = None;
+                    tab.status_message = t!("RemoteFileEditor.status.loaded").to_string();
+                    cx.notify();
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(path = %remote_path, ?error, "failed to stage remote markdown temp file; falling back to code editor");
+                }
+            }
+        }
+
         let initial_text = text.clone();
         let soft_wrap = tab.soft_wrap;
         let editor = cx.new(|cx| {
@@ -607,7 +812,6 @@ impl RemoteFileEditorWindow {
             state
         });
 
-        tab.subscriptions.clear();
         tab.subscriptions.push(
             cx.subscribe(&editor, |_this, _input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -622,6 +826,7 @@ impl RemoteFileEditorWindow {
             });
         }
 
+        tab.markdown = None;
         tab.editor = Some(editor);
         tab.saved_text = text;
         tab.file_size = file_size;
@@ -671,6 +876,18 @@ impl RemoteFileEditorWindow {
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
+        if let Some(markdown) = tab.markdown.clone() {
+            if tab.saving {
+                return;
+            }
+            if markdown.read(cx).has_unsaved_changes(cx) {
+                tab.close_after_markdown_save = close_after_save;
+                markdown.update(cx, |view, cx| view.save_active_markdown(window, cx));
+            } else if close_after_save {
+                self.close_clean_tab(index, window, cx);
+            }
+            return;
+        }
         let Some(editor) = tab.editor.clone() else {
             if close_after_save {
                 self.close_clean_tab(index, window, cx);
@@ -787,6 +1004,95 @@ impl RemoteFileEditorWindow {
             .detach();
     }
 
+    fn upload_markdown_temp_file(
+        &mut self,
+        tab_id: u64,
+        remote_path: &str,
+        temp_path: PathBuf,
+        close_after_save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.tab_index_by_identity(tab_id, remote_path) else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        if tab.saving {
+            return;
+        }
+        let text = match std::fs::read_to_string(&temp_path) {
+            Ok(text) => text,
+            Err(error) => {
+                let message = error.to_string();
+                self.apply_save_error(tab_id, remote_path, message.clone(), cx);
+                window.push_notification(Notification::error(message), cx);
+                return;
+            }
+        };
+        tab.saving = true;
+        tab.save_parse_warning = None;
+        tab.status_message = t!("RemoteFileEditor.status.saving").to_string();
+        cx.notify();
+
+        let remote_path = remote_path.to_string();
+        let task_remote_path = remote_path.clone();
+        let client = tab.client.clone();
+        let save_bytes = text.len();
+        let task = Tokio::spawn(cx, async move {
+            let mut client = client.lock().await;
+            client
+                .write_file(&task_remote_path, text.as_bytes())
+                .await?;
+            Ok::<_, anyhow::Error>(text)
+        });
+
+        let view = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let _save_guard = EditorTaskGuard::begin(
+                    EditorTaskKind::Save,
+                    tab_id,
+                    EditorTaskDetail {
+                        size_bytes: Some(save_bytes),
+                        language: None,
+                    },
+                );
+                match task.await {
+                    Ok(Ok(saved_text)) => {
+                        let _ = view.update_in(cx, |this, window, cx| {
+                            this.apply_saved_file(
+                                tab_id,
+                                &remote_path,
+                                saved_text,
+                                close_after_save,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                    Ok(Err(error)) => {
+                        let message = error.to_string();
+                        let _ = view.update_in(cx, |this, window, cx| {
+                            if this.apply_save_error(tab_id, &remote_path, message.clone(), cx) {
+                                window.push_notification(Notification::error(message), cx);
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        let _ = view.update_in(cx, |this, window, cx| {
+                            if this.apply_save_error(tab_id, &remote_path, message.clone(), cx) {
+                                window.push_notification(Notification::error(message), cx);
+                            }
+                        });
+                    }
+                }
+            })
+            .detach();
+    }
+
     fn apply_saved_file(
         &mut self,
         tab_id: u64,
@@ -882,6 +1188,12 @@ impl RemoteFileEditorWindow {
     }
 
     fn finish_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.embedded {
+            self.active_tab = 0;
+            cx.emit(RemoteFileEditorEvent::VisibilityChanged(false));
+            cx.notify();
+            return;
+        }
         if self.prepare_window_close(window, cx) {
             window.remove_window();
         }
@@ -1177,6 +1489,10 @@ impl RemoteFileEditorWindow {
     }
 
     fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(markdown) = self.active_tab().and_then(|tab| tab.markdown.as_ref()) {
+            markdown.update(cx, |view, cx| view.focus_active_editor(window, cx));
+            return;
+        }
         let Some(editor) = self.active_tab().and_then(|tab| tab.editor.as_ref()) else {
             return;
         };
@@ -1268,8 +1584,15 @@ impl RemoteFileEditorWindow {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.active_tab();
         let dirty = tab.map(|tab| tab.is_dirty(cx)).unwrap_or(false);
-        let disabled = tab
-            .map(|tab| tab.loading || tab.saving || tab.editor.is_none())
+        let has_content = tab
+            .map(|tab| tab.editor.is_some() || tab.markdown.is_some())
+            .unwrap_or(false);
+        let is_markdown = tab.map(|tab| tab.markdown.is_some()).unwrap_or(false);
+        let save_disabled = tab
+            .map(|tab| tab.loading || tab.saving || !has_content)
+            .unwrap_or(true);
+        let code_only_disabled = tab
+            .map(|tab| tab.loading || tab.saving || tab.editor.is_none() || is_markdown)
             .unwrap_or(true);
         let loading_or_saving = tab.map(|tab| tab.loading || tab.saving).unwrap_or(true);
         let soft_wrap = tab.map(|tab| tab.soft_wrap).unwrap_or(false);
@@ -1286,7 +1609,7 @@ impl RemoteFileEditorWindow {
                 Button::new("remote-file-save")
                     .label(t!("RemoteFileEditor.action.save"))
                     .with_size(Size::Small)
-                    .disabled(disabled)
+                    .disabled(save_disabled)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.save(false, window, cx);
                     })),
@@ -1295,7 +1618,7 @@ impl RemoteFileEditorWindow {
                 Button::new("remote-file-format")
                     .label(t!("RemoteFileEditor.action.format"))
                     .with_size(Size::Small)
-                    .disabled(disabled)
+                    .disabled(code_only_disabled)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.format_active_document(window, cx);
                     })),
@@ -1304,7 +1627,7 @@ impl RemoteFileEditorWindow {
                 Button::new("remote-file-search")
                     .label(t!("RemoteFileEditor.action.search"))
                     .with_size(Size::Small)
-                    .disabled(disabled)
+                    .disabled(code_only_disabled)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.trigger_search(window, cx);
                     })),
@@ -1313,7 +1636,7 @@ impl RemoteFileEditorWindow {
                 Button::new("remote-file-replace")
                     .label(t!("RemoteFileEditor.action.replace"))
                     .with_size(Size::Small)
-                    .disabled(disabled)
+                    .disabled(code_only_disabled)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.trigger_replace(window, cx);
                     })),
@@ -1332,7 +1655,7 @@ impl RemoteFileEditorWindow {
                     .label(t!("RemoteFileEditor.action.soft_wrap"))
                     .selected(soft_wrap)
                     .with_size(Size::Small)
-                    .disabled(disabled)
+                    .disabled(code_only_disabled)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_soft_wrap(window, cx);
                     })),
@@ -1447,6 +1770,15 @@ impl RemoteFileEditorWindow {
                 .into_any_element();
         }
 
+        if let Some(markdown) = tab.markdown.as_ref() {
+            return div()
+                .size_full()
+                .min_h_0()
+                .min_w_0()
+                .child(markdown.clone())
+                .into_any_element();
+        }
+
         match tab.editor.as_ref() {
             Some(editor) => v_flex()
                 .size_full()
@@ -1461,13 +1793,23 @@ impl Render for RemoteFileEditorWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .key_context(REMOTE_FILE_EDITOR_CONTEXT)
             .on_action(cx.listener(Self::on_action_open_search))
             .on_action(cx.listener(Self::on_action_open_replace))
             .on_action(cx.listener(Self::on_action_format_document))
             .child(self.render_tabs(cx))
             .child(self.render_toolbar(cx))
-            .child(v_flex().flex_1().child(self.render_body(window, cx)))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(self.render_body(window, cx)),
+            )
             .child(self.render_status_bar(cx))
     }
 }

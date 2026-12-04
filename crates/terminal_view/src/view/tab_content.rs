@@ -131,7 +131,10 @@ fn friendly_shell_name_from_path(value: &str) -> Option<String> {
         "nu" | "nu.exe" => "Nushell",
         "sh" => "sh",
         _ => {
-            if let Some(stem) = leaf.strip_suffix(".exe").or_else(|| leaf.strip_suffix(".EXE")) {
+            if let Some(stem) = leaf
+                .strip_suffix(".exe")
+                .or_else(|| leaf.strip_suffix(".EXE"))
+            {
                 if !stem.is_empty() {
                     return Some(stem.to_string());
                 }

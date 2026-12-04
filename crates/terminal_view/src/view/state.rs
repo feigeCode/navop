@@ -200,6 +200,8 @@ pub(super) struct MouseState {
     pub(super) selecting: bool,
     pub(super) block_selecting: bool,
     pub(super) pending_sgr_left_press: Option<PendingSgrMousePress>,
+    /// 鼠标报告模式下这次按下已经用来打开链接：松开时不再向 TUI 补发 release。
+    pub(super) link_press_consumed: bool,
     pub(super) last_click_point: Option<AlacPoint>,
     pub(super) click_count: u32,
     pub(super) last_click_time: Option<std::time::Instant>,

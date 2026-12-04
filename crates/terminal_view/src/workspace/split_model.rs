@@ -91,6 +91,53 @@ impl TerminalSplitNode {
             child.collect_groups(groups);
         }
     }
+
+    fn collect_groups_with_axis(
+        &self,
+        groups: &mut Vec<(TerminalSplitId, Axis, Vec<TerminalSplitChild>)>,
+    ) {
+        let Self::Group {
+            split_id,
+            axis,
+            children,
+        } = self
+        else {
+            return;
+        };
+        groups.push((
+            *split_id,
+            *axis,
+            children.iter().map(TerminalSplitNode::child_id).collect(),
+        ));
+        for child in children {
+            child.collect_groups_with_axis(groups);
+        }
+    }
+
+    /// 找到包含 `pane_id` 的最内层分组，返回 `(split_id, axis, child_index)`。
+    fn find_parent_group_for_pane(
+        &self,
+        pane_id: TerminalPaneId,
+        target_axis: Option<Axis>,
+    ) -> Option<(TerminalSplitId, Axis, usize)> {
+        let Self::Group {
+            split_id,
+            axis,
+            children,
+        } = self
+        else {
+            return None;
+        };
+        let index = children.iter().position(|child| child.contains(pane_id))?;
+        if let Some(inner) = children[index].find_parent_group_for_pane(pane_id, target_axis) {
+            return Some(inner);
+        }
+        if target_axis.is_none_or(|wanted| wanted == *axis) {
+            Some((*split_id, *axis, index))
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +175,22 @@ impl TerminalSplitTree {
         let mut groups = Vec::new();
         self.root.collect_groups(&mut groups);
         groups
+    }
+
+    /// 所有拆分分组（含轴向与直接子节点），按树的自顶向下顺序。
+    pub fn groups_with_axis(&self) -> Vec<(TerminalSplitId, Axis, Vec<TerminalSplitChild>)> {
+        let mut groups = Vec::new();
+        self.root.collect_groups_with_axis(&mut groups);
+        groups
+    }
+
+    /// 查找 `pane_id` 所在的最内层（可选限定轴向）分组及该分支在分组内的索引。
+    pub fn parent_group_for_pane(
+        &self,
+        pane_id: TerminalPaneId,
+        target_axis: Option<Axis>,
+    ) -> Option<(TerminalSplitId, Axis, usize)> {
+        self.root.find_parent_group_for_pane(pane_id, target_axis)
     }
 
     pub fn transferable_pane(&self) -> Option<TerminalPaneId> {

@@ -69,6 +69,7 @@ const ZMODEM_PROBE_FLUSH_DELAY: Duration = Duration::from_millis(20);
 type ZmodemProbeFlush = Pin<Box<Sleep>>;
 type ShellIntegrationTimeout = Pin<Box<Sleep>>;
 type ShellIntegrationHandshakeWatchdog = Pin<Box<Sleep>>;
+type LoginExpectTimeout = Pin<Box<Sleep>>;
 
 fn sync_zmodem_probe_flush(
     detector: &ZmodemDetector,
@@ -107,6 +108,14 @@ async fn wait_for_shell_integration_handshake(
         .await;
 }
 
+async fn wait_for_login_expect_timeout(timeout: &mut Option<LoginExpectTimeout>) {
+    timeout
+        .as_mut()
+        .expect("login expect timeout should exist when polled")
+        .as_mut()
+        .await;
+}
+
 /// 只有仍会暂存用户输入的握手态才需要看门狗。
 ///
 /// 注意 `bool::then` 是「为真才取」，这里必须在 `accepts_terminal_input() == false`
@@ -137,6 +146,28 @@ fn release_stalled_shell_integration_handshake(
         "Shell Integration 就绪握手超时，强制放行暂存输入并降级为裸终端"
     );
     true
+}
+
+struct ShellIntegrationBootstrap<'a> {
+    injected_at: &'a mut Option<Instant>,
+    timeout: &'a mut Option<ShellIntegrationTimeout>,
+}
+
+/// 发送 Shell Integration 引导命令，并记下注入时间和超时。
+async fn send_shell_integration_bootstrap<C: SshChannel + ?Sized>(
+    channel: &mut C,
+    shell_integration: &mut RuntimeShellIntegration,
+    tracking: ShellIntegrationBootstrap<'_>,
+) -> anyhow::Result<()> {
+    send_terminal_data(channel, shell_integration.bootstrap_command())
+        .await
+        .context("failed to bootstrap runtime shell integration")?;
+    shell_integration.begin_bootstrap();
+    *tracking.injected_at = Some(Instant::now());
+    *tracking.timeout = Some(Box::pin(tokio::time::sleep(
+        SHELL_INTEGRATION_RUNTIME_TIMEOUT,
+    )));
+    Ok(())
 }
 
 fn should_poll_zmodem_probe_flush(
@@ -337,6 +368,7 @@ enum SshRuntimeInput<Command> {
     FlushTerminalInput,
     ShellIntegrationTimeout,
     ShellIntegrationHandshakeTimeout,
+    LoginExpectTimeout,
 }
 
 enum DeferredSshActorInput {
@@ -918,6 +950,8 @@ impl SshBackend {
             // 只有在握手态（输入被暂存）才需要看门狗；已可输入的会话不额外养定时器。
             let mut shell_integration_handshake =
                 arm_shell_integration_handshake_watchdog(&shell_integration);
+            // 自动登录阶段到期不一定有新输出，单独用定时器推进。
+            let mut login_expect_timeout: Option<LoginExpectTimeout> = None;
             let mut output_decoder = TerminalOutputDecoder::new(terminal_encoding);
             let mut exec_results = HashMap::new();
             let mut shell_ready = shell_integration.accepts_terminal_input();
@@ -973,6 +1007,11 @@ impl SshBackend {
                             if shell_integration_handshake.is_some() =>
                         {
                             SshRuntimeInput::ShellIntegrationHandshakeTimeout
+                        }
+                        _ = wait_for_login_expect_timeout(&mut login_expect_timeout),
+                            if login_expect_timeout.is_some() =>
+                        {
+                            SshRuntimeInput::LoginExpectTimeout
                         }
                     }
                 };
@@ -1040,6 +1079,51 @@ impl SshBackend {
                         if release_stalled_shell_integration_handshake(&mut shell_integration) {
                             // 降级为裸终端后，初始化命令不再等 OSC prompt 信号。
                             shell_ready = true;
+                        }
+                    }
+                    SshRuntimeInput::LoginExpectTimeout => {
+                        login_expect_timeout.take();
+                        login_expect.on_timeout(Instant::now());
+                        if !login_expect.is_complete() {
+                            continue;
+                        }
+                        // 登录阶段到期时通常不会再有新输出，这里直接开始引导；
+                        // 否则会话会停在暂存输入的握手态，直到看门狗兜底。
+                        if shell_integration.awaits_bootstrap() {
+                            let bootstrap = send_shell_integration_bootstrap(
+                                &mut channel,
+                                &mut shell_integration,
+                                ShellIntegrationBootstrap {
+                                    injected_at: &mut shell_integration_injected_at,
+                                    timeout: &mut shell_integration_timeout,
+                                },
+                            )
+                            .await;
+                            if let Err(error) = bootstrap {
+                                disconnect_error = Some(error);
+                                break 'actor;
+                            }
+                        } else if shell_ready && !init_sent {
+                            // 禁用 Shell Integration 时，登录宽限期结束后顺手补发初始化命令。
+                            init_sent = true;
+                            if let Some(ref commands) = pending_init {
+                                let inter_command_delay = (!shell_integration.is_integrated())
+                                    .then_some(PLAIN_INIT_COMMAND_DELAY);
+                                if let Err(error) = send_init_commands(
+                                    &mut channel,
+                                    terminal_encoding,
+                                    commands,
+                                    inter_command_delay,
+                                    &mut exec_supervisor,
+                                    &task_command_tx,
+                                    &mut exec_results,
+                                )
+                                .await
+                                {
+                                    disconnect_error = Some(error);
+                                    break 'actor;
+                                }
+                            }
                         }
                     }
                     SshRuntimeInput::Actor(input) => match input {
@@ -1322,7 +1406,10 @@ impl SshBackend {
                 if data.is_empty() {
                     continue;
                 }
-                let expect_sends = login_expect.advance(&data);
+                let expect_sends = login_expect.advance(&data, Instant::now());
+                login_expect_timeout = login_expect
+                    .time_to_login_deadline(Instant::now())
+                    .map(|remaining| Box::pin(tokio::time::sleep(remaining)));
                 let expect_responded = !expect_sends.is_empty();
                 for send in expect_sends {
                     if let Err(error) = send_terminal_data(&mut channel, &send)
@@ -1468,7 +1555,8 @@ impl SshBackend {
                             let _ = event_tx.send(TerminalEvent::NavopTty(tty.clone()));
                         }
                         OscEvent::Notification(notification) => {
-                            let _ = event_tx.send(TerminalEvent::Notification(notification.clone()));
+                            let _ =
+                                event_tx.send(TerminalEvent::Notification(notification.clone()));
                         }
                     }
                 }
@@ -1478,19 +1566,19 @@ impl SshBackend {
                     login_expect.is_complete(),
                     expect_responded,
                 ) {
-                    if let Err(error) =
-                        send_terminal_data(&mut channel, shell_integration.bootstrap_command())
-                            .await
-                            .context("failed to bootstrap runtime shell integration")
-                    {
+                    let bootstrap = send_shell_integration_bootstrap(
+                        &mut channel,
+                        &mut shell_integration,
+                        ShellIntegrationBootstrap {
+                            injected_at: &mut shell_integration_injected_at,
+                            timeout: &mut shell_integration_timeout,
+                        },
+                    )
+                    .await;
+                    if let Err(error) = bootstrap {
                         disconnect_error = Some(error);
                         break 'actor;
                     }
-                    shell_integration.begin_bootstrap();
-                    shell_integration_injected_at = Some(Instant::now());
-                    shell_integration_timeout = Some(Box::pin(tokio::time::sleep(
-                        SHELL_INTEGRATION_RUNTIME_TIMEOUT,
-                    )));
                 }
 
                 // 自动登录完成且本轮没有刚发送应答时，再发送 init_commands。

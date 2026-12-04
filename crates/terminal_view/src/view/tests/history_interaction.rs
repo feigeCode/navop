@@ -39,6 +39,9 @@ fn history_prompt_dismisses_on_non_linear_inline_keys() {
         &Keystroke::parse("ctrl-e").unwrap()
     ));
     assert!(should_dismiss_history_prompt_for_keystroke(
+        &Keystroke::parse("ctrl-r").unwrap()
+    ));
+    assert!(should_dismiss_history_prompt_for_keystroke(
         &Keystroke::parse("alt-backspace").unwrap()
     ));
 }

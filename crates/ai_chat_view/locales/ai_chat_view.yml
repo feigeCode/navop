@@ -763,6 +763,14 @@ AgentUi:
     en: "Could not switch model: %{error}"
     zh-CN: "模型切换失败：%{error}"
     zh-HK: "模型切換失敗：%{error}"
+  model_stream_incomplete:
+    en: "Model stream ended without finish_reason; the reply was probably cut off. Retry, or check the provider/gateway streaming support."
+    zh-CN: "模型流在未收到 finish_reason 的情况下结束，回复很可能被截断。请重试，或检查供应商/网关的流式支持。"
+    zh-HK: "模型串流在未收到 finish_reason 的情況下結束，回覆很可能被截斷。請重試，或檢查供應商/閘道的串流支援。"
+  model_stream_aborted:
+    en: "Model stream ended abnormally (finish_reason: %{reason})"
+    zh-CN: "模型流异常结束（finish_reason：%{reason}）"
+    zh-HK: "模型串流異常結束（finish_reason：%{reason}）"
   no_plan:
     en: No plan yet
     zh-CN: 暂无计划

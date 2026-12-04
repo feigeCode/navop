@@ -1590,8 +1590,7 @@ struct TmuxRuntime {
 
 fn tmux_reconnect_delay(attempt: u8) -> Duration {
     let exponent = u32::from(attempt.min(6));
-    Duration::from_millis(500u64.saturating_mul(1u64 << exponent))
-        .min(Duration::from_secs(30))
+    Duration::from_millis(500u64.saturating_mul(1u64 << exponent)).min(Duration::from_secs(30))
 }
 
 #[derive(Clone)]
@@ -4248,20 +4247,17 @@ impl Terminal {
                 let _ = event_tx.send(TerminalEvent::TmuxProbeFinished { generation });
                 return;
             };
-            let transport = match open_control_transport(
-                &target,
-                &discovered.session_id,
-                socket.as_deref(),
-            )
-            .await
-            {
-                Ok(transport) => transport,
-                Err(error) => {
-                    tracing::debug!(%error, "tmux control channel attach failed");
-                    let _ = event_tx.send(TerminalEvent::TmuxProbeFinished { generation });
-                    return;
-                }
-            };
+            let transport =
+                match open_control_transport(&target, &discovered.session_id, socket.as_deref())
+                    .await
+                {
+                    Ok(transport) => transport,
+                    Err(error) => {
+                        tracing::debug!(%error, "tmux control channel attach failed");
+                        let _ = event_tx.send(TerminalEvent::TmuxProbeFinished { generation });
+                        return;
+                    }
+                };
             let (control_tx, mut control_rx) = unbounded_channel::<TmuxControlEvent>();
             let controller = spawn_tmux_control(
                 transport,
@@ -4282,10 +4278,9 @@ impl Terminal {
                     TmuxControlEvent::Changed(state) => {
                         TerminalEvent::TmuxChanged { state, generation }
                     }
-                    TmuxControlEvent::Detached { reason } => TerminalEvent::TmuxDetached {
-                        reason,
-                        generation,
-                    },
+                    TmuxControlEvent::Detached { reason } => {
+                        TerminalEvent::TmuxDetached { reason, generation }
+                    }
                 };
                 if event_tx.send(event).is_err() {
                     break;
@@ -5131,6 +5126,22 @@ impl Terminal {
         }
     }
 
+    /// 读取当前终端最近 `max_lines` 行纯文本（用于退出时轻量快照）。
+    ///
+    /// 已锁定或只读终端返回 `None`。处于 `alt_screen`（如 codex / htop / vim）时
+    /// 同样捕获当前可见屏的纯文本，因为落盘的是纯文本而非原始控制序列，重启回放不会花屏。
+    pub fn snapshot_recent_plain_text(&self, max_lines: usize) -> Option<String> {
+        if self.is_read_only() || self.is_locked() || max_lines == 0 {
+            return None;
+        }
+        let snapshot = recent_text_from_term(&self.term, max_lines);
+        let trimmed = snapshot.text.trim_end_matches('\n');
+        if trimmed.trim().is_empty() {
+            return None;
+        }
+        Some(trimmed.to_string())
+    }
+
     /// 向终端网格注入一段模型侧合成文本（连接状态提示、内联凭据回显等）。
     ///
     /// 只应在 PTY 不再产出内容的场景使用（断开、等待凭据/MFA），否则注入
@@ -5139,6 +5150,40 @@ impl Terminal {
         if self.inject_system_text(text) {
             cx.emit(TerminalModelEvent::Wakeup);
         }
+    }
+
+    /// 将重启前保存的纯文本快照预写入终端缓冲，并在末尾附加分隔线。
+    ///
+    /// 写入后额外推进一个屏幕高度的换行再将光标归位到可见屏首行（`\x1b[H`）：
+    /// 这样整段快照和分隔线会完整落入 scrollback 回滚区，即使 Windows ConPTY
+    /// 启动时发送 `\x1b[2J\x1b[H` 清空可见屏，也不会抹掉末尾历史和分隔提示；
+    /// 同时 SSH/本地 shell 的新输出直接从可见屏首行紧接在分隔线下方，无多余空行。
+    pub fn restore_session_snapshot(&self, snapshot: &str, cx: &mut Context<Self>) {
+        if self.restore_session_snapshot_text(snapshot) {
+            cx.emit(TerminalModelEvent::Wakeup);
+        }
+    }
+
+    fn restore_session_snapshot_text(&self, snapshot: &str) -> bool {
+        if self.is_read_only() {
+            return false;
+        }
+        let trimmed = snapshot.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return false;
+        }
+        let screen_lines = self.term.lock().screen_lines().max(1);
+        let mut payload = String::with_capacity(trimmed.len() + 128 + screen_lines * 2);
+        for line in trimmed.split('\n') {
+            payload.push_str(line.trim_end_matches('\r'));
+            payload.push_str("\r\n");
+        }
+        payload.push_str("\x1b[2m─── 以上为上次会话内容 ───\x1b[0m");
+        for _ in 0..screen_lines {
+            payload.push_str("\r\n");
+        }
+        payload.push_str("\x1b[H");
+        self.inject_system_text(&payload)
     }
 
     fn inject_system_text(&self, text: &str) -> bool {
@@ -5827,15 +5872,16 @@ mod tests {
     use super::with_local_terminal_default_env;
     use super::{
         AutomaticSessionLogRequestInput, CommandRecordGate, ConnectionState,
-        HostKeyVerificationReason, HostKeyVerificationRequest, LocalConfig, SessionLockState,
-        SshConnectionUpdate, SshCredentialPromptPolicy, TermDimensions, Terminal,
-        TerminalConnectionKind, TerminalMfaPrompt, TerminalMfaRequest, TerminalMfaResponder,
-        TerminalScrollProxy, TerminalSessionMode, TerminalSshCredentials, TmuxRuntime,
-        build_automatic_session_log_request, build_cd_command, build_ssh_base_init_commands,
-        build_ssh_init_commands, clear_screen_shell_redraw_bytes, compose_ssh_init_commands,
-        flush_pending_terminal_events, format_connection_error, host_key_verification_request,
-        is_reconnect_generation, is_ssh_password_prompt, keyboard_interactive_answers_for_terminal,
-        REMOTE_HISTORY_SPLIT_MARKER, build_remote_history_load_command, merge_history_matches,
+        HostKeyVerificationReason, HostKeyVerificationRequest, LocalConfig,
+        REMOTE_HISTORY_SPLIT_MARKER, SessionLockState, SshConnectionUpdate,
+        SshCredentialPromptPolicy, TermDimensions, Terminal, TerminalConnectionKind,
+        TerminalMfaPrompt, TerminalMfaRequest, TerminalMfaResponder, TerminalScrollProxy,
+        TerminalSessionMode, TerminalSshCredentials, TmuxRuntime,
+        build_automatic_session_log_request, build_cd_command, build_remote_history_load_command,
+        build_ssh_base_init_commands, build_ssh_init_commands, clear_screen_shell_redraw_bytes,
+        compose_ssh_init_commands, flush_pending_terminal_events, format_connection_error,
+        host_key_verification_request, is_reconnect_generation, is_ssh_password_prompt,
+        keyboard_interactive_answers_for_terminal, merge_history_matches,
         normalize_history_matches, parse_remote_history_output, parse_stored_telnet_params,
         receive_terminal_event_for_gpui, recent_text_from_term,
         resolve_default_windows_shell_from_env, resolve_local_working_dir,
@@ -8990,7 +9036,10 @@ mod tests {
         assert_eq!(super::tmux_reconnect_delay(1), Duration::from_secs(1));
         assert_eq!(super::tmux_reconnect_delay(3), Duration::from_secs(4));
         assert_eq!(super::tmux_reconnect_delay(6), Duration::from_secs(30));
-        assert_eq!(super::tmux_reconnect_delay(u8::MAX), Duration::from_secs(30));
+        assert_eq!(
+            super::tmux_reconnect_delay(u8::MAX),
+            Duration::from_secs(30)
+        );
     }
 }
 

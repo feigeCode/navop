@@ -4014,6 +4014,22 @@ Settings:
         en: External Editor
         zh-CN: 外部编辑器
         zh-HK: 外部編輯器
+      built_in_presentation:
+        en: Built-in Editor Display Mode
+        zh-CN: 内置编辑器显示方式
+        zh-HK: 內建編輯器顯示方式
+      built_in_presentation_desc:
+        en: Choose whether terminal sidebar files (local and remote) open embedded full-pane inside the terminal tab or in a floating window.
+        zh-CN: 统一设置终端资源管理栏（本地与远程）打开内置编辑器时，嵌入当前标签页全屏显示还是以独立浮窗打开。
+        zh-HK: 統一設定終端資源管理欄（本機與遠端）開啟內建編輯器時，嵌入目前分頁全螢幕顯示還是以獨立浮窗開啟。
+      built_in_presentation_embedded:
+        en: Embedded Full-Pane (Click Again to Close)
+        zh-CN: 嵌入终端全屏（再点击关闭）
+        zh-HK: 嵌入終端全螢幕（再點擊關閉）
+      built_in_presentation_floating:
+        en: Floating Window
+        zh-CN: 独立浮窗
+        zh-HK: 獨立浮窗
       default_editor:
         en: Default External Editor
         zh-CN: 默认外部编辑器
@@ -5517,6 +5533,18 @@ Settings:
       en: Switch to Previous Tab
       zh-CN: 切换到上一个标签页
       zh-HK: 切換到上一個標籤頁
+    open_tab_switcher:
+      en: Open Tab Switcher
+      zh-CN: 打开标签页快速切换
+      zh-HK: 開啟分頁快速切換
+    move_tab_left:
+      en: Move Tab Left
+      zh-CN: 向左移动标签页
+      zh-HK: 向左移動標籤頁
+    move_tab_right:
+      en: Move Tab Right
+      zh-CN: 向右移动标签页
+      zh-HK: 向右移動標籤頁
     duplicate_tab:
       en: Duplicate Tab
       zh-CN: 复制标签页
@@ -5573,6 +5601,14 @@ Settings:
       en: Previous Search Match
       zh-CN: 上一个搜索结果
       zh-HK: 上一個搜尋結果
+    terminal_history_search:
+      en: Command History Search Popup
+      zh-CN: 历史命令搜索浮层
+      zh-HK: 歷史指令搜尋浮層
+    terminal_accept_next_word:
+      en: Accept Next Suggested Word
+      zh-CN: 逐词接受历史建议
+      zh-HK: 逐詞接受歷史建議
     terminal_select_all:
       en: Select All
       zh-CN: 全选
@@ -5617,6 +5653,38 @@ Settings:
       en: Scroll Down One Page
       zh-CN: 向下滚动一屏
       zh-HK: 向下捲動一頁
+    terminal_split_right:
+      en: Split Pane Right
+      zh-CN: 向右分屏
+      zh-HK: 向右分割
+    terminal_split_down:
+      en: Split Pane Down
+      zh-CN: 向下分屏
+      zh-HK: 向下分割
+    terminal_split_focus_next:
+      en: Focus Next Split Pane
+      zh-CN: 切换到下一个分屏窗格
+      zh-HK: 切換到下一個分割窗格
+    terminal_split_focus_previous:
+      en: Focus Previous Split Pane
+      zh-CN: 切换到上一个分屏窗格
+      zh-HK: 切換到上一個分割窗格
+    terminal_split_resize_increase:
+      en: Increase Split Pane Size
+      zh-CN: 增大当前分屏尺寸
+      zh-HK: 增大目前分割尺寸
+    terminal_split_resize_decrease:
+      en: Decrease Split Pane Size
+      zh-CN: 缩小当前分屏尺寸
+      zh-HK: 縮小目前分割尺寸
+    terminal_split_reset_ratio:
+      en: Reset Split Pane Ratio
+      zh-CN: 恢复分屏默认比例
+      zh-HK: 恢復分割預設比例
+    terminal_split_close_pane:
+      en: Close Current Split Pane
+      zh-CN: 关闭当前分屏窗格
+      zh-HK: 關閉目前分割窗格
     database_focus_search:
       en: Focus Search
       zh-CN: 聚焦搜索
@@ -6979,9 +7047,9 @@ CredentialForm:
     zh-CN: 自动登录（Expect）
     zh-HK: 自動登入（Expect）
   auto_login_description:
-    en: Reusable terminal prompt matching rules for connections that reference this credential.
-    zh-CN: 为引用此凭据的连接配置可复用的终端提示匹配规则。
-    zh-HK: 為引用此憑證的連線設定可重複使用的終端機提示比對規則。
+    en: "Only applies to SSH connections that reference this credential; not used for the SSH protocol login. It answers prompts waiting for input: the device login prompt after the channel opens, and tool prompts later in the session such as git's Username for 'https://github.com': and Password for 'https://user@github.com':. A password prompt is answered only right after its username prompt; standalone prompts such as sudo are left to the user."
+    zh-CN: "仅对引用此凭据的 SSH 连接生效，不参与 SSH 协议认证。自动应答终端里等待输入的提示：通道打开后的设备登录提示，以及会话中途命令行工具的提示（例如 git 的 Username for 'https://github.com': 与 Password for 'https://user@github.com':）。密码提示只紧跟在用户名提示之后应答；sudo、su 等单独出现的密码提示交给「提权自动填入」。"
+    zh-HK: "僅對引用此憑證的 SSH 連線生效，不參與 SSH 協定認證。自動應答終端機裡等待輸入的提示：通道開啟後的裝置登入提示，以及連線途中命令列工具的提示（例如 git 的 Username for 'https://github.com': 與 Password for 'https://user@github.com':）。密碼提示只緊接在使用者名稱提示之後應答；sudo、su 等單獨出現的密碼提示交給「提權自動填入」。"
   username_expect:
     en: Username Expect
     zh-CN: 用户名 Expect

@@ -475,6 +475,15 @@ struct CustomHighlightMatch {
 // Built-in Addons
 // ============================================================================
 
+/// 链接/路径的点击提示：按平台写出实际的修饰键（Windows/Linux 是 Ctrl，macOS 是 ⌘）。
+fn link_click_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘ + Click"
+    } else {
+        "Ctrl + Click"
+    }
+}
+
 /// WebLinks Addon - Detect and handle URLs
 pub struct WebLinksAddon {
     url_regex: regex::Regex,
@@ -585,7 +594,7 @@ impl TerminalAddon for WebLinksAddon {
 
     fn tooltip(&self) -> Option<TerminalAddonTooltip> {
         self.hovered_link.as_ref().map(|link| TerminalAddonTooltip {
-            action_hint: "⌘ + Click",
+            action_hint: link_click_hint(),
             action_text: "to open the link",
             display_text: link.url.clone(),
             display_color: rgb(0x66ccff).into(),
@@ -1567,7 +1576,7 @@ impl TerminalAddon for FilePathAddon {
 
     fn tooltip(&self) -> Option<TerminalAddonTooltip> {
         self.hovered_path.as_ref().map(|path| TerminalAddonTooltip {
-            action_hint: "⌘ + Click",
+            action_hint: link_click_hint(),
             action_text: "to open the path",
             display_text: path.display.clone(),
             display_color: rgb(0x9be58e).into(),
@@ -2478,6 +2487,87 @@ mod tests {
             1,
             "short-circuited subsequent addons should still clear stale hover state"
         );
+    }
+
+    #[test]
+    fn default_addons_open_a_hovered_link_on_platform_click() {
+        use super::{TerminalAddonMouseContext, link_click_hint};
+        use gpui::Modifiers;
+
+        let mut manager = AddonManager::new();
+        register_default_addons(&mut manager);
+
+        let line = "See https://github.com/feigeCode/navop/pull/593 for details";
+        let col = char_column(line, line.find("github.com").expect("url present"));
+        let platform = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        let mut opened = Vec::new();
+        let (hover_changed, tooltip_hint, plain_click) = {
+            let mut open_url = |url: &str| opened.push(url.to_string());
+            let mut ctx = TerminalAddonMouseContext::new(
+                0,
+                col,
+                line,
+                Modifiers::default(),
+                gpui::Point::default(),
+                true,
+                None,
+                &mut open_url,
+            );
+            let hover_changed = manager.dispatch_mouse_move(&mut ctx);
+            let tooltip_hint = manager.tooltip().map(|tooltip| tooltip.action_hint);
+            let plain_click = manager.dispatch_mouse_down(&mut ctx);
+            (hover_changed, tooltip_hint, plain_click)
+        };
+        let opened_after_plain = opened.len();
+        let platform_click = {
+            let mut open_url = |url: &str| opened.push(url.to_string());
+            let mut ctx = TerminalAddonMouseContext::new(
+                0,
+                col,
+                line,
+                platform,
+                gpui::Point::default(),
+                true,
+                None,
+                &mut open_url,
+            );
+            manager.dispatch_mouse_down(&mut ctx)
+        };
+
+        assert!(hover_changed, "悬停到 URL 上必须回报变化");
+        assert_eq!(
+            link_click_hint(),
+            if cfg!(target_os = "macos") {
+                "⌘ + Click"
+            } else {
+                "Ctrl + Click"
+            }
+        );
+        assert_eq!(tooltip_hint, Some(link_click_hint()));
+        // 普通单击不归链接处理，留给终端自己的选区/鼠标报告。
+        assert!(!plain_click);
+        assert_eq!(opened_after_plain, 0);
+        assert!(platform_click);
+        assert_eq!(opened, ["https://github.com/feigeCode/navop/pull/593"]);
+    }
+
+    #[test]
+    fn link_tooltips_use_the_platform_modifier_hint() {
+        let implementation = include_str!("addon.rs")
+            .split("\nmod tests {\n")
+            .next()
+            .expect("addon.rs should keep its tests at the end");
+        assert_eq!(
+            implementation
+                .matches("action_hint: link_click_hint()")
+                .count(),
+            2,
+            "链接和本地路径两个提示都要按平台显示修饰键"
+        );
+        assert!(!implementation.contains("action_hint: \""));
     }
 
     fn char_column(text: &str, byte_index: usize) -> usize {

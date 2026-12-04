@@ -56,6 +56,8 @@ actions!(
         OpenTabSwitcher,
         SwitchNextTab,
         SwitchPreviousTab,
+        MoveTabLeft,
+        MoveTabRight,
         CloseActiveTab,
         ToggleConnectionSidebar,
         CloseActiveWindow,
@@ -381,7 +383,8 @@ use one_core::tab_container::{
     GlobalTabContainer, TabContainer, TabContainerEvent, TabContentRegistry, TabItem,
 };
 use one_core::tab_navigation::{
-    ActiveTabSlot, TabCycleDirection, tab_number_target, tab_slot_after_cycle,
+    ActiveTabSlot, TabCycleDirection, TabMoveDirection, tab_index_after_move, tab_number_target,
+    tab_slot_after_cycle,
 };
 use one_core::themes;
 #[cfg(unix)]
@@ -459,6 +462,28 @@ fn switch_tab(direction: TabCycleDirection, cx: &mut App) {
                     ActiveTabSlot::Regular(index) => tc.set_active_index(index, window, cx),
                 }
             });
+        });
+    });
+}
+
+fn move_active_tab(direction: TabMoveDirection, cx: &mut App) {
+    let Some(container) = cx.try_global::<GlobalTabContainer>() else {
+        return;
+    };
+    let container = container.tab_container.clone();
+
+    cx.defer(move |cx| {
+        container.update(cx, |tc, cx| {
+            let from_index = tc.active_index();
+            let Some(to_index) = tab_index_after_move(
+                from_index,
+                tc.tabs().len(),
+                tc.is_pinned_tab_active(),
+                direction,
+            ) else {
+                return;
+            };
+            tc.move_tab(from_index, to_index, cx);
         });
     });
 }
@@ -1245,7 +1270,7 @@ fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
         shortcuts_for(
             cx,
             action_id::APP_OPEN_TAB_SWITCHER,
-            &[default_shortcut("cmd-j", "ctrl-j")],
+            &[default_shortcut("cmd-j", "ctrl-shift-j")],
         )
         .into_iter()
         .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, OpenTabSwitcher, None, cx)),
@@ -1262,6 +1287,18 @@ fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             .into_iter()
             .map(|key| {
                 one_core::keybindings::load_dynamic_keybinding(&key, SwitchPreviousTab, None, cx)
+            }),
+    );
+    keybindings.extend(
+        shortcuts_for(cx, action_id::APP_MOVE_TAB_LEFT, &["ctrl-shift-pageup"])
+            .into_iter()
+            .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, MoveTabLeft, None, cx)),
+    );
+    keybindings.extend(
+        shortcuts_for(cx, action_id::APP_MOVE_TAB_RIGHT, &["ctrl-shift-pagedown"])
+            .into_iter()
+            .map(|key| {
+                one_core::keybindings::load_dynamic_keybinding(&key, MoveTabRight, None, cx)
             }),
     );
     keybindings.extend(
@@ -1337,7 +1374,7 @@ fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
     keybindings.extend(rebind_keybindings(
         cx,
         action_id::APP_OPEN_TAB_SWITCHER,
-        &[default_shortcut("cmd-j", "ctrl-j")],
+        &[default_shortcut("cmd-j", "ctrl-shift-j")],
         None,
         OpenTabSwitcher,
     ));
@@ -1354,6 +1391,20 @@ fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
         &["ctrl-shift-tab"],
         None,
         SwitchPreviousTab,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::APP_MOVE_TAB_LEFT,
+        &["ctrl-shift-pageup"],
+        None,
+        MoveTabLeft,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::APP_MOVE_TAB_RIGHT,
+        &["ctrl-shift-pagedown"],
+        None,
+        MoveTabRight,
     ));
     keybindings.extend(rebind_keybindings(
         cx,
@@ -1389,6 +1440,8 @@ fn init_action_handlers(cx: &mut App) {
     cx.on_action(|_: &OpenTabSwitcher, cx| open_tab_switcher(cx));
     cx.on_action(|_: &SwitchNextTab, cx| switch_tab(TabCycleDirection::Next, cx));
     cx.on_action(|_: &SwitchPreviousTab, cx| switch_tab(TabCycleDirection::Previous, cx));
+    cx.on_action(|_: &MoveTabLeft, cx| move_active_tab(TabMoveDirection::Left, cx));
+    cx.on_action(|_: &MoveTabRight, cx| move_active_tab(TabMoveDirection::Right, cx));
     cx.on_action(|_: &CloseActiveTab, cx| close_active_tab(cx));
     cx.on_action(|_: &CloseActiveWindow, cx| close_active_window(cx));
     cx.on_action(|_: &QuitApp, cx| quit_app(cx));
@@ -2415,6 +2468,12 @@ impl NavopApp {
         if !self.quit_state.confirm_prompt() {
             return;
         }
+        // 在关闭所有标签页之前先同步落盘一次标签状态和终端快照，
+        // 并暂停防抖写入，防止 close_all_tabs 逐个关闭标签时把 tab_state.json 覆盖为空。
+        app_kit::tabs::set_save_paused(true);
+        if let Err(error) = app_kit::tabs::save(&self.tab_container, cx) {
+            tracing::warn!(%error, "failed to save tab state and snapshots before quit");
+        }
         let close_task = self
             .tab_container
             .update(cx, |tabs, cx| tabs.close_all_tabs(window, cx));
@@ -2424,6 +2483,9 @@ impl NavopApp {
                 app.quit_state.finish_close(can_quit);
                 if can_quit {
                     shutdown_application_resources_and_quit(cx, "confirmed application quit");
+                } else {
+                    // 用户在某个标签的关闭确认中取消了退出，恢复防抖落盘。
+                    app_kit::tabs::set_save_paused(false);
                 }
             });
         })

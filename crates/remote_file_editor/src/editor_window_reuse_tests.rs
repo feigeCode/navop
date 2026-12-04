@@ -52,6 +52,7 @@ fn empty_editor() -> RemoteFileEditorWindow {
         close_window_after_saves: false,
         next_tab_id: 1,
         prompt_generation: 0,
+        embedded: false,
     }
 }
 

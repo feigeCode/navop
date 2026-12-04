@@ -1,10 +1,15 @@
-use gpui::{AppContext as _, Context, Entity, Focusable as _, Window};
+use gpui::{AppContext as _, Axis, Context, Entity, Focusable as _, Window, px};
 use gpui_component::Placement;
-use one_core::tab_container::{TabContent as _, TabContentEvent};
+use one_core::settings::AppSettings;
+use one_core::tab_container::{TabContent as _, TabContentEvent, TabItem};
 
 use super::pane_tab_transfer::TerminalPaneTabMetadata;
+use super::render::{TERMINAL_PANE_MIN_HEIGHT, TERMINAL_PANE_MIN_WIDTH};
+use super::split_sizing::TerminalSplitSizing;
 use super::{TerminalPaneId, TerminalWorkspace, TerminalWorkspaceEvent};
 use crate::view::{TerminalPaneEvent, TerminalView};
+
+const SPLIT_RESIZE_STEP: gpui::Pixels = px(48.0);
 
 impl TerminalWorkspace {
     pub(super) fn split_pane(
@@ -168,6 +173,138 @@ impl TerminalWorkspace {
         }
         self.set_active_pane_metric_state(cx);
         cx.emit(TabContentEvent::StateChanged);
+        cx.notify();
+    }
+
+    /// 供标签栏拖拽合并调用：将源终端标签中的单个窗格以左右分屏方式并入当前工作区。
+    pub(super) fn merge_tab_as_split(
+        &mut self,
+        tab: TabItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), TabItem> {
+        let source_pane = tab
+            .content()
+            .view()
+            .downcast::<TerminalWorkspace>()
+            .ok()
+            .and_then(|source_workspace| {
+                if source_workspace == cx.entity() {
+                    return None;
+                }
+                let source_state = source_workspace.read(cx);
+                if source_state.panes.len() != 1 {
+                    return None;
+                }
+                let source_pane_id = source_state.split_tree.transferable_pane()?;
+                source_state.panes.get(&source_pane_id).cloned()
+            });
+        let Some(source_pane) = source_pane else {
+            return Err(tab);
+        };
+        let tab_metadata = TerminalPaneTabMetadata::from_tab(&tab);
+        let target = self.active_pane_id;
+        if self.insert_pane(
+            target,
+            Placement::Right,
+            source_pane,
+            tab_metadata,
+            window,
+            cx,
+        ) {
+            Ok(())
+        } else {
+            Err(tab)
+        }
+    }
+
+    /// 切换焦点到下一个/上一个分屏窗格。
+    pub(super) fn focus_adjacent_pane(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panes = self.split_tree.panes();
+        if panes.len() <= 1 {
+            return;
+        }
+        let current_idx = panes
+            .iter()
+            .position(|id| *id == self.active_pane_id)
+            .unwrap_or(0);
+        let next_idx = if forward {
+            (current_idx + 1) % panes.len()
+        } else if current_idx == 0 {
+            panes.len() - 1
+        } else {
+            current_idx - 1
+        };
+        let next_id = panes[next_idx];
+        self.active_pane_id = next_id;
+        self.set_active_pane_metric_state(cx);
+        if let Some(pane) = self.panes.get(&next_id) {
+            pane.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.emit(TabContentEvent::StateChanged);
+        cx.notify();
+    }
+
+    /// 键盘调整当前激活分屏窗格的尺寸（正值放大，负值缩小）。
+    pub(super) fn resize_active_pane_by(
+        &mut self,
+        grow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((split_id, axis, child_index)) = self
+            .split_tree
+            .parent_group_for_pane(self.active_pane_id, None)
+        else {
+            return;
+        };
+        let Some(state) = self.split_sizing.existing_state(split_id) else {
+            return;
+        };
+        let min_size = if axis == Axis::Horizontal {
+            TERMINAL_PANE_MIN_WIDTH
+        } else {
+            TERMINAL_PANE_MIN_HEIGHT
+        };
+        let delta = if grow {
+            SPLIT_RESIZE_STEP
+        } else {
+            -SPLIT_RESIZE_STEP
+        };
+        if TerminalSplitSizing::resize_child_by_delta(
+            &state,
+            child_index,
+            delta,
+            min_size,
+            window,
+            cx,
+        ) {
+            cx.notify();
+        }
+    }
+
+    /// 将当前工作区所有分屏恢复为设置的默认比例（2 窗格按设置比例，多窗格均分）。
+    pub(super) fn reset_split_ratios(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panes.len() <= 1 {
+            return;
+        }
+        let settings = AppSettings::global(cx);
+        let horizontal_ratio = settings.terminal_horizontal_split_ratio;
+        let vertical_ratio = settings.terminal_vertical_split_ratio;
+        self.split_sizing.reset_all_to_defaults(
+            &self.split_tree,
+            horizontal_ratio,
+            vertical_ratio,
+            TERMINAL_PANE_MIN_WIDTH,
+            TERMINAL_PANE_MIN_HEIGHT,
+            window,
+            cx,
+        );
         cx.notify();
     }
 }

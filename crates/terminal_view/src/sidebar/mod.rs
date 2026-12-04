@@ -894,6 +894,10 @@ pub enum TerminalSidebarEvent {
     TmuxSelectWindow(String),
     /// 选择 tmux window 下的 pane
     TmuxSelectPane { window_id: String, pane_id: String },
+    /// 在终端标签页的嵌入式远程编辑器中打开或关闭（再次点击）远程文件
+    ToggleEmbeddedRemoteEditor(file_manager_panel::EmbeddedRemoteFileRequest),
+    /// 本地资源管理栏点击了文件行，由宿主按内置编辑器展示设置决定嵌入式切换或独立浮窗
+    LocalFileRowClicked(PathBuf),
 }
 
 /// 需要等凭据就绪才能补建的 SSH 工具面板所需的构造输入。
@@ -1015,6 +1019,11 @@ impl TerminalSidebar {
                     });
                 }
                 cx.emit(TerminalSidebarEvent::SyncPathChanged(enabled));
+            }
+            FileManagerPanelEvent::ToggleEmbeddedEditor(request) => {
+                cx.emit(TerminalSidebarEvent::ToggleEmbeddedRemoteEditor(
+                    request.clone(),
+                ));
             }
         }
     }
@@ -1173,10 +1182,8 @@ impl TerminalSidebar {
             ));
         // 扩展面板规格可能随扩展启用/停用变化，一并同步（保留状态）。
         let extension_changed = {
-            let specs = extension_panels::terminal_extension_panel_specs(
-                &self.extension_panel_context,
-                cx,
-            );
+            let specs =
+                extension_panels::terminal_extension_panel_specs(&self.extension_panel_context, cx);
             let next = extension_panel_state::sync_extension_panels(
                 std::mem::take(&mut self.extension_panels),
                 specs,
@@ -1587,6 +1594,9 @@ impl TerminalSidebar {
                     WorkspaceExplorerEvent::CommitMessageRequested => {}
                     // 终端侧栏没有独立审阅面板，文档切换事件无需处理。
                     WorkspaceExplorerEvent::DocumentRequested => {}
+                    WorkspaceExplorerEvent::FileRowClicked(path) => {
+                        cx.emit(TerminalSidebarEvent::LocalFileRowClicked(path.clone()));
+                    }
                     // 回滚入口只出现在 AI 工作台的轮次页脚，终端侧栏不渲染它。
                     WorkspaceExplorerEvent::RestorableTurnsChanged { .. } => {}
                     // 「查看改动」入口与轮末自动摆 diff 同理：只有工作台外壳接得住。
@@ -1827,8 +1837,7 @@ impl TerminalSidebar {
         }
         let colors = self.colors.clone();
         let context = self.extension_panel_context.clone();
-        let Some(view) =
-            extension_panels::open_terminal_extension_panel(id, &context, &colors, cx)
+        let Some(view) = extension_panels::open_terminal_extension_panel(id, &context, &colors, cx)
         else {
             return false;
         };

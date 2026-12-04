@@ -2195,3 +2195,127 @@ async fn absent_token_usage_leaves_session_context_tokens_unset() {
         "provider 不报告计量时不能装作测过(不是 Some(0))"
     );
 }
+
+/// 记录执行次数的工具:用于断言被截断的调用没有真正执行。
+struct CountingTool {
+    executed: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for CountingTool {
+    fn name(&self) -> ToolName {
+        ToolName::new("count_tool")
+    }
+
+    fn spec(&self, _resources: &ResourceContext) -> ToolSpec {
+        ToolSpec::new(
+            "count_tool",
+            "计数工具。",
+            json!({
+                "type": "object",
+                "properties": {"value": {"type": "string"}},
+                "required": ["value"]
+            }),
+        )
+        .with_risk(RiskLevel::Low)
+    }
+
+    async fn execute(&self, invocation: ToolInvocation) -> Result<ToolObservation, ToolError> {
+        self.executed.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolObservation::success(
+            invocation.call_id,
+            invocation.tool_name,
+            "executed",
+            ObservationData::Text("executed".into()),
+        ))
+    }
+}
+
+fn truncated_counting_response() -> ModelResponse {
+    ModelResponse {
+        text: Some("我马上查：".into()),
+        tool_calls: vec![function_tool_call(
+            "c_trunc",
+            "count_tool",
+            "{\"value\":\"x\"}",
+        )],
+        truncated: true,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn truncated_tool_call_is_reported_back_without_execution() {
+    let executed = Arc::new(AtomicUsize::new(0));
+    let model = Arc::new(MockModelClient::new(vec![
+        truncated_counting_response(),
+        ModelResponse::text("改用完整参数重新发起。"),
+    ]));
+    let registry = ToolRegistry::new().with_tool(Arc::new(CountingTool {
+        executed: executed.clone(),
+    }));
+    let runtime = Runtime::new(RuntimeServices::new(
+        Arc::clone(&model) as Arc<dyn ModelClient>,
+        Arc::new(ToolRouter::new(registry)),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+
+    let outcome = runtime
+        .run_turn_blocking(session.id(), "查一下".into(), TaskKind::Agent)
+        .await
+        .expect("run agent turn");
+
+    assert!(
+        matches!(&outcome, TaskOutcome::Completed { answer } if answer.as_deref() == Some("改用完整参数重新发起。")),
+        "截断后应继续一轮让模型重发,而不是结束: {outcome:?}"
+    );
+    assert_eq!(
+        0,
+        executed.load(Ordering::SeqCst),
+        "被截断的工具调用绝不能真正执行"
+    );
+    let requests = model.received_requests();
+    assert_eq!(2, requests.len(), "应把错误结果写回后再请求一次模型");
+    let saw_truncated_observation = requests[1].messages.iter().any(|message| {
+        let text = message.content_as_text();
+        message.tool_call_id.as_deref() == Some("c_trunc")
+            && (text.contains("output token limit") || text.contains("输出上限"))
+    });
+    assert!(
+        saw_truncated_observation,
+        "第二次请求里应带上「参数可能不完整、请重发」的错误观测"
+    );
+}
+
+#[tokio::test]
+async fn repeated_truncated_tool_calls_eventually_fail() {
+    let executed = Arc::new(AtomicUsize::new(0));
+    let model = Arc::new(MockModelClient::new(vec![
+        truncated_counting_response(),
+        truncated_counting_response(),
+        truncated_counting_response(),
+    ]));
+    let registry = ToolRegistry::new().with_tool(Arc::new(CountingTool {
+        executed: executed.clone(),
+    }));
+    let runtime = Runtime::new(RuntimeServices::new(
+        Arc::clone(&model) as Arc<dyn ModelClient>,
+        Arc::new(ToolRouter::new(registry)),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+
+    let outcome = runtime
+        .run_turn_blocking(session.id(), "查一下".into(), TaskKind::Agent)
+        .await
+        .expect("run agent turn");
+
+    let reason = match outcome {
+        TaskOutcome::Failed { reason } => reason,
+        other => panic!("连续截断应失败而不是 {other:?}"),
+    };
+    assert!(
+        reason.contains("truncated") || reason.contains("输出上限"),
+        "失败原因应说明连续被截断: {reason}"
+    );
+    assert_eq!(0, executed.load(Ordering::SeqCst));
+}

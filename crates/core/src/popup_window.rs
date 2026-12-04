@@ -339,6 +339,8 @@ pub struct PopupWindowOptions {
     pub fullscreen: bool,
     pub hide_titlebar_when_fullscreen: bool,
     pub fullscreen_hint: Option<SharedString>,
+    /// 是否以置顶悬浮窗口显示（点击主窗口其他区域时不被盖到后面）。
+    pub always_on_top: bool,
 }
 
 impl Default for PopupWindowOptions {
@@ -352,6 +354,7 @@ impl Default for PopupWindowOptions {
             fullscreen: false,
             hide_titlebar_when_fullscreen: false,
             fullscreen_hint: None,
+            always_on_top: false,
         }
     }
 }
@@ -402,6 +405,11 @@ impl PopupWindowOptions {
 
     pub fn fullscreen_hint(mut self, hint: impl Into<SharedString>) -> Self {
         self.fullscreen_hint = Some(hint.into());
+        self
+    }
+
+    pub fn always_on_top(mut self, always_on_top: bool) -> Self {
+        self.always_on_top = always_on_top;
         self
     }
 }
@@ -636,7 +644,11 @@ fn open_popup_window_inner(
                 height: px(options.min_height),
             }),
             display_id: parent_display_id,
-            kind: WindowKind::Normal,
+            kind: if options.always_on_top {
+                WindowKind::Floating
+            } else {
+                WindowKind::Normal
+            },
             window_background: gpui::WindowBackgroundAppearance::Transparent,
             #[cfg(target_os = "linux")]
             window_decorations: Some(gpui::WindowDecorations::Client),

@@ -28,12 +28,36 @@ pub(super) const TERMINAL_SEARCH_BACKWARD_SHORTCUT: &str = "cmd-g";
 #[cfg(not(target_os = "macos"))]
 pub(super) const TERMINAL_SEARCH_BACKWARD_SHORTCUT: &str = "ctrl-shift-g";
 pub(super) const TERMINAL_TOGGLE_VI_MODE_SHORTCUT: &str = "f7";
+// 历史命令搜索浮层：默认不占用 Ctrl+R（留给 bash/zsh/PSReadLine/fzf 原生反向搜索），
+// 用户可在快捷键设置中绑定任意键（包括 Ctrl+R），或清空禁用。
+pub(super) const TERMINAL_HISTORY_SEARCH_SHORTCUT: &str = "ctrl-alt-r";
+pub(super) const TERMINAL_ACCEPT_NEXT_WORD_DEFAULTS: &[&str] = &["ctrl-right", "alt-f"];
 // 回滚历史滚动：沿用 Windows Terminal / Alacritty 的约定，翻页用 Shift+PageUp/PageDown，
 // 逐行用 Ctrl+Shift+Up/Down。不占用 Shift+Up/Down，它们在历史提示中仍用于导航。
 pub(super) const TERMINAL_SCROLL_LINE_UP_SHORTCUT: &str = "ctrl-shift-up";
 pub(super) const TERMINAL_SCROLL_LINE_DOWN_SHORTCUT: &str = "ctrl-shift-down";
 pub(super) const TERMINAL_SCROLL_PAGE_UP_SHORTCUT: &str = "shift-pageup";
 pub(super) const TERMINAL_SCROLL_PAGE_DOWN_SHORTCUT: &str = "shift-pagedown";
+#[cfg(target_os = "macos")]
+pub(super) const TERMINAL_SPLIT_RIGHT_SHORTCUT: &str = "cmd-d";
+#[cfg(not(target_os = "macos"))]
+pub(super) const TERMINAL_SPLIT_RIGHT_SHORTCUT: &str = "alt-shift-d";
+#[cfg(target_os = "macos")]
+pub(super) const TERMINAL_SPLIT_DOWN_SHORTCUT: &str = "cmd-shift-d";
+#[cfg(not(target_os = "macos"))]
+pub(super) const TERMINAL_SPLIT_DOWN_SHORTCUT: &str = "alt-shift-s";
+#[cfg(target_os = "macos")]
+pub(super) const TERMINAL_SPLIT_FOCUS_NEXT_SHORTCUT: &str = "cmd-]";
+#[cfg(not(target_os = "macos"))]
+pub(super) const TERMINAL_SPLIT_FOCUS_NEXT_SHORTCUT: &str = "alt-]";
+#[cfg(target_os = "macos")]
+pub(super) const TERMINAL_SPLIT_FOCUS_PREVIOUS_SHORTCUT: &str = "cmd-[";
+#[cfg(not(target_os = "macos"))]
+pub(super) const TERMINAL_SPLIT_FOCUS_PREVIOUS_SHORTCUT: &str = "alt-[";
+pub(super) const TERMINAL_SPLIT_RESIZE_INCREASE_SHORTCUT: &str = "ctrl-alt-right";
+pub(super) const TERMINAL_SPLIT_RESIZE_DECREASE_SHORTCUT: &str = "ctrl-alt-left";
+pub(super) const TERMINAL_SPLIT_RESET_RATIO_SHORTCUT: &str = "ctrl-alt-0";
+pub(super) const TERMINAL_SPLIT_CLOSE_PANE_SHORTCUT: &str = "ctrl-alt-w";
 // Escape is terminal input (for example, Vim uses it to leave insert mode).
 // ClearSelection remains available from the context menu and can still be
 // assigned by users, but must not consume Escape by default.
@@ -106,7 +130,14 @@ pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
     keybindings.extend(
         shortcuts_for(cx, action_id::TERMINAL_SEND_CTRL_B, &["ctrl-b"])
             .into_iter()
-            .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, SendCtrlB, Some(TERMINAL_CONTEXT), cx)),
+            .map(|key| {
+                one_core::keybindings::load_dynamic_keybinding(
+                    &key,
+                    SendCtrlB,
+                    Some(TERMINAL_CONTEXT),
+                    cx,
+                )
+            }),
     );
     #[cfg(not(target_os = "macos"))]
     keybindings.push(terminal_ctrl_c_root_guard_keybinding(cx));
@@ -352,6 +383,134 @@ pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             )
         }),
     );
+    keybindings.extend(
+        shortcuts_for(
+            cx,
+            action_id::TERMINAL_SPLIT_RIGHT,
+            &[TERMINAL_SPLIT_RIGHT_SHORTCUT],
+        )
+        .into_iter()
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SplitRight,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
+    );
+    keybindings.extend(
+        shortcuts_for(
+            cx,
+            action_id::TERMINAL_SPLIT_DOWN,
+            &[TERMINAL_SPLIT_DOWN_SHORTCUT],
+        )
+        .into_iter()
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SplitDown,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
+    );
+    keybindings.extend(
+        shortcuts_for(
+            cx,
+            action_id::TERMINAL_SPLIT_FOCUS_NEXT,
+            &[TERMINAL_SPLIT_FOCUS_NEXT_SHORTCUT],
+        )
+        .into_iter()
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SplitFocusNext,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
+    );
+    keybindings.extend(
+        shortcuts_for(
+            cx,
+            action_id::TERMINAL_SPLIT_FOCUS_PREVIOUS,
+            &[TERMINAL_SPLIT_FOCUS_PREVIOUS_SHORTCUT],
+        )
+        .into_iter()
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SplitFocusPrevious,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
+    );
+    keybindings.extend(
+        shortcuts_for(
+            cx,
+            action_id::TERMINAL_SPLIT_RESIZE_INCREASE,
+            &[TERMINAL_SPLIT_RESIZE_INCREASE_SHORTCUT],
+        )
+        .into_iter()
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SplitResizeIncrease,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
+    );
+    keybindings.extend(
+        shortcuts_for(
+            cx,
+            action_id::TERMINAL_SPLIT_RESIZE_DECREASE,
+            &[TERMINAL_SPLIT_RESIZE_DECREASE_SHORTCUT],
+        )
+        .into_iter()
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SplitResizeDecrease,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
+    );
+    keybindings.extend(
+        shortcuts_for(
+            cx,
+            action_id::TERMINAL_SPLIT_RESET_RATIO,
+            &[TERMINAL_SPLIT_RESET_RATIO_SHORTCUT],
+        )
+        .into_iter()
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SplitResetRatio,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
+    );
+    keybindings.extend(
+        shortcuts_for(
+            cx,
+            action_id::TERMINAL_SPLIT_CLOSE_PANE,
+            &[TERMINAL_SPLIT_CLOSE_PANE_SHORTCUT],
+        )
+        .into_iter()
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SplitClosePane,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
+    );
     keybindings
 }
 
@@ -489,6 +648,62 @@ pub(super) fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
         Some(TERMINAL_CONTEXT),
         ScrollPageDown,
     ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SPLIT_RIGHT,
+        &[TERMINAL_SPLIT_RIGHT_SHORTCUT],
+        Some(TERMINAL_CONTEXT),
+        SplitRight,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SPLIT_DOWN,
+        &[TERMINAL_SPLIT_DOWN_SHORTCUT],
+        Some(TERMINAL_CONTEXT),
+        SplitDown,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SPLIT_FOCUS_NEXT,
+        &[TERMINAL_SPLIT_FOCUS_NEXT_SHORTCUT],
+        Some(TERMINAL_CONTEXT),
+        SplitFocusNext,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SPLIT_FOCUS_PREVIOUS,
+        &[TERMINAL_SPLIT_FOCUS_PREVIOUS_SHORTCUT],
+        Some(TERMINAL_CONTEXT),
+        SplitFocusPrevious,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SPLIT_RESIZE_INCREASE,
+        &[TERMINAL_SPLIT_RESIZE_INCREASE_SHORTCUT],
+        Some(TERMINAL_CONTEXT),
+        SplitResizeIncrease,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SPLIT_RESIZE_DECREASE,
+        &[TERMINAL_SPLIT_RESIZE_DECREASE_SHORTCUT],
+        Some(TERMINAL_CONTEXT),
+        SplitResizeDecrease,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SPLIT_RESET_RATIO,
+        &[TERMINAL_SPLIT_RESET_RATIO_SHORTCUT],
+        Some(TERMINAL_CONTEXT),
+        SplitResetRatio,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SPLIT_CLOSE_PANE,
+        &[TERMINAL_SPLIT_CLOSE_PANE_SHORTCUT],
+        Some(TERMINAL_CONTEXT),
+        SplitClosePane,
+    ));
     keybindings
 }
 
@@ -592,6 +807,38 @@ pub(super) fn is_terminal_action_shortcut(keystroke: &Keystroke, cx: &App) -> bo
         (
             action_id::TERMINAL_SCROLL_PAGE_DOWN,
             vec![TERMINAL_SCROLL_PAGE_DOWN_SHORTCUT],
+        ),
+        (
+            action_id::TERMINAL_SPLIT_RIGHT,
+            vec![TERMINAL_SPLIT_RIGHT_SHORTCUT],
+        ),
+        (
+            action_id::TERMINAL_SPLIT_DOWN,
+            vec![TERMINAL_SPLIT_DOWN_SHORTCUT],
+        ),
+        (
+            action_id::TERMINAL_SPLIT_FOCUS_NEXT,
+            vec![TERMINAL_SPLIT_FOCUS_NEXT_SHORTCUT],
+        ),
+        (
+            action_id::TERMINAL_SPLIT_FOCUS_PREVIOUS,
+            vec![TERMINAL_SPLIT_FOCUS_PREVIOUS_SHORTCUT],
+        ),
+        (
+            action_id::TERMINAL_SPLIT_RESIZE_INCREASE,
+            vec![TERMINAL_SPLIT_RESIZE_INCREASE_SHORTCUT],
+        ),
+        (
+            action_id::TERMINAL_SPLIT_RESIZE_DECREASE,
+            vec![TERMINAL_SPLIT_RESIZE_DECREASE_SHORTCUT],
+        ),
+        (
+            action_id::TERMINAL_SPLIT_RESET_RATIO,
+            vec![TERMINAL_SPLIT_RESET_RATIO_SHORTCUT],
+        ),
+        (
+            action_id::TERMINAL_SPLIT_CLOSE_PANE,
+            vec![TERMINAL_SPLIT_CLOSE_PANE_SHORTCUT],
         ),
     ]
     .into_iter()

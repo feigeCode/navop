@@ -28,6 +28,13 @@ const SAVE_DELAY: Duration = Duration::from_millis(300);
 static SAVE_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// 最近一次成功写盘的状态，用于跳过无变化的写。
 static LAST_SAVED: OnceLock<Mutex<Option<TabContainerState>>> = OnceLock::new();
+/// 退出关闭所有标签期间冻结防抖写盘，避免 `close_all_tabs` 逐步关标签时把 `tab_state.json` 覆盖为空数组。
+static SAVE_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 暂停/恢复防抖落盘（退出确认关标签前传 `true`，若用户取消关闭传 `false`）。
+pub fn set_save_paused(paused: bool) {
+    SAVE_PAUSED.store(paused, Ordering::SeqCst);
+}
 
 /// 接入 Tab 会话：开始观察容器并（下一个窗口周期）恢复上次的标签。
 ///
@@ -121,18 +128,99 @@ fn activate_restored(
     }
 }
 
-/// 立刻把当前标签状态写盘（退出前可主动调用）。
+/// 立刻把当前标签状态写盘（退出前可主动调用），同时为各终端标签保存轻量纯文本快照。
 pub fn save(tab_container: &Entity<TabContainer>, cx: &App) -> anyhow::Result<()> {
-    write_state(&tab_container.read(cx).dump(cx))
+    let container = tab_container.read(cx);
+    let state = container.dump(cx);
+    write_state(&state)?;
+    save_tab_snapshots(container, cx);
+    Ok(())
+}
+
+/// 终端快照存放子目录（位于配置目录下，按 tab id 分文件存放，避免污染 tab_state.json）。
+const SNAPSHOTS_DIR: &str = "tab_snapshots";
+/// 单个快照文件最大字节数（约 128 KiB，避免异常超长行撑大磁盘）。
+const MAX_SNAPSHOT_BYTES: usize = 128 * 1024;
+
+fn snapshots_dir() -> anyhow::Result<PathBuf> {
+    Ok(get_config_dir()?.join(SNAPSHOTS_DIR))
+}
+
+fn snapshot_file_name(tab_id: &str) -> String {
+    let sanitized: String = tab_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{sanitized}.txt")
+}
+
+/// 读取某标签上次退出前保存的纯文本快照（读取后立即删除，避免陈旧快照残留）。
+pub fn take_tab_snapshot(tab_id: &str) -> Option<String> {
+    let dir = snapshots_dir().ok()?;
+    let path = dir.join(snapshot_file_name(tab_id));
+    let content = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    if content.trim().is_empty() {
+        None
+    } else {
+        Some(content)
+    }
+}
+
+fn save_tab_snapshots(container: &TabContainer, cx: &App) {
+    let Ok(dir) = snapshots_dir() else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let mut live_files = std::collections::HashSet::new();
+    for tab in container.tabs() {
+        let Some(mut text) = tab.content().capture_session_snapshot(cx) else {
+            continue;
+        };
+        if text.len() > MAX_SNAPSHOT_BYTES {
+            let mut start = text.len() - MAX_SNAPSHOT_BYTES;
+            while !text.is_char_boundary(start) && start < text.len() {
+                start += 1;
+            }
+            text = text[start..].to_string();
+        }
+        let file_name = snapshot_file_name(tab.id().as_ref());
+        let path = dir.join(&file_name);
+        if std::fs::write(&path, text).is_ok() {
+            live_files.insert(file_name);
+        }
+    }
+    // 清理已关闭标签对应的旧快照文件
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !live_files.contains(&name) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 /// 防抖落盘：`SAVE_DELAY` 内的连续变化只写一次。
 pub fn schedule_save(tab_container: Entity<TabContainer>, cx: &mut App) {
+    if SAVE_PAUSED.load(Ordering::SeqCst) {
+        return;
+    }
     let generation = SAVE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     cx.spawn(async move |cx| {
         cx.background_executor().timer(SAVE_DELAY).await;
-        // 期间又有新的变化排期，交给更新的一次处理。
-        if SAVE_GENERATION.load(Ordering::SeqCst) != generation {
+        // 期间又有新的变化排期，或已进入退出关标签流程，跳过本次写盘。
+        if SAVE_GENERATION.load(Ordering::SeqCst) != generation
+            || SAVE_PAUSED.load(Ordering::SeqCst)
+        {
             return;
         }
         cx.update(|cx| save_if_changed(&tab_container, cx));

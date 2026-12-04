@@ -304,6 +304,7 @@ impl TerminalView {
             sidebar,
             ssh_tool_panels_pending,
             workspace_editor,
+            remote_editor: None,
             command_bar,
             sidebar_toolbar,
             sidebar_tool_panels,
@@ -369,6 +370,7 @@ impl TerminalView {
             cd_completion_cache: CdCompletionCache::default(),
             cd_completion_loading_parent: None,
             credential_capture: None,
+            keychain_prompt: super::keychain_prompt::KeychainPromptState::default(),
             zmodem_picker_request_id: None,
             zmodem_background_tasks: HashMap::new(),
             focus_terminal_after_connect: false,
@@ -411,11 +413,7 @@ impl TerminalView {
     ///
     /// 只有当终端应用显式开启 `FOCUS_IN_OUT` 且有效焦点（窗体激活 && 面板聚焦）
     /// 发生边沿跃迁时，才写入 `\x1b[I`（FocusIn）或 `\x1b[O`（FocusOut）。
-    pub(super) fn sync_terminal_focus_report(
-        &mut self,
-        window: &Window,
-        cx: &Context<Self>,
-    ) {
+    pub(super) fn sync_terminal_focus_report(&mut self, window: &Window, cx: &Context<Self>) {
         let terminal = self.terminal.read(cx);
         let mode = terminal.mode();
         let is_focused = window.is_window_active() && self.focus_handle.is_focused(window);

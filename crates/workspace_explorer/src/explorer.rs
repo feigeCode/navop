@@ -981,6 +981,31 @@ impl WorkspaceExplorer {
         cx.notify();
     }
 
+    /// 供资源管理器文件行点击使用：当开启 `show_frame_controls`（终端侧栏）时，
+    /// 先发出 `FileRowClicked` 让宿主按配置决定走独立浮窗还是嵌入式切换；
+    /// 非终端侧栏（如 AI 工作台）直接走嵌入式切换。
+    pub(super) fn toggle_file_row(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_path = Some(path.clone());
+        self.selected_change_path = None;
+        if self.show_frame_controls {
+            cx.emit(WorkspaceExplorerEvent::FileRowClicked(path));
+            cx.notify();
+            return;
+        }
+        let opened = self
+            .editor
+            .update(cx, |editor, cx| editor.toggle_file(path, window, cx));
+        if opened {
+            cx.emit(WorkspaceExplorerEvent::DocumentRequested);
+        }
+        cx.notify();
+    }
+
     /// 打开（或聚焦已打开的）某条 Git 变更的 diff 标签页。
     pub fn open_change(&mut self, change: GitChange, window: &mut Window, cx: &mut Context<Self>) {
         let Some(repository) = self.repository.clone() else {
@@ -991,6 +1016,28 @@ impl WorkspaceExplorer {
             editor.open_diff(GitDiffRequest { repository, change }, window, cx);
         });
         cx.emit(WorkspaceExplorerEvent::DocumentRequested);
+        cx.notify();
+    }
+
+    /// 供资源管理器 Git 变更行点击使用：若该变更的 diff 正是当前激活标签页，再次点击则关闭它；
+    /// 否则打开或切换到该 diff。
+    pub(super) fn toggle_change_row(
+        &mut self,
+        change: GitChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.repository.clone() else {
+            return;
+        };
+        self.selected_path = None;
+        self.selected_change_path = Some(change.path.clone());
+        let opened = self.editor.update(cx, |editor, cx| {
+            editor.toggle_diff(GitDiffRequest { repository, change }, window, cx)
+        });
+        if opened {
+            cx.emit(WorkspaceExplorerEvent::DocumentRequested);
+        }
         cx.notify();
     }
 

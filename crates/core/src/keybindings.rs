@@ -17,6 +17,8 @@ pub mod action_id {
     pub const APP_OPEN_TAB_SWITCHER: &str = "app.open_tab_switcher";
     pub const APP_SWITCH_NEXT_TAB: &str = "app.switch_next_tab";
     pub const APP_SWITCH_PREVIOUS_TAB: &str = "app.switch_previous_tab";
+    pub const APP_MOVE_TAB_LEFT: &str = "app.move_tab_left";
+    pub const APP_MOVE_TAB_RIGHT: &str = "app.move_tab_right";
     pub const APP_CLOSE_ACTIVE_TAB: &str = "app.close_active_tab";
     pub const APP_QUIT: &str = "app.quit";
     pub const HOME_QUICK_OPEN: &str = "home.quick_open";
@@ -48,6 +50,8 @@ pub mod action_id {
     pub const TERMINAL_CLEAR_SELECTION: &str = "terminal.clear_selection";
     pub const TERMINAL_SEARCH_FORWARD: &str = "terminal.search_forward";
     pub const TERMINAL_SEARCH_BACKWARD: &str = "terminal.search_backward";
+    pub const TERMINAL_HISTORY_SEARCH: &str = "terminal.history_search";
+    pub const TERMINAL_ACCEPT_NEXT_WORD: &str = "terminal.accept_next_word";
     pub const TERMINAL_TOGGLE_VI_MODE: &str = "terminal.toggle_vi_mode";
     pub const TERMINAL_INCREASE_FONT: &str = "terminal.increase_font";
     pub const TERMINAL_DECREASE_FONT: &str = "terminal.decrease_font";
@@ -56,6 +60,14 @@ pub mod action_id {
     pub const TERMINAL_SCROLL_LINE_DOWN: &str = "terminal.scroll_line_down";
     pub const TERMINAL_SCROLL_PAGE_UP: &str = "terminal.scroll_page_up";
     pub const TERMINAL_SCROLL_PAGE_DOWN: &str = "terminal.scroll_page_down";
+    pub const TERMINAL_SPLIT_RIGHT: &str = "terminal.split_right";
+    pub const TERMINAL_SPLIT_DOWN: &str = "terminal.split_down";
+    pub const TERMINAL_SPLIT_FOCUS_NEXT: &str = "terminal.split_focus_next";
+    pub const TERMINAL_SPLIT_FOCUS_PREVIOUS: &str = "terminal.split_focus_previous";
+    pub const TERMINAL_SPLIT_RESIZE_INCREASE: &str = "terminal.split_resize_increase";
+    pub const TERMINAL_SPLIT_RESIZE_DECREASE: &str = "terminal.split_resize_decrease";
+    pub const TERMINAL_SPLIT_RESET_RATIO: &str = "terminal.split_reset_ratio";
+    pub const TERMINAL_SPLIT_CLOSE_PANE: &str = "terminal.split_close_pane";
     pub const REMOTE_EDITOR_SEARCH: &str = "remote_editor.search";
     pub const REMOTE_EDITOR_REPLACE: &str = "remote_editor.replace";
     pub const REMOTE_EDITOR_FORMAT: &str = "remote_editor.format";
@@ -111,8 +123,11 @@ pub fn load_dynamic_keybinding<A: Action>(
     context: Option<&str>,
     cx: &App,
 ) -> KeyBinding {
-    let context_predicate = context
-        .map(|context| gpui::KeyBindingContextPredicate::parse(context).unwrap().into());
+    let context_predicate = context.map(|context| {
+        gpui::KeyBindingContextPredicate::parse(context)
+            .unwrap()
+            .into()
+    });
     KeyBinding::load(
         keystrokes,
         Box::new(action),

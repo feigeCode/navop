@@ -99,9 +99,7 @@ impl WorkspaceExplorer {
             .hover(move |style| style.bg(hover_background))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.focus_handle.focus(window, cx);
-                this.selected_path = None;
-                this.selected_change_path = Some(change_for_click.path.clone());
-                this.open_change(change_for_click.clone(), window, cx);
+                this.toggle_change_row(change_for_click.clone(), window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
@@ -196,12 +194,12 @@ impl WorkspaceExplorer {
             .hover(move |style| style.bg(hover_background))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.focus_handle.focus(window, cx);
-                this.selected_path = Some(path.clone());
-                this.selected_change_path = None;
                 if is_dir {
+                    this.selected_path = Some(path.clone());
+                    this.selected_change_path = None;
                     this.toggle_directory(path.clone(), cx);
                 } else {
-                    this.open_file(path.clone(), window, cx);
+                    this.toggle_file_row(path.clone(), window, cx);
                 }
             }))
             .on_mouse_down(

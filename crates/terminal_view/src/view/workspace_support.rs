@@ -131,12 +131,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(controller) = self
-            .terminal
-            .read(cx)
-            .tmux_controller()
-            .cloned()
-        else {
+        let Some(controller) = self.terminal.read(cx).tmux_controller().cloned() else {
             return false;
         };
         self.focus_terminal(window, cx);
@@ -171,9 +166,7 @@ impl TerminalView {
 
     fn tmux_split_context(&self, cx: &App) -> Option<(TmuxControllerHandle, String)> {
         let terminal = self.terminal.read(cx);
-        let session = terminal
-            .tmux_session()
-            .filter(|session| session.attached)?;
+        let session = terminal.tmux_session().filter(|session| session.attached)?;
         let pane_id = session.active_pane()?.id.clone();
         let controller = terminal.tmux_controller()?.clone();
         Some((controller, pane_id))

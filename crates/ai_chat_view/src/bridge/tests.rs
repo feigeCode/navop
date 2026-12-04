@@ -286,8 +286,11 @@ fn gpt6_tool_override_beats_user_reasoning_effort() {
     // #487 的规避优先于用户设置：带工具的 gpt-6 只能 none。
     let client = LlmModelClient::new(effort_provider(true), "gpt-6.1-sol")
         .with_reasoning_effort(ReasoningEffort::High);
-    let request = ModelRequest::new(vec![Message::user("hi")])
-        .with_tools(vec![Tool::function("echo", None, serde_json::json!({}))]);
+    let request = ModelRequest::new(vec![Message::user("hi")]).with_tools(vec![Tool::function(
+        "echo",
+        None,
+        serde_json::json!({}),
+    )]);
 
     let chat_request = client.to_chat_request(request);
 
@@ -698,4 +701,138 @@ fn falls_back_to_id_when_index_absent() {
 
     assert_eq!(acc.len(), 1);
     assert_eq!(acc[0].function.arguments, "{\"k\":1}");
+}
+
+/// 与 [`streaming_provider_named`] 相同,但声明协议保证流尾一定带 `finish_reason`。
+fn strict_streaming_provider(chunks: Vec<StreamingResponse>) -> Arc<dyn LlmProvider> {
+    struct StrictStreamingProvider {
+        chunks: Vec<StreamingResponse>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for StrictStreamingProvider {
+        async fn chat(&self, _request: &ChatRequest) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+
+        async fn chat_stream(
+            &self,
+            _request: &ChatRequest,
+        ) -> anyhow::Result<one_core::llm::ChatStream> {
+            let chunks = self.chunks.clone().into_iter().map(Ok);
+            Ok(Box::pin(stream::iter(chunks)))
+        }
+
+        async fn models(&self) -> anyhow::Result<Vec<String>> {
+            Ok(vec![])
+        }
+
+        fn provider_name(&self) -> &str {
+            "strict"
+        }
+
+        fn enforces_stream_finish_reason(&self) -> bool {
+            true
+        }
+    }
+
+    Arc::new(StrictStreamingProvider { chunks })
+}
+
+fn text_chunk(text: &str) -> StreamingResponse {
+    StreamingResponse {
+        choices: vec![StreamingChoice {
+            index: 0,
+            delta: Delta {
+                content: Some(text.to_string()),
+                ..Default::default()
+            },
+            finish_reason: None,
+            logprobs: None,
+        }],
+        ..Default::default()
+    }
+}
+
+fn finish_chunk(reason: &str) -> StreamingResponse {
+    StreamingResponse {
+        choices: vec![StreamingChoice {
+            index: 0,
+            delta: Delta::default(),
+            finish_reason: Some(reason.to_string()),
+            logprobs: None,
+        }],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn strict_stream_ended_without_finish_reason_is_reported_as_error() {
+    let provider = strict_streaming_provider(vec![text_chunk("我来看一下：")]);
+    let client = LlmModelClient::new(provider, "gateway-model");
+
+    let stream = client
+        .complete_stream(ModelRequest::new(vec![Message::user("hi")]))
+        .await
+        .expect("stream should be created");
+    let error = collect_model_stream(stream)
+        .await
+        .expect_err("没有 finish_reason 的流必须报错,不能把半截文字当答复");
+
+    assert!(
+        error.to_string().contains("finish_reason"),
+        "错误信息应说明缺少 finish_reason: {error}"
+    );
+}
+
+#[tokio::test]
+async fn stream_finish_reason_stop_completes_normally() {
+    let provider = strict_streaming_provider(vec![text_chunk("你好"), finish_chunk("stop")]);
+    let client = LlmModelClient::new(provider, "gateway-model");
+
+    let stream = client
+        .complete_stream(ModelRequest::new(vec![Message::user("hi")]))
+        .await
+        .expect("stream should be created");
+    let response = collect_model_stream(stream).await.expect("正常收尾");
+
+    assert_eq!(response.text.as_deref(), Some("你好"));
+    assert!(!response.truncated, "正常 stop 不应标记为截断");
+}
+
+#[tokio::test]
+async fn stream_truncated_by_length_marks_response_truncated() {
+    let call = tool_call(0, "call_1", "ssh_exec", "");
+    let provider = strict_streaming_provider(vec![
+        text_chunk("我马上查："),
+        StreamingResponse {
+            choices: vec![StreamingChoice {
+                index: 0,
+                delta: Delta {
+                    tool_calls: Some(vec![call]),
+                    ..Default::default()
+                },
+                finish_reason: None,
+                logprobs: None,
+            }],
+            ..Default::default()
+        },
+        finish_chunk("length"),
+    ]);
+    let client = LlmModelClient::new(provider, "gateway-model");
+
+    let stream = client
+        .complete_stream(ModelRequest::new(vec![Message::user("hi")]))
+        .await
+        .expect("stream should be created");
+    let response = collect_model_stream(stream)
+        .await
+        .expect("截断也要产出结果");
+
+    assert_eq!(response.tool_calls.len(), 1);
+    assert_eq!(response.tool_calls[0].function.name, "ssh_exec");
+    assert!(
+        response.truncated,
+        "finish_reason=length 必须标记 truncated,交给运行时改写错误结果"
+    );
 }

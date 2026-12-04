@@ -13,7 +13,7 @@ pub(super) fn should_dismiss_history_prompt_for_keystroke(keystroke: &Keystroke)
     }
 
     if modifiers.control && !modifiers.alt {
-        return !matches!(key, "r" | "u" | "c");
+        return !matches!(key, "u" | "c");
     }
 
     if modifiers.alt && !modifiers.control {
