@@ -13,7 +13,10 @@ impl TerminalView {
         let Some(command) = self.typed_history_awaiting.clone() else {
             return;
         };
-        let snapshot = self.terminal.read(cx).scroll_proxy().recent_text(3);
+        // 锁忙时保留回显确认，等下一次 Wakeup，避免 UI 等待解析线程。
+        let Some(snapshot) = self.terminal.read(cx).scroll_proxy().try_recent_text(3) else {
+            return;
+        };
         if !snapshot.text.contains(&command) {
             return;
         }

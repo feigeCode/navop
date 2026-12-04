@@ -1722,7 +1722,13 @@ impl TerminalScrollProxy {
     /// screen. This ignores the user's viewport scroll offset and always tails
     /// the live terminal buffer.
     pub fn recent_text(&self, max_lines: usize) -> TerminalTextSnapshot {
-        recent_text_from_term(&self.term, max_lines)
+        recent_text_from_term(&self.term.lock(), max_lines)
+    }
+
+    /// UI 辅助检测不能等待解析线程；锁忙时保留原状态，等待下一次 Wakeup。
+    pub fn try_recent_text(&self, max_lines: usize) -> Option<TerminalTextSnapshot> {
+        let term = self.term.try_lock_unfair()?;
+        Some(recent_text_from_term(&term, max_lines))
     }
 
     pub fn scroll_display_delta(&self, delta: i32) {
@@ -1763,10 +1769,9 @@ fn visible_text_from_term(term: &Arc<FairMutex<Term<GpuiEventProxy>>>) -> String
 }
 
 fn recent_text_from_term(
-    term: &Arc<FairMutex<Term<GpuiEventProxy>>>,
+    term: &Term<GpuiEventProxy>,
     max_lines: usize,
 ) -> TerminalTextSnapshot {
-    let term = term.lock();
     let grid = term.grid();
     let history_size = term.history_size();
     let screen_lines = term.screen_lines();
@@ -5134,7 +5139,7 @@ impl Terminal {
         if self.is_read_only() || self.is_locked() || max_lines == 0 {
             return None;
         }
-        let snapshot = recent_text_from_term(&self.term, max_lines);
+        let snapshot = recent_text_from_term(&self.term.lock(), max_lines);
         let trimmed = snapshot.text.trim_end_matches('\n');
         if trimmed.trim().is_empty() {
             return None;
@@ -8050,7 +8055,7 @@ mod tests {
             "\r\n\x1b[33m[connection lost]\x1b[0m\r\n\x1b[2mpress enter to reconnect\x1b[0m\r\n"
         ));
 
-        let snapshot = recent_text_from_term(&terminal.term, 10);
+        let snapshot = recent_text_from_term(&terminal.term.lock(), 10);
         assert!(snapshot.text.contains("[connection lost]"));
         assert!(snapshot.text.contains("press enter to reconnect"));
         assert!(snapshot.text.contains("remote output"));
@@ -8066,7 +8071,7 @@ mod tests {
         terminal.session_mode = TerminalSessionMode::RecordingPlayback;
 
         assert!(!terminal.inject_system_text("should not appear\r\n"));
-        let snapshot = recent_text_from_term(&terminal.term, 5);
+        let snapshot = recent_text_from_term(&terminal.term.lock(), 5);
         assert!(!snapshot.text.contains("should not appear"));
     }
 
@@ -8713,7 +8718,7 @@ mod tests {
         let mut processor: Processor<StdSyncHandler> = Processor::new();
         processor.advance(&mut *term.lock(), b"one\r\ntwo\r\nthree\r\nfour");
 
-        let snapshot = recent_text_from_term(&term, 2);
+        let snapshot = recent_text_from_term(&term.lock(), 2);
 
         assert_eq!("three\nfour", snapshot.text);
         assert_eq!(2, snapshot.returned_lines);
@@ -8730,13 +8735,13 @@ mod tests {
 
         processor.advance(&mut *term.lock(), b"\x1b[?1049h-- INSERT --");
         assert!(
-            recent_text_from_term(&term, 3).alt_screen,
+            recent_text_from_term(&term.lock(), 3).alt_screen,
             "进入备用屏幕后应报告全屏程序占用"
         );
 
         processor.advance(&mut *term.lock(), b"\x1b[?1049l");
         assert!(
-            !recent_text_from_term(&term, 3).alt_screen,
+            !recent_text_from_term(&term.lock(), 3).alt_screen,
             "退出备用屏幕后应恢复普通模式"
         );
     }
@@ -8769,7 +8774,7 @@ mod tests {
             assert!(term.history_size() > 0, "内容应按行数溢出屏幕历史");
         }
 
-        let snapshot = recent_text_from_term(&term, 5);
+        let snapshot = recent_text_from_term(&term.lock(), 5);
         assert_eq!(Some("one".to_string()), snapshot.selection);
         assert!(
             snapshot.display_offset > 0,
@@ -8884,11 +8889,13 @@ mod tests {
         let parser_guard = term.lock();
 
         assert_eq!(None, proxy.try_snapshot());
+        assert_eq!(None, proxy.try_recent_text(3));
         assert!(!proxy.try_set_display_offset(1));
         assert!(!proxy.try_scroll_display_delta(1));
 
         drop(parser_guard);
         assert_eq!(Some(proxy.snapshot()), proxy.try_snapshot());
+        assert_eq!(Some(proxy.recent_text(3)), proxy.try_recent_text(3));
     }
 
     #[test]
