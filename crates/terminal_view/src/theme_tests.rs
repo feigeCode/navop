@@ -58,11 +58,17 @@ fn fixed_terminal_theme_does_not_depend_on_application_theme() {
 fn window_opacity_applies_to_fixed_terminal_theme_backgrounds() {
     let app_theme = Theme::from(ThemeColor::dark().as_ref());
     let terminal_theme = TerminalTheme::resolve("ocean", &app_theme).with_window_opacity(0.62);
+    let colors = terminal_theme.colors();
 
     assert!((terminal_theme.background.a - 0.62).abs() <= f32::EPSILON);
+    assert!((colors.background.a - 0.62).abs() <= f32::EPSILON);
+    assert!((colors.muted.a - 0.62).abs() <= f32::EPSILON);
     assert_eq!(1.0, terminal_theme.foreground.a);
     assert_eq!(1.0, terminal_theme.cursor.a);
     assert_eq!(1.0, terminal_theme.selection.a);
+    assert_eq!(1.0, colors.foreground.a);
+    assert_eq!(1.0, colors.muted_foreground.a);
+    assert_eq!(1.0, colors.border.a);
 }
 
 #[test]

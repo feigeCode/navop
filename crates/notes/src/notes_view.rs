@@ -3,7 +3,8 @@ use crate::theme_provider::MarkdownEditorTheme;
 use crate::{DocumentDescriptor, DocumentFormat, NodeKind, NotesStorage, TreeRow, TreeState};
 use anyhow::{Context as _, bail};
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Window,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, SharedString,
+    Subscription, Window,
 };
 use gpui_component::input::InputState;
 use one_core::tab_container::TabContentEvent;
@@ -42,6 +43,10 @@ pub struct NotesView {
     pub(crate) on_external_sidebar_toggle:
         Option<std::rc::Rc<dyn Fn(&gpui::Window, &mut gpui::App)>>,
     pub(crate) editor_theme: Option<MarkdownEditorTheme>,
+    /// 应用主题（含窗口透明度）变化时刷新文档编辑器的宿主调色板。
+    ///
+    /// 显式 `editor_theme` 覆盖存在时由宿主自己推送，这里不抢方向盘。
+    _theme_subscription: Subscription,
     /// Cached, collapsible document outline for the active Markdown document.
     pub(crate) outline: crate::markdown_outline::MarkdownOutlineState,
 }
@@ -159,6 +164,11 @@ impl NotesView {
             external_sidebar: false,
             on_external_sidebar_toggle: None,
             editor_theme,
+            _theme_subscription: cx.observe_global::<gpui_component::Theme>(|this, cx| {
+                if this.editor_theme.is_none() {
+                    this.apply_editor_theme(cx);
+                }
+            }),
             outline: crate::markdown_outline::MarkdownOutlineState::default(),
         }
     }
@@ -186,7 +196,15 @@ impl NotesView {
     }
 
     pub fn set_editor_theme(&mut self, theme: MarkdownEditorTheme, cx: &mut Context<Self>) {
-        self.editor_theme = Some(theme.clone());
+        self.editor_theme = Some(theme);
+        self.apply_editor_theme(cx);
+    }
+
+    /// 把当前生效的宿主调色板推给所有已打开的 Markdown 编辑器。
+    ///
+    /// 只替换 host services，不动文档内容、选区、历史和脏状态。
+    fn apply_editor_theme(&mut self, cx: &mut Context<Self>) {
+        let theme = self.resolved_editor_theme(cx);
         let host_services = markdown_editor::markdown_editor_host_services(
             crate::markdown_renderer::markdown_editor_theme(theme),
             crate::markdown_renderer::block_render_provider(cx),
@@ -1190,6 +1208,58 @@ mod external_markdown_tests {
             assert_eq!(before.2, editor.is_dirty());
             assert_eq!(before.3 + 1, editor.host_services_revision());
             assert!(editor.has_code_highlight_provider());
+        });
+    }
+
+    #[gpui::test]
+    fn window_opacity_refresh_reaches_open_markdown_editors(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::init(cx);
+            one_core::themes::load_bundled(cx);
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("opacity-refresh.md");
+        std::fs::write(&path, "alpha").unwrap();
+        let (window, view) = cx.update(|cx| {
+            let mut view = None;
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let entity =
+                        cx.new(|cx| NotesView::new_for_markdown_file(path.clone(), window, cx));
+                    view = Some(entity.clone());
+                    cx.new(|cx| Root::new(entity, window, cx))
+                })
+                .unwrap();
+            (window, view.unwrap())
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        let editor = view.read_with(&cx, |view, _| {
+            let document_id = view.active_document_id.as_ref().unwrap();
+            view.markdown_sessions
+                .get(document_id)
+                .unwrap()
+                .editor
+                .clone()
+        });
+        let before = editor.read_with(&cx, |editor, _| editor.host_services_revision());
+
+        cx.update(|_window, cx| {
+            let settings = one_core::settings::AppSettings {
+                window_opacity: 0.6,
+                ..Default::default()
+            };
+            one_core::themes::apply_appearance(&settings, cx);
+        });
+        cx.run_until_parked();
+
+        editor.read_with(&cx, |editor, _| {
+            assert!(
+                editor.host_services_revision() > before,
+                "window opacity changes must refresh the markdown host palette"
+            );
         });
     }
 

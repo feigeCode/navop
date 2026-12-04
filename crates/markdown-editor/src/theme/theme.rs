@@ -1122,9 +1122,9 @@ impl Theme {
         let accent_soft = host_translucent(accent, 0.14);
         let accent_selected = host_translucent(accent, 0.26);
         let primary_text = if accent.l >= 0.58 {
-            background
+            background.alpha(1.0)
         } else {
-            foreground
+            foreground.alpha(1.0)
         };
 
         colors.editor_background = background;
@@ -2000,6 +2000,35 @@ mod tests {
         assert_eq!(theme.colors.table_border, host.border);
         assert_eq!(theme.colors.table_cell_active_outline, host.accent);
         assert_eq!(theme.colors.cursor, host.accent);
+    }
+
+    #[test]
+    fn host_palette_keeps_surfaces_translucent_and_text_opaque() {
+        let host = EditorHostTheme {
+            background: rgba(0x1020308c).into(),
+            foreground: rgba(0xe1e2e3ff).into(),
+            border: rgba(0x405060ff).into(),
+            muted: rgba(0x708090ff).into(),
+            accent: rgba(0xffffffff).into(),
+        };
+
+        let theme = Theme::with_host_palette(&Theme::default_theme(), &host);
+        let alpha = host.background.a;
+
+        for (name, surface) in [
+            ("editor_background", theme.colors.editor_background),
+            ("source_mode_block_bg", theme.colors.source_mode_block_bg),
+            ("dialog_surface", theme.colors.dialog_surface),
+            ("status_bar_background", theme.colors.status_bar_background),
+        ] {
+            assert!(
+                (surface.a - alpha).abs() <= f32::EPSILON,
+                "{name} should inherit host transparency"
+            );
+        }
+        assert_eq!(1.0, theme.colors.text_default.a);
+        assert_eq!(1.0, theme.colors.dialog_primary_button_text.a);
+        assert_eq!(1.0, theme.colors.task_checkbox_check.a);
     }
 
     #[test]

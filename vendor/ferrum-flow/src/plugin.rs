@@ -2,8 +2,8 @@ use std::{any::Any, collections::HashMap, time::Duration};
 
 use gpui::{
     AnyElement, Bounds, Context, Div, ElementId, InteractiveElement as _, KeyDownEvent, KeyUpEvent,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Stateful,
-    Styled, Window, div, rgb,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Stateful, Styled,
+    Window, div, rgb,
 };
 
 use crate::{
@@ -1050,16 +1050,15 @@ impl<'a> RenderContext<'a> {
             .h(node.size_ref().height * z);
         let t = self.theme;
         match variant {
-            NodeCardVariant::Default => {
-                base.bg(rgb(t.node_card_background))
-                    .border_color(rgb(if selected {
-                        t.node_card_border_selected
-                    } else {
-                        t.node_card_border
-                    }))
-            }
+            NodeCardVariant::Default => base
+                .bg(t.surface_color(t.node_card_background))
+                .border_color(rgb(if selected {
+                    t.node_card_border_selected
+                } else {
+                    t.node_card_border
+                })),
             NodeCardVariant::UndefinedType => base
-                .bg(rgb(t.undefined_node_background))
+                .bg(t.surface_color(t.undefined_node_background))
                 .border_color(rgb(t.undefined_node_border)),
             NodeCardVariant::Custom => base,
         }

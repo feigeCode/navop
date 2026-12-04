@@ -84,6 +84,16 @@ impl NshPanel {
         &self.title
     }
 
+    /// 更新面板的覆盖主题（终端配色随主题/窗口透明度变化时由宿主调用）。
+    pub fn set_surface_theme(
+        &mut self,
+        theme: Option<nsh_platform_gpui::Theme>,
+        cx: &mut Context<Self>,
+    ) {
+        self.inner
+            .update(cx, |inner, cx| inner.set_surface_theme(theme, cx));
+    }
+
     /// 扩展停用/卸载：停掉内部页面并请求宿主移除本面板。
     ///
     /// 返回的任务在 provider 租约归还后完成；宿主锚点应当随后 drop 本

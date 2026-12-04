@@ -234,6 +234,7 @@ impl Plugin for ZoomControlsPlugin {
         let bar_w_px = px(bar_w);
 
         let btn_bg = ctx.theme.zoom_controls_background;
+        let btn_bg_color = ctx.theme.surface_color(btn_bg);
         let btn_border = ctx.theme.zoom_controls_border;
         let btn_text = ctx.theme.zoom_controls_text;
 
@@ -245,7 +246,7 @@ impl Plugin for ZoomControlsPlugin {
                 .items_center()
                 .justify_center()
                 .rounded(px(6.0))
-                .bg(rgb(btn_bg))
+                .bg(btn_bg_color)
                 .border_1()
                 .border_color(rgb(btn_border))
                 .text_sm()

@@ -2226,6 +2226,14 @@ impl TerminalSidebar {
                 panel.set_colors(self.colors.clone(), cx);
             });
         }
+        let extension_views: Vec<(SharedString, AnyView)> = self
+            .extension_panels
+            .iter()
+            .filter_map(|panel| panel.view.clone().map(|view| (panel.id.clone(), view)))
+            .collect();
+        for (id, view) in extension_views {
+            extension_panels::update_terminal_extension_panel_theme(&id, &view, &self.colors, cx);
+        }
 
         cx.notify();
     }
