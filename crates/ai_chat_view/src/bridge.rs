@@ -13,6 +13,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use self::finish_reason::{FinishVerdict, evaluate as evaluate_finish_reason};
 use self::model_policy::{
     reasoning_effort_for_request, should_disable_function_calling_for_model,
     should_disable_tool_choice_for_model, should_stream_tools_via_completion,
@@ -33,6 +34,7 @@ use one_core::llm::{
 };
 use rust_i18n::t;
 
+mod finish_reason;
 mod model_policy;
 mod stream_tools;
 #[cfg(test)]
@@ -188,6 +190,7 @@ impl ModelClient for LlmModelClient {
             text: (!response.content.is_empty()).then(|| response.content.clone()),
             tool_calls,
             usage: response.usage.map(token_usage_from_connector),
+            ..ModelResponse::default()
         })
     }
 
@@ -223,6 +226,8 @@ impl ModelClient for LlmModelClient {
         // 流尽时补一条 Completed(完整文本 + 聚合后的工具调用)。
         let provider_name = self.provider.provider_name().to_string();
         let model = self.model.clone();
+        // 协议保证流尾一定带 finish_reason 时,缺失就代表流被中断(而非正常结束)。
+        let strict_finish_reason = self.provider.enforces_stream_finish_reason();
         let mapped = stream::unfold(
             StreamState::Streaming {
                 provider_name,
@@ -231,9 +236,10 @@ impl ModelClient for LlmModelClient {
                 text: String::new(),
                 tool_calls: Vec::new(),
                 usage: None,
+                finish_reason: None,
                 pending_events: VecDeque::new(),
             },
-            |state| async move {
+            move |state| async move {
                 match state {
                     StreamState::Streaming {
                         provider_name,
@@ -242,6 +248,7 @@ impl ModelClient for LlmModelClient {
                         mut text,
                         mut tool_calls,
                         mut usage,
+                        mut finish_reason,
                         mut pending_events,
                     } => {
                         if let Some(event) = pending_events.pop_front() {
@@ -254,6 +261,7 @@ impl ModelClient for LlmModelClient {
                                     text,
                                     tool_calls,
                                     usage,
+                                    finish_reason,
                                     pending_events,
                                 },
                             ));
@@ -272,6 +280,13 @@ impl ModelClient for LlmModelClient {
                                             "complete_stream_chunk",
                                             calls,
                                         );
+                                    }
+                                    if let Some(reason) = chunk
+                                        .choices
+                                        .first()
+                                        .and_then(|choice| choice.finish_reason.clone())
+                                    {
+                                        finish_reason = Some(reason);
                                     }
                                     merge_stream_tool_calls(&mut tool_calls, &chunk);
                                     if let Some(reported) = chunk.usage.clone() {
@@ -307,6 +322,7 @@ impl ModelClient for LlmModelClient {
                                                 text,
                                                 tool_calls,
                                                 usage,
+                                                finish_reason,
                                                 pending_events,
                                             },
                                         ));
@@ -327,12 +343,38 @@ impl ModelClient for LlmModelClient {
                                     tracing::debug!(
                                         text_len = text.len(),
                                         tool_calls = tool_calls.len(),
+                                        finish_reason = ?finish_reason,
                                         "模型返回(complete_stream 聚合完成)"
                                     );
+                                    let truncated = match evaluate_finish_reason(
+                                        finish_reason.as_deref(),
+                                        strict_finish_reason,
+                                    ) {
+                                        FinishVerdict::Failed(reason) => {
+                                            // 流被异常中断/拒绝:半截文字不能当答复。
+                                            tracing::warn!(
+                                                finish_reason = ?finish_reason,
+                                                %reason,
+                                                "模型流以异常收尾,判定为失败"
+                                            );
+                                            let event = Err(RuntimeError::model(reason));
+                                            return Some((event, StreamState::Done));
+                                        }
+                                        FinishVerdict::Truncated => {
+                                            tracing::warn!(
+                                                finish_reason = ?finish_reason,
+                                                tool_calls = tool_calls.len(),
+                                                "模型回复达到输出上限,内容可能被截断"
+                                            );
+                                            true
+                                        }
+                                        FinishVerdict::Finished => false,
+                                    };
                                     let response = ModelResponse {
                                         text: (!text.is_empty()).then_some(text),
                                         tool_calls,
                                         usage,
+                                        truncated,
                                     };
                                     let event = Ok(ModelStreamEvent::Completed(response));
                                     return Some((event, StreamState::Done));
@@ -431,6 +473,8 @@ enum StreamState {
         text: String,
         tool_calls: Vec<ToolCall>,
         usage: Option<TokenUsage>,
+        /// 最近一次见到的 `finish_reason`;流尾用它判断这一轮是否完整。
+        finish_reason: Option<String>,
         pending_events: VecDeque<ModelStreamEvent>,
     },
     /// 已产出 Completed,流结束。

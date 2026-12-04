@@ -69,6 +69,14 @@ AgentRuntime:
     en: "Model call failed: %{error}"
     zh-CN: "模型调用失败：%{error}"
     zh-HK: "模型呼叫失敗：%{error}"
+  truncated_tool_call:
+    en: "The previous reply hit the output token limit, so this tool call was not executed and its arguments may be incomplete. Re-issue the call with complete arguments."
+    zh-CN: "上一条回复因达到输出上限被截断，本次工具调用未执行且参数可能不完整；请用完整参数重新发起这次调用。"
+    zh-HK: "上一則回覆因達到輸出上限被截斷，本次工具呼叫未執行且參數可能不完整；請用完整參數重新發起這次呼叫。"
+  truncated_tool_calls_exceeded:
+    en: "Gave up after %{count} consecutive truncated replies; the model kept hitting the output limit."
+    zh-CN: "连续 %{count} 次回复都因输出上限被截断，已停止重试；请提高最大输出长度或精简上下文。"
+    zh-HK: "連續 %{count} 次回覆都因輸出上限被截斷，已停止重試；請提高最大輸出長度或精簡上下文。"
   model_stream_failed:
     en: "Model streaming failed: %{error}"
     zh-CN: "模型流式输出失败：%{error}"

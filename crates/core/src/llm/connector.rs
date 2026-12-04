@@ -70,6 +70,15 @@ pub trait LlmProvider: Send + Sync {
     fn supports_reasoning_effort(&self) -> bool {
         false
     }
+
+    /// 流式响应是否保证以 `finish_reason` 收尾。
+    ///
+    /// 默认 `false`（宽松）：只有明确保证的协议才让桥接层把「流结束时没有
+    /// `finish_reason`」判成失败。否则一个从不发该字段的网关会让每一轮都报错，
+    /// 反倒比现在的静默截断更难用。
+    fn enforces_stream_finish_reason(&self) -> bool {
+        false
+    }
 }
 
 pub struct LlmConnector {
@@ -523,6 +532,13 @@ impl LlmProvider for LlmConnector {
     fn supports_reasoning_effort(&self) -> bool {
         self.client.capabilities().reasoning_request_strategy
             == llm_connector::protocols::common::capabilities::ReasoningRequestStrategy::ReasoningEffort
+    }
+
+    /// llm-connector 的各协议适配器都会在流尾写入 `finish_reason`（OpenAI 兼容协议的
+    /// 终包、`/responses` 的 completed/incomplete 事件、Anthropic 的 message_delta、
+    /// Ollama 的 done 分片），因此缺失它即代表流被异常中断。
+    fn enforces_stream_finish_reason(&self) -> bool {
+        true
     }
 }
 

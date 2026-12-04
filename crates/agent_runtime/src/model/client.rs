@@ -93,6 +93,11 @@ pub struct ModelResponse {
     pub tool_calls: Vec<ToolCall>,
     /// 本次采样的 token 计量;provider 不报告时为 `None`。
     pub usage: Option<TokenUsage>,
+    /// 上游是否以「输出上限」收尾(`finish_reason = length` 等)。
+    ///
+    /// 为 `true` 时文本和工具调用参数都可能被切断:运行时不会执行这批调用,
+    /// 而是把「参数不完整、请重发」的错误结果写回模型。
+    pub truncated: bool,
 }
 
 impl ModelResponse {
@@ -102,6 +107,7 @@ impl ModelResponse {
             text: Some(text.into()),
             tool_calls: Vec::new(),
             usage: None,
+            ..Self::default()
         }
     }
 
@@ -111,6 +117,7 @@ impl ModelResponse {
             text: None,
             tool_calls,
             usage: None,
+            ..Self::default()
         }
     }
 
@@ -217,6 +224,7 @@ pub async fn collect_model_stream(mut stream: ModelStream) -> Result<ModelRespon
         text: (!text.is_empty()).then_some(text),
         tool_calls,
         usage: None,
+        ..ModelResponse::default()
     });
     response.usage = response.usage.or(usage);
     Ok(response)
@@ -273,6 +281,7 @@ mod tests {
             text: Some("答案".into()),
             tool_calls: Vec::new(),
             usage: Some(sample_usage()),
+            ..ModelResponse::default()
         };
         let mut stream = model_response_into_stream(response);
         let mut events = Vec::new();
@@ -303,6 +312,7 @@ mod tests {
                 text: Some("完整回答".into()),
                 tool_calls: Vec::new(),
                 usage: None,
+                ..ModelResponse::default()
             })),
         ];
         let response = collect_model_stream(Box::pin(futures::stream::iter(events)))
@@ -318,6 +328,7 @@ mod tests {
             text: Some("回答".into()),
             tool_calls: Vec::new(),
             usage: None,
+            ..ModelResponse::default()
         }))];
         let response = collect_model_stream(Box::pin(futures::stream::iter(events)))
             .await
