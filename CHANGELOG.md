@@ -4,6 +4,44 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 
 <!-- NAVOP_RELEASES -->
 
+## [v0.26.3] - 2026-12-04
+
+#### 更新内容
+
+- 终端交互与钥匙串：SSH 登录提示新增钥匙串自动填写，自动匹配失败时弹出 WindTerm 风格钥匙串选择浮窗；终端支持 Shift+方向键透传、鼠标报告模式下 Ctrl+Click 打开链接、多行粘贴框滚动。
+- 终端分屏：把终端标签页拖到另一个标签页即可合并为分屏，新增左右 / 上下分屏默认比例设置，以及 8 项可自定义的分屏快捷键。
+- 快捷键扩展：历史搜索（Ctrl+Alt+R）、逐词接受建议、标签快速切换（Ctrl+Shift+J）、标签左右移动均可自定义。
+- 编辑器与 Markdown：本地 / 远程编辑器统一「内嵌 / 置顶浮窗」呈现方式，点击同一文件名可在两者间切换；远程 `.md` 改用 NotesView 渲染，并修复 CRLF 与列表内代码块的解析。
+- 会话恢复：重启恢复 SSH 终端时会补齐运行时凭据解析并等待主密钥解锁；退出关闭标签前保存终端最近输出的纯文本快照，重启时附带分隔线回显。
+
+#### 修复与优化
+
+- 修复 SSH 登录首屏的 MOTD / 欢迎信息缺失的问题。
+- 修复模型流式输出缺少收尾信号时把半截引导句当成最终答复、以及工具调用分片被静默丢弃的问题；被截断的工具调用不再执行。
+- 收紧 SSH expect 凭据提示的匹配规则：仅识别常见的密码 / 口令提示，避免误判。
+- 修复启动恢复 SSH 终端时认证失败的问题（凭据解析与主密钥解锁时序）。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.26.3) 下载桌面端安装包
+
+---
+
+#### What's New
+
+- Keychain auto-fill for SSH login prompts: when automatic matching fails, a WindTerm-style keychain picker appears; the terminal now passes Shift+arrow keys through, opens links with Ctrl+Click in mouse-report mode, and scrolls the multi-line paste box.
+- Terminal split view: drag a terminal tab onto another tab to merge them into a split; default left/right and top/bottom split ratios are configurable along with eight customizable split shortcuts.
+- More customizable shortcuts: history search (Ctrl+Alt+R), per-word suggestion acceptance, quick tab switching (Ctrl+Shift+J), and moving tabs left or right.
+- Editor and Markdown: local and remote editors share a unified inline / floating presentation with click-to-toggle by filename; remote `.md` files are rendered by NotesView, with CRLF and fenced-code-in-list parsing fixed.
+- Session restore: restored SSH terminals now resolve runtime credentials and wait for the master-key unlock; the last plain-text output is snapshotted before closing a tab and replayed after a restart.
+
+#### Fixes and Improvements
+
+- Fixed the missing SSH login MOTD / welcome banner.
+- Fixed streamed replies ending on a leading sentence when the finish signal was missing, and tool-call chunks being silently dropped; truncated tool calls are no longer executed.
+- Tightened SSH expect credential prompt matching to common password / passphrase prompts to avoid false positives.
+- Fixed SSH authentication failures when restoring terminals after startup (credential resolution and master-key unlock timing).
+
+**Full Changelog**: https://github.com/feigeCode/navop/compare/v0.26.2...v0.26.3
+
 ## [v0.26.2] - 2026-12-03
 
 #### 更新内容
