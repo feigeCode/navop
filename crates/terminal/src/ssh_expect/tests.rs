@@ -7,7 +7,7 @@ use super::*;
 const GIT_USERNAME: &[u8] = b"\r\nUsername for 'https://github.com': ";
 const GIT_PASSWORD: &[u8] = b"alice\r\nPassword for 'https://alice@github.com': ";
 
-fn config(username: (&str, &str), password: (&str, &str)) -> SshAccountExpect {
+pub(super) fn config(username: (&str, &str), password: (&str, &str)) -> SshAccountExpect {
     let rule = |(expect, send): (&str, &str)| TerminalExpectSend {
         expect: expect.to_string(),
         send: send.to_string(),
@@ -19,15 +19,15 @@ fn config(username: (&str, &str), password: (&str, &str)) -> SshAccountExpect {
     }
 }
 
-fn script(config: SshAccountExpect) -> SshLoginExpect {
+pub(super) fn script(config: SshAccountExpect) -> SshLoginExpect {
     SshLoginExpect::new(&config, "runtime-user", Some("runtime-password")).unwrap()
 }
 
-fn later(base: Instant, seconds: u64) -> Instant {
+pub(super) fn later(base: Instant, seconds: u64) -> Instant {
     base + Duration::from_secs(seconds)
 }
 
-fn answered(script: &mut SshLoginExpect, chunk: &[u8], now: Instant) -> Vec<String> {
+pub(super) fn answered(script: &mut SshLoginExpect, chunk: &[u8], now: Instant) -> Vec<String> {
     script
         .advance(chunk, now)
         .iter()
@@ -47,7 +47,7 @@ fn git_script() -> SshLoginExpect {
 }
 
 /// 普通的协议认证会话：首段输出没有登录提示，登录阶段随后到期。
-fn signed_in(script: &mut SshLoginExpect, now: Instant) {
+pub(super) fn signed_in(script: &mut SshLoginExpect, now: Instant) {
     assert!(
         script
             .advance(b"Last login: today\r\nuser@host:~$ ", now)

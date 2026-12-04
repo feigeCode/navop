@@ -121,49 +121,20 @@ pub(super) fn is_prompt_like(line: &[u8]) -> bool {
     line.ends_with(b":") || line.ends_with(FULLWIDTH_COLON)
 }
 
-/// 行首（跳过缩进后）的第一个英文单词。行首不是字母，或者字母串后面紧跟别的字符
-/// （例如 shell 提示符 `user@host:~$` 里的 `user`）时为空，避免被当成关键词。
-pub(super) fn leading_word(line: &[u8]) -> &[u8] {
-    let start = line
-        .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
-        .unwrap_or(line.len());
-    let word_len = line[start..]
-        .iter()
-        .take_while(|byte| byte.is_ascii_alphabetic())
-        .count();
-    let end = start + word_len;
-    let rest = &line[end..];
-    let closed = word_len > 0
-        && (rest.is_empty()
-            || matches!(rest[0], b' ' | b'\t' | b':')
-            || rest.starts_with(FULLWIDTH_COLON));
-    if closed { &line[start..end] } else { &[] }
-}
-
-/// git 等命令行工具为某个网络资源要密码时的提示，例如
-/// `Password for 'https://alice@github.com':`。它一定是「密码 + 说明文字」的专用提示，
-/// 不会是 `sudo` / `su` / 数据库客户端那种通用密码提示。
-pub(super) fn is_resource_password_prompt(line: &[u8]) -> bool {
+/// 提取 Git 等网络资源提示中明确的凭据名称和冒号，保留大小写及冒号类型供正则匹配。
+pub(super) fn resource_prompt_parts(line: &[u8]) -> Option<(&[u8], &[u8])> {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX
+    let captures = REGEX
         .get_or_init(|| {
             Regex::new(concat!(
-                r"(?i)^\s*[a-z]{3,}\s+for\s+'?[a-z][a-z0-9+.-]*://",
-                r".+?'?\s*[:\x{ff1a}]\s*$"
+                r"(?i)^\s*(username|password|passphrase)\s+for\s+",
+                r"(?:'[a-z][a-z0-9+.-]*://[^\s']+'|[a-z][a-z0-9+.-]*://[^\s']+)",
+                r"\s*([:\x{ff1a}])\s*$"
             ))
-            .expect("valid resource password prompt regex")
+            .expect("valid resource credential prompt regex")
         })
-        .is_match(line)
-}
-
-/// 行首单词之后、冒号之前是否还有说明文字。
-pub(super) fn has_description(line: &[u8]) -> bool {
-    let word = leading_word(line);
-    line.len() > word.len() + FULLWIDTH_COLON.len()
-        && line[word.len()..]
-            .iter()
-            .any(|byte| byte.is_ascii_alphanumeric())
+        .captures(line)?;
+    Some((captures.get(1)?.as_bytes(), captures.get(2)?.as_bytes()))
 }
 
 #[cfg(test)]
@@ -199,16 +170,11 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_prompt_lines_and_leading_words() {
+    fn recognizes_prompt_lines() {
         assert!(is_prompt_like(b"Password:"));
         assert!(is_prompt_like("密码：".as_bytes()));
         assert!(!is_prompt_like(b"Last login: today"));
         assert!(!is_prompt_like(b""));
-        assert_eq!(leading_word(b"  Username for 'x':"), b"Username");
-        assert_eq!(leading_word(b"login:"), b"login");
-        assert_eq!(leading_word(b"[sudo] password for alice:"), b"");
-        assert_eq!(leading_word(b"user@host:~$ Password: "), b"");
-        assert_eq!(leading_word("密码：".as_bytes()), b"");
     }
 
     #[test]
@@ -225,13 +191,14 @@ mod tests {
     }
 
     #[test]
-    fn resource_password_prompt_is_recognized() {
+    fn resource_credential_prompts_are_recognized() {
         for line in [
             "Password for 'https://alice@github.com': ",
             "Password for https://git.example.com:8443: ",
             "  Passphrase for 'ssh://git@example.com/repo': ",
+            "Username for 'https://github.com': ",
         ] {
-            assert!(is_resource_password_prompt(line.as_bytes()), "{line}");
+            assert!(resource_prompt_parts(line.as_bytes()).is_some(), "{line}");
         }
         for line in [
             "Password: ",
@@ -239,17 +206,21 @@ mod tests {
             "[sudo] password for alice: ",
             "root's password: ",
             "Password for alice: ",
+            "Password policy: ",
+            "Token for 'https://example.com': ",
+            "Password for 'https://example.com: ",
+            "Password for https://example.com': ",
         ] {
-            assert!(!is_resource_password_prompt(line.as_bytes()), "{line}");
+            assert!(resource_prompt_parts(line.as_bytes()).is_none(), "{line}");
         }
     }
 
     #[test]
-    fn description_follows_the_leading_word() {
-        assert!(has_description(b"Password for 'https://x':"));
-        assert!(has_description(b"Password for root:"));
-        assert!(!has_description(b"Password:"));
-        assert!(!has_description(b"Password: "));
+    fn resource_prompt_parts_preserve_case_and_colon() {
+        assert_eq!(
+            resource_prompt_parts("  pAssword for 'https://example.com'： ".as_bytes()),
+            Some((b"pAssword".as_slice(), "：".as_bytes()))
+        );
     }
 
     #[test]

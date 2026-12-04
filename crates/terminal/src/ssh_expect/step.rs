@@ -5,21 +5,11 @@ use anyhow::{Context as _, Result, bail};
 use one_core::storage::TerminalExpectSend;
 use regex::bytes::Regex;
 
-use super::prompt_line::{
-    has_description, is_prompt_like, is_resource_password_prompt, leading_word,
-};
+use super::prompt_line::{is_prompt_like, resource_prompt_parts};
 use super::send::compile_login_send;
-
-/// 从 expect 正则里提取关键词时的最小字母长度，用来跳过 `(?i)`、`\s` 这类语法片段。
-const MIN_KEYWORD_LEN: usize = 3;
-/// 行首单词与关键词共有的最短前缀，`user` / `username`、`pass` / `password` 视为同一个词。
-const MIN_SHARED_PREFIX: usize = 4;
-/// 每个步骤最多保留的关键词数量。
-const MAX_KEYWORDS: usize = 16;
 
 pub(super) struct ExpectStep {
     regex: Regex,
-    keywords: Vec<String>,
     send: Vec<u8>,
 }
 
@@ -52,7 +42,6 @@ pub(super) fn compile_step(
     };
     Ok(Some(ExpectStep {
         regex,
-        keywords: extract_keywords(&step.expect),
         send: compile_login_send(value),
     }))
 }
@@ -67,6 +56,15 @@ fn resolve_send<'a>(send: &'a str, fallback: Option<&'a str>) -> Option<&'a str>
 impl ExpectStep {
     /// 这一行是否是本步骤在等的提示。
     pub(super) fn matches(&self, line: &[u8]) -> bool {
+        if let Some((credential, colon)) = resource_prompt_parts(line) {
+            // Git 资源提示只能按明确的凭据名称匹配简写规则，不能从 URL 中匹配凭据词。
+            let prompt = [credential, colon].concat();
+            return self.regex.is_match(&prompt)
+                || self
+                    .regex
+                    .find(line)
+                    .is_some_and(|found| found.start() == 0 && found.end() == line.len());
+        }
         if !is_prompt_like(line) {
             // 不以冒号结尾的提示只能靠正则自己锚定到行尾，例如 `login>\s*$`。
             return self
@@ -74,50 +72,22 @@ impl ExpectStep {
                 .find(line)
                 .is_some_and(|found| found.end() == line.len());
         }
-        self.regex.is_match(line) || self.starts_with_keyword(line)
+        self.regex.is_match(line)
     }
 
-    /// 是否是「以本步骤的关键词开头、后面带说明文字」的专用提示，例如
-    /// `Password for 'https://alice@github.com':`。这类提示写明了要的是哪种凭据，
-    /// 因此可以不经过前面的步骤单独应答。
+    /// 只有明确向网络资源索取密码或口令、且符合配置正则的提示才可单独应答。
     pub(super) fn is_dedicated_prompt(&self, line: &[u8]) -> bool {
-        is_resource_password_prompt(line)
-            || (is_prompt_like(line) && has_description(line) && self.starts_with_keyword(line))
+        let Some((credential, _)) = resource_prompt_parts(line) else {
+            return false;
+        };
+        (credential.eq_ignore_ascii_case(b"password")
+            || credential.eq_ignore_ascii_case(b"passphrase"))
+            && self.matches(line)
     }
 
     pub(super) fn send(&self) -> &[u8] {
         &self.send
     }
-
-    fn starts_with_keyword(&self, line: &[u8]) -> bool {
-        let word = leading_word(line);
-        !word.is_empty()
-            && self
-                .keywords
-                .iter()
-                .any(|keyword| shares_keyword(word, keyword))
-    }
-}
-
-/// 取出 expect 正则里的字母字面量（不短于 [`MIN_KEYWORD_LEN`]），用来识别在关键词
-/// 后面追加了说明文字的提示：`Username for 'https://github.com':` 对应用户名规则。
-fn extract_keywords(pattern: &str) -> Vec<String> {
-    pattern
-        .split(|ch: char| !ch.is_ascii_alphabetic())
-        .filter(|word| word.len() >= MIN_KEYWORD_LEN)
-        .map(str::to_ascii_lowercase)
-        .take(MAX_KEYWORDS)
-        .collect()
-}
-
-fn shares_keyword(word: &[u8], keyword: &str) -> bool {
-    let keyword = keyword.as_bytes();
-    let shared = word
-        .iter()
-        .zip(keyword)
-        .take_while(|(left, right)| left.eq_ignore_ascii_case(right))
-        .count();
-    shared == keyword.len() || shared >= MIN_SHARED_PREFIX
 }
 
 #[cfg(test)]
@@ -138,25 +108,11 @@ mod tests {
     }
 
     #[test]
-    fn extracts_literal_keywords_from_the_pattern() {
-        assert_eq!(
-            extract_keywords(r"(?i)(?:login|username)\s*:"),
-            ["login", "username"]
-        );
-        assert_eq!(extract_keywords("密码[:：]"), Vec::<String>::new());
-        assert_eq!(extract_keywords("Pass|pwd"), ["pass", "pwd"]);
-        assert_eq!(extract_keywords(r"(?i)pass\w+:"), ["pass"]);
-    }
-
-    #[test]
-    fn matches_prompt_lines_by_regex_or_leading_keyword() {
+    fn matches_prompt_lines_by_regex() {
         let username = step(r"(?i)(?:login|username)\s*:");
         assert!(username.matches(b"login:"));
         assert!(username.matches(b"Username for 'https://github.com':"));
-        assert!(
-            username.matches(b"  User Name :"),
-            "user 是 username 的前缀"
-        );
+        assert!(!username.matches(b"  User Name :"));
         assert!(!username.matches(b"Last login: today"));
         assert!(!username.matches(b"user@host:~$ username: see /etc/passwd"));
 
@@ -169,10 +125,25 @@ mod tests {
     fn recognizes_dedicated_prompts() {
         let password = step(r"(?i)password\s*:");
         assert!(password.is_dedicated_prompt(b"Password for 'https://alice@github.com':"));
-        assert!(password.is_dedicated_prompt(b"Password for root:"));
+        assert!(!password.is_dedicated_prompt(b"Password for root:"));
         assert!(!password.is_dedicated_prompt(b"Password:"));
         assert!(!password.is_dedicated_prompt(b"Enter password:"));
         assert!(!password.is_dedicated_prompt(b"[sudo] password for alice:"));
+    }
+
+    #[test]
+    fn matches_explicit_resource_rules_without_dropping_their_constraints() {
+        let password = step(r"^Password for 'https://example\.com':$");
+        assert!(password.is_dedicated_prompt(b"Password for 'https://example.com':"));
+        assert!(!password.is_dedicated_prompt(b"Password for 'https://other.example.com':"));
+        assert!(!password.matches(b"Username for 'https://example.com':"));
+    }
+
+    #[test]
+    fn passphrase_prompts_require_a_matching_rule() {
+        let prompt = b"Passphrase for 'ssh://git@example.com/repo':";
+        assert!(!step(r"(?i)^password:$").is_dedicated_prompt(prompt));
+        assert!(step(r"(?i)^passphrase:$").is_dedicated_prompt(prompt));
     }
 
     #[test]

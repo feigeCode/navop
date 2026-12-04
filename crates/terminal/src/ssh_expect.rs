@@ -15,6 +15,8 @@
 //! 刚应答完不久又原样出现时视为凭据被拒，交给用户处理。
 
 mod prompt_line;
+#[cfg(test)]
+mod security_tests;
 mod send;
 mod step;
 #[cfg(test)]
