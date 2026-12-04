@@ -6,10 +6,12 @@ fn multiline_non_empty_line_count_ignores_blank_lines() {
     assert_eq!(multiline_non_empty_line_count("echo 1"), 1);
 }
 #[test]
-fn bracketed_paste_bytes_normalize_crlf_to_single_newlines() {
-    let bytes = terminal_paste_bytes("alpha\r\nbeta\r\n", TermMode::BRACKETED_PASTE);
+fn terminal_paste_bytes_normalize_line_endings_to_carriage_returns() {
+    // issue #683：旧版 ClickHouse/replxx 在 bracketed paste 内只把 CR
+    // 转为 SQL 换行；统一换行字节，避免 LF 控制字符进入查询。
+    let bytes = terminal_paste_bytes("alpha\r\nbeta\ngamma\r", TermMode::BRACKETED_PASTE);
 
-    assert_eq!(b"\x1b[200~alpha\nbeta\n\x1b[201~".to_vec(), bytes);
+    assert_eq!(b"\x1b[200~alpha\rbeta\rgamma\r\x1b[201~".to_vec(), bytes);
 }
 
 #[test]
@@ -83,7 +85,7 @@ fn strip_dangerous_control_chars_keeps_newline_and_tab() {
 #[test]
 fn terminal_paste_bytes_filters_control_chars_when_unbracketed() {
     let bytes = terminal_paste_bytes("echo\x07 bell\r\nline", TermMode::empty());
-    assert_eq!(b"echo bell\nline".to_vec(), bytes);
+    assert_eq!(b"echo bell\rline".to_vec(), bytes);
 }
 
 #[test]
