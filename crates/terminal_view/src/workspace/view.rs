@@ -60,14 +60,8 @@ impl TerminalWorkspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let main = cx.new(|cx| {
-            TerminalView::new_local_with_profile_title(
-                config,
-                profile_title,
-                tab_index,
-                window,
-                cx,
-            )
-            .with_workspace_pane()
+            TerminalView::new_local_with_profile_title(config, profile_title, tab_index, window, cx)
+                .with_workspace_pane()
         });
         Self::from_pane(main, window, cx)
     }
@@ -203,6 +197,21 @@ impl TerminalWorkspace {
 
     pub fn connection_id(&self, cx: &App) -> Option<i64> {
         self.active_pane().read(cx).connection_id(cx)
+    }
+
+    /// 捕获当前激活窗格的最近纯文本输出，供重启恢复时回显。
+    pub fn capture_plain_text_snapshot(&self, max_lines: usize, cx: &App) -> Option<String> {
+        self.active_pane()
+            .read(cx)
+            .capture_plain_text_snapshot(max_lines, cx)
+    }
+
+    /// 将重启前保存的纯文本快照预写入当前激活窗格的终端缓冲。
+    pub fn restore_plain_text_snapshot(&mut self, snapshot: &str, cx: &mut Context<Self>) {
+        let pane = self.active_pane();
+        pane.update(cx, |pane, cx| {
+            pane.restore_plain_text_snapshot(snapshot, cx);
+        });
     }
 
     pub(super) fn active_pane(&self) -> Entity<TerminalView> {

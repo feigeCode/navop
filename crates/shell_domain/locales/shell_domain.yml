@@ -528,6 +528,22 @@ Settings:
       en: Show the floating toolbar above terminal panes.
       zh-CN: 在终端面板上方显示悬浮工具条。
       zh-HK: 在終端面板上方顯示懸浮工具列。
+    horizontal_split_ratio:
+      en: Default Horizontal Split Ratio
+      zh-CN: 左右分屏默认比例
+      zh-HK: 左右分割預設比例
+    horizontal_split_ratio_description:
+      en: "Default width ratio (left : right) when splitting terminal panes side by side."
+      zh-CN: 左右分屏时左侧与右侧窗格的默认宽度比例（例如 3:7）。
+      zh-HK: 左右分割時左側與右側窗格的預設寬度比例（例如 3:7）。
+    vertical_split_ratio:
+      en: Default Vertical Split Ratio
+      zh-CN: 上下分屏默认比例
+      zh-HK: 上下分割預設比例
+    vertical_split_ratio_description:
+      en: "Default height ratio (top : bottom) when splitting terminal panes vertically."
+      zh-CN: 上下分屏时上方与下方窗格的默认高度比例（例如 3:7）。
+      zh-HK: 上下分割時上方與下方窗格的預設高度比例（例如 3:7）。
     vim_scroll_to_arrow_keys:
       en: Wheel as Arrow Keys in vim/TUI
       zh-CN: 滚轮映射为方向键

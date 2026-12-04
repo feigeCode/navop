@@ -260,6 +260,14 @@ impl RuntimeShellIntegration {
         matches!(self.phase, RuntimeShellIntegrationPhase::Injecting { .. })
     }
 
+    /// 是否还在等首段输出来触发引导；这个阶段用户输入会被暂存。
+    pub fn awaits_bootstrap(&self) -> bool {
+        matches!(
+            self.phase,
+            RuntimeShellIntegrationPhase::WaitingForFirstOutput
+        )
+    }
+
     /// 是否已确认进入集成态（含远端已有 rc 注入的老 session 场景）。
     pub fn is_integrated(&self) -> bool {
         matches!(self.phase, RuntimeShellIntegrationPhase::Integrated)
@@ -1028,6 +1036,15 @@ mod tests {
         assert!(!integration.should_inject(b"login:", false, false));
         assert!(!integration.should_inject(b"welcome", true, true));
         assert!(integration.should_inject(b"prompt", true, false));
+    }
+
+    #[test]
+    fn awaits_bootstrap_only_while_no_output_has_been_consumed() {
+        let mut integration = RuntimeShellIntegration::new(true);
+        assert!(integration.awaits_bootstrap());
+        integration.begin_bootstrap();
+        assert!(!integration.awaits_bootstrap());
+        assert!(!RuntimeShellIntegration::new(false).awaits_bootstrap());
     }
 
     #[test]

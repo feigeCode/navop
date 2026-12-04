@@ -252,7 +252,20 @@ impl TerminalView {
             .as_ref()
             .filter(|editor| editor.read(cx).has_open_tabs())
             .cloned();
+        let remote_editor = self
+            .remote_editor
+            .as_ref()
+            .filter(|editor| editor.read(cx).has_open_tabs())
+            .cloned();
         let primary_content = if let Some(editor) = workspace_editor {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .child(editor)
+                .into_any_element()
+        } else if let Some(editor) = remote_editor {
             v_flex()
                 .flex_1()
                 .min_h_0()

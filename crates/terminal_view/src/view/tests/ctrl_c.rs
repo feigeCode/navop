@@ -112,7 +112,9 @@ fn ctrl_c_empty_copy_action_propagates_to_handle_key_event_and_sends_etx() {
         .nth(1)
         .expect("handle_key_event should exist");
     assert!(
-        key_event.contains("should_copy_instead_of_interrupt(&event.keystroke, self.has_copyable_selection(cx))"),
+        key_event.contains(
+            "should_copy_instead_of_interrupt(&event.keystroke, self.has_copyable_selection(cx))"
+        ),
         "handle_key_event 必须按选区决定 ctrl-c 是复制还是透传"
     );
     assert!(
@@ -121,6 +123,10 @@ fn ctrl_c_empty_copy_action_propagates_to_handle_key_event_and_sends_etx() {
     );
 
     // 验证终端按键编码层确实将 ctrl-c 编成 \x03。
-    let encoded = crate::keys::to_esc_str(&keystroke("ctrl-c"), &alacritty_terminal::term::TermMode::NONE, false);
+    let encoded = crate::keys::to_esc_str(
+        &keystroke("ctrl-c"),
+        &alacritty_terminal::term::TermMode::NONE,
+        false,
+    );
     assert_eq!(Some("\x03"), encoded.as_deref());
 }

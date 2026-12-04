@@ -188,6 +188,9 @@ impl TerminalView {
             .child(self.render_terminal(state.font_family.clone(), cx))
             .when_some(self.render_history_prompt_overlay(cx), |this, overlay| {
                 this.child(overlay)
+            })
+            .when_some(self.render_keychain_prompt_overlay(cx), |this, overlay| {
+                this.child(overlay)
             });
         if state.right_click_paste {
             return terminal_surface

@@ -11899,6 +11899,7 @@ dependencies = [
  "futures",
  "gpui-component",
  "gpui-fast",
+ "notes",
  "notify 7.0.0",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

@@ -1,7 +1,8 @@
 use one_core::keybindings::action_id;
 use one_core::tab_navigation::{
-    ActiveTabSlot, TabCycleDirection, next_regular_tab_index, previous_regular_tab_index,
-    tab_index_after_cycle, tab_number_target, tab_slot_after_cycle,
+    ActiveTabSlot, TabCycleDirection, TabMoveDirection, next_regular_tab_index,
+    previous_regular_tab_index, tab_index_after_cycle, tab_index_after_move, tab_number_target,
+    tab_slot_after_cycle,
 };
 
 #[test]
@@ -78,5 +79,39 @@ fn tab_cycle_action_ids_are_stable() {
     assert_eq!(
         "app.switch_previous_tab",
         action_id::APP_SWITCH_PREVIOUS_TAB,
+    );
+    assert_eq!("app.move_tab_left", action_id::APP_MOVE_TAB_LEFT);
+    assert_eq!("app.move_tab_right", action_id::APP_MOVE_TAB_RIGHT);
+}
+
+#[test]
+fn tab_move_shifts_regular_tab_within_bounds_and_ignores_pinned() {
+    assert_eq!(
+        Some(0),
+        tab_index_after_move(1, 3, false, TabMoveDirection::Left)
+    );
+    assert_eq!(
+        Some(2),
+        tab_index_after_move(1, 3, false, TabMoveDirection::Right)
+    );
+    assert_eq!(
+        None,
+        tab_index_after_move(0, 3, false, TabMoveDirection::Left)
+    );
+    assert_eq!(
+        None,
+        tab_index_after_move(2, 3, false, TabMoveDirection::Right)
+    );
+    assert_eq!(
+        None,
+        tab_index_after_move(0, 1, false, TabMoveDirection::Right)
+    );
+    assert_eq!(
+        None,
+        tab_index_after_move(1, 3, true, TabMoveDirection::Left)
+    );
+    assert_eq!(
+        None,
+        tab_index_after_move(1, 3, true, TabMoveDirection::Right)
     );
 }

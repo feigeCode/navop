@@ -2,11 +2,15 @@
 
 use gpui::{App, SharedString};
 use gpui_component::setting::{SettingField, SettingItem};
-use one_core::settings::{AppSettings, RemoteFileEditorUserSettings, RemoteFileOpenMode};
+use one_core::settings::{
+    AppSettings, BuiltInEditorPresentation, RemoteFileEditorUserSettings, RemoteFileOpenMode,
+};
 use rust_i18n::t;
 
 const OPEN_MODE_BUILT_IN: &str = "built_in";
 const OPEN_MODE_EXTERNAL: &str = "external";
+const PRESENTATION_EMBEDDED: &str = "embedded";
+const PRESENTATION_FLOATING: &str = "floating_window";
 
 fn open_mode_as_value(mode: RemoteFileOpenMode) -> &'static str {
     match mode {
@@ -53,6 +57,55 @@ pub fn open_mode_item(default_settings: &RemoteFileEditorUserSettings) -> Settin
         ))),
     )
     .description(t!("Settings.General.RemoteFileEditor.open_mode_desc").to_string())
+}
+
+fn presentation_as_value(mode: BuiltInEditorPresentation) -> &'static str {
+    match mode {
+        BuiltInEditorPresentation::Embedded => PRESENTATION_EMBEDDED,
+        BuiltInEditorPresentation::FloatingWindow => PRESENTATION_FLOATING,
+    }
+}
+
+fn presentation_from_value(value: &str) -> BuiltInEditorPresentation {
+    match value {
+        PRESENTATION_FLOATING => BuiltInEditorPresentation::FloatingWindow,
+        _ => BuiltInEditorPresentation::Embedded,
+    }
+}
+
+pub fn built_in_presentation_item(default_settings: &RemoteFileEditorUserSettings) -> SettingItem {
+    SettingItem::new(
+        t!("Settings.General.RemoteFileEditor.built_in_presentation"),
+        SettingField::dropdown(
+            vec![
+                (
+                    PRESENTATION_EMBEDDED.into(),
+                    t!("Settings.General.RemoteFileEditor.built_in_presentation_embedded").into(),
+                ),
+                (
+                    PRESENTATION_FLOATING.into(),
+                    t!("Settings.General.RemoteFileEditor.built_in_presentation_floating").into(),
+                ),
+            ],
+            |cx: &App| {
+                SharedString::from(presentation_as_value(
+                    AppSettings::global(cx)
+                        .remote_file_editor
+                        .built_in_presentation,
+                ))
+            },
+            |value: SharedString, cx: &mut App| {
+                let presentation = presentation_from_value(&value);
+                AppSettings::update_and_save(cx, |settings| {
+                    settings.remote_file_editor.built_in_presentation = presentation;
+                });
+            },
+        )
+        .default_value(SharedString::from(presentation_as_value(
+            default_settings.built_in_presentation,
+        ))),
+    )
+    .description(t!("Settings.General.RemoteFileEditor.built_in_presentation_desc").to_string())
 }
 
 #[cfg(test)]

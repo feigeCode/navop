@@ -352,3 +352,60 @@ fn playback_sgr_mode_never_defers_local_left_button_selection() {
 
     assert!(capability < deferred_press);
 }
+
+#[test]
+fn link_click_is_platform_modifier_with_left_button() {
+    let platform = Modifiers {
+        platform: true,
+        ..Default::default()
+    };
+
+    assert!(is_link_click(MouseButton::Left, platform));
+    assert!(!is_link_click(MouseButton::Right, platform));
+    assert!(!is_link_click(MouseButton::Left, Modifiers::default()));
+}
+
+#[test]
+fn mouse_reporting_mode_opens_links_before_forwarding_the_click() {
+    let source = include_str!("../mouse_down.rs");
+    let handler = source
+        .split("pub(super) fn handle_mouse_down")
+        .nth(1)
+        .and_then(|source| source.split("fn open_link_at").next())
+        .expect("mouse-down handler should exist");
+
+    // tmux、vim 等开了鼠标报告后，平台修饰键 + 单击要先交给链接 addon，再决定是否报给 TUI。
+    let link_click = handler
+        .split("if mouse_reporting_enabled(mode)")
+        .nth(1)
+        .and_then(|rest| rest.split("self.open_link_at(").next())
+        .expect("mouse-reporting mode must try to open links before reporting the click");
+    assert!(link_click.contains("&& is_link_click(event.button, event.modifiers)"));
+
+    let open_link = handler
+        .find("self.open_link_at(event.position, event.modifiers, cx)")
+        .expect("platform-click must go through the link addons");
+    let report = handler
+        .find("self.try_report_mouse_button(")
+        .expect("other clicks in mouse-reporting mode must still be reported");
+    assert!(open_link < report);
+    assert!(handler.contains("self.mouse_state.link_press_consumed = true;"));
+}
+
+#[test]
+fn link_click_release_is_not_forwarded_to_the_tui() {
+    let source = include_str!("../mouse_selection.rs");
+    let mouse_up = source
+        .split("pub(super) fn handle_mouse_up")
+        .nth(1)
+        .and_then(|source| source.split("pub(super) fn handle_window_mouse_up").next())
+        .expect("mouse-up handler should exist");
+
+    let consumed = mouse_up
+        .find("std::mem::take(&mut self.mouse_state.link_press_consumed)")
+        .expect("a press that opened a link must not be followed by a release report");
+    let release = mouse_up
+        .find("self.try_report_mouse_button(")
+        .expect("other releases in mouse-reporting mode must still be reported");
+    assert!(consumed < release);
+}

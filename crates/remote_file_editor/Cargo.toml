@@ -10,6 +10,7 @@ extension-runtime = { workspace = true, default-features = false }
 futures = { workspace = true }
 gpui = { workspace = true}
 gpui-component = { workspace = true }
+notes = { workspace = true }
 notify = { workspace = true }
 one-core = { workspace = true }
 process-util = { workspace = true }

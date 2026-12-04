@@ -29,6 +29,23 @@ impl WorkspaceEditor {
         );
     }
 
+    /// 切换某个文件标签页：若该文件正是当前激活的标签页则关闭它（脏文件走未保存提示），
+    /// 否则打开或切换到该文件。返回 `true` 表示执行了打开/聚焦，`false` 表示发起了关闭。
+    pub fn toggle_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let target = DocumentKey::File(path.clone());
+        if self.active_tab().is_some_and(|tab| tab.key == target) {
+            self.request_close_tab(self.active_tab, window, cx);
+            return false;
+        }
+        self.open_file(path, window, cx);
+        true
+    }
+
     /// 打开（或聚焦已打开的）整轮快照 diff 标签页。
     ///
     /// 同一 `navop://last-turn-review` key 复用标签页：每轮刷新同一页，
@@ -78,6 +95,26 @@ impl WorkspaceEditor {
             window,
             cx,
         );
+    }
+
+    /// 切换某条 Git 变更的 diff 标签页：若该 diff 正是当前激活标签页则关闭它，
+    /// 否则打开或刷新它。返回 `true` 表示打开/聚焦，`false` 表示已关闭。
+    pub fn toggle_diff(
+        &mut self,
+        request: GitDiffRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let target = DocumentKey::Diff {
+            repository: request.repository.root.clone(),
+            path: request.change.path.clone(),
+        };
+        if self.active_tab().is_some_and(|tab| tab.key == target) {
+            self.request_close_tab(self.active_tab, window, cx);
+            return false;
+        }
+        self.open_diff(request, window, cx);
+        true
     }
 
     /// 打开（或聚焦已打开的）单个文件的审阅 diff 标签页。

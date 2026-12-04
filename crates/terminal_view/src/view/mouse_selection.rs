@@ -254,6 +254,10 @@ impl TerminalView {
                 return;
             }
         }
+        // 打开链接的那次按下没有报给 TUI，松开时也不补发 release。
+        if std::mem::take(&mut self.mouse_state.link_press_consumed) {
+            return;
+        }
         // SGR 鼠标模式下：先回报释放，然后跳过 selection 收尾
         if self.try_report_mouse_button(event.button, event.position, event.modifiers, false, cx) {
             return;
@@ -292,6 +296,12 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         if event.button != MouseButton::Left {
+            return;
+        }
+
+        // Ctrl+Click 命中链接后若把指针拖出终端区域再松开，不会走 handle_mouse_up，
+        // 这里顺手清掉标志，避免误吞后续的释放事件。
+        if std::mem::take(&mut self.mouse_state.link_press_consumed) {
             return;
         }
 

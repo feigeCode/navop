@@ -6,7 +6,7 @@ use gpui::{
 };
 use gpui_component::Icon;
 use one_core::sidebar_contribution::SidebarContribution;
-use one_core::tab_container::{TabContent, TabContentEvent, TabContentView};
+use one_core::tab_container::{TabContent, TabContentEvent, TabContentView, TabItem};
 
 use super::{TerminalWorkspace, TerminalWorkspaceEvent};
 use crate::view::TerminalView;
@@ -172,6 +172,19 @@ impl TabContent for TerminalWorkspace {
             }
         }
         unlocked
+    }
+
+    fn try_merge_tab_as_split(
+        &mut self,
+        tab: TabItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), TabItem> {
+        self.merge_tab_as_split(tab, window, cx)
+    }
+
+    fn capture_session_snapshot(&self, cx: &App) -> Option<String> {
+        self.capture_plain_text_snapshot(500, cx)
     }
 }
 

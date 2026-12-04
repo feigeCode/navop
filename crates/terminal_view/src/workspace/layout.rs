@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    Styled as _, div,
+    Styled as _, Window, div,
 };
 use gpui_component::{ElementExt as _, h_flex, v_flex};
 use one_core::layout::TOOLBAR_WIDTH;
@@ -17,6 +17,7 @@ impl TerminalWorkspace {
         &mut self,
         layout: TerminalToolDockLayout,
         snapshot: Option<TerminalWorkspaceSidebarSnapshot>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // 原地放大的扩展面板：铺满内容区，右侧只留工具条（仍可切换/关闭面板）。
@@ -48,9 +49,7 @@ impl TerminalWorkspace {
                             .min_w_0()
                             .min_h_0()
                             .overflow_hidden()
-                            .child(self.render_extension_tool_panel(
-                                snapshot, id, placement, cx,
-                            )),
+                            .child(self.render_extension_tool_panel(snapshot, id, placement, cx)),
                     )
                     .child(
                         div()
@@ -68,7 +67,7 @@ impl TerminalWorkspace {
         // 再渲染,避免尺寸错位。
         self.split_sizing.reconcile(&self.split_tree, cx);
         let root = self.split_tree.root().clone();
-        let split_content = self.render_node(&root, "root", cx);
+        let split_content = self.render_node(&root, "root", window, cx);
         let panel_size = self.sidebar_panel_size;
         // 扩展面板与内建面板共用三边槽位：内建面板优先，扩展面板只补内建
         // 面板未占用的边（与内嵌模式同一套规则）。工作区分屏里同样要显示，
@@ -155,6 +154,47 @@ impl TerminalWorkspace {
         let workspace = cx.entity();
         h_flex()
             .id("terminal-workspace-root")
+            .on_action(
+                cx.listener(|this, _: &crate::view::SplitRight, window, cx| {
+                    let target = this.active_pane_id;
+                    this.split_pane(target, gpui_component::Placement::Right, window, cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &crate::view::SplitDown, window, cx| {
+                let target = this.active_pane_id;
+                this.split_pane(target, gpui_component::Placement::Bottom, window, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::view::SplitFocusNext, window, cx| {
+                    this.focus_adjacent_pane(true, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::view::SplitFocusPrevious, window, cx| {
+                    this.focus_adjacent_pane(false, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::view::SplitResizeIncrease, window, cx| {
+                    this.resize_active_pane_by(true, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::view::SplitResizeDecrease, window, cx| {
+                    this.resize_active_pane_by(false, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::view::SplitResetRatio, window, cx| {
+                    this.reset_split_ratios(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::view::SplitClosePane, window, cx| {
+                    let target = this.active_pane_id;
+                    this.request_close_pane(target, window, cx);
+                }),
+            )
             .size_full()
             .min_w_0()
             .min_h_0()

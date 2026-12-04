@@ -229,3 +229,91 @@ fn paste_confirm_dialog_exposes_settings_escape_hatches() {
     assert!(source.contains("settings.confirm_multiline_paste = false"));
     assert!(source.contains("settings.confirm_high_risk_command = false"));
 }
+
+/// 预览编辑框必须完整落在自己的容器里：长内容在框内滚动，不能画到下面的按钮行上。
+#[gpui::test]
+fn paste_preview_editor_stays_inside_its_box(cx: &mut gpui::TestAppContext) {
+    use super::super::paste_confirm_dialog::{
+        PREVIEW_MAX_ROWS, PREVIEW_MIN_ROWS, paste_edit_panel,
+    };
+    use gpui::{
+        AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+        Render, Styled as _, Window, div, px,
+    };
+    use gpui_component::input::TextareaState;
+    use gpui_component::{Theme, v_flex};
+
+    /// 足够长的粘贴内容，让预览框长到行数上限。
+    const PASTED_LINES: usize = PREVIEW_MAX_ROWS * 3;
+    const PANEL_WIDTH: f32 = 640.0;
+    const NEIGHBOR_HEIGHT: f32 = 24.0;
+
+    struct PastePanelHost(Entity<TextareaState>);
+
+    impl Render for PastePanelHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            // 预览面板上下各放一行固定高度的占位，代表弹窗里的标题行和
+            // 「合并为单行粘贴 / 逐行发送」按钮行；编辑区不能画到它们身上。
+            v_flex()
+                .w(px(PANEL_WIDTH))
+                .gap_2()
+                .child(
+                    div()
+                        .debug_selector(|| "paste-above".to_string())
+                        .h(px(NEIGHBOR_HEIGHT)),
+                )
+                .child(paste_edit_panel(&self.0, "预览", cx))
+                .child(
+                    div()
+                        .debug_selector(|| "paste-below".to_string())
+                        .h(px(NEIGHBOR_HEIGHT)),
+                )
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Theme::default());
+    });
+    let text = (1..=PASTED_LINES)
+        .map(|line| format!("echo line {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (host, cx) = cx.add_window_view(move |window, cx| {
+        let editor = cx.new(|cx| {
+            let mut state =
+                TextareaState::new(window, cx).auto_grow(PREVIEW_MIN_ROWS, PREVIEW_MAX_ROWS);
+            state.set_value(text, window, cx);
+            state
+        });
+        PastePanelHost(editor)
+    });
+
+    // 预览框按内容行数生长要等到布局之后，第二帧才是最终高度。
+    cx.run_until_parked();
+    for _ in 0..2 {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    }
+    let above = cx
+        .debug_bounds("paste-above")
+        .expect("标题占位行应该参与布局");
+    let below = cx
+        .debug_bounds("paste-below")
+        .expect("按钮占位行应该参与布局");
+    let editor = host.read_with(cx, |host, _| host.0.clone());
+    let text = editor.read_with(cx, |editor, _| {
+        editor.text_bounds().expect("预览编辑器应该完成布局")
+    });
+
+    assert!(
+        text.origin.y >= above.bottom(),
+        "预览编辑区 {text:?} 画到了上方的标题行 {above:?}"
+    );
+    assert!(
+        text.bottom() <= below.origin.y,
+        "预览编辑区 {text:?} 画到了下方的按钮行 {below:?}"
+    );
+}

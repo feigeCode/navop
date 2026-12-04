@@ -214,7 +214,7 @@ impl NotesView {
         cx.notify();
     }
 
-    pub(crate) fn save_active_markdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn save_active_markdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(document_id) = self.active_document_id.clone() else {
             return;
         };

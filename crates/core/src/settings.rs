@@ -27,7 +27,8 @@ pub use locale::{
     LOCALE_EN, LOCALE_SYSTEM, LOCALE_ZH_CN, LOCALE_ZH_HK, effective_locale_for_setting,
 };
 pub use remote_file_editor::{
-    RemoteFileEditorOverride, RemoteFileEditorUserSettings, RemoteFileOpenMode,
+    BuiltInEditorPresentation, RemoteFileEditorOverride, RemoteFileEditorUserSettings,
+    RemoteFileOpenMode,
 };
 
 // ============================================================================
@@ -1606,6 +1607,12 @@ pub struct AppSettings {
     /// 是否在终端面板右上角显示包含分屏与录制按钮的悬浮工具条。
     #[serde(default = "default_true")]
     pub terminal_show_pane_toolbar: bool,
+    /// 左右分屏时左侧窗格的默认占比百分比（10..=90，默认 50 表示 5:5 对等，30 表示 3:7）。
+    #[serde(default = "default_terminal_split_ratio")]
+    pub terminal_horizontal_split_ratio: u8,
+    /// 上下分屏时上方窗格的默认占比百分比（10..=90，默认 50 表示 5:5 对等，30 表示 3:7）。
+    #[serde(default = "default_terminal_split_ratio")]
+    pub terminal_vertical_split_ratio: u8,
     /// 命令提示 / cd 补全 / 历史搜索下拉弹层的背景不透明度。
     ///
     /// 弹层背景画在终端内容之上，下层文字以 (1 - α) 的权重透进弹层：0.72
@@ -2146,6 +2153,18 @@ fn default_true() -> bool {
     true
 }
 
+pub const MIN_TERMINAL_SPLIT_RATIO: u8 = 10;
+pub const MAX_TERMINAL_SPLIT_RATIO: u8 = 90;
+pub const DEFAULT_TERMINAL_SPLIT_RATIO: u8 = 50;
+
+pub fn clamp_terminal_split_ratio(ratio: u8) -> u8 {
+    ratio.clamp(MIN_TERMINAL_SPLIT_RATIO, MAX_TERMINAL_SPLIT_RATIO)
+}
+
+fn default_terminal_split_ratio() -> u8 {
+    DEFAULT_TERMINAL_SPLIT_RATIO
+}
+
 fn default_auto_save_interval() -> f64 {
     5.0
 }
@@ -2205,6 +2224,8 @@ impl Default for AppSettings {
             terminal_enable_autocomplete: default_true(),
             terminal_show_suggestion_popup: default_true(),
             terminal_show_pane_toolbar: default_true(),
+            terminal_horizontal_split_ratio: default_terminal_split_ratio(),
+            terminal_vertical_split_ratio: default_terminal_split_ratio(),
             terminal_suggestion_popup_opacity: default_terminal_suggestion_popup_opacity(),
             terminal_middle_click_paste: default_true(),
             terminal_right_click_paste: false,

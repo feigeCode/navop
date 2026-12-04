@@ -9,7 +9,7 @@ use super::{
     UnbracketedPasteHazard, WrappedLineSegment, block_selection_text_from_rows,
     clipboard_image_from_item, clipboard_image_upload_is_disabled, detect_unbracketed_paste_hazard,
     encode_mouse_modifiers, has_unterminated_shell_quote, history_prompt_available,
-    history_prompt_dropdown_origin, history_prompt_overlay_bounds, is_large_paste,
+    history_prompt_dropdown_origin, history_prompt_overlay_bounds, is_large_paste, is_link_click,
     join_paste_as_single_line, live_ssh_feature_supported, live_terminal_input_supported,
     mouse_button_code, mouse_button_report, mouse_reporting_enabled, mouse_wheel_report,
     multiline_non_empty_line_count, recording_playback_display_name, remote_clipboard_image_path,

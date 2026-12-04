@@ -212,7 +212,7 @@ fn terminal_safety_group(defaults: &AppSettings) -> SettingGroup {
         ])
 }
 
-/// 界面与按键：悬浮工具条、vim/TUI 滚轮映射。
+/// 界面与按键：悬浮工具条、分屏默认比例、vim/TUI 滚轮映射。
 fn terminal_interface_group(defaults: &AppSettings) -> SettingGroup {
     SettingGroup::new()
         .title(t!("Settings.terminal.interface_group"))
@@ -223,8 +223,81 @@ fn terminal_interface_group(defaults: &AppSettings) -> SettingGroup {
                 |settings| settings.terminal_show_pane_toolbar,
                 |settings, value| settings.terminal_show_pane_toolbar = value,
             ),
+            split_ratio_item(
+                "horizontal_split_ratio",
+                defaults.terminal_horizontal_split_ratio,
+                |settings| settings.terminal_horizontal_split_ratio,
+                |settings, value| settings.terminal_horizontal_split_ratio = value,
+            ),
+            split_ratio_item(
+                "vertical_split_ratio",
+                defaults.terminal_vertical_split_ratio,
+                |settings| settings.terminal_vertical_split_ratio,
+                |settings, value| settings.terminal_vertical_split_ratio = value,
+            ),
             vim_scroll_to_arrow_keys_item(),
         ])
+}
+
+fn split_ratio_item(
+    key: &'static str,
+    default_ratio: u8,
+    read: fn(&AppSettings) -> u8,
+    write: fn(&mut AppSettings, u8),
+) -> SettingItem {
+    let options = vec![
+        (
+            SharedString::from("20"),
+            SharedString::from("2:8 (20% / 80%)"),
+        ),
+        (
+            SharedString::from("30"),
+            SharedString::from("3:7 (30% / 70%)"),
+        ),
+        (
+            SharedString::from("40"),
+            SharedString::from("4:6 (40% / 60%)"),
+        ),
+        (
+            SharedString::from("50"),
+            SharedString::from("5:5 (50% / 50%)"),
+        ),
+        (
+            SharedString::from("60"),
+            SharedString::from("6:4 (60% / 40%)"),
+        ),
+        (
+            SharedString::from("70"),
+            SharedString::from("7:3 (70% / 30%)"),
+        ),
+        (
+            SharedString::from("80"),
+            SharedString::from("8:2 (80% / 20%)"),
+        ),
+    ];
+    let title_key = format!("Settings.terminal.{key}");
+    let desc_key = format!("Settings.terminal.{key}_description");
+    let title = t!(&title_key).to_string();
+    let description = t!(&desc_key).to_string();
+    SettingItem::new(
+        title,
+        SettingField::dropdown(
+            options,
+            move |cx: &App| {
+                let ratio =
+                    one_core::settings::clamp_terminal_split_ratio(read(AppSettings::global(cx)));
+                SharedString::from(ratio.to_string())
+            },
+            move |value: SharedString, cx: &mut App| {
+                if let Ok(parsed) = value.parse::<u8>() {
+                    let clamped = one_core::settings::clamp_terminal_split_ratio(parsed);
+                    AppSettings::update_and_save(cx, |settings| write(settings, clamped));
+                }
+            },
+        )
+        .default_value(SharedString::from(default_ratio.to_string())),
+    )
+    .description(description)
 }
 
 /// 系统通知：触发时机、按平台能力展示的停留时长 / 提示音、测试通知与 Codex CLI 配置提示。
@@ -388,11 +461,7 @@ fn render_terminal_theme_picker(cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
-fn render_terminal_theme_card(
-    theme: TerminalTheme,
-    selected: &str,
-    cx: &App,
-) -> impl IntoElement {
+fn render_terminal_theme_card(theme: TerminalTheme, selected: &str, cx: &App) -> impl IntoElement {
     let is_selected = theme.name == selected;
     let name = theme.name;
     let label = theme.display_name();
@@ -559,8 +628,7 @@ fn bool_item(
 }
 
 /// 终端系统通知（OSC 9 / OSC 777）弹出时机。
-const CODEX_NOTIFICATION_CONFIG_SNIPPET: &str =
-    "[tui]\nnotifications = true\nnotification_method = \"osc9\"\nnotification_condition = \"always\"";
+const CODEX_NOTIFICATION_CONFIG_SNIPPET: &str = "[tui]\nnotifications = true\nnotification_method = \"osc9\"\nnotification_condition = \"always\"";
 
 fn desktop_notification_mode_item(defaults: &AppSettings) -> SettingItem {
     SettingItem::new(

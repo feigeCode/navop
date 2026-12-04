@@ -64,6 +64,20 @@ const ENTRIES: &[ShortcutEntry] = &[
         other_defaults: &["ctrl-shift-tab"],
     },
     ShortcutEntry {
+        action_id: action_id::APP_MOVE_TAB_LEFT,
+        title: "向左移动标签",
+        description: "将当前标签向左移动一位",
+        mac_defaults: &["ctrl-shift-pageup"],
+        other_defaults: &["ctrl-shift-pageup"],
+    },
+    ShortcutEntry {
+        action_id: action_id::APP_MOVE_TAB_RIGHT,
+        title: "向右移动标签",
+        description: "将当前标签向右移动一位",
+        mac_defaults: &["ctrl-shift-pagedown"],
+        other_defaults: &["ctrl-shift-pagedown"],
+    },
+    ShortcutEntry {
         action_id: action_id::APP_DUPLICATE_TAB,
         title: "复制当前标签",
         description: "为当前标签打开一个相同内容的副本",
@@ -75,7 +89,7 @@ const ENTRIES: &[ShortcutEntry] = &[
         title: "标签切换器",
         description: "打开标签快速切换面板",
         mac_defaults: &["cmd-j"],
-        other_defaults: &["ctrl-j"],
+        other_defaults: &["ctrl-shift-j"],
     },
     ShortcutEntry {
         action_id: action_id::WINDOW_TOGGLE_ZOOM,

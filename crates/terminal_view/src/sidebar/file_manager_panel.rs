@@ -11,9 +11,9 @@ use crate::transfer_notice::{TransferAction, transfer_finish_notification};
 use chrono::{DateTime, Local};
 use ftp::{FtpClient, FtpConnectConfig};
 use gpui::{
-    Anchor, AnyElement, AnyWindowHandle, App, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths,
-    FocusHandle, Focusable, Hsla, IntoElement, KeyBinding, ListSizingBehavior, MouseButton,
-    MouseDownEvent, ParentElement, PathPromptOptions, Render, SharedString, Styled,
+    Anchor, AnyElement, AnyWindowHandle, App, ClipboardItem, Context, Entity, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable, Hsla, IntoElement, KeyBinding, ListSizingBehavior,
+    MouseButton, MouseDownEvent, ParentElement, PathPromptOptions, Render, SharedString, Styled,
     UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
 };
 use gpui_component::{
@@ -50,8 +50,8 @@ use one_ui::file_conflict_prompt::{
 use one_ui::marquee_text::marquee_text;
 use remote_file_editor::{
     ExternalEditorOpenRequest, OpenRemoteFileRequest, RemoteMutationCallback,
-    external_editor_menu_label, external_editors_for_file, open_remote_file_editor,
-    open_remote_file_external_editor, open_remote_file_with_default,
+    external_editor_menu_label, external_editors_for_file, open_remote_file_external_editor,
+    open_remote_file_with_default,
 };
 use remote_image_preview::{
     clipboard_upload_paths, image_format_for_path, open_remote_image_preview,
@@ -782,6 +782,22 @@ fn toggle_icon_color(enabled: bool, colors: &TerminalColors) -> Hsla {
     }
 }
 
+/// 嵌入式远程编辑器请求载荷（手工实现 Debug，避免 trait object 限制）。
+#[derive(Clone)]
+pub struct EmbeddedRemoteFileRequest {
+    pub remote_path: String,
+    pub client: SharedRemoteFileClient,
+    pub on_remote_changed: RemoteMutationCallback,
+}
+
+impl std::fmt::Debug for EmbeddedRemoteFileRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddedRemoteFileRequest")
+            .field("remote_path", &self.remote_path)
+            .finish()
+    }
+}
+
 /// 文件管理器面板事件
 #[derive(Clone, Debug)]
 pub enum FileManagerPanelEvent {
@@ -797,6 +813,8 @@ pub enum FileManagerPanelEvent {
     SyncWorkingDir,
     /// 切换“自动跟随终端工作目录”开关（宿主负责持久化并回写视觉态）
     ToggleFollowTerminalCwd,
+    /// 在宿主终端标签页的嵌入式编辑器中打开或关闭（再次点击同一文件）远程文件
+    ToggleEmbeddedEditor(EmbeddedRemoteFileRequest),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4801,7 +4819,22 @@ impl FileManagerPanel {
             return;
         };
 
-        open_remote_file_editor(full_path, client, self.remote_mutation_callback(cx), cx);
+        let on_remote_changed = self.remote_mutation_callback(cx);
+        let presentation = one_core::settings::AppSettings::current(cx)
+            .remote_file_editor
+            .built_in_presentation;
+        if presentation == one_core::settings::BuiltInEditorPresentation::Embedded {
+            cx.emit(FileManagerPanelEvent::ToggleEmbeddedEditor(
+                EmbeddedRemoteFileRequest {
+                    remote_path: full_path,
+                    client,
+                    on_remote_changed,
+                },
+            ));
+            return;
+        }
+
+        remote_file_editor::toggle_remote_file_editor(full_path, client, on_remote_changed, cx);
     }
 
     fn open_remote_file_default(
@@ -4830,6 +4863,29 @@ impl FileManagerPanel {
             );
             return;
         };
+
+        let settings = one_core::settings::AppSettings::current(cx).remote_file_editor;
+        if settings.open_mode == one_core::settings::RemoteFileOpenMode::BuiltIn {
+            if settings.built_in_presentation
+                == one_core::settings::BuiltInEditorPresentation::Embedded
+            {
+                cx.emit(FileManagerPanelEvent::ToggleEmbeddedEditor(
+                    EmbeddedRemoteFileRequest {
+                        remote_path: full_path,
+                        client,
+                        on_remote_changed: self.remote_mutation_callback(cx),
+                    },
+                ));
+            } else {
+                remote_file_editor::toggle_remote_file_editor(
+                    full_path,
+                    client,
+                    self.remote_mutation_callback(cx),
+                    cx,
+                );
+            }
+            return;
+        }
 
         open_remote_file_with_default(
             OpenRemoteFileRequest {
@@ -9211,7 +9267,8 @@ mod default_open_wiring_tests {
 
         let built_in_editor = method_body(source, "open_remote_editor");
         assert!(
-            built_in_editor.contains("open_remote_file_editor("),
+            built_in_editor.contains("toggle_remote_file_editor(")
+                || built_in_editor.contains("open_remote_file_editor("),
             "explicit Edit route calls the built-in editor API"
         );
 
@@ -9291,10 +9348,7 @@ mod default_open_wiring_tests {
         let source = include_str!("file_manager_panel.rs");
         let body = method_body(source, "render_path_breadcrumb");
         assert!(!body.contains("cx.theme()"), "路径面包屑不应读取应用主题");
-        assert!(
-            body.contains("colors.foreground"),
-            "当前目录要用终端前景色"
-        );
+        assert!(body.contains("colors.foreground"), "当前目录要用终端前景色");
         assert!(
             body.contains("colors.muted_foreground"),
             "祖先段与分隔符要用终端次要前景色"

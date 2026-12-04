@@ -19,7 +19,10 @@ mod remote_mutation;
 #[cfg(test)]
 mod window_close_contract_tests;
 
-pub use editor_window::{open_remote_file_editor, refresh_keybindings};
+pub use editor_window::{
+    RemoteFileEditorEvent, RemoteFileEditorWindow, open_remote_file_editor, refresh_keybindings,
+    toggle_remote_file_editor,
+};
 pub use external_editor::{
     ExternalEditorOpenRequest, external_editor_menu_label, external_editors_for_file,
     open_remote_file_external_editor,
