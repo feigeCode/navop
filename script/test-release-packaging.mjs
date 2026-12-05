@@ -202,7 +202,7 @@ test("Linux publishes one package per architecture plus a separate GPU dependenc
   );
   assert.match(
     release,
-    /linux_arm64='\{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24\.04-arm","public_label":"linux-arm64","arm_linux":true[^']*\}'/,
+    /linux_arm64='\{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24\.04-arm","public_label":"linux-arm64","artifact_suffix":"","arm_linux":true[^']*\}'/,
   );
   assert.match(
     release,
@@ -915,7 +915,7 @@ test("Windows release publishes versioned Win32 artifacts while preserving updat
   assert.match(release, /- windows-x86/);
   assert.match(
     release,
-    /windows_x86='\{"target":"i686-pc-windows-msvc","os":"windows-latest","public_label":"win32","arm_linux":false,"windows_arch":"x86"[^']*\}'/,
+    /windows_x86='\{"target":"i686-pc-windows-msvc","os":"windows-latest","public_label":"win32","artifact_suffix":"","arm_linux":false,"windows_arch":"x86"[^']*\}'/,
   );
   assert.match(
     release,
@@ -1019,7 +1019,7 @@ test("Windows release keeps the legacy ZIP standard and publishes portable separ
   );
   assert.match(
     release,
-    /name: release-\$\{\{ matrix\.public_label \}\}-packages/,
+    /name: release-\$\{\{ matrix\.public_label \}\}\$\{\{ matrix\.artifact_suffix \}\}-packages/,
   );
   assert.match(release, /navop-\*-\$\{\{ matrix\.public_label \}\}-portable\.zip/);
   assert.match(release, /navop-\*-\$\{\{ matrix\.public_label \}\}\.msi/);
@@ -1247,7 +1247,7 @@ test("GitHub and R2 publish every installer while the updater manifest remains c
 
   assert.match(
     release,
-    /name: release-\$\{\{ matrix\.public_label \}\}-packages[\s\S]*?navop-\*-\$\{\{ matrix\.public_label \}\}\.msi/,
+    /name: release-\$\{\{ matrix\.public_label \}\}\$\{\{ matrix\.artifact_suffix \}\}-packages[\s\S]*?navop-\*-\$\{\{ matrix\.public_label \}\}\.msi/,
   );
   assert.match(release, /new_files=\(artifacts\/navop-\* artifacts\/navop_\*\)/);
   // Every asset, including the Linux GPU dependency stack, is matched by the
@@ -2018,13 +2018,15 @@ test("Windows release validates the MSI installer with the shared validator", ()
   assert.match(validator, /\$value = \[string\]\$record\.StringData\(1\)/);
 });
 
-test("release builds use fat LTO with panic=abort and a 300min platform timeout", () => {
+test("release builds use fat LTO with panic=abort and a 360min platform timeout", () => {
   const release = read(".github/workflows/release.yml");
   assert.doesNotMatch(release, /^\s+CARGO_PROFILE_RELEASE_LTO:\s/m);
   assert.doesNotMatch(release, /^\s+CARGO_PROFILE_RELEASE_CODEGEN_UNITS:\s/m);
   assert.match(release, /export CARGO_PROFILE_RELEASE_LTO=thin/);
   assert.match(release, /export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16/);
-  assert.match(release, /timeout-minutes: 300/);
+  // 托管 macOS runner 冷缓存下全量产品要 4 小时以上（v0.26.3 的 macos-x64
+  // 实测 4h08），300 分钟会直接掐掉构建，所以留到 360 分钟这个硬上限。
+  assert.match(release, /timeout-minutes: 360/);
 
   const cargo = read("Cargo.toml");
   assert.match(cargo, /\[profile\.release\][\s\S]*?lto = "fat"/);
@@ -2265,11 +2267,15 @@ test("standalone products ship their own Linux desktop identity and portable mar
 test("unified release workflow builds Shell and Data on every primary platform", () => {
   const release = read(".github/workflows/release.yml");
 
-  // 同一平台只使用一个 runner，各产品串行调用 Cargo、复用 target/sccache。
-  // products 不含空格 bundle 名，因此矩阵仍可紧凑地表示为单行 JSON。
+  // 除 macOS arm64 外层内各平台只用一个 runner，各产品串行调用 Cargo、复用
+  // target/sccache；arm64 冷缓存要 7 小时、超过托管 runner 上限，才按产品拆成
+  // 三个并行 job。products 不含空格 bundle 名，因此矩阵仍可紧凑地表示为单行 JSON。
   assert.match(release, /all_products="navop navop-shell navop-data"/);
   assert.match(release, /standalone_products="navop-shell navop-data"/);
-  assert.match(release, /platforms=\("\$macos_arm64" "\$macos_x64"/);
+  assert.match(
+    release,
+    /platforms=\("\$macos_arm64_navop" "\$macos_arm64_shell" "\$macos_arm64_data" "\$macos_x64"/,
+  );
   const macosStep = workflowStep(release, "Create macOS app bundles and packages");
   assert.match(
     macosStep,
@@ -2342,7 +2348,7 @@ test("unified release workflow builds Windows installers for both products", () 
   assert.doesNotMatch(script, /\$resolvedOutDir = Join-Path \$repoRoot \$OutDir/);
 });
 
-test("release matrix combines products into six platform runners", () => {
+test("release matrix splits macOS arm64 into one runner per product", () => {
   const release = read(".github/workflows/release.yml");
   const step = workflowStep(release, "Resolve platform matrix");
 
@@ -2386,10 +2392,14 @@ test("release matrix combines products into six platform runners", () => {
   };
 
   const matrix = resolve("all");
-  assert.equal(matrix.length, 6);
+  // macOS arm64 冷缓存下三个产品串行要 7 小时，会撞上托管 runner 上限，所以
+  // 拆成三个只编单个产品的 job；其余平台仍是一个 runner 串行编三个产品。
+  assert.equal(matrix.length, 8);
   assert.deepEqual(
     matrix.map((item) => item.public_label),
     [
+      "macos-arm64",
+      "macos-arm64",
       "macos-arm64",
       "macos-x64",
       "linux-x64",
@@ -2398,12 +2408,26 @@ test("release matrix combines products into six platform runners", () => {
       "win32",
     ],
   );
-  for (const item of matrix.slice(0, 3).concat(matrix[4])) {
+  // 三个 arm64 job 的 artifact 名必须互不相同，否则上传时互相覆盖。
+  assert.deepEqual(
+    matrix.slice(0, 3).map((item) => item.artifact_suffix),
+    ["-navop", "-navop-shell", "-navop-data"],
+  );
+  for (const [item, products] of [
+    [matrix[0], "navop"],
+    [matrix[1], "navop-shell"],
+    [matrix[2], "navop-data"],
+  ]) {
+    assert.equal(item.products, products);
+    assert.equal(item.has_full, products === "navop");
+    assert.equal(item.has_standalone, products !== "navop");
+  }
+  for (const item of [matrix[3], matrix[4], matrix[6]]) {
     assert.equal(item.products, "navop navop-shell navop-data");
     assert.equal(item.has_full, true);
     assert.equal(item.has_standalone, true);
   }
-  for (const item of [matrix[3], matrix[5]]) {
+  for (const item of [matrix[5], matrix[7]]) {
     assert.equal(item.products, "navop");
     assert.equal(item.has_full, true);
     assert.equal(item.has_standalone, false);
@@ -2413,12 +2437,32 @@ test("release matrix combines products into six platform runners", () => {
   const standalone = resolve("standalone");
   assert.deepEqual(
     standalone.map((item) => item.public_label),
-    ["macos-arm64", "macos-x64", "linux-x64", "windows-x64"],
+    ["macos-arm64", "macos-arm64", "macos-x64", "linux-x64", "windows-x64"],
   );
   for (const item of standalone) {
-    assert.equal(item.products, "navop-shell navop-data");
     assert.equal(item.has_full, false);
     assert.equal(item.has_standalone, true);
+  }
+  for (const item of [standalone[2], standalone[3], standalone[4]]) {
+    assert.equal(item.products, "navop-shell navop-data");
+  }
+  // full 模式不能重复编独立产品：arm64 只留全量那一个 job。
+  const full = resolve("full");
+  assert.deepEqual(
+    full.map((item) => item.public_label),
+    [
+      "macos-arm64",
+      "macos-x64",
+      "linux-x64",
+      "linux-arm64",
+      "windows-x64",
+      "win32",
+    ],
+  );
+  for (const item of full) {
+    assert.equal(item.products, "navop");
+    assert.equal(item.has_full, true);
+    assert.equal(item.has_standalone, false);
   }
   const standaloneRepair = resolve("standalone", "linux-x64");
   assert.equal(standaloneRepair.length, 1);
