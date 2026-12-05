@@ -345,6 +345,76 @@ fn quick_command_sync_refreshes_open_terminal_views_globally() {
 }
 
 #[test]
+fn quick_command_changes_refresh_an_open_popover_without_closing_it() {
+    let command_bar = include_str!("../command_bar/interaction.rs");
+    let refresh = function_region(
+        command_bar,
+        "pub(in crate::view) fn refresh_suggestions",
+        "pub(in crate::view) fn command_for_shortcut",
+    );
+    assert!(
+        !refresh.contains("quick_commands_open = false"),
+        "刷新建议列表不得顺带关闭快捷指令弹层，否则连续修改或删除时每条都要重新打开"
+    );
+
+    let event = command_bar
+        .find("QuickCommandPanelEvent::QuickCommandsChanged")
+        .expect("the bottom command bar should subscribe to quick-command changes");
+    let settle = command_bar[event..]
+        .find("settle_quick_commands_after_change")
+        .expect("数据变更后应重置失效的选中项并校正当前分组");
+    let refresh = command_bar[event..]
+        .find("refresh_suggestions")
+        .expect("quick-command changes should refresh active suggestions");
+    assert!(settle < refresh);
+
+    let source = include_str!("../sidebar_events.rs");
+    let sync_handler = function_region(
+        source,
+        "pub(super) fn handle_quick_command_sync_event",
+        "pub(super) fn handle_sidebar_event",
+    );
+    assert!(
+        sync_handler.contains("settle_quick_commands_after_change"),
+        "全局同步刷新同样要保持弹层可用"
+    );
+
+    // 用户转去输入命令时，弹层仍然让位。
+    let focus_arm = function_region(
+        command_bar,
+        "InputEvent::Focus => {",
+        "InputEvent::PressEnter",
+    );
+    assert!(
+        focus_arm.contains("hide_quick_commands"),
+        "命令输入框获得焦点时应收起弹层"
+    );
+    let input_change = function_region(command_bar, "fn handle_input_change", "fn submit(");
+    assert!(
+        input_change.contains("hide_quick_commands"),
+        "命令输入内容变化时应收起弹层"
+    );
+}
+
+#[test]
+fn quick_command_popover_ignores_outside_clicks_while_a_dialog_is_open() {
+    let source = include_str!("../command_bar/quick_render.rs");
+    let popover = function_region(
+        source,
+        "pub(super) fn render_quick_commands",
+        "pub(super) fn filtered_quick_groups",
+    );
+    let guard = popover
+        .find("active_dialog_count(window, cx)")
+        .expect("对话框打开期间，不得把对话框内的点击当作弹层外部点击");
+    let close = popover
+        .find("this.close_quick_commands(window, cx)")
+        .expect("点击弹层外部仍应关闭弹层");
+
+    assert!(guard < close);
+}
+
+#[test]
 fn playback_paste_is_rejected_before_clipboard_or_prompt_side_effects() {
     let source = include_str!("../clipboard.rs");
 
