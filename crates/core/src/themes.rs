@@ -2,10 +2,10 @@ use crate::settings::AppSettings;
 use crate::storage::get_config_dir;
 use crate::theme_import::normalize_theme_source;
 use crate::theme_sources::BUNDLED_THEMES;
-use gpui::{Action, App, SharedString, hsla};
+use gpui::{Action, App, Global, Hsla, SharedString, hsla};
 use gpui_component::{
-    ActiveTheme, Colorize, Theme, ThemeConfig, ThemeMode, ThemeRegistry, scroll::ScrollbarMode,
-    try_parse_color,
+    ActiveTheme, Colorize, Theme, ThemeConfig, ThemeMode, ThemeRegistry, ThemeToken,
+    scroll::ScrollbarMode, try_parse_color,
 };
 use serde::{Deserialize, Serialize};
 use std::rc::Rc;
@@ -14,6 +14,171 @@ const STATE_FILE: &str = "target/state.json";
 const ACCENT_HOVER_AMOUNT: f32 = 0.1;
 const ACCENT_ACTIVE_AMOUNT: f32 = 0.1;
 const CUSTOM_SELECTION_ALPHA: f32 = 0.25;
+
+macro_rules! define_window_surfaces {
+    ($($field:ident),+ $(,)?) => {
+        #[derive(Clone, Copy)]
+        struct WindowSurfaceColors {
+            $($field: Hsla,)+
+        }
+
+        #[derive(Clone, Copy)]
+        struct WindowSurfaceTokens {
+            $($field: ThemeToken,)+
+        }
+
+        impl WindowSurfaceColors {
+            fn capture(theme: &Theme) -> Self {
+                Self {
+                    $($field: theme.colors.$field,)+
+                }
+            }
+
+            fn apply(self, theme: &mut Theme, opacity: f32) {
+                $(
+                    // 主题文件本身可能已把某个表面设成透明或半透明，窗口透明度
+                    // 只能继续降低它，不能把原本透明的位置重新画成实色。
+                    theme.colors.$field = self.$field.alpha(self.$field.a.min(opacity));
+                )+
+            }
+
+            fn is_applied(self, theme: &Theme, opacity: f32) -> bool {
+                let mut applied = true;
+                $(
+                    applied &= (theme.colors.$field.a - self.$field.a.min(opacity)).abs()
+                        <= f32::EPSILON;
+                )+
+                applied
+            }
+
+            #[cfg(test)]
+            fn samples(self) -> Vec<(&'static str, f32)> {
+                vec![
+                    $( (stringify!($field), self.$field.a), )+
+                ]
+            }
+        }
+
+        impl WindowSurfaceTokens {
+            fn capture(theme: &Theme) -> Self {
+                Self {
+                    $($field: theme.tokens.$field,)+
+                }
+            }
+
+            fn apply(self, theme: &mut Theme, opacity: f32) {
+                $(
+                    // 语义 token 与 colors 是同一块表面的两种表示：纯色 token
+                    // 按窗口透明度取 min，渐变 token 没有逐 stop 的调色 API，
+                    // 只能整体等比降低 alpha。
+                    let background = match self.$field.background.as_solid() {
+                        Some(solid) => solid.alpha(solid.a.min(opacity)).into(),
+                        None => self.$field.background.opacity(opacity),
+                    };
+                    theme.tokens.$field = ThemeToken::new(theme.colors.$field, background);
+                )+
+            }
+
+            #[cfg(test)]
+            fn samples(self) -> Vec<(&'static str, f32)> {
+                vec![
+                    $( (stringify!($field), self.$field.color.a), )+
+                ]
+            }
+        }
+    };
+}
+
+define_window_surfaces!(
+    accent,
+    accordion,
+    background,
+    button,
+    button_active,
+    button_danger,
+    button_danger_active,
+    button_danger_hover,
+    button_hover,
+    button_info,
+    button_info_active,
+    button_info_hover,
+    button_primary,
+    button_primary_active,
+    button_primary_hover,
+    button_secondary,
+    button_secondary_active,
+    button_secondary_hover,
+    button_success,
+    button_success_active,
+    button_success_hover,
+    button_warning,
+    button_warning_active,
+    button_warning_hover,
+    danger,
+    danger_active,
+    danger_hover,
+    description_list_label,
+    drop_target,
+    group_box,
+    info,
+    info_active,
+    info_hover,
+    list,
+    list_active,
+    list_even,
+    list_head,
+    list_hover,
+    muted,
+    overlay,
+    popover,
+    primary,
+    primary_active,
+    primary_hover,
+    progress_bar,
+    scrollbar,
+    scrollbar_thumb,
+    scrollbar_thumb_hover,
+    secondary,
+    secondary_active,
+    secondary_hover,
+    selection,
+    sidebar,
+    sidebar_accent,
+    sidebar_primary,
+    skeleton,
+    slider_bar,
+    slider_thumb,
+    status_bar,
+    success,
+    success_active,
+    success_hover,
+    switch,
+    switch_thumb,
+    tab,
+    tab_active,
+    tab_bar,
+    tab_bar_segmented,
+    table,
+    table_active,
+    table_even,
+    table_foot,
+    table_head,
+    table_hover,
+    title_bar,
+    warning,
+    warning_active,
+    warning_hover,
+);
+
+#[derive(Clone)]
+struct WindowSurfaceBase {
+    mode: ThemeMode,
+    theme_name: SharedString,
+    colors: WindowSurfaceColors,
+    tokens: WindowSurfaceTokens,
+}
+
+impl Global for WindowSurfaceBase {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct State {
@@ -159,29 +324,65 @@ pub fn apply_appearance(settings: &AppSettings, cx: &mut App) {
     // Theme::change 会通过主题配置的 typography 重置 font_family，这里重新应用
     // 用户配置的通用字体（字号 + 字体族），确保主题切换后字体设置仍生效。
     settings.apply_font_size(cx);
+    capture_window_surface_base(cx);
     apply_window_opacity(settings, cx);
     cx.refresh_windows();
 }
 
-/// Applies the window transparency setting to the background surface only.
+/// Applies the window transparency setting to every theme-owned surface.
 ///
-/// GPUI's element-level `opacity` also fades text, icons, borders and controls,
-/// which reads as a brightness control rather than window transparency. The
-/// window itself is already created with a transparent platform background, so
-/// lowering the theme background alpha lets the desktop show through while
-/// keeping content fully opaque.
+/// GPUI's element-level `opacity` also fades text, icons and borders, which
+/// reads as a brightness control rather than window transparency. The window is
+/// already created with a transparent platform background, so lowering the
+/// alpha of every background token lets the desktop show through while keeping
+/// foreground content fully opaque.
 pub fn apply_window_opacity(settings: &AppSettings, cx: &mut App) {
     let opacity = settings.window_opacity.clamp(
         AppSettings::MIN_WINDOW_OPACITY,
         AppSettings::MAX_WINDOW_OPACITY,
     );
-    if (Theme::global(cx).background.a - opacity).abs() <= f32::EPSILON {
+    let surfaces = window_surface_base(cx);
+    if surfaces.colors.is_applied(Theme::global(cx), opacity) {
         return;
     }
 
     Theme::update(cx, |theme| {
-        theme.background = theme.background.alpha(opacity);
+        surfaces.colors.apply(theme, opacity);
+        surfaces.tokens.apply(theme, opacity);
     });
+}
+
+fn capture_window_surface_base(cx: &mut App) {
+    let theme = Theme::global(cx);
+    cx.set_global(WindowSurfaceBase {
+        mode: theme.mode,
+        theme_name: theme.theme_name().clone(),
+        colors: WindowSurfaceColors::capture(theme),
+        tokens: WindowSurfaceTokens::capture(theme),
+    });
+}
+
+fn window_surface_base(cx: &mut App) -> WindowSurfaceBase {
+    let (mode, theme_name) = {
+        let theme = Theme::global(cx);
+        (theme.mode, theme.theme_name().clone())
+    };
+    if let Some(base) = cx.try_global::<WindowSurfaceBase>()
+        && base.mode == mode
+        && base.theme_name == theme_name
+    {
+        return base.clone();
+    }
+
+    let theme = Theme::global(cx);
+    let base = WindowSurfaceBase {
+        mode,
+        theme_name,
+        colors: WindowSurfaceColors::capture(theme),
+        tokens: WindowSurfaceTokens::capture(theme),
+    };
+    cx.set_global(base.clone());
+    base
 }
 
 fn resolve_theme_pair(settings: &AppSettings, cx: &App) -> (Rc<ThemeConfig>, Rc<ThemeConfig>) {
@@ -267,7 +468,7 @@ pub struct SwitchThemeMode(pub ThemeMode);
 mod tests {
     use gpui_component::{Colorize, ThemeMode, ThemeSet};
 
-    use super::{BUNDLED_THEMES, validate_theme_source};
+    use super::{BUNDLED_THEMES, CUSTOM_SELECTION_ALPHA, validate_theme_source};
 
     #[test]
     fn bundled_themes_include_light_and_dark_palettes() {
@@ -338,22 +539,133 @@ mod tests {
     }
 
     #[gpui::test]
-    fn window_transparency_changes_background_without_fading_content(
+    fn window_transparency_changes_every_surface_without_fading_content(
         cx: &mut gpui::TestAppContext,
     ) {
         cx.update(|cx| {
             gpui_component::init(cx);
             super::load_bundled(cx);
+            super::apply_appearance(&crate::settings::AppSettings::default(), cx);
+            let baseline = super::WindowSurfaceColors::capture(gpui_component::Theme::global(cx));
+            let baseline_tokens =
+                super::WindowSurfaceTokens::capture(gpui_component::Theme::global(cx));
             let settings = crate::settings::AppSettings {
                 window_opacity: 0.6,
                 ..Default::default()
             };
 
-            super::apply_appearance(&settings, cx);
+            super::apply_window_opacity(&settings, cx);
 
             let theme = gpui_component::Theme::global(cx);
-            assert!((theme.background.a - 0.6).abs() <= f32::EPSILON);
+            for ((name, base_alpha), (_, current_alpha)) in baseline
+                .samples()
+                .into_iter()
+                .zip(super::WindowSurfaceColors::capture(theme).samples())
+            {
+                assert!(
+                    (current_alpha - base_alpha.min(0.6)).abs() <= f32::EPSILON,
+                    "{name} did not receive the window surface alpha"
+                );
+            }
+            for ((name, base_alpha), (_, current_alpha)) in baseline_tokens
+                .samples()
+                .into_iter()
+                .zip(super::WindowSurfaceTokens::capture(theme).samples())
+            {
+                assert!(
+                    (current_alpha - base_alpha.min(0.6)).abs() <= f32::EPSILON,
+                    "{name} token did not receive the window surface alpha"
+                );
+            }
+            for (name, alpha) in [
+                ("background", theme.background.a),
+                ("sidebar", theme.sidebar.a),
+                ("tab_bar", theme.tab_bar.a),
+                ("title_bar", theme.title_bar.a),
+                ("status_bar", theme.status_bar.a),
+                ("muted", theme.muted.a),
+                ("popover", theme.popover.a),
+                ("list", theme.colors.list.a),
+                ("table", theme.table.a),
+                ("group_box", theme.group_box.a),
+                ("button_primary", theme.button_primary.a),
+            ] {
+                assert!(
+                    (alpha - 0.6).abs() <= f32::EPSILON,
+                    "{name} surface should follow window opacity, got {alpha}"
+                );
+            }
+            for (name, token) in [
+                ("background", theme.tokens.background),
+                ("popover", theme.tokens.popover),
+                ("sidebar", theme.tokens.sidebar),
+                ("scrollbar_thumb", theme.tokens.scrollbar_thumb),
+            ] {
+                let solid = token
+                    .background
+                    .as_solid()
+                    .unwrap_or_else(|| panic!("{name} token should stay solid"));
+                assert!(
+                    (solid.a - 0.6).abs() <= f32::EPSILON,
+                    "{name} token background should follow window opacity, got {}",
+                    solid.a
+                );
+            }
             assert_eq!(1.0, theme.foreground.a);
+            assert_eq!(1.0, theme.muted_foreground.a);
+            assert_eq!(1.0, theme.border.a);
+            assert_eq!(1.0, theme.primary_foreground.a);
+        });
+    }
+
+    #[gpui::test]
+    fn window_transparency_can_be_restored_without_losing_theme_alpha(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            super::load_bundled(cx);
+            let mut settings = crate::settings::AppSettings {
+                window_opacity: 0.6,
+                custom_accent_enabled: true,
+                custom_accent_color: "#ff0000".to_string(),
+                ..Default::default()
+            };
+
+            super::apply_appearance(&settings, cx);
+            assert!(
+                (gpui_component::Theme::global(cx).selection.a - CUSTOM_SELECTION_ALPHA).abs()
+                    <= f32::EPSILON
+            );
+            assert!((gpui_component::Theme::global(cx).accent.a - 0.12).abs() <= f32::EPSILON);
+            assert_eq!(0.0, gpui_component::Theme::global(cx).scrollbar.a);
+
+            settings.window_opacity = 0.8;
+            super::apply_window_opacity(&settings, cx);
+            assert!((gpui_component::Theme::global(cx).background.a - 0.8).abs() <= f32::EPSILON);
+
+            settings.window_opacity = 1.0;
+            super::apply_window_opacity(&settings, cx);
+
+            let theme = gpui_component::Theme::global(cx);
+            assert_eq!(1.0, theme.background.a);
+            assert_eq!(1.0, theme.sidebar.a);
+            assert_eq!(1.0, theme.tab_bar.a);
+            assert_eq!(1.0, theme.muted.a);
+            assert!((theme.selection.a - CUSTOM_SELECTION_ALPHA).abs() <= f32::EPSILON);
+            assert!((theme.accent.a - 0.12).abs() <= f32::EPSILON);
+            assert_eq!(0.0, theme.scrollbar.a);
+            assert_eq!(1.0, theme.tokens.background.color.a);
+            assert_eq!(
+                1.0,
+                theme
+                    .tokens
+                    .background
+                    .background
+                    .as_solid()
+                    .expect("background token should stay solid")
+                    .a
+            );
         });
     }
 

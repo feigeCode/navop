@@ -295,6 +295,7 @@ impl Plugin for MinimapPlugin {
         let v_br = world_to_inner_pt(vx0 + vw, vy0 + vh, &layout);
 
         let minimap_background = ctx.theme.minimap_background;
+        let minimap_background_color = ctx.theme.surface_color(minimap_background);
         let minimap_border = ctx.theme.minimap_border;
         let minimap_edge = ctx.theme.minimap_edge;
         let minimap_node_fill = ctx.theme.minimap_node_fill;
@@ -310,7 +311,7 @@ impl Plugin for MinimapPlugin {
 
                     // Inner background
                     if let Ok(p) = rect_fill_path(inner) {
-                        win.paint_path(p, rgb(minimap_background));
+                        win.paint_path(p, minimap_background_color);
                     }
                     if let Ok(p) = rect_stroke_path(inner, px(1.0)) {
                         win.paint_path(p, rgb(minimap_border));

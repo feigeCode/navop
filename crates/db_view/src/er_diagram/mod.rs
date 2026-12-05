@@ -43,6 +43,9 @@ pub(crate) struct ErDiagramTab {
     loading: bool,
     error: Option<String>,
     focus_handle: FocusHandle,
+    /// 主题（含窗口透明度）变化时同步画布与节点渲染器，避免打开中的 ER 图
+    /// 停留在创建时的配色快照。
+    _theme_subscription: gpui::Subscription,
 }
 
 impl ErDiagramTab {
@@ -57,9 +60,29 @@ impl ErDiagramTab {
             loading: true,
             error: None,
             focus_handle: cx.focus_handle(),
+            _theme_subscription: cx.observe_global::<gpui_component::Theme>(|this, cx| {
+                this.sync_theme(cx);
+            }),
         };
         tab.reload(window, cx);
         tab
+    }
+
+    fn sync_theme(&mut self, cx: &mut App) {
+        let Some(canvas) = self.canvas.clone() else {
+            return;
+        };
+        let (renderers, flow_theme) = {
+            let theme = cx.theme();
+            (
+                er_node_renderers_from_theme(theme),
+                er_flow_theme_from_ui(theme),
+            )
+        };
+        canvas.update(cx, |canvas, cx| {
+            canvas.set_theme(flow_theme, cx);
+            canvas.set_node_renderers(renderers, cx);
+        });
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {

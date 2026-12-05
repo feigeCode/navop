@@ -310,6 +310,7 @@ impl Plugin for ContextMenuPlugin {
     fn render(&mut self, ctx: &mut RenderContext) -> Option<gpui::AnyElement> {
         let open = self.open.as_ref()?;
         let panel_bg = ctx.theme.context_menu_background;
+        let panel_bg_color = ctx.theme.surface_color(panel_bg);
         let panel_border = ctx.theme.context_menu_border;
         let row_text = ctx.theme.context_menu_text;
         let shortcut_text = ctx.theme.context_menu_shortcut_text;
@@ -388,7 +389,7 @@ impl Plugin for ContextMenuPlugin {
                 .top(open.anchor.y)
                 .w(px(MENU_W))
                 .p_1()
-                .bg(rgb(panel_bg))
+                .bg(panel_bg_color)
                 .border_1()
                 .border_color(rgb(panel_border))
                 .rounded(px(6.0))
