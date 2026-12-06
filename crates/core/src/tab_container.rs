@@ -2976,6 +2976,15 @@ impl TabContainer {
         self.active_index
     }
 
+    /// 启动当前活动普通标签页的内联重命名（固定标签页不支持重命名）。
+    pub fn start_rename_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_pinned_tab_active() {
+            return;
+        }
+        let index = self.active_index;
+        self.start_rename_tab(index, window, cx);
+    }
+
     fn start_rename_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(index) else {
             return;
@@ -4532,10 +4541,11 @@ impl TabContainer {
             .tab_close_button_color
             .unwrap_or(theme.muted_foreground);
         let close_btn_hover_color = theme.secondary_hover;
-        let activity_color = theme.success;
+        // 标签状态配色：仅任务完成使用绿色，任务进行中（后台输出）使用蓝色，待审批使用橙黄色，普通提醒使用主题强调色
+        let activity_color = theme.info;
         let attention_approval_color = theme.warning;
         let attention_completed_color = theme.success;
-        let attention_info_color = theme.info;
+        let attention_info_color = theme.accent;
         // 外壳可以覆盖非活动页签描边；没覆盖时沿用主题边框的淡描边。
         let inactive_tab_border_color = self
             .inactive_tab_border_color
@@ -4920,8 +4930,22 @@ impl TabContainer {
                                     .border_color(active_tab_border_color)
                             })
                             .when(!is_active, |el| {
-                                el.hover(move |style| style.bg(hover_tab_color))
-                                    .bg(inactive_tab_color)
+                                let status_tint = tab_attention
+                                    .as_ref()
+                                    .map(|attention| match attention.kind {
+                                        TabAttentionKind::Approval => attention_approval_color,
+                                        TabAttentionKind::Completed => attention_completed_color,
+                                        TabAttentionKind::Info => attention_info_color,
+                                    })
+                                    .or_else(|| has_activity.then_some(activity_color));
+                                if let Some(tint) = status_tint {
+                                    el.bg(tint.opacity(0.16))
+                                        .border_color(tint.opacity(0.65))
+                                        .hover(move |style| style.bg(tint.opacity(0.24)))
+                                } else {
+                                    el.hover(move |style| style.bg(hover_tab_color))
+                                        .bg(inactive_tab_color)
+                                }
                             })
                             .text_color(tab_text_color)
                             .when(show_title_tooltip, |el| {

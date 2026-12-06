@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use gpui::{Action, App, KeyBinding, Keystroke, NoAction, OperatingSystem};
+use gpui::{Action, App, KeyBinding, Keystroke, OperatingSystem, Unbind};
 
 use crate::settings::AppSettings;
 
@@ -19,6 +19,7 @@ pub mod action_id {
     pub const APP_SWITCH_PREVIOUS_TAB: &str = "app.switch_previous_tab";
     pub const APP_MOVE_TAB_LEFT: &str = "app.move_tab_left";
     pub const APP_MOVE_TAB_RIGHT: &str = "app.move_tab_right";
+    pub const APP_RENAME_TAB: &str = "app.rename_tab";
     pub const APP_CLOSE_ACTIVE_TAB: &str = "app.close_active_tab";
     pub const APP_QUIT: &str = "app.quit";
     pub const HOME_QUICK_OPEN: &str = "home.quick_open";
@@ -156,9 +157,11 @@ where
         .bindings_for_action(&action)
         .map(|binding| shortcut_spec_from_binding(binding, cx.platform_info().os))
         .collect::<Vec<_>>();
+    // 仅定向解绑当前 action 的旧绑定，避免 NoAction 误杀同键位的其他全局/上级快捷键
+    let unbind_action = Unbind(action.name().into());
     let mut keybindings = rebind_shadow_shortcuts(defaults, &current, active)
         .into_iter()
-        .map(|shortcut| load_dynamic_keybinding(&shortcut, NoAction, context, cx))
+        .map(|shortcut| load_dynamic_keybinding(&shortcut, unbind_action.clone(), context, cx))
         .collect::<Vec<_>>();
     keybindings.extend(
         current
@@ -268,14 +271,14 @@ pub fn shortcut_spec_from_keystroke(keystroke: &Keystroke) -> Option<String> {
 mod tests {
     use std::collections::HashMap;
 
-    use gpui::{KeyBinding, KeyContext, Keymap, Keystroke, NoAction, actions};
+    use gpui::{Action, KeyBinding, KeyContext, Keymap, Keystroke, NoAction, Unbind, actions};
 
     use super::{
         keystroke_matches_shortcuts, rebind_shadow_shortcuts, resolve_shortcuts,
         shortcut_spec_from_keystroke,
     };
 
-    actions!(keybindings_tests, [TestAction]);
+    actions!(keybindings_tests, [TestAction, GlobalTabAction]);
 
     #[test]
     fn resolve_shortcuts_uses_valid_override() {
@@ -370,6 +373,36 @@ mod tests {
             old_bindings.is_empty(),
             "old binding should be shadowed, got {old_bindings:?}"
         );
+        assert_eq!(1, new_bindings.len());
+        assert!(new_bindings[0].action().partial_eq(&TestAction));
+    }
+
+    #[test]
+    fn targeted_unbind_preserves_other_global_action_on_rebound_default_shortcut() {
+        let mut keymap = Keymap::default();
+        keymap.add_bindings([
+            KeyBinding::new("alt-[", GlobalTabAction, None),
+            KeyBinding::new("alt-[", TestAction, Some("TerminalView")),
+            KeyBinding::new(
+                "alt-[",
+                Unbind(TestAction.name().into()),
+                Some("TerminalView"),
+            ),
+            KeyBinding::new("ctrl-alt-left", TestAction, Some("TerminalView")),
+        ]);
+
+        let context = [KeyContext::parse("TerminalView").unwrap()];
+        let (old_bindings, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("alt-[").unwrap()], &context);
+        let (new_bindings, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("ctrl-alt-left").unwrap()], &context);
+
+        assert_eq!(
+            1,
+            old_bindings.len(),
+            "定向 Unbind 后同键位的全局快捷键不应被误杀，实际：{old_bindings:?}"
+        );
+        assert!(old_bindings[0].action().partial_eq(&GlobalTabAction));
         assert_eq!(1, new_bindings.len());
         assert!(new_bindings[0].action().partial_eq(&TestAction));
     }
