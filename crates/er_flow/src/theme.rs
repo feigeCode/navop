@@ -32,6 +32,7 @@ pub fn er_flow_theme_from_ui(ui: &Theme) -> FlowTheme {
     theme.undefined_node_caption_text = hsla_to_u32(ui.muted_foreground);
     theme.default_port_fill = hsla_to_u32(ui.primary);
     theme.background = hsla_to_u32(ui.background);
+    theme.surface_alpha = hsla_to_alpha(ui.background);
     theme.background_grid_dot = grid_dot;
     theme.edge_stroke = muted_line;
     theme.edge_stroke_selected = hsla_to_u32(ui.primary);
@@ -77,6 +78,10 @@ fn hsla_to_u32(color: Hsla) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
+fn hsla_to_alpha(color: Hsla) -> u8 {
+    (color.a.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
 /// 将 GPUI Hsla 颜色转换为 FlowTheme 使用的 `0xRRGGBBAA` 格式（含 alpha）。
 fn hsla_to_u32_rgba(color: Hsla) -> u32 {
     let rgb = color.to_rgb();
@@ -111,5 +116,19 @@ mod tests {
         assert_eq!(theme.success, hsla_to_u32(ui.success));
         assert_eq!(theme.warning, hsla_to_u32(ui.warning));
         assert_ne!(theme.background_grid_dot, hsla_to_u32(ui.muted_foreground));
+    }
+
+    #[test]
+    fn ui_theme_mapping_preserves_window_surface_alpha() {
+        let ui = Theme::from(ThemeColor::dark().as_ref());
+        let mut translucent = ui;
+        translucent.background.a = 0.55;
+
+        let theme = er_flow_theme_from_ui(&translucent);
+
+        assert_eq!(theme.surface_alpha, hsla_to_alpha(translucent.background));
+        assert!(theme.surface_alpha < u8::MAX);
+        let surface = theme.surface_color(theme.background);
+        assert!((surface.a - translucent.background.a).abs() <= 1.0 / 255.0);
     }
 }

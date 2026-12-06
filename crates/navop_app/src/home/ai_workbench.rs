@@ -376,6 +376,22 @@ pub(crate) fn build_ai_workbench_shell(
     shell.update(cx, |shell, cx| {
         shell.add_subscription(root_subscription, cx)
     });
+    // 应用主题/窗口透明度变化时，工作台的审阅编辑器与文件浏览器都持有
+    // `WorkspaceTheme` 快照；不刷新会一直停在打开工作台那一刻的底色。
+    let editor_for_theme = editor.downgrade();
+    let explorer_for_theme = explorer.downgrade();
+    let theme_subscription = cx.observe_global::<gpui_component::Theme>(move |cx| {
+        let theme = workspace_theme(cx);
+        if let Some(editor) = editor_for_theme.upgrade() {
+            editor.update(cx, |editor, cx| editor.set_theme(theme, cx));
+        }
+        if let Some(explorer) = explorer_for_theme.upgrade() {
+            explorer.update(cx, |explorer, cx| explorer.set_theme(theme, cx));
+        }
+    });
+    shell.update(cx, |shell, cx| {
+        shell.add_subscription(theme_subscription, cx)
+    });
 
     // 顶部工作区标签点击 → 打开目录选择器（复用 Explorer 的最近列表与广播）。
     let explorer_for_picker = explorer.clone();
@@ -554,5 +570,22 @@ mod tests {
         assert!(!is_workspace_dir(Path::new(
             "/definitely-not-a-real-directory-9f3a"
         )));
+    }
+
+    /// 工作台的审阅编辑器与文件浏览器都持有 `WorkspaceTheme` 快照；
+    /// 主题/窗口透明度变化必须重新推给它们，否则打开工作台后改透明度，
+    /// 这两块会一直停在旧底色。
+    #[test]
+    fn workbench_theme_changes_refresh_editor_and_explorer() {
+        let source = include_str!("ai_workbench.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+
+        assert!(production.contains("observe_global::<gpui_component::Theme>"));
+        assert!(production.contains("editor.set_theme(theme, cx)"));
+        assert!(production.contains("explorer.set_theme(theme, cx)"));
+        assert!(production.contains("add_subscription(theme_subscription"));
     }
 }

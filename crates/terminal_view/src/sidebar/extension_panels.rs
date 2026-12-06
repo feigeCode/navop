@@ -93,6 +93,18 @@ pub trait TerminalExtensionPanelHost: Send + Sync {
         colors: &TerminalColors,
         cx: &mut App,
     ) -> Option<AnyView>;
+
+    /// 终端配色变化（主题 / 窗口透明度）后，同步已打开面板的配色。
+    ///
+    /// 默认实现什么都不做：不依赖终端色板的面板无需关心。
+    fn update_panel_theme(
+        &self,
+        _id: &str,
+        _view: &AnyView,
+        _colors: &TerminalColors,
+        _cx: &mut App,
+    ) {
+    }
 }
 
 /// 活着的终端侧栏：放大请求按面板 id 找到面板所属的那个侧栏。
@@ -191,9 +203,97 @@ pub fn open_terminal_extension_panel(
     host.open_panel(id, context, colors, cx)
 }
 
+/// 通知宿主刷新已打开扩展面板的主题（终端色板变化时调用）。
+pub fn update_terminal_extension_panel_theme(
+    id: &str,
+    view: &AnyView,
+    colors: &TerminalColors,
+    cx: &mut App,
+) {
+    let host = cx
+        .try_global::<GlobalTerminalExtensionPanels>()
+        .map(|global| global.0.clone());
+    if let Some(host) = host {
+        host.update_panel_theme(id, view, colors, cx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::TerminalPanelContext;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use gpui::{
+        AnyView, App, AppContext as _, Context, IntoElement, Render, TestAppContext, Window, div,
+        hsla,
+    };
+
+    use super::{
+        ExtensionPanelSpec, TerminalExtensionPanelHost, TerminalPanelContext,
+        init_terminal_extension_panels, update_terminal_extension_panel_theme,
+    };
+    use crate::TerminalColors;
+
+    struct DummyView;
+
+    impl Render for DummyView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    struct RecordingHost {
+        updates: Arc<AtomicUsize>,
+    }
+
+    impl TerminalExtensionPanelHost for RecordingHost {
+        fn panels(&self, _: &TerminalPanelContext, _: &App) -> Vec<ExtensionPanelSpec> {
+            Vec::new()
+        }
+
+        fn open_panel(
+            &self,
+            _: &str,
+            _: &TerminalPanelContext,
+            _: &TerminalColors,
+            _: &mut App,
+        ) -> Option<AnyView> {
+            None
+        }
+
+        fn update_panel_theme(&self, _: &str, _: &AnyView, _: &TerminalColors, _: &mut App) {
+            self.updates.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[gpui::test]
+    fn theme_updates_are_forwarded_to_open_panels(cx: &mut TestAppContext) {
+        let updates = Arc::new(AtomicUsize::new(0));
+        cx.update(|cx| {
+            init_terminal_extension_panels(
+                Arc::new(RecordingHost {
+                    updates: updates.clone(),
+                }),
+                cx,
+            );
+            let view: AnyView = cx.new(|_| DummyView).into();
+            let color = hsla(0., 0., 0.5, 0.6);
+            let colors = TerminalColors {
+                background: color,
+                foreground: color,
+                muted: color,
+                muted_foreground: color,
+                border: color,
+                accent: color,
+                accent_foreground: color,
+            };
+            update_terminal_extension_panel_theme("ext:panel", &view, &colors, cx);
+        });
+
+        assert_eq!(1, updates.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn launch_context_carries_the_terminal_connection() {
