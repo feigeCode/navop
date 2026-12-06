@@ -153,6 +153,12 @@ pub struct ExportConfig {
     ///
     /// 仅 [`DataFormat::Sql`] 使用；其他格式忽略该值。
     pub rows_per_statement: usize,
+    /// SQL 结构导出末尾是否追加授权语句的目标角色。
+    ///
+    /// 非空时由插件生成 `GRANT`/`ALTER DEFAULT PRIVILEGES`，让该角色在导入后
+    /// 能访问 schema 内的表与序列，并继续新建对象。仅 [`DataFormat::Sql`]
+    /// 且导出结构时生效；`None` 表示不追加。
+    pub grant_role: Option<String>,
     pub csv_config: Option<CsvExportConfig>,
 }
 
@@ -169,6 +175,7 @@ impl Default for ExportConfig {
             where_clause: None,
             limit: None,
             rows_per_statement: DEFAULT_ROWS_PER_INSERT_STATEMENT,
+            grant_role: None,
             csv_config: None,
         }
     }

@@ -1831,6 +1831,11 @@ pub struct AppSettings {
     /// Navicat 的「每条语句的数据行数」一致（100）。
     #[serde(default = "default_sql_export_rows_per_statement")]
     pub sql_export_rows_per_statement: usize,
+    /// 「导出 SQL 文件」窗口里「授权角色」参数的初始值（上次使用的角色名）。
+    ///
+    /// 留空表示导出结构时不追加 `GRANT` 语句；非空时会在每次导出时写回。
+    #[serde(default)]
+    pub sql_export_grant_role: String,
     /// SQL 美化格式化设置
     #[serde(default)]
     pub sql_format: SqlFormatSettings,
@@ -2298,6 +2303,7 @@ impl Default for AppSettings {
             table_show_column_comment: false,
             sql_query_max_rows: default_sql_query_max_rows(),
             sql_export_rows_per_statement: default_sql_export_rows_per_statement(),
+            sql_export_grant_role: String::new(),
             sql_format: SqlFormatSettings::default(),
             custom_keybindings: HashMap::new(),
         }

@@ -272,6 +272,53 @@ impl FormatHandler for SqlFormatHandler {
                 {
                     Ok(rows_count) => {
                         total_rows += rows_count;
+
+                        // 序列当前值属于数据：DDL 建出来的序列从起始值开始，
+                        // 这里按已导出的数据回写，避免导入后第一次插入撞主键。
+                        match plugin
+                            .export_table_sequence_sync_sql(
+                                connection,
+                                &config.database,
+                                config.schema.as_deref(),
+                                table,
+                            )
+                            .await
+                        {
+                            Ok(statements) if !statements.is_empty() => {
+                                let mut sync_output = String::new();
+                                for statement in statements {
+                                    sync_output.push_str(&statement);
+                                    sync_output.push_str(";\n");
+                                }
+                                let progress_data = if is_streaming {
+                                    std::mem::take(&mut sync_output)
+                                } else {
+                                    sync_output.clone()
+                                };
+                                send_progress(ExportProgressEvent::DataExported {
+                                    table: table.clone(),
+                                    rows: 0,
+                                    data: progress_data,
+                                });
+                                if !is_streaming {
+                                    output.push_str(&sync_output);
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                let error_output = format!(
+                                    "-- Failed to export sequence state for {}: {}\n\n",
+                                    table, e
+                                );
+                                if !is_streaming {
+                                    output.push_str(&error_output);
+                                }
+                                send_progress(ExportProgressEvent::Error {
+                                    table: table.clone(),
+                                    message: format!("Failed to export sequence state: {}", e),
+                                });
+                            }
+                        }
                     }
                     Err(e) => {
                         let error_output =
@@ -290,6 +337,44 @@ impl FormatHandler for SqlFormatHandler {
             send_progress(ExportProgressEvent::TableFinished {
                 table: table.clone(),
             });
+        }
+
+        // 结构导出收尾：按需追加授权语句，让目标角色在导入后能访问对象并继续
+        // 新建表/序列；只对结构导出有意义，角色留空时不追加。
+        if config.include_schema {
+            if let Some(role) = config
+                .grant_role
+                .as_deref()
+                .map(str::trim)
+                .filter(|role| !role.is_empty())
+            {
+                let statements = plugin.build_export_grant_sql(config.schema.as_deref(), role);
+                if !statements.is_empty() {
+                    let mut grant_output = String::new();
+                    grant_output.push_str("-- Privileges for role ");
+                    // 角色名来自用户输入，只出现在注释行；换行会把后续语句挤进注释。
+                    grant_output.push_str(&role.replace(['\r', '\n'], " "));
+                    grant_output.push('\n');
+                    for statement in statements {
+                        grant_output.push_str(&statement);
+                        grant_output.push_str(";\n");
+                    }
+                    grant_output.push('\n');
+                    let progress_data = if is_streaming {
+                        std::mem::take(&mut grant_output)
+                    } else {
+                        grant_output.clone()
+                    };
+                    send_progress(ExportProgressEvent::DataExported {
+                        table: String::new(),
+                        rows: 0,
+                        data: progress_data,
+                    });
+                    if !is_streaming {
+                        output.push_str(&grant_output);
+                    }
+                }
+            }
         }
 
         let elapsed_ms = start.elapsed().as_millis();

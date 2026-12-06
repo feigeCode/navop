@@ -2920,6 +2920,29 @@ pub trait DatabasePlugin: Send + Sync {
         )
     }
 
+    /// SQL 结构导出末尾追加的授权语句。
+    ///
+    /// 导入到新库后对象归执行导入的角色所有，业务角色需要显式授权才能访问，
+    /// 这里按数据库方言生成 `GRANT`/默认权限语句。默认不产出语句。
+    fn build_export_grant_sql(&self, _schema: Option<&str>, _role: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Export statements that realign table-owned sequences with the exported data.
+    ///
+    /// 序列当前值属于数据而不是结构：结构导出只能创建空序列，DDL 与数据分两步
+    /// 回放时序列会停在起始值，导入后第一次插入就会撞主键。默认不产出语句，
+    /// 由插件按自家机制实现（如 PostgreSQL 的 `setval`）。仅在导出数据时调用。
+    async fn export_table_sequence_sync_sql(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<&str>,
+        _table: &str,
+    ) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// Export table data as INSERT statements
     async fn export_table_data_sql(
         &self,
