@@ -1662,10 +1662,13 @@ impl TerminalSidebar {
 
     /// 设置激活的面板
     pub fn set_active_panel(&mut self, panel: Option<SidebarPanel>, cx: &mut Context<Self>) {
+        let ai_chat_was_open = self.tool_dock.is_tool_open(SidebarPanel::AiChat);
         let changed = match panel {
             Some(panel) => self.open_tool_internal(panel, cx),
             None => self.tool_dock.close_all(),
         };
+        // 关闭 AI 面板（或整个侧栏）时释放内层视图，连带关闭 ACP 连接与 agent 进程。
+        self.release_ai_chat_if_closed(ai_chat_was_open, cx);
         if changed {
             cx.emit(TerminalSidebarEvent::PanelChanged(panel));
             cx.notify();
@@ -1716,6 +1719,7 @@ impl TerminalSidebar {
 
     /// 打开扩展面板（首次打开时经宿主创建视图）。
     pub fn open_extension_panel(&mut self, id: &str, cx: &mut Context<Self>) {
+        let ai_chat_was_open = self.tool_dock.is_tool_open(SidebarPanel::AiChat);
         if !self.ensure_extension_panel_view(id, cx) {
             return;
         }
@@ -1728,6 +1732,8 @@ impl TerminalSidebar {
             self.maximized_extension_panel = None;
         }
         if activate_extension_panel(&mut self.tool_dock, &mut self.extension_panels, id) {
+            // 扩展面板独占停靠边时会顶掉同边的 AI 面板。
+            self.release_ai_chat_if_closed(ai_chat_was_open, cx);
             cx.emit(TerminalSidebarEvent::PanelChanged(None));
             cx.notify();
         }
@@ -1809,6 +1815,7 @@ impl TerminalSidebar {
             return;
         }
         let moved_open = self.extension_panels[index].open;
+        let ai_chat_was_open = self.tool_dock.is_tool_open(SidebarPanel::AiChat);
         let freed = if moved_open {
             take_placement_for_extension(
                 &mut self.tool_dock,
@@ -1821,6 +1828,7 @@ impl TerminalSidebar {
         };
         self.extension_panels[index].placement = placement;
         if moved_open || freed {
+            self.release_ai_chat_if_closed(ai_chat_was_open, cx);
             cx.emit(TerminalSidebarEvent::PanelChanged(None));
             cx.notify();
         }
@@ -2091,15 +2099,30 @@ impl TerminalSidebar {
         }
     }
 
+    /// AI 面板在本次操作里由「开着」变成「关掉」时，释放它的内层视图，
+    /// 连带关闭它持有的 ACP 连接与 agent 子进程。
+    fn release_ai_chat_if_closed(&mut self, was_open: bool, cx: &mut Context<Self>) {
+        if was_open && !self.tool_dock.is_tool_open(SidebarPanel::AiChat) {
+            self.ai_chat_panel.update(cx, |panel, cx| {
+                panel.deactivate(cx);
+            });
+        }
+    }
+
     pub fn open_tool(&mut self, panel: SidebarPanel, cx: &mut Context<Self>) {
+        let ai_chat_was_open = self.tool_dock.is_tool_open(SidebarPanel::AiChat);
         if self.open_tool_internal(panel, cx) {
+            // 打开别的工具把 AI 面板顶掉时，同样要释放它持有的 ACP 连接。
+            self.release_ai_chat_if_closed(ai_chat_was_open, cx);
             cx.emit(TerminalSidebarEvent::PanelChanged(Some(panel)));
             cx.notify();
         }
     }
 
     pub fn close_tool(&mut self, panel: SidebarPanel, cx: &mut Context<Self>) {
+        let ai_chat_was_open = self.tool_dock.is_tool_open(SidebarPanel::AiChat);
         if self.tool_dock.close_tool(panel) {
+            self.release_ai_chat_if_closed(ai_chat_was_open, cx);
             cx.emit(TerminalSidebarEvent::PanelChanged(self.active_panel()));
             cx.notify();
         }

@@ -99,7 +99,7 @@ pub use acp::{
     build_acp_agent_configs, build_acp_agent_entries, builtin_acp_agent_preset,
     builtin_acp_agent_presets, current_acp_tool_mode, probe_agent_blocking, probe_fingerprint,
     set_acp_agent_config_provider, set_acp_permission_grant_provider, set_acp_tool_mode_provider,
-    set_current_acp_tool_mode,
+    set_current_acp_tool_mode, shutdown_all_connections,
 };
 pub use acp_agent_config::{
     AcpAgentConfigEvent, AcpAgentConfigNotifier, acp_agent_config_notifier,

@@ -110,13 +110,18 @@ impl PluginAiPanel {
             )
         });
         // 面板标题栏的关闭按钮：宿主模式收起成浮钮；组件模式没有浮钮，
-        // 收起就没有入口了，所以只清展开态。
+        // 收起就没有入口了，所以只清展开态。收起时释放聊天视图，连带关闭
+        // 它持有的 ACP 连接与 agent 进程。
         let chat_for_close = chat.clone();
         let close_subscription = cx.subscribe(
             &chat_for_close,
             |this: &mut Self, _chat, event: &DefaultAgentChatPanelEvent, cx| {
-                if matches!(event, DefaultAgentChatPanelEvent::Close) && this.open {
+                if matches!(event, DefaultAgentChatPanelEvent::Close)
+                    && this.mode != PanelMode::Embedded
+                    && this.open
+                {
                     this.open = false;
+                    this.chat.update(cx, |chat, cx| chat.deactivate(cx));
                     cx.notify();
                 }
             },
@@ -160,6 +165,8 @@ impl PluginAiPanel {
             cx,
         );
         panel.mode = PanelMode::Embedded;
+        // 组件模式的面板始终可见：让它进入展示态，按需恢复上次用的 ACP 后端。
+        panel.chat.update(cx, |chat, cx| chat.on_sidebar_shown(cx));
         panel
     }
 
@@ -177,6 +184,10 @@ impl PluginAiPanel {
     pub(crate) fn toggle(&mut self, cx: &mut Context<Self>) {
         if self.open {
             self.open = false;
+            // 收起停靠面板时释放聊天视图，连带关闭 ACP 连接与 agent 进程。
+            if self.mode != PanelMode::Embedded {
+                self.chat.update(cx, |chat, cx| chat.deactivate(cx));
+            }
             cx.notify();
         } else {
             self.open_panel(cx);

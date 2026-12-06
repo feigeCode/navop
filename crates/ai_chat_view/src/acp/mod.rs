@@ -36,7 +36,8 @@ pub use config::{
 };
 pub(crate) use connection::{AcpActiveTurns, AcpInteractiveSession};
 pub use connection::{
-    AcpClientProviders, AcpConnectOutcome, AcpConnection, AcpPendingConnection, AcpPromptStartError,
+    AcpClientProviders, AcpConnectOutcome, AcpConnection, AcpPendingConnection,
+    AcpPromptStartError, shutdown_all_connections,
 };
 pub(crate) use elicitation::{
     AcpElicitationEnvelope, AcpElicitationMessage, acp_elicitation_channel,

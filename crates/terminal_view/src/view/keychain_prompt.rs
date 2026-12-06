@@ -253,7 +253,10 @@ impl TerminalView {
             return;
         }
 
-        let recent = self.terminal.read(cx).scroll_proxy().recent_text(4);
+        // 解析线程持锁时不能阻塞 UI；保留检测状态，等待下一次 Wakeup。
+        let Some(recent) = self.terminal.read(cx).scroll_proxy().try_recent_text(4) else {
+            return;
+        };
         let current_line = recent
             .text
             .lines()

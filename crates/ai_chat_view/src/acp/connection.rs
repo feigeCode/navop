@@ -26,6 +26,7 @@ use crate::acp::turn::AcpTurnTracker;
 use crate::acp::{AcpError, AcpErrorKind};
 
 use lifecycle::AcpConnectionLifecycle;
+pub use lifecycle::shutdown_all_connections;
 pub use pending::AcpPendingConnection;
 pub use prompt::AcpPromptStartError;
 
