@@ -315,9 +315,28 @@ impl SqlRunView {
                         });
 
                         if stop_on_error {
+                            let elapsed =
+                                start_time.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+                            let file_progress = streaming_progress.progress_percent();
+                            let overall_progress = ((file_index as f32 * 100.0 + file_progress)
+                                / total_files as f32)
+                                .min(100.0);
                             let _ = cx.update(|cx| {
                                 is_running.update(cx, |r, cx| {
                                     *r = false;
+                                    cx.notify();
+                                });
+                                // 遇错停止时也要刷新统计，否则界面停在「总语句 0 / 时间 0.00s」。
+                                elapsed_time.update(cx, |t, cx| {
+                                    *t = format!("{:.2}s", elapsed);
+                                    cx.notify();
+                                });
+                                total_statements.update(cx, |t, cx| {
+                                    *t = streaming_progress.current as u64;
+                                    cx.notify();
+                                });
+                                progress.update(cx, |pr, cx| {
+                                    *pr = overall_progress;
                                     cx.notify();
                                 });
                             });
