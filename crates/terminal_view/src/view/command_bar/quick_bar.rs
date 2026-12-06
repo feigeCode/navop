@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::view::command_bar::quick_render::group_color;
+use crate::view::command_bar_model::quick_command_display_name;
 use gpui::{
     AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
@@ -23,23 +24,9 @@ pub(super) fn pinned_quick_commands(commands: &[QuickCommand]) -> Vec<&QuickComm
     commands.iter().filter(|command| command.pinned).collect()
 }
 
-/// chip 文案优先使用名称；没有名称时退回命令首行，避免多行命令撑破横条。
+/// chip 文案沿用单行显示名规则：名称优先，没有名称时退回命令首行，避免多行命令撑破横条。
 pub(super) fn quick_command_chip_label(command: &QuickCommand) -> String {
-    command
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            command
-                .command
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_string()
-        })
+    quick_command_display_name(command)
 }
 
 fn quick_command_chip_tooltip(command: &QuickCommand) -> String {

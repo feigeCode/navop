@@ -32,6 +32,7 @@ impl TerminalCommandBar {
                 }
                 QuickCommandPanelEvent::QuickCommandsChanged => {
                     this.load_quick_commands(cx);
+                    this.settle_quick_commands_after_change();
                     this.refresh_suggestions(cx);
                     cx.notify();
                 }
@@ -91,6 +92,7 @@ impl TerminalCommandBar {
             |this, _state, event, window, cx| match event {
                 InputEvent::Change => this.handle_input_change(cx),
                 InputEvent::Focus => {
+                    this.hide_quick_commands();
                     this.load_quick_commands(cx);
                     this.refresh_suggestions(cx);
                 }
@@ -160,6 +162,7 @@ impl TerminalCommandBar {
         });
     }
 
+    /// 重算输入框的建议列表；不改变快捷指令弹层的开合。
     pub(in crate::view) fn refresh_suggestions(&mut self, cx: &mut Context<Self>) {
         if !self.autocomplete_enabled {
             return;
@@ -171,7 +174,6 @@ impl TerminalCommandBar {
             .history_suggestions(&query, HISTORY_QUERY_LIMIT);
         self.suggestions = build_command_suggestions(&query, &self.quick_commands, &history);
         self.selected_suggestion = None;
-        self.quick_commands_open = false;
         let _ = command_inline_suffix(&query, &self.suggestions);
         cx.notify();
     }
@@ -187,6 +189,7 @@ impl TerminalCommandBar {
             return;
         }
         self.reset_history_navigation();
+        self.hide_quick_commands();
         self.refresh_suggestions(cx);
     }
 

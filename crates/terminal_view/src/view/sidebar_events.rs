@@ -107,6 +107,7 @@ impl TerminalView {
         window.defer(cx, move |_, cx| {
             command_bar.update(cx, |command_bar, cx| {
                 command_bar.load_quick_commands(cx);
+                command_bar.settle_quick_commands_after_change();
                 command_bar.refresh_quick_command_panel(cx);
                 command_bar.refresh_suggestions(cx);
             });
