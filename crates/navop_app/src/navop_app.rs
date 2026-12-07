@@ -58,6 +58,7 @@ actions!(
         SwitchPreviousTab,
         MoveTabLeft,
         MoveTabRight,
+        RenameTab,
         CloseActiveTab,
         ToggleConnectionSidebar,
         CloseActiveWindow,
@@ -472,6 +473,24 @@ fn switch_tab(direction: TabCycleDirection, cx: &mut App) {
                     ActiveTabSlot::Pinned(index) => tc.activate_pinned_tab_at(index, window, cx),
                     ActiveTabSlot::Regular(index) => tc.set_active_index(index, window, cx),
                 }
+            });
+        });
+    });
+}
+
+fn rename_active_tab(cx: &mut App) {
+    let Some(active_window) = cx.active_window() else {
+        return;
+    };
+    let Some(container) = cx.try_global::<GlobalTabContainer>() else {
+        return;
+    };
+    let container = container.tab_container.clone();
+
+    cx.defer(move |cx| {
+        _ = active_window.update(cx, |_, window, cx| {
+            container.update(cx, |tc, cx| {
+                tc.start_rename_active_tab(window, cx);
             });
         });
     });
@@ -1313,6 +1332,11 @@ fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             }),
     );
     keybindings.extend(
+        shortcuts_for(cx, action_id::APP_RENAME_TAB, &["alt-shift-r"])
+            .into_iter()
+            .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, RenameTab, None, cx)),
+    );
+    keybindings.extend(
         shortcuts_for(
             cx,
             action_id::APP_CLOSE_ACTIVE_TAB,
@@ -1419,6 +1443,13 @@ fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
     ));
     keybindings.extend(rebind_keybindings(
         cx,
+        action_id::APP_RENAME_TAB,
+        &["alt-shift-r"],
+        None,
+        RenameTab,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
         action_id::APP_CLOSE_ACTIVE_TAB,
         close_active_tab_default_shortcuts(),
         None,
@@ -1453,6 +1484,7 @@ fn init_action_handlers(cx: &mut App) {
     cx.on_action(|_: &SwitchPreviousTab, cx| switch_tab(TabCycleDirection::Previous, cx));
     cx.on_action(|_: &MoveTabLeft, cx| move_active_tab(TabMoveDirection::Left, cx));
     cx.on_action(|_: &MoveTabRight, cx| move_active_tab(TabMoveDirection::Right, cx));
+    cx.on_action(|_: &RenameTab, cx| rename_active_tab(cx));
     cx.on_action(|_: &CloseActiveTab, cx| close_active_tab(cx));
     cx.on_action(|_: &CloseActiveWindow, cx| close_active_window(cx));
     cx.on_action(|_: &QuitApp, cx| quit_app(cx));

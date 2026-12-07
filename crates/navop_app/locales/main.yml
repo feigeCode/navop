@@ -5545,6 +5545,10 @@ Settings:
       en: Move Tab Right
       zh-CN: 向右移动标签页
       zh-HK: 向右移動標籤頁
+    rename_tab:
+      en: Rename Tab
+      zh-CN: 重命名当前标签页
+      zh-HK: 重新命名目前分頁
     duplicate_tab:
       en: Duplicate Tab
       zh-CN: 复制标签页
