@@ -1096,6 +1096,48 @@ impl ConnectionManager {
         }
     }
 
+    /// Close every session Navop holds on one database for a connection config.
+    ///
+    /// Closing a database node in the tree is UI-only, so this is what drops the
+    /// physical connections; otherwise the server keeps counting them as sessions
+    /// (for example, PostgreSQL refuses `DROP DATABASE` with SQLSTATE 55006).
+    /// Returns how many sessions were closed.
+    pub async fn close_sessions_for_database(&self, config_id: &str, database: &str) -> usize {
+        let matched = {
+            let mut sessions = self.sessions.write().await;
+            let Some(list) = sessions.get_mut(config_id) else {
+                return 0;
+            };
+
+            // `identity()` holds a std lock. Partition first, then close after the
+            // pool lock is released so a slow disconnect never blocks other callers.
+            let (matched, remaining): (Vec<_>, Vec<_>) = std::mem::take(list)
+                .into_iter()
+                .partition(|session| session.identity().database.as_deref() == Some(database));
+            if remaining.is_empty() {
+                sessions.remove(config_id);
+            } else if let Some(list) = sessions.get_mut(config_id) {
+                *list = remaining;
+            }
+            matched
+        };
+        if matched.is_empty() {
+            return 0;
+        }
+
+        let mut closes = tokio::task::JoinSet::new();
+        for session in matched {
+            closes.spawn(async move { session.close().await });
+        }
+        let mut closed = 0;
+        while let Some(result) = closes.join_next().await {
+            if result.is_ok() {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
     /// Clean up expired sessions
     async fn cleanup_expired_sessions(&self) {
         let idle_timeout = self.idle_timeout;
@@ -2918,6 +2960,26 @@ impl GlobalDbState {
                 .remove_all_sessions(&connection_id)
                 .await;
             Ok(())
+        })
+        .await
+    }
+
+    /// Disconnect every session Navop holds on one database.
+    ///
+    /// The "close database" tree action is UI-only; this is what actually releases
+    /// the physical connections behind it. Returns how many sessions were closed.
+    pub async fn disconnect_database(
+        &self,
+        cx: &mut AsyncApp,
+        connection_id: String,
+        database_name: String,
+    ) -> anyhow::Result<usize> {
+        let clone_self = self.clone();
+        Tokio::spawn_result(cx, async move {
+            Ok(clone_self
+                .connection_manager
+                .close_sessions_for_database(&connection_id, &database_name)
+                .await)
         })
         .await
     }
@@ -6791,6 +6853,61 @@ mod tests {
 
         assert_eq!(1, disconnect_count.load(Ordering::SeqCst));
         assert!(manager.list_sessions(&config.id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_sessions_for_database_closes_only_matching_database() {
+        let manager =
+            ConnectionManager::with_config(Duration::from_secs(300), Duration::from_secs(1800));
+        let config = test_config("close-db");
+        let target_disconnects = Arc::new(AtomicUsize::new(0));
+        let other_disconnects = Arc::new(AtomicUsize::new(0));
+
+        let target = ConnectionSession::new(
+            Box::new(MockConnection::with_disconnect_count(
+                config.clone(),
+                true,
+                Arc::clone(&target_disconnects),
+            )),
+            format!("{}:session:1", config.id),
+            true,
+        );
+        let mut other_config = config.clone();
+        other_config.database = Some("other_db".to_string());
+        let other = ConnectionSession::new(
+            Box::new(MockConnection::with_disconnect_count(
+                other_config,
+                true,
+                Arc::clone(&other_disconnects),
+            )),
+            format!("{}:session:2", config.id),
+            true,
+        );
+
+        manager
+            .sessions
+            .write()
+            .await
+            .entry(config.id.clone())
+            .or_default()
+            .extend([Arc::new(target), Arc::new(other)]);
+
+        let closed = manager
+            .close_sessions_for_database(&config.id, "postgres")
+            .await;
+
+        assert_eq!(1, closed);
+        assert_eq!(1, target_disconnects.load(Ordering::SeqCst));
+        assert_eq!(0, other_disconnects.load(Ordering::SeqCst));
+        let remaining = manager.list_sessions(&config.id).await;
+        assert_eq!(1, remaining.len());
+        assert_eq!(Some("other_db"), remaining[0].database.as_deref());
+        assert_eq!(
+            0,
+            manager
+                .close_sessions_for_database("missing-config", "postgres")
+                .await
+        );
     }
 
     #[tokio::test]

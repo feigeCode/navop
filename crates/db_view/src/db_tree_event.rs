@@ -2360,7 +2360,7 @@ impl DatabaseEventHandler {
     /// 处理关闭数据库事件
     fn handle_close_database(
         node: DbNode,
-        _global_state: GlobalDbState,
+        global_state: GlobalDbState,
         tree_view: Entity<DbTreeView>,
         window: &mut Window,
         cx: &mut App,
@@ -2371,11 +2371,13 @@ impl DatabaseEventHandler {
         let database_name = node.name.clone();
 
         let tree_clone = tree_view.clone();
+        let state = global_state;
 
         window.open_dialog(cx, move |dialog, _window, _cx| {
             let conn_id = connection_id.clone();
             let db_name = database_name.clone();
             let tree = tree_clone.clone();
+            let state = state.clone();
 
             dialog
                 .title(t!("Database.close_database").to_string())
@@ -2392,18 +2394,39 @@ impl DatabaseEventHandler {
                         .child(t!("Database.close_hint").to_string()),
                 )
                 .on_ok(move |_, _, cx| {
+                    let conn_id = conn_id.clone();
                     let db_name = db_name.clone();
-                    let db_name_log = db_name.clone();
                     let tree = tree.clone();
-                    let db_node_id = format!("{}:{}", conn_id, db_name);
+                    let state = state.clone();
 
-                    tree.update(cx, |tree_view, cx| {
-                        tree_view.close_database(&db_node_id, cx);
-                    });
-                    Self::show_success_async(
-                        cx,
-                        t!("DbTreeEvent.close_database_success", name = db_name_log).to_string(),
-                    );
+                    // 只清树不够：必须先断开 Navop 自己持有的该库会话，
+                    // 否则数据库会被这些连接持续占用，DROP DATABASE 报 55006。
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        let result = state
+                            .disconnect_database(cx, conn_id.clone(), db_name.clone())
+                            .await;
+                        let db_name_log = db_name.clone();
+                        let db_node_id = format!("{}:{}", conn_id, &db_name);
+                        cx.update(|cx| {
+                            tree.update(cx, |tree_view, cx| {
+                                tree_view.close_database(&db_node_id, cx);
+                            });
+                            match result {
+                                Ok(_) => Self::show_success_async(
+                                    cx,
+                                    t!("DbTreeEvent.close_database_success", name = db_name_log)
+                                        .to_string(),
+                                ),
+                                Err(error) => Self::show_error_async(
+                                    cx,
+                                    t!("DbTreeEvent.close_database_failed", error = error)
+                                        .to_string(),
+                                ),
+                            }
+                        });
+                    })
+                    .detach();
+
                     true
                 })
         });
