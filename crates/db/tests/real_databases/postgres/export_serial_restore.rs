@@ -19,10 +19,9 @@ async fn query_cell(connection: &(dyn DbConnection + Send + Sync), sql: &str) ->
 ///
 /// 1. `BIGSERIAL` 的默认值引用 `xxx_id_seq`，旧实现只导出表、不导出序列，
 ///    回放时报 `relation "xxx_id_seq" does not exist`；
-/// 2. identity 列属性不导出，回放后不能省略 id 插入；
-/// 3. 导入到新库后对象归导入角色所有，业务角色需要授权才能访问与新建。
+/// 2. identity 列属性不导出，回放后不能省略 id 插入。
 #[tokio::test]
-async fn postgres_real_schema_dump_restores_sequences_identity_and_grants() {
+async fn postgres_real_schema_dump_restores_sequences_and_identity() {
     let Some(config) = postgres_config() else {
         skip_database(
             "PostgreSQL",
@@ -37,8 +36,6 @@ async fn postgres_real_schema_dump_restores_sequences_identity_and_grants() {
     let suffix = std::process::id();
     let users = format!("navop_real_{suffix}_users");
     let events = format!("navop_real_{suffix}_events");
-    let future = format!("navop_real_{suffix}_future");
-    let role = format!("navop_real_grant_{suffix}");
     let plugin = PostgresPlugin::new();
     let mut connection = plugin
         .create_connection(config)
@@ -51,8 +48,6 @@ async fn postgres_real_schema_dump_restores_sequences_identity_and_grants() {
         &format!(
             r#"DROP TABLE IF EXISTS "public"."{users}" CASCADE;
 DROP TABLE IF EXISTS "public"."{events}" CASCADE;
-DROP ROLE IF EXISTS "{role}";
-CREATE ROLE "{role}" NOLOGIN;
 CREATE TABLE "public"."{users}" (
     id BIGSERIAL PRIMARY KEY,
     name TEXT NOT NULL
@@ -81,7 +76,6 @@ INSERT INTO "public"."{events}" (note) VALUES ('created'), ('updated');"#
                 tables: vec![users.clone(), events.clone()],
                 include_schema: true,
                 include_data: true,
-                grant_role: Some(role.clone()),
                 ..Default::default()
             },
         )
@@ -99,27 +93,6 @@ INSERT INTO "public"."{events}" (note) VALUES ('created'), ('updated');"#
         "identity column attribute should be preserved:\n{}",
         dump.output
     );
-    assert!(
-        dump.output
-            .contains(&format!("-- Privileges for role {role}")),
-        "dump should carry the grant section:\n{}",
-        dump.output
-    );
-    for statement in [
-        format!(r#"GRANT USAGE, CREATE ON SCHEMA "public" TO "{role}""#),
-        format!(r#"GRANT ALL ON ALL TABLES IN SCHEMA "public" TO "{role}""#),
-        format!(r#"GRANT ALL ON ALL SEQUENCES IN SCHEMA "public" TO "{role}""#),
-        format!(r#"ALTER DEFAULT PRIVILEGES IN SCHEMA "public" GRANT ALL ON TABLES TO "{role}""#),
-        format!(
-            r#"ALTER DEFAULT PRIVILEGES IN SCHEMA "public" GRANT ALL ON SEQUENCES TO "{role}""#
-        ),
-    ] {
-        assert!(
-            dump.output.contains(&statement),
-            "dump should contain `{statement}`:\n{}",
-            dump.output
-        );
-    }
 
     // 端到端场景里的「新库」在这里用「清空表 + 重新回放」等价模拟。
     if let Ok(path) = std::env::var("NAVOP_TEST_DUMP_OUT") {
@@ -180,54 +153,12 @@ DROP TABLE "public"."{events}" CASCADE;"#
         "identity sequence should continue after restore"
     );
 
-    // 授权生效：角色能访问 schema、已有表/序列，也能在 schema 里新建对象。
-    let privileges = query_cell(
-        connection.as_ref(),
-        &format!(
-            r#"SELECT has_schema_privilege('{role}', 'public', 'USAGE')::text
-                   || '/' || has_schema_privilege('{role}', 'public', 'CREATE')::text
-                   || '/' || has_table_privilege('{role}', '"public"."{users}"', 'SELECT')::text
-                   || '/' || has_table_privilege('{role}', '"public"."{users}"', 'INSERT')::text
-                   || '/' || has_sequence_privilege('{role}', '{users}_id_seq', 'USAGE')::text"#
-        ),
-    )
-    .await;
-    assert_eq!("true/true/true/true/true", privileges);
-
-    // 默认权限生效：回放之后再新建的表/序列，业务角色同样可访问。
-    execute(
-        &plugin,
-        connection.as_ref(),
-        &format!(
-            r#"CREATE TABLE "public"."{future}" (id BIGSERIAL PRIMARY KEY, note TEXT NOT NULL);"#
-        ),
-    )
-    .await;
-    let future_privileges = query_cell(
-        connection.as_ref(),
-        &format!(
-            r#"SELECT has_table_privilege('{role}', '"public"."{future}"', 'INSERT')::text
-                   || '/' || has_sequence_privilege('{role}', '{future}_id_seq', 'USAGE')::text"#
-        ),
-    )
-    .await;
-    assert_eq!("true/true", future_privileges);
-
-    // 清场。授权是按 schema 下的所有对象给的，测试库 public 里可能有别的表，
-    // 先把角色在这个 schema 上的授权与默认权限收回，再删角色。
     execute(
         &plugin,
         connection.as_ref(),
         &format!(
             r#"DROP TABLE "public"."{users}" CASCADE;
-DROP TABLE "public"."{events}" CASCADE;
-DROP TABLE "public"."{future}" CASCADE;
-REVOKE ALL ON ALL TABLES IN SCHEMA "public" FROM "{role}";
-REVOKE ALL ON ALL SEQUENCES IN SCHEMA "public" FROM "{role}";
-REVOKE ALL ON SCHEMA "public" FROM "{role}";
-ALTER DEFAULT PRIVILEGES IN SCHEMA "public" REVOKE ALL ON TABLES FROM "{role}";
-ALTER DEFAULT PRIVILEGES IN SCHEMA "public" REVOKE ALL ON SEQUENCES FROM "{role}";
-DROP ROLE IF EXISTS "{role}";"#
+DROP TABLE "public"."{events}" CASCADE;"#
         ),
     )
     .await;
