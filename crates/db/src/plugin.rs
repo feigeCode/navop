@@ -3070,6 +3070,7 @@ pub trait DatabasePlugin: Send + Sync {
                     return ParsedColumnType {
                         base_type,
                         length,
+                        length_unit: None,
                         scale,
                         enum_values: None,
                         is_unsigned,
@@ -3077,10 +3078,12 @@ pub trait DatabasePlugin: Send + Sync {
                     };
                 }
 
-                let length = params.trim().parse().ok();
+                // "50" 与 "50 CHAR" / "50 BYTE"（达梦/Oracle 的字符语义，#697）
+                let (length, length_unit) = parse_length_with_unit(params);
                 return ParsedColumnType {
                     base_type,
                     length,
+                    length_unit,
                     scale: None,
                     enum_values: None,
                     is_unsigned,
@@ -3096,6 +3099,7 @@ pub trait DatabasePlugin: Send + Sync {
                 .unwrap_or(type_str)
                 .to_string(),
             length: None,
+            length_unit: None,
             scale: None,
             enum_values: None,
             is_unsigned,

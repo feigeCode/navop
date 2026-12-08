@@ -195,6 +195,7 @@ pub(crate) fn to_column_editor_capabilities(
     ColumnEditorCapabilities {
         supports_unsigned: capabilities.supports_unsigned,
         supports_enum_values: capabilities.supports_enum_values,
+        supports_length_unit: capabilities.supports_length_unit,
         show_charset_in_detail: capabilities.show_charset_in_column_detail,
         show_collation_in_detail: capabilities.show_collation_in_column_detail,
     }
