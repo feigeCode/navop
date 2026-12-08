@@ -165,6 +165,8 @@ pub struct ColumnEditorCapabilities {
     pub supports_unsigned: bool,
     /// 是否支持枚举/集合类型值编辑（MySQL ENUM/SET）
     pub supports_enum_values: bool,
+    /// 是否支持设置字符长度单位 BYTE/CHAR（达梦/Oracle，#697）
+    pub supports_length_unit: bool,
     /// 是否在详情面板显示字符集
     pub show_charset_in_detail: bool,
     /// 是否在详情面板显示排序规则

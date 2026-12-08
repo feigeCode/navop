@@ -2148,6 +2148,12 @@ fn table_options_value(options: &TableOptions) -> serde_json::Value {
 
 fn column_type_string(column: &ColumnDefinition) -> String {
     let mut type_str = column.data_type.clone();
+    // 字符长度单位只在带 length 的字符类型上生效（VARCHAR(50 CHAR)），#697。
+    let length_unit = column
+        .length_unit
+        .filter(|unit| *unit != LengthUnit::Byte)
+        .map(|unit| format!(" {}", unit.sql_suffix()))
+        .unwrap_or_default();
     if let Some(precision) = column.precision {
         if let Some(scale) = column.scale {
             type_str = format!("{}({},{})", type_str, precision, scale);
@@ -2155,7 +2161,7 @@ fn column_type_string(column: &ColumnDefinition) -> String {
             type_str = format!("{}({})", type_str, precision);
         }
     } else if let Some(length) = column.length {
-        type_str = format!("{}({})", type_str, length);
+        type_str = format!("{}({}{})", type_str, length, length_unit);
     }
     type_str
 }
@@ -4226,5 +4232,22 @@ mod tests {
         assert!(sql.contains(
             "ALTER TABLE \"order_items\" ADD CONSTRAINT \"fk_order_items_order\" FOREIGN KEY (\"order_id\") REFERENCES \"orders\" (\"id\") ON DELETE CASCADE ON UPDATE NO ACTION;"
         ));
+    }
+
+    #[test]
+    fn column_type_string_appends_char_unit_only_for_char_length() {
+        let mut column = ColumnDefinition::new("name").data_type("VARCHAR");
+        column.length = Some(50);
+        assert_eq!(column_type_string(&column), "VARCHAR(50)");
+
+        column.length_unit = Some(LengthUnit::Char);
+        assert_eq!(column_type_string(&column), "VARCHAR(50 CHAR)");
+
+        column.length_unit = Some(LengthUnit::Byte);
+        assert_eq!(column_type_string(&column), "VARCHAR(50)");
+
+        column.length = None;
+        column.length_unit = Some(LengthUnit::Char);
+        assert_eq!(column_type_string(&column), "VARCHAR");
     }
 }

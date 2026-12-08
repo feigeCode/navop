@@ -43,7 +43,7 @@ use db::ipc::ExternalDatabasePlugin;
 use db::plugin::DatabasePlugin;
 use db::types::{
     CharsetInfo, CollationInfo, ColumnDefinition, ColumnInfo, IndexDefinition, IndexInfo,
-    ParsedColumnType, TableDesign, TableInfo, TableOptions,
+    LengthUnit, ParsedColumnType, TableDesign, TableInfo, TableOptions, parse_length_with_unit,
 };
 use gpui_component::select::SearchableVec;
 use one_core::gpui_tokio::Tokio;
@@ -266,6 +266,7 @@ fn column_info_to_definition(
         name: col.name.clone(),
         data_type,
         length: parsed.length,
+        length_unit: parsed.length_unit,
         precision: None,
         scale: parsed.scale,
         is_nullable: col.is_nullable,
@@ -306,6 +307,7 @@ fn fallback_parse_column_type(data_type: &str) -> ParsedColumnType {
     ParsedColumnType {
         base_type,
         length,
+        length_unit: extract_length_unit_from_type_str(data_type),
         scale: extract_scale_from_type_str(data_type),
         enum_values: None,
         is_unsigned: data_type.to_uppercase().contains("UNSIGNED"),
@@ -319,14 +321,23 @@ fn parse_data_type(data_type: &str) -> (String, Option<u32>) {
             let base_type = data_type[..start].trim().to_string();
             let len_str = &data_type[start + 1..end];
             if let Some(comma) = len_str.find(',') {
-                let length = len_str[..comma].trim().parse().ok();
+                let (length, _) = parse_length_with_unit(&len_str[..comma]);
                 return (base_type, length);
             }
-            let length = len_str.trim().parse().ok();
+            let (length, _) = parse_length_with_unit(len_str);
             return (base_type, length);
         }
     }
     (data_type.to_string(), None)
+}
+
+/// 从 `VARCHAR(50 CHAR)` 里取出长度单位。
+fn extract_length_unit_from_type_str(data_type: &str) -> Option<LengthUnit> {
+    let start = data_type.find('(')?;
+    let end = data_type.find(')')?;
+    let params = &data_type[start + 1..end];
+    let length_params = params.split_once(',').map(|(length, _)| length).unwrap_or(params);
+    parse_length_with_unit(length_params).1
 }
 
 fn extract_scale_from_type_str(data_type: &str) -> Option<u32> {
@@ -2302,6 +2313,8 @@ struct ColumnEditorRow {
     name_input: Entity<InputState>,
     type_select: Entity<SelectState<SearchableVec<String>>>,
     length_input: Entity<InputState>,
+    /// #697：长度的 BYTE/CHAR 单位，None 表示不写单位。
+    length_unit_select: Entity<SelectState<Vec<LengthUnitItem>>>,
     scale_input: Entity<InputState>,
     nullable: bool,
     is_pk: bool,
@@ -2334,6 +2347,10 @@ impl ColumnsEditor {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         let data_types = Self::get_data_types(&database_type, cx);
+        let mut column_widths = COLUMN_EDITOR_DEFAULT_WIDTHS;
+        if column_editor_capabilities.supports_length_unit {
+            column_widths[COLUMN_LENGTH_COL] = px(150.0);
+        }
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t!("Table.search_column").to_string())
         });
@@ -2353,7 +2370,7 @@ impl ColumnsEditor {
             can_refresh,
             columns: vec![],
             selected_index: None,
-            column_widths: COLUMN_EDITOR_DEFAULT_WIDTHS,
+            column_widths,
             data_types,
             charsets,
             table_charset: None,
@@ -2679,6 +2696,19 @@ impl ColumnsEditor {
         ignored
     }
 
+    /// #697：长度单位下拉，默认（不写单位）或 CHAR。
+    fn build_length_unit_select(
+        &self,
+        current: Option<LengthUnit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SelectState<Vec<LengthUnitItem>>> {
+        let selected = usize::from(current == Some(LengthUnit::Char));
+        cx.new(|cx| {
+            SelectState::new(length_unit_items(), Some(IndexPath::new(selected)), window, cx)
+        })
+    }
+
     fn add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(t!("Table.column_name").to_string()));
@@ -2691,6 +2721,7 @@ impl ColumnsEditor {
         let scale_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t!("Table.decimal_places").to_string())
         });
+        let length_unit_select = self.build_length_unit_select(None, window, cx);
         let default_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t!("Table.default_value").to_string())
         });
@@ -2742,6 +2773,13 @@ impl ColumnsEditor {
                 if let InputEvent::Change = event {
                     cx.emit(ColumnsEditorEvent::Changed);
                 }
+            },
+        );
+        let length_unit_sub = cx.subscribe_in(
+            &length_unit_select,
+            window,
+            |_this, _, _event: &SelectEvent<Vec<LengthUnitItem>>, _window, cx| {
+                cx.emit(ColumnsEditorEvent::Changed);
             },
         );
         let default_sub = cx.subscribe_in(
@@ -2806,6 +2844,7 @@ impl ColumnsEditor {
             name_sub,
             length_sub,
             scale_sub,
+            length_unit_sub,
             default_sub,
             comment_sub,
             type_sub,
@@ -2819,6 +2858,7 @@ impl ColumnsEditor {
             name_input,
             type_select,
             length_input,
+            length_unit_select,
             scale_input,
             nullable: true,
             is_pk: false,
@@ -2913,7 +2953,22 @@ impl ColumnsEditor {
                     .cloned()
                     .unwrap_or_else(|| "VARCHAR".to_string());
                 let length_str = row.length_input.read(cx).text().to_string();
-                let length = length_str.parse::<u32>().ok();
+                let (length, text_unit) = parse_length_with_unit(&length_str);
+                let selected_unit = row
+                    .length_unit_select
+                    .read(cx)
+                    .selected_value()
+                    .copied()
+                    .flatten();
+                // 长度单位只对字符类型有意义，避免 DECIMAL/NUMBER 等列拼出非法类型串。
+                let length_unit =
+                    if column_supports_length_unit(&self.column_editor_capabilities, &base_type) {
+                        selected_unit
+                            .or(text_unit)
+                            .filter(|unit| *unit != LengthUnit::Byte)
+                    } else {
+                        None
+                    };
                 let scale_str = row.scale_input.read(cx).text().to_string();
                 let scale = scale_str.parse::<u32>().ok();
 
@@ -2953,6 +3008,7 @@ impl ColumnsEditor {
                     name,
                     data_type,
                     length,
+                    length_unit,
                     precision: None,
                     scale,
                     is_nullable: row.nullable,
@@ -3087,6 +3143,8 @@ impl ColumnsEditor {
                 }
                 input
             });
+            let length_unit_select =
+                self.build_length_unit_select(parsed_type.length_unit, window, cx);
 
             let default_input = cx.new(|cx| {
                 let mut input =
@@ -3187,6 +3245,13 @@ impl ColumnsEditor {
                     }
                 },
             );
+            let length_unit_sub = cx.subscribe_in(
+                &length_unit_select,
+                window,
+                |_this, _, _event: &SelectEvent<Vec<LengthUnitItem>>, _window, cx| {
+                    cx.emit(ColumnsEditorEvent::Changed);
+                },
+            );
             let default_sub = cx.subscribe_in(
                 &default_input,
                 window,
@@ -3249,6 +3314,7 @@ impl ColumnsEditor {
                 name_sub,
                 length_sub,
                 scale_sub,
+                length_unit_sub,
                 default_sub,
                 comment_sub,
                 type_sub,
@@ -3262,6 +3328,7 @@ impl ColumnsEditor {
                 name_input,
                 type_select,
                 length_input,
+                length_unit_select,
                 scale_input,
                 nullable: col.is_nullable,
                 is_pk: col.is_primary_key,
@@ -3296,16 +3363,11 @@ impl ColumnsEditor {
     }
 
     fn extract_length_from_type(data_type: &str) -> Option<u32> {
-        if let Some(start) = data_type.find('(') {
-            if let Some(end) = data_type.find(')') {
-                let len_str = &data_type[start + 1..end];
-                if let Some(comma) = len_str.find(',') {
-                    return len_str[..comma].trim().parse().ok();
-                }
-                return len_str.trim().parse().ok();
-            }
-        }
-        None
+        let start = data_type.find('(')?;
+        let end = data_type.find(')')?;
+        let params = &data_type[start + 1..end];
+        let length_params = params.split_once(',').map(|(length, _)| length).unwrap_or(params);
+        parse_length_with_unit(length_params).0
     }
 
     fn supports_unsigned_type(data_type: &str) -> bool {
@@ -3578,6 +3640,14 @@ impl ColumnsEditor {
     fn render_row(&self, idx: usize, row: &ColumnEditorRow, cx: &Context<Self>) -> AnyElement {
         let is_selected = self.selected_index == Some(idx);
         let name = row.name_input.read(cx).text().to_string();
+        let accepts_length_unit = column_supports_length_unit(
+            &self.column_editor_capabilities,
+            &row.type_select
+                .read(cx)
+                .selected_value()
+                .cloned()
+                .unwrap_or_default(),
+        );
         let drag_border_color = cx.theme().primary;
 
         h_flex()
@@ -3638,7 +3708,17 @@ impl ColumnsEditor {
             .child(
                 div()
                     .w(self.column_width(COLUMN_LENGTH_COL))
-                    .child(Input::new(&row.length_input).w_full()),
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(Input::new(&row.length_input).flex_1())
+                            .when(
+                                accepts_length_unit,
+                                |this| {
+                                    this.child(Select::new(&row.length_unit_select).w(px(72.0)))
+                                },
+                            ),
+                    ),
             )
             .child(
                 div()
@@ -4207,6 +4287,55 @@ impl SelectItem for CharsetSelectItem {
     fn value(&self) -> &Self::Value {
         &self.info.name
     }
+}
+
+/// #697：长度单位下拉项，单位随列定义一起下发到驱动。
+#[derive(Clone, Debug)]
+pub struct LengthUnitItem {
+    pub unit: Option<LengthUnit>,
+}
+
+impl SelectItem for LengthUnitItem {
+    type Value = Option<LengthUnit>;
+
+    fn title(&self) -> SharedString {
+        match self.unit {
+            Some(LengthUnit::Char) => t!("Table.length_unit_char").to_string().into(),
+            _ => t!("Table.length_unit_default").to_string().into(),
+        }
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.unit
+    }
+}
+
+/// 长度单位（BYTE/CHAR）只适用于按长度声明的字符类型。
+fn column_supports_length_unit(
+    capabilities: &ColumnEditorCapabilities,
+    base_type: &str,
+) -> bool {
+    if !capabilities.supports_length_unit {
+        return false;
+    }
+    let normalized = base_type.trim().to_uppercase();
+    let base = normalized
+        .split(|c: char| c == '(' || c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    matches!(
+        base,
+        "VARCHAR" | "VARCHAR2" | "NVARCHAR" | "NVARCHAR2" | "CHAR" | "NCHAR" | "RAW"
+    )
+}
+
+fn length_unit_items() -> Vec<LengthUnitItem> {
+    vec![
+        LengthUnitItem { unit: None },
+        LengthUnitItem {
+            unit: Some(LengthUnit::Char),
+        },
+    ]
 }
 
 #[derive(Clone, Debug)]

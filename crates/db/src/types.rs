@@ -1062,12 +1062,59 @@ pub struct CollationInfo {
 
 // === Table Designer Types ===
 
+/// 字符类型长度的语义单位，对应 SQL 里的 `VARCHAR(50 CHAR)`。
+///
+/// 达梦/Oracle 的字符列默认按字节计长；列定义里写 `CHAR` 则按字符计长。
+/// 设计器把它作为独立字段保存，拼 DDL 时再还原成类型串后缀，#697。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LengthUnit {
+    /// 按字节计长（SQL 里不写单位，是数据库默认语义）
+    #[default]
+    Byte,
+    /// 按字符计长（SQL 里写 `CHAR`）
+    Char,
+}
+
+impl LengthUnit {
+    /// 解析类型串里的单位后缀，如 `CHAR` / `BYTE`（大小写不敏感）。
+    pub fn from_sql_suffix(suffix: &str) -> Option<Self> {
+        match suffix.trim().to_ascii_uppercase().as_str() {
+            "CHAR" | "CHARS" => Some(Self::Char),
+            "BYTE" | "BYTES" => Some(Self::Byte),
+            _ => None,
+        }
+    }
+
+    /// 拼进类型串时用的 SQL 后缀。
+    pub fn sql_suffix(self) -> &'static str {
+        match self {
+            Self::Byte => "BYTE",
+            Self::Char => "CHAR",
+        }
+    }
+}
+
+/// 把长度文本解析成“长度 + 单位”，兼容 `50`、`50 CHAR`、`50 BYTE`。
+pub fn parse_length_with_unit(text: &str) -> (Option<u32>, Option<LengthUnit>) {
+    let mut parts = text.split_whitespace();
+    let Some(length) = parts
+        .next()
+        .and_then(|part| part.trim().parse::<u32>().ok())
+    else {
+        return (None, None);
+    };
+    let unit = parts.next().and_then(LengthUnit::from_sql_suffix);
+    (Some(length), unit)
+}
+
 /// Detailed column definition for table designer
 #[derive(Debug, Clone, Default)]
 pub struct ColumnDefinition {
     pub name: String,
     pub data_type: String,
     pub length: Option<u32>,
+    /// 字符类型的长度单位（#697）。`None` 表示不写单位，按数据库默认语义。
+    pub length_unit: Option<LengthUnit>,
     pub precision: Option<u32>,
     pub scale: Option<u32>,
     pub is_nullable: bool,
@@ -1226,6 +1273,8 @@ impl TableDesign {
 pub struct ParsedColumnType {
     pub base_type: String,
     pub length: Option<u32>,
+    /// 字符类型的长度单位（#697），解析自 `VARCHAR(50 CHAR)` 这类类型串。
+    pub length_unit: Option<LengthUnit>,
     pub scale: Option<u32>,
     pub enum_values: Option<String>,
     pub is_unsigned: bool,
@@ -1422,5 +1471,24 @@ mod tests {
         let request = TableDataRequest::new("app", "users").with_known_total_count(42);
 
         assert_eq!(request.known_total_count, Some(42));
+    }
+
+    #[test]
+    fn parse_length_with_unit_keeps_char_suffix() {
+        assert_eq!(parse_length_with_unit("50"), (Some(50), None));
+        assert_eq!(
+            parse_length_with_unit("50 CHAR"),
+            (Some(50), Some(LengthUnit::Char))
+        );
+        assert_eq!(
+            parse_length_with_unit("50 char"),
+            (Some(50), Some(LengthUnit::Char))
+        );
+        assert_eq!(
+            parse_length_with_unit("50 BYTE"),
+            (Some(50), Some(LengthUnit::Byte))
+        );
+        assert_eq!(parse_length_with_unit(""), (None, None));
+        assert_eq!(parse_length_with_unit("VAR"), (None, None));
     }
 }
