@@ -15,7 +15,7 @@ mod header_height_tests;
 
 use std::collections::HashSet;
 
-use gpui::{Action, App, KeyBinding, Keystroke, NoAction};
+use gpui::{Action, App, KeyBinding, Keystroke, Unbind};
 use gpui_component::Size;
 
 pub(crate) use column::{ColGroup, DragColumn, DragSelectCell, ResizeColumn};
@@ -318,9 +318,11 @@ where
         .bindings_for_action(&action)
         .map(binding_shortcut)
         .collect::<Vec<_>>();
+    // 仅定向解绑当前 action 的旧绑定，避免 NoAction 误杀同键位的其他全局/上级快捷键
+    let unbind_action = Unbind(action.name().into());
     let mut keybindings = shadow_shortcuts(defaults, current, active)
         .into_iter()
-        .map(|key| load_dynamic_keybinding(&key, NoAction, context, cx))
+        .map(|key| load_dynamic_keybinding(&key, unbind_action.clone(), context, cx))
         .collect::<Vec<_>>();
     keybindings.extend(
         current

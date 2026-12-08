@@ -197,7 +197,8 @@ impl TerminalTheme {
 
     /// 窗口透明度是应用级能力，固定终端主题也必须遵守。
     ///
-    /// 只调整画布背景 alpha；前景、光标、选区和 ANSI 单元格颜色保持不变。
+    /// 终端画布以及由画布派生的次要表面（侧栏、卡片、弹层）统一继承
+    /// 窗口 alpha；前景、光标、选区和 ANSI 单元格颜色保持不变。
     pub fn with_window_opacity(mut self, opacity: f32) -> Self {
         let opacity = if opacity.is_finite() {
             opacity.clamp(
@@ -479,6 +480,7 @@ impl TerminalTheme {
 
     fn semantic_colors(&self) -> TerminalColors {
         let is_dark = self.is_dark();
+        let surface_alpha = self.background.a;
 
         // 计算 muted 背景色（卡片、列表项等）
         let muted = if is_dark {
@@ -487,7 +489,7 @@ impl TerminalTheme {
                 self.background.h,
                 self.background.s,
                 (self.background.l + 0.06).min(0.25),
-                1.0,
+                surface_alpha,
             )
         } else {
             // 浅色主题：muted 比背景稍暗
@@ -495,7 +497,7 @@ impl TerminalTheme {
                 self.background.h,
                 self.background.s.min(0.1),
                 (self.background.l - 0.06).max(0.85),
-                1.0,
+                surface_alpha,
             )
         };
 

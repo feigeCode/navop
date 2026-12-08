@@ -140,10 +140,10 @@ impl TerminalView {
             && !terminal.is_locked()
     }
 
-    /// 粘贴路径的实时终端模式。
+    /// 输入事件（粘贴、鼠标上报等）的实时终端模式。
     ///
     /// 代理到 `resolve_live_term_mode`（见 helpers.rs），集中维护
-    /// 「实时读取 + 快照回退」语义，避免各粘贴入口散落 try_lock。
+    /// 「实时读取 + 快照回退」语义，避免各输入入口散落 try_lock。
     pub(super) fn live_term_mode(&self, cx: &App) -> TermMode {
         resolve_live_term_mode(
             self.terminal.read(cx).term(),

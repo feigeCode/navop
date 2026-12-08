@@ -114,6 +114,18 @@ pub struct NshTab {
 }
 
 impl NshTab {
+    /// 更新面板的覆盖主题并推给页面（终端配色随主题/窗口透明度变化时由宿主调用）。
+    pub fn set_surface_theme(
+        &mut self,
+        theme: Option<nsh_platform_gpui::Theme>,
+        cx: &mut Context<Self>,
+    ) {
+        self.surface_theme = theme;
+        if let Some(view) = &self.view {
+            theme::push_with(self.surface_theme.as_ref(), view, cx);
+        }
+    }
+
     /// 非容器入口（旧签名保留；容器路径走 `open_in`）。
     #[allow(dead_code)]
     pub(crate) fn open(

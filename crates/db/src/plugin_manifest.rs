@@ -54,6 +54,8 @@ pub struct DatabaseUiCapabilities {
     pub supports_tablespace: bool,
     pub supports_unsigned: bool,
     pub supports_enum_values: bool,
+    /// 列长度是否支持 BYTE/CHAR 单位（达梦/Oracle 的 `VARCHAR(50 CHAR)`，#697）。
+    pub supports_length_unit: bool,
     pub show_charset_in_column_detail: bool,
     pub show_collation_in_column_detail: bool,
     pub table_engines: Vec<String>,
@@ -84,6 +86,7 @@ impl Default for DatabaseUiCapabilities {
             supports_tablespace: false,
             supports_unsigned: false,
             supports_enum_values: false,
+            supports_length_unit: false,
             show_charset_in_column_detail: false,
             show_collation_in_column_detail: false,
             table_engines: Vec::new(),

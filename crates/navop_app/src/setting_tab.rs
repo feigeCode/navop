@@ -3222,6 +3222,13 @@ const TAB_SHORTCUTS: &[ShortcutEntry] = &[
         system_hotkey: false,
     },
     ShortcutEntry {
+        keys_macos: &["alt-shift-r"],
+        keys_other: &["alt-shift-r"],
+        label_key: "Settings.Shortcuts.rename_tab",
+        action_id: Some(action_id::APP_RENAME_TAB),
+        system_hotkey: false,
+    },
+    ShortcutEntry {
         keys_macos: &["cmd-o"],
         keys_other: &["alt-o"],
         label_key: "Settings.Shortcuts.quick_open",
@@ -4049,7 +4056,7 @@ fn render_shortcut_editor(
                     }),
             )
             .child(
-                Button::new("system-hotkey-cancel")
+                Button::new(SharedString::from(format!("shortcut-cancel-{editor_id}")))
                     .label(t!("Common.cancel").to_string())
                     .ghost()
                     .xsmall()
@@ -4064,12 +4071,12 @@ fn render_shortcut_editor(
                         }
                     }),
             )
-            .group("shortcut-clear")
+            .group(SharedString::from(format!("shortcut-clear-{editor_id}")))
             .when(entry.system_hotkey || entry.action_id.is_some(), {
                 let state = state.clone();
                 move |this| {
                     this.child(
-                        Button::new("system-hotkey-clear")
+                        Button::new(SharedString::from(format!("shortcut-editing-clear-{editor_id}")))
                             .label(t!("Settings.Shortcuts.clear").to_string())
                             .ghost()
                             .xsmall()
@@ -4096,9 +4103,9 @@ fn render_shortcut_editor(
             h_flex()
                 .gap_1()
                 .invisible()
-                .group_hover("shortcut-row", |this| this.visible())
+                .group_hover(SharedString::from(format!("shortcut-row-{editor_id}")), |this| this.visible())
                 .child(
-                    Button::new("system-hotkey-edit")
+                    Button::new(SharedString::from(format!("shortcut-edit-{editor_id}")))
                         .icon(IconName::Edit)
                         .ghost()
                         .xsmall()
@@ -4117,7 +4124,7 @@ fn render_shortcut_editor(
                         }),
                 )
                 .child(
-                    Button::new("system-hotkey-reset")
+                    Button::new(SharedString::from(format!("shortcut-reset-{editor_id}")))
                         .icon(IconName::Refresh)
                         .ghost()
                         .xsmall()
@@ -4132,7 +4139,7 @@ fn render_shortcut_editor(
                 )
                 .when(entry.system_hotkey || entry.action_id.is_some(), |this| {
                     this.child(
-                        Button::new("system-hotkey-clear")
+                        Button::new(SharedString::from(format!("shortcut-clear-{editor_id}")))
                             .icon(IconName::Delete)
                             .ghost()
                             .xsmall()
@@ -4193,7 +4200,8 @@ fn render_shortcuts_section(
 
             list = list.child(
                 h_flex()
-                    .group("shortcut-row")
+                    .id(SharedString::from(format!("shortcut-row-{}", entry.label_key)))
+                    .group(SharedString::from(format!("shortcut-row-{}", entry.label_key)))
                     .items_center()
                     .justify_between()
                     .gap_3()

@@ -90,6 +90,20 @@ impl TerminalExtensionPanelHost for NavopTerminalExtensionPanels {
         )?;
         Some(panel.into())
     }
+
+    fn update_panel_theme(
+        &self,
+        _id: &str,
+        view: &AnyView,
+        colors: &terminal_view::TerminalColors,
+        cx: &mut App,
+    ) {
+        let Ok(panel) = view.clone().downcast::<universal_plugins::NshPanel>() else {
+            return;
+        };
+        let theme = universal_plugins::nsh_terminal_theme(colors, cx);
+        panel.update(cx, |panel, cx| panel.set_surface_theme(Some(theme), cx));
+    }
 }
 
 /// 注册终端扩展面板宿主（app init 时调用一次）。

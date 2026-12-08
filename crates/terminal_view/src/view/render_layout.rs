@@ -127,6 +127,9 @@ impl TerminalView {
                     view.view_bounds = bounds;
                 });
             })
+            // 终端整块背景的唯一绘制点：窗口透明度只在这里按 alpha 合成一次。
+            // surface 与 TerminalElement 不再重复铺同色底，否则多层叠加会让
+            // 半透明背景接近不透明。
             .bg(bg_color)
             .key_context(TERMINAL_CONTEXT)
             .on_action(cx.listener(Self::start_recording_action))

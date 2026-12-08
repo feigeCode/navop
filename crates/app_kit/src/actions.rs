@@ -78,6 +78,13 @@ const ENTRIES: &[ShortcutEntry] = &[
         other_defaults: &["ctrl-shift-pagedown"],
     },
     ShortcutEntry {
+        action_id: action_id::APP_RENAME_TAB,
+        title: "重命名标签",
+        description: "重命名当前活动标签页",
+        mac_defaults: &["alt-shift-r"],
+        other_defaults: &["alt-shift-r"],
+    },
+    ShortcutEntry {
         action_id: action_id::APP_DUPLICATE_TAB,
         title: "复制当前标签",
         description: "为当前标签打开一个相同内容的副本",

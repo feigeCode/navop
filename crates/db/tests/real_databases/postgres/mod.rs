@@ -1,3 +1,4 @@
+mod close_sessions;
 mod core_flow;
 mod data;
 mod designer;

@@ -20,12 +20,15 @@ use gpui::{
     App, AppContext, AsyncApp, Context, Entity, ParentElement, PathPromptOptions, Styled,
     Subscription, Window, div, px,
 };
+use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::DialogButtonProps;
+use gpui_component::input::{Input, InputState};
 use gpui_component::{WindowExt, h_flex, notification::Notification, v_flex};
 use one_core::gpui_tokio::Tokio;
+use one_core::settings::AppSettings;
 use one_core::storage::{
-    QueryDirectoryScope, add_query_directory, create_query_subdirectory, default_query_directory,
-    import_query_sql_files,
+    DatabaseType, QueryDirectoryScope, add_query_directory, create_query_subdirectory,
+    default_query_directory, import_query_sql_files,
 };
 use one_core::{
     popup_window::{PopupWindowOptions, open_reusable_popup_window},
@@ -192,6 +195,78 @@ impl DatabaseEventHandler {
             Some(database) => format!("{query_name} · {connection_name} / {database}"),
             None => format!("{query_name} · {connection_name}"),
         }
+    }
+}
+
+/// 建库后自动授权的执行结果。
+enum GrantOutcome {
+    /// 未配置角色或方言不支持，不需要授权。
+    Skipped,
+    /// 与库同名的角色不存在，已跳过授权。
+    RoleMissing(String),
+    /// 授权语句执行失败。
+    Failed(String),
+}
+
+/// 建库成功后连到新库执行 schema 级授权。
+async fn grant_new_database(
+    global_state: &GlobalDbState,
+    database_type: &DatabaseType,
+    connection_id: &str,
+    database: &str,
+    role: &str,
+    cx: &mut AsyncApp,
+) -> GrantOutcome {
+    let role = role.trim();
+    if role.is_empty() {
+        return GrantOutcome::Skipped;
+    }
+    let Ok(plugin) = global_state.db_manager.get_plugin(database_type) else {
+        return GrantOutcome::Skipped;
+    };
+    let statements = plugin.build_schema_grant_sql(Some("public"), role);
+    if statements.is_empty() {
+        return GrantOutcome::Skipped;
+    }
+    // 约定给「与库同名的角色」授权；角色不存在时跳过，避免建库成功却弹授权失败。
+    let role_literal = role.replace('\'', "''");
+    let check_sql = format!("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = '{role_literal}'");
+    let role_exists = match global_state
+        .execute_single(cx, connection_id.to_string(), check_sql, None, None)
+        .await
+    {
+        Ok(SqlResult::Query(result)) => !result.rows.is_empty(),
+        Ok(SqlResult::Exec(_)) => true,
+        Ok(SqlResult::Error(error)) => return GrantOutcome::Failed(error.message),
+        Err(error) => return GrantOutcome::Failed(error.to_string()),
+    };
+    if !role_exists {
+        return GrantOutcome::RoleMissing(role.to_string());
+    }
+    let script = statements
+        .iter()
+        .map(|statement| format!("{statement};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    match global_state
+        .execute_script(
+            cx,
+            connection_id.to_string(),
+            script,
+            Some(database.to_string()),
+            None,
+            None,
+        )
+        .await
+    {
+        Ok(results) => results
+            .into_iter()
+            .find_map(|result| match result {
+                SqlResult::Error(error) => Some(error.message),
+                _ => None,
+            })
+            .map_or(GrantOutcome::Skipped, GrantOutcome::Failed),
+        Err(error) => GrantOutcome::Failed(error.to_string()),
     }
 }
 
@@ -2004,12 +2079,36 @@ impl DatabaseEventHandler {
         let connection_id = node.connection_id.clone();
         let database_type = node.database_type.clone();
 
-        let editor_view =
-            create_database_editor_view_for_new(database_type, connection_id.clone(), window, cx);
+        let editor_view = create_database_editor_view_for_new(
+            database_type.clone(),
+            connection_id.clone(),
+            window,
+            cx,
+        );
+
+        // 建库成功后是否顺手给业务角色授权；角色与开关都会记住，方便连续建库。
+        let grant_role_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("DbTreeEvent.grant_role_placeholder").to_string())
+                .default_value(AppSettings::current(cx).create_database_grant_role.clone())
+        });
+        let grant_enabled = cx.new(|cx| AppSettings::current(cx).create_database_grant_enabled);
+        editor_view.update(cx, |view, cx| {
+            view.bind_grant_source(
+                grant_enabled.clone(),
+                grant_role_input.clone(),
+                database_type.clone(),
+                window,
+                cx,
+            );
+        });
 
         let global_state_clone = global_state.clone();
         let connection_id_clone = connection_id.clone();
         let tree_view_clone = tree_view.clone();
+        let grant_role_input_for_ok = grant_role_input.clone();
+        let grant_enabled_for_ok = grant_enabled.clone();
+        let database_type_for_ok = database_type.clone();
 
         let editor_view_for_ok = editor_view.clone();
         window.open_dialog(cx, move |dialog, _window, _cx| {
@@ -2018,17 +2117,58 @@ impl DatabaseEventHandler {
             let global_state_for_ok = global_state_clone.clone();
             let tree_view_for_ok = tree_view_clone.clone();
             let panel = objects_panel.clone();
+            let grant_role_input = grant_role_input_for_ok.clone();
+            let grant_enabled = grant_enabled_for_ok.clone();
+            let database_type = database_type_for_ok.clone();
 
             dialog
                 .title(t!("DbTreeEvent.create_database_title").to_string())
                 .overlay(false)
-                .child(editor_view.clone())
+                .child(
+                    v_flex()
+                        .size_full()
+                        .gap_2()
+                        .child(editor_view.clone())
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child({
+                                    let grant_enabled_for_click = grant_enabled.clone();
+                                    let editor_view_for_click = editor_view.clone();
+                                    Checkbox::new("create-db-grant")
+                                        .checked(*grant_enabled.read(_cx))
+                                        .on_click(move |checked, window, cx| {
+                                            grant_enabled_for_click
+                                                .update(cx, |value, _| *value = *checked);
+                                            editor_view_for_click.update(cx, |view, cx| {
+                                                view.refresh_grant_preview(window, cx);
+                                            });
+                                        })
+                                })
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .child(t!("DbTreeEvent.grant_enabled").to_string()),
+                                )
+                                .child(
+                                    Input::new(&grant_role_input)
+                                        .w(px(240.0))
+                                        .disabled(!*grant_enabled.read(_cx)),
+                                ),
+                        ),
+                )
                 .width(px(700.0))
                 .confirm()
                 .button_props(DialogButtonProps::default().ok_text(t!("Common.create").to_string()))
                 .on_ok(move |_, _window, cx| {
                     let sql = editor_view_ok.read(cx).get_sql(cx);
                     let database_name = editor_view_ok.read(cx).get_database_name(cx);
+                    let grant_role = if *grant_enabled.read(cx) {
+                        grant_role_input.read(cx).value().trim().to_string()
+                    } else {
+                        String::new()
+                    };
                     if sql.trim().is_empty() {
                         editor_view_ok.update(cx, |view, cx| {
                             view.set_save_error(t!("DbTreeEvent.sql_empty").to_string(), cx);
@@ -2042,9 +2182,14 @@ impl DatabaseEventHandler {
                     let editor_view = editor_view_ok.clone();
                     let window_id = cx.active_window();
                     let panel = panel.clone();
+                    let grant_role_for_spawn = grant_role.clone();
+                    let grant_enabled_saved = *grant_enabled.read(cx);
+                    let database_type_for_spawn = database_type.clone();
 
                     cx.spawn(async move |cx: &mut AsyncApp| {
                         let Some(window_id) = window_id else { return };
+                        let grant_role = grant_role_for_spawn;
+                        let database_type = database_type_for_spawn;
                         let result = global_state
                             .execute_single(cx, connection_id.clone(), sql, None, None)
                             .await;
@@ -2053,8 +2198,25 @@ impl DatabaseEventHandler {
                             Ok(sql_result) => match sql_result {
                                 SqlResult::Query(_) => {}
                                 SqlResult::Exec(_) => {
+                                    // 建库成功后再连到新库执行 schema 级授权；授权失败不回滚建库。
+                                    let grant_outcome = grant_new_database(
+                                        &global_state,
+                                        &database_type,
+                                        &connection_id,
+                                        &database_name,
+                                        &grant_role,
+                                        cx,
+                                    )
+                                    .await;
                                     let state_for_refresh = global_state.clone();
+                                    let grant_enabled_for_save = grant_enabled_saved;
                                     let _ = cx.update_window(window_id, |_entity, window, cx| {
+                                        AppSettings::update_and_save(cx, |settings| {
+                                            settings.create_database_grant_enabled =
+                                                grant_enabled_for_save;
+                                            settings.create_database_grant_role =
+                                                grant_role.clone();
+                                        });
                                         window.close_dialog(cx);
                                         tree_view.update(cx, |tree, cx| {
                                             tree.add_database_to_selection(
@@ -2073,14 +2235,57 @@ impl DatabaseEventHandler {
                                                 panel.refresh(state_for_refresh, cx);
                                             });
                                         }
-                                        window.push_notification(
-                                            Notification::success(
-                                                t!("DbTreeEvent.create_database_success")
-                                                    .to_string(),
-                                            )
-                                            .autohide(true),
-                                            cx,
-                                        );
+                                        match grant_outcome {
+                                            GrantOutcome::Failed(error) => {
+                                                window.push_notification(
+                                                    Notification::warning(
+                                                        t!(
+                                                            "DbTreeEvent.create_database_grant_failed",
+                                                            error = error
+                                                        )
+                                                        .to_string(),
+                                                    )
+                                                    .autohide(true),
+                                                    cx,
+                                                );
+                                            }
+                                            GrantOutcome::RoleMissing(role) => {
+                                                window.push_notification(
+                                                    Notification::warning(
+                                                        t!(
+                                                            "DbTreeEvent.create_database_grant_role_missing",
+                                                            role = role
+                                                        )
+                                                        .to_string(),
+                                                    )
+                                                    .autohide(true),
+                                                    cx,
+                                                );
+                                            }
+                                            GrantOutcome::Skipped if grant_role.is_empty() => {
+                                                window.push_notification(
+                                                    Notification::success(
+                                                        t!("DbTreeEvent.create_database_success")
+                                                            .to_string(),
+                                                    )
+                                                    .autohide(true),
+                                                    cx,
+                                                );
+                                            }
+                                            GrantOutcome::Skipped => {
+                                                window.push_notification(
+                                                    Notification::success(
+                                                        t!(
+                                                            "DbTreeEvent.create_database_and_grant_success",
+                                                            role = grant_role
+                                                        )
+                                                        .to_string(),
+                                                    )
+                                                    .autohide(true),
+                                                    cx,
+                                                );
+                                            }
+                                        }
                                     });
                                 }
                                 SqlResult::Error(err) => {
@@ -2238,7 +2443,7 @@ impl DatabaseEventHandler {
     /// 处理关闭数据库事件
     fn handle_close_database(
         node: DbNode,
-        _global_state: GlobalDbState,
+        global_state: GlobalDbState,
         tree_view: Entity<DbTreeView>,
         window: &mut Window,
         cx: &mut App,
@@ -2249,11 +2454,13 @@ impl DatabaseEventHandler {
         let database_name = node.name.clone();
 
         let tree_clone = tree_view.clone();
+        let state = global_state;
 
         window.open_dialog(cx, move |dialog, _window, _cx| {
             let conn_id = connection_id.clone();
             let db_name = database_name.clone();
             let tree = tree_clone.clone();
+            let state = state.clone();
 
             dialog
                 .title(t!("Database.close_database").to_string())
@@ -2270,18 +2477,39 @@ impl DatabaseEventHandler {
                         .child(t!("Database.close_hint").to_string()),
                 )
                 .on_ok(move |_, _, cx| {
+                    let conn_id = conn_id.clone();
                     let db_name = db_name.clone();
-                    let db_name_log = db_name.clone();
                     let tree = tree.clone();
-                    let db_node_id = format!("{}:{}", conn_id, db_name);
+                    let state = state.clone();
 
-                    tree.update(cx, |tree_view, cx| {
-                        tree_view.close_database(&db_node_id, cx);
-                    });
-                    Self::show_success_async(
-                        cx,
-                        t!("DbTreeEvent.close_database_success", name = db_name_log).to_string(),
-                    );
+                    // 只清树不够：必须先断开 Navop 自己持有的该库会话，
+                    // 否则数据库会被这些连接持续占用，DROP DATABASE 报 55006。
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        let result = state
+                            .disconnect_database(cx, conn_id.clone(), db_name.clone())
+                            .await;
+                        let db_name_log = db_name.clone();
+                        let db_node_id = format!("{}:{}", conn_id, &db_name);
+                        cx.update(|cx| {
+                            tree.update(cx, |tree_view, cx| {
+                                tree_view.close_database(&db_node_id, cx);
+                            });
+                            match result {
+                                Ok(_) => Self::show_success_async(
+                                    cx,
+                                    t!("DbTreeEvent.close_database_success", name = db_name_log)
+                                        .to_string(),
+                                ),
+                                Err(error) => Self::show_error_async(
+                                    cx,
+                                    t!("DbTreeEvent.close_database_failed", error = error)
+                                        .to_string(),
+                                ),
+                            }
+                        });
+                    })
+                    .detach();
+
                     true
                 })
         });

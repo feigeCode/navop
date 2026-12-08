@@ -339,6 +339,37 @@ impl FlowCanvas {
         });
     }
 
+    /// Replace the canvas theme and redraw.
+    ///
+    /// Plugins read [`FlowTheme`] every frame; caches that derive from it (such as the
+    /// background bitmap) key themselves by the theme colors/alpha and rebuild on the next
+    /// render. Use this when the host theme or window opacity changes without rebuilding the
+    /// canvas.
+    pub fn set_theme(&mut self, theme: FlowTheme, cx: &mut Context<Self>) {
+        if self.theme == theme {
+            return;
+        }
+        self.theme = theme;
+        cx.notify();
+    }
+
+    /// Replace the node renderers registered under each name, without rebuilding the canvas.
+    ///
+    /// Renderers are typically created from the host theme, so a host that rebuilds
+    /// [`FlowTheme`] on theme changes must also refresh its renderers here.
+    pub fn set_node_renderers<S>(
+        &mut self,
+        items: impl IntoIterator<Item = (S, Box<dyn NodeRenderer>)>,
+        cx: &mut Context<Self>,
+    ) where
+        S: Into<String>,
+    {
+        for (name, renderer) in items {
+            self.renderers.register_boxed(name, renderer);
+        }
+        cx.notify();
+    }
+
     /// Replace or clear the outbound hook ([`FlowCanvasOutbound`]). Prefer calling from
     /// `Entity<FlowCanvas>::update` once the canvas exists; see [`FlowCanvasOutbound`] for parent
     /// wiring and the `outbound_host` example in this crate.
@@ -355,6 +386,11 @@ impl FlowCanvas {
     /// Read-only view of the document graph (nodes, edges, selection).
     pub fn graph(&self) -> &Graph {
         &self.graph
+    }
+
+    /// Read-only view of the current canvas theme.
+    pub fn theme(&self) -> &FlowTheme {
+        &self.theme
     }
 
     /// Clone the graph for use outside the current `update` closure (e.g. async snapshots).
@@ -744,5 +780,46 @@ impl<'a, 'b> FlowCanvasBuilder<'a, 'b> {
         }
 
         canvas
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{
+        AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+        TestAppContext, Window, WindowOptions, div,
+    };
+
+    use crate::{FlowCanvas, FlowTheme, Graph};
+
+    struct TestRoot {
+        canvas: Entity<FlowCanvas>,
+    }
+
+    impl Render for TestRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.canvas.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn theme_can_be_replaced_without_rebuilding_the_canvas(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut canvas_slot: Option<Entity<FlowCanvas>> = None;
+            let _window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let canvas = cx.new(|cx| FlowCanvas::builder(Graph::new(), cx, window).build());
+                    canvas_slot = Some(canvas.clone());
+                    cx.new(|_| TestRoot { canvas })
+                })
+                .expect("test window opens");
+            let canvas = canvas_slot.expect("canvas is created");
+
+            let mut theme = FlowTheme::default();
+            theme.surface_alpha = 128;
+            canvas.update(cx, |canvas, cx| canvas.set_theme(theme, cx));
+
+            assert_eq!(&theme, canvas.read(cx).theme());
+        });
     }
 }

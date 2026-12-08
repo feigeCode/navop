@@ -139,15 +139,15 @@ impl Plugin for ErDiagramPanModePlugin {
         let button_bounds = er_diagram_pan_button_bounds(window_bounds);
         self.last_bounds = Some(button_bounds);
         let theme = ctx.theme;
-        let background = if active {
-            theme.zoom_controls_text
+        let background_color = if active {
+            rgb(theme.zoom_controls_text)
         } else {
-            theme.zoom_controls_background
+            theme.surface_color(theme.zoom_controls_background)
         };
-        let text = if active {
-            theme.zoom_controls_background
+        let text_color = if active {
+            rgb(theme.zoom_controls_background)
         } else {
-            theme.zoom_controls_text
+            rgb(theme.zoom_controls_text)
         };
 
         Some(
@@ -167,11 +167,11 @@ impl Plugin for ErDiagramPanModePlugin {
                         .items_center()
                         .justify_center()
                         .rounded(px(6.0))
-                        .bg(rgb(background))
+                        .bg(background_color)
                         .border_1()
                         .border_color(rgb(theme.zoom_controls_border))
                         .text_sm()
-                        .text_color(rgb(text))
+                        .text_color(text_color)
                         .child(ER_DIAGRAM_PAN_LABEL),
                 )
                 .into_any_element(),

@@ -263,6 +263,7 @@ fn build_mysql_ui_manifest() -> DatabaseUiManifest {
             supports_tablespace: false,
             supports_unsigned: true,
             supports_enum_values: true,
+            supports_length_unit: false,
             show_charset_in_column_detail: true,
             show_collation_in_column_detail: true,
             table_engines: mysql_engine_names(),
@@ -2120,6 +2121,7 @@ impl DatabasePlugin for MySqlPlugin {
             supports_auto_increment: true,
             supports_unsigned: true,
             supports_enum_values: true,
+            supports_length_unit: false,
             show_charset_in_column_detail: true,
             show_collation_in_column_detail: true,
             table_engines: self.engines(),
@@ -3030,6 +3032,7 @@ ORDER BY User, Host;"#
                     return ParsedColumnType {
                         base_type,
                         length: None,
+                        length_unit: None,
                         scale: None,
                         enum_values: Some(enum_values),
                         is_unsigned,
@@ -3050,6 +3053,7 @@ ORDER BY User, Host;"#
                     return ParsedColumnType {
                         base_type,
                         length,
+                        length_unit: None,
                         scale,
                         enum_values: None,
                         is_unsigned,
@@ -3061,6 +3065,7 @@ ORDER BY User, Host;"#
                 return ParsedColumnType {
                     base_type,
                     length,
+                    length_unit: None,
                     scale: None,
                     enum_values: None,
                     is_unsigned,
@@ -3076,6 +3081,7 @@ ORDER BY User, Host;"#
                 .unwrap_or(type_str)
                 .to_string(),
             length: None,
+            length_unit: None,
             scale: None,
             enum_values: None,
             is_unsigned,

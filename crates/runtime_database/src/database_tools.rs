@@ -109,7 +109,7 @@ impl DatabaseToolHandler {
         let plugin = db::DbManager::new()
             .get_plugin(&config.database_type)
             .map_err(tool_error)?;
-        if !plugin.is_query_statement(&sql) {
+        if !plugin.is_read_only_query_script(&sql) {
             return Err(ToolError::Failed {
                 message:
                     "db.query only accepts query statements; use db.exec for write-capable SQL"

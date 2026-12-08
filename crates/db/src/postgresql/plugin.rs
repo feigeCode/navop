@@ -3304,6 +3304,18 @@ impl DatabasePlugin for PostgresPlugin {
         Ok(statements.join(";\n"))
     }
 
+    fn export_table_drop_sql(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Option<String> {
+        let table_ref = self.format_export_table_reference(database, schema, table);
+        // CASCADE 让重复导入时依赖该表的视图/外键不会阻塞；仅当用户在导出界面
+        // 显式勾选「覆盖同名表」时才会被写进脚本。
+        Some(format!("DROP TABLE IF EXISTS {} CASCADE", table_ref))
+    }
+
     async fn export_table_sequence_sync_sql(
         &self,
         connection: &dyn DbConnection,
@@ -3336,7 +3348,7 @@ impl DatabasePlugin for PostgresPlugin {
             .collect())
     }
 
-    fn build_export_grant_sql(&self, schema: Option<&str>, role: &str) -> Vec<String> {
+    fn build_schema_grant_sql(&self, schema: Option<&str>, role: &str) -> Vec<String> {
         let schema_ref = self.quote_identifier(schema.unwrap_or("public"));
         let role_ref = self.quote_identifier(role);
         // USAGE 允许访问 schema 内对象，CREATE 允许在该 schema 下新建表/序列；
@@ -5033,11 +5045,26 @@ mod tests {
                 r#"ALTER DEFAULT PRIVILEGES IN SCHEMA "analytics" GRANT ALL ON SEQUENCES TO "app_writer""#
                     .to_string(),
             ],
-            plugin.build_export_grant_sql(Some("analytics"), "app_writer")
+            plugin.build_schema_grant_sql(Some("analytics"), "app_writer")
         );
 
         // 未指定 schema 时授权落在 public，覆盖默认导出场景。
-        assert!(plugin.build_export_grant_sql(None, "app_writer")[0].contains(r#""public""#));
+        assert!(plugin.build_schema_grant_sql(None, "app_writer")[0].contains(r#""public""#));
+    }
+
+    #[test]
+    fn postgres_drop_table_sql_qualifies_schema_and_cascades() {
+        let plugin = create_plugin();
+
+        assert_eq!(
+            Some(r#"DROP TABLE IF EXISTS "public"."orders" CASCADE"#.to_string()),
+            plugin.export_table_drop_sql("app", Some("public"), "orders")
+        );
+        // 没有 schema 时保持裸表名，与 CREATE TABLE 的引用方式一致。
+        assert_eq!(
+            Some(r#"DROP TABLE IF EXISTS "orders" CASCADE"#.to_string()),
+            plugin.export_table_drop_sql("app", None, "orders")
+        );
     }
 
     #[test]

@@ -164,13 +164,14 @@ impl TerminalView {
         let view = cx.entity().clone();
         let bounds_view = cx.entity().downgrade();
         let sidebar = self.sidebar.clone();
+        // 背景由 render_tool_dock 的根容器统一绘制一次：这里再铺一层同色底会让
+        // 半透明背景在多图层叠后接近不透明（窗口透明度失效），见 render_layout.rs。
         let terminal_surface = div()
             .absolute()
             .left(px(12.0))
             .right(px(12.0))
             .top(px(12.0))
             .bottom(px(12.0))
-            .bg(self.current_theme.background)
             .overflow_hidden()
             .on_prepaint(move |bounds, window, cx| {
                 let viewport_bounds =

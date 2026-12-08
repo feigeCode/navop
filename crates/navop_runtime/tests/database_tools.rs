@@ -255,6 +255,52 @@ fn database_query_rejects_write_sql_before_connecting() {
     );
 }
 
+#[test]
+fn database_query_rejects_stacked_write_sql_without_mutation() {
+    let dir = tempfile::tempdir().expect("tempdir should be created");
+    let db_path = dir.path().join("stacked-query.sqlite");
+    let sqlite = rusqlite::Connection::open(&db_path).expect("sqlite fixture should open");
+    sqlite
+        .execute_batch(
+            "create table users(id integer primary key, name text); insert into users(name) values ('Ada');",
+        )
+        .expect("sqlite fixture should be seeded");
+    drop(sqlite);
+
+    let repo = repo();
+    let mut connection = StoredConnection::new_database(
+        "local sqlite".to_string(),
+        sqlite_config(db_path.to_string_lossy().to_string()),
+        None,
+    );
+    repo.insert(&mut connection)
+        .expect("sqlite connection should insert");
+    let registry = navop_runtime::database_tools::database_tool_registry(repo);
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime should start");
+
+    let error = runtime
+        .block_on(registry.call(
+            "db.query",
+            json!({
+                "connection": "local sqlite",
+                "sql": "select name from users; insert into users(name) values ('Mallory')"
+            }),
+            ToolContext::for_adapter(ToolAdapter::Mcp),
+        ))
+        .expect_err("db.query should reject stacked write SQL");
+
+    assert!(
+        error
+            .to_string()
+            .contains("db.query only accepts query statements")
+    );
+    let sqlite = rusqlite::Connection::open(&db_path).expect("sqlite fixture should reopen");
+    let row_count: i64 = sqlite
+        .query_row("select count(*) from users", [], |row| row.get(0))
+        .expect("user count should be readable");
+    assert_eq!(1, row_count, "stacked insert must not mutate the database");
+}
+
 fn repo() -> Arc<ConnectionRepository> {
     let conn = SqliteConnection::open_with_pool_size(":memory:", 1).expect("sqlite should open");
     conn.with_connection(|db| {

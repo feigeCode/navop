@@ -82,6 +82,7 @@ fn tab_cycle_action_ids_are_stable() {
     );
     assert_eq!("app.move_tab_left", action_id::APP_MOVE_TAB_LEFT);
     assert_eq!("app.move_tab_right", action_id::APP_MOVE_TAB_RIGHT);
+    assert_eq!("app.rename_tab", action_id::APP_RENAME_TAB);
 }
 
 #[test]

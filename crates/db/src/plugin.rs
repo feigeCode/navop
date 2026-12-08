@@ -26,7 +26,7 @@ use one_core::storage::{
 };
 use rust_i18n::t;
 use sqlparser::ast;
-use sqlparser::ast::{Expr, SetExpr, Statement, TableFactor};
+use sqlparser::ast::{Expr, Query, SetExpr, Statement, TableFactor};
 use sqlparser::dialect::Dialect;
 use sqlparser::parser::Parser;
 use std::collections::HashMap;
@@ -485,14 +485,42 @@ pub trait DatabasePlugin: Send + Sync {
         crate::format_sql_with_options(sql, options)
     }
 
-    /// Check if a SQL statement is a query (returns rows)
+    /// Check if every statement in a SQL script is a read-only query.
     fn is_query_statement(&self, sql: &str) -> bool {
-        if let Ok(statements) = Parser::parse_sql(self.sql_dialect().as_ref(), sql) {
-            if let Some(stmt) = statements.first() {
-                return is_query_stmt(stmt);
+        parsed_query_script_is_read_only(self.sql_dialect().as_ref(), sql)
+            .unwrap_or_else(|| is_query_statement_fallback(sql))
+    }
+
+    /// Strictly check if a SQL script can run through a read-only tool.
+    ///
+    /// Every split statement must be a read-only query. If the script cannot
+    /// be split safely, the script is rejected.
+    fn is_read_only_query_script(&self, sql: &str) -> bool {
+        let dialect = self.sql_dialect();
+        if let Some(is_read_only) = parsed_query_script_is_read_only(dialect.as_ref(), sql) {
+            return is_read_only;
+        }
+
+        let Ok(parser) = self.create_parser(SqlSource::Script(sql.to_string())) else {
+            return false;
+        };
+        let mut found_statement = false;
+        for statement in parser {
+            let Ok(statement) = statement else {
+                return false;
+            };
+            let statement = statement.trim();
+            if statement.is_empty() {
+                continue;
+            }
+            found_statement = true;
+            let is_read_only = parsed_query_script_is_read_only(dialect.as_ref(), statement)
+                .unwrap_or_else(|| is_read_only_pragma_fallback(statement));
+            if !is_read_only {
+                return false;
             }
         }
-        is_query_statement_fallback(sql)
+        found_statement
     }
 
     fn apply_query_max_rows(&self, sql: &str, max_rows: Option<usize>) -> String {
@@ -2920,12 +2948,25 @@ pub trait DatabasePlugin: Send + Sync {
         )
     }
 
-    /// SQL 结构导出末尾追加的授权语句。
+    /// schema 级授权语句。
     ///
+    /// 用于两处：SQL 结构导出末尾追加授权、新建数据库后自动给业务角色授权。
     /// 导入到新库后对象归执行导入的角色所有，业务角色需要显式授权才能访问，
     /// 这里按数据库方言生成 `GRANT`/默认权限语句。默认不产出语句。
-    fn build_export_grant_sql(&self, _schema: Option<&str>, _role: &str) -> Vec<String> {
+    fn build_schema_grant_sql(&self, _schema: Option<&str>, _role: &str) -> Vec<String> {
         Vec::new()
+    }
+
+    /// 结构导出时「先删同名表」的语句；`None` 表示该方言不支持。
+    ///
+    /// 仅在导出配置显式要求覆盖同名对象时调用，用于让转储脚本可以重复导入。
+    fn export_table_drop_sql(
+        &self,
+        _database: &str,
+        _schema: Option<&str>,
+        _table: &str,
+    ) -> Option<String> {
+        None
     }
 
     /// Export statements that realign table-owned sequences with the exported data.
@@ -3042,6 +3083,7 @@ pub trait DatabasePlugin: Send + Sync {
                     return ParsedColumnType {
                         base_type,
                         length,
+                        length_unit: None,
                         scale,
                         enum_values: None,
                         is_unsigned,
@@ -3049,10 +3091,12 @@ pub trait DatabasePlugin: Send + Sync {
                     };
                 }
 
-                let length = params.trim().parse().ok();
+                // "50" 与 "50 CHAR" / "50 BYTE"（达梦/Oracle 的字符语义，#697）
+                let (length, length_unit) = parse_length_with_unit(params);
                 return ParsedColumnType {
                     base_type,
                     length,
+                    length_unit,
                     scale: None,
                     enum_values: None,
                     is_unsigned,
@@ -3068,6 +3112,7 @@ pub trait DatabasePlugin: Send + Sync {
                 .unwrap_or(type_str)
                 .to_string(),
             length: None,
+            length_unit: None,
             scale: None,
             enum_values: None,
             is_unsigned,
@@ -3603,27 +3648,121 @@ pub async fn default_export_data_with_progress(
     }
 }
 
+fn parsed_query_script_is_read_only(dialect: &dyn Dialect, sql: &str) -> Option<bool> {
+    let statements = Parser::parse_sql(dialect, sql).ok()?;
+    Some(!statements.is_empty() && statements.iter().all(is_query_stmt))
+}
+
 pub fn is_query_stmt(stmt: &Statement) -> bool {
-    matches!(
-        stmt,
-        Statement::Query(_)
-            | Statement::ShowTables { .. }
-            | Statement::ShowColumns { .. }
-            | Statement::ShowDatabases { .. }
-            | Statement::ShowFunctions { .. }
-            | Statement::ShowVariable { .. }
-            | Statement::ShowVariables { .. }
-            | Statement::ShowCreate { .. }
-            | Statement::ShowStatus { .. }
-            | Statement::ShowCollation { .. }
-            | Statement::ExplainTable { .. }
-            | Statement::Explain { .. }
-            | Statement::Pragma { .. }
-    )
+    match stmt {
+        Statement::Query(query) => is_read_only_query(query),
+        Statement::Explain {
+            analyze, statement, ..
+        } => !*analyze || is_query_stmt(statement),
+        Statement::Pragma { .. } => is_read_only_pragma(stmt),
+        Statement::ShowTables { .. }
+        | Statement::ShowColumns { .. }
+        | Statement::ShowDatabases { .. }
+        | Statement::ShowFunctions { .. }
+        | Statement::ShowVariable { .. }
+        | Statement::ShowVariables { .. }
+        | Statement::ShowCreate { .. }
+        | Statement::ShowStatus { .. }
+        | Statement::ShowCollation { .. }
+        | Statement::ExplainTable { .. } => true,
+        _ => false,
+    }
+}
+
+const READ_ONLY_PRAGMAS_WITH_ARGUMENTS: &[&str] = &[
+    "collation_list",
+    "compile_options",
+    "database_list",
+    "foreign_key_check",
+    "foreign_key_list",
+    "function_list",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "integrity_check",
+    "module_list",
+    "pragma_list",
+    "quick_check",
+    "table_info",
+    "table_list",
+    "table_xinfo",
+];
+
+fn is_read_only_pragma(stmt: &Statement) -> bool {
+    let Statement::Pragma { name, value, .. } = stmt else {
+        return false;
+    };
+    if value.is_none() {
+        return true;
+    }
+    let name = normalize_pragma_name(&name.to_string());
+    READ_ONLY_PRAGMAS_WITH_ARGUMENTS.contains(&name.as_str())
+}
+
+fn is_read_only_pragma_fallback(sql: &str) -> bool {
+    let sql = sql.trim();
+    let Some(prefix) = sql.get(.."PRAGMA".len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("PRAGMA") {
+        return false;
+    }
+    let Some(rest) = sql.get("PRAGMA".len()..) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let name_end = rest
+        .find(|ch: char| ch.is_whitespace() || matches!(ch, '(' | '='))
+        .unwrap_or(rest.len());
+    if name_end == rest.len() {
+        return true;
+    }
+    let name = normalize_pragma_name(&rest[..name_end]);
+    READ_ONLY_PRAGMAS_WITH_ARGUMENTS.contains(&name.as_str())
+}
+
+fn normalize_pragma_name(name: &str) -> String {
+    name.rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .trim_matches(|ch| matches!(ch, '"' | '\'' | '`' | '[' | ']'))
+        .to_ascii_lowercase()
+}
+
+fn is_read_only_query(query: &Query) -> bool {
+    let read_only_ctes = query.with.as_ref().is_none_or(|with| {
+        with.cte_tables
+            .iter()
+            .all(|cte| is_read_only_query(&cte.query))
+    });
+    read_only_ctes && is_read_only_query_body(&query.body)
+}
+
+fn is_read_only_query_body(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(_) | SetExpr::Values(_) | SetExpr::Table(_) => true,
+        SetExpr::Query(query) => is_read_only_query(query),
+        SetExpr::SetOperation { left, right, .. } => {
+            is_read_only_query_body(left) && is_read_only_query_body(right)
+        }
+        SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => false,
+    }
 }
 
 pub fn is_query_statement_fallback(sql: &str) -> bool {
-    let trimmed = sql.trim().to_uppercase();
+    let trimmed = sql.trim();
+    if trimmed
+        .get(.."PRAGMA".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PRAGMA"))
+    {
+        return is_read_only_pragma_fallback(trimmed);
+    }
+    let trimmed = trimmed.to_uppercase();
     trimmed.starts_with("SELECT")
         || trimmed.starts_with("SHOW")
         || trimmed.starts_with("DESC")
@@ -3631,7 +3770,6 @@ pub fn is_query_statement_fallback(sql: &str) -> bool {
         || trimmed.starts_with("EXPLAIN")
         || trimmed.starts_with("WITH")
         || trimmed.starts_with("TABLE")
-        || trimmed.starts_with("PRAGMA")
 }
 
 pub fn classify_stmt(stmt: &Statement) -> StatementType {
@@ -3984,7 +4122,8 @@ mod tests {
     use super::*;
     use crate::executor::{ExecResult, SqlErrorInfo};
     use crate::mysql::MySqlPlugin;
-    use sqlparser::dialect::MySqlDialect;
+    use crate::sqlite::SqlitePlugin;
+    use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
     use sqlparser::parser::Parser;
 
     // ==================== capabilities tests ====================
@@ -4407,6 +4546,54 @@ mod tests {
     fn test_is_query_stmt_delete() {
         let stmts = Parser::parse_sql(&MySqlDialect {}, "DELETE FROM users").unwrap();
         assert!(!is_query_stmt(&stmts[0]));
+    }
+
+    #[test]
+    fn test_is_query_stmt_rejects_data_modifying_cte() {
+        let stmts = Parser::parse_sql(
+            &PostgreSqlDialect {},
+            "WITH deleted AS (DELETE FROM users RETURNING id) SELECT id FROM deleted",
+        )
+        .unwrap();
+        assert!(!is_query_stmt(&stmts[0]));
+    }
+
+    #[test]
+    fn test_is_query_stmt_rejects_explained_write() {
+        let stmts =
+            Parser::parse_sql(&PostgreSqlDialect {}, "EXPLAIN ANALYZE DELETE FROM users").unwrap();
+        assert!(!is_query_stmt(&stmts[0]));
+    }
+
+    #[test]
+    fn test_is_query_stmt_distinguishes_read_and_write_pragmas() {
+        let read_pragma =
+            Parser::parse_sql(&SQLiteDialect {}, "PRAGMA table_info('users')").unwrap();
+        assert!(is_query_stmt(&read_pragma[0]));
+
+        let write_pragma =
+            Parser::parse_sql(&SQLiteDialect {}, "PRAGMA journal_mode = 'WAL'").unwrap();
+        assert!(!is_query_stmt(&write_pragma[0]));
+
+        let plugin = SqlitePlugin::new();
+        assert!(plugin.is_read_only_query_script("PRAGMA table_info(users)"));
+        assert!(!plugin.is_read_only_query_script("PRAGMA journal_mode = WAL"));
+        assert!(
+            !plugin.is_read_only_query_script(
+                "PRAGMA table_info(users); INSERT INTO users VALUES (1)"
+            )
+        );
+    }
+
+    #[test]
+    fn test_is_query_statement_requires_every_statement_to_be_read_only() {
+        let plugin = MySqlPlugin::new();
+
+        assert!(plugin.is_query_statement("SELECT 1; SELECT 2"));
+        assert!(!plugin.is_query_statement("SELECT 1; INSERT INTO users VALUES (1)"));
+        assert!(!plugin.is_read_only_query_script("SELECT 1; DELETE FROM users"));
+        assert!(!plugin.is_read_only_query_script("SELECT 1; DROP TABLE users"));
+        assert!(!plugin.is_read_only_query_script("SELECT FROM"));
     }
 
     // ==================== is_query_statement_fallback tests ====================

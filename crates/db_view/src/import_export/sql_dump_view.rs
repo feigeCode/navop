@@ -3,8 +3,9 @@ use gpui::{
     IntoElement, ParentElement, Render, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{
-    ActiveTheme, VirtualListScrollHandle,
+    ActiveTheme, Disableable, VirtualListScrollHandle,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
     input::{Input, InputState},
     v_flex, v_virtual_list,
@@ -27,8 +28,6 @@ use tokio::sync::mpsc;
 
 /// 「每条语句的数据行数」输入框宽度。
 const ROWS_PER_STATEMENT_INPUT_WIDTH: f32 = 120.0;
-/// 「授权角色」输入框宽度。
-const GRANT_ROLE_INPUT_WIDTH: f32 = 160.0;
 
 #[derive(Debug, Clone)]
 struct LogEntry {
@@ -47,8 +46,8 @@ pub struct SqlDumpView {
     supports_multi_row_values: bool,
     /// 每一条 INSERT 语句合并的数据行数，默认取上次导出时使用的值。
     rows_per_statement: Entity<InputState>,
-    /// 结构导出末尾追加 GRANT 的目标角色；留空表示不追加。
-    grant_role: Entity<InputState>,
+    /// 结构导出时先写 `DROP TABLE IF EXISTS`，便于导出脚本重复导入同一个库。
+    drop_tables: bool,
 
     logs: Entity<Vec<LogEntry>>,
     scroll_handle: VirtualListScrollHandle,
@@ -101,10 +100,7 @@ impl SqlDumpView {
             rows_per_statement: cx.new(|cx| {
                 InputState::new(window, cx).default_value(rows_per_statement.to_string())
             }),
-            grant_role: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(AppSettings::current(cx).sql_export_grant_role.clone())
-            }),
+            drop_tables: false,
 
             logs: cx.new(|_| Vec::new()),
             scroll_handle: VirtualListScrollHandle::new(),
@@ -138,8 +134,8 @@ impl SqlDumpView {
         mode.includes_data()
     }
 
-    /// 「授权角色」只影响结构导出：数据导出不会创建对象，也不需要授权。
-    fn shows_grant_role(mode: SqlDumpMode) -> bool {
+    /// 「覆盖同名表」只影响结构导出：数据导出不会创建对象。
+    fn shows_drop_tables(mode: SqlDumpMode) -> bool {
         !matches!(mode, SqlDumpMode::DataOnly)
     }
 
@@ -205,12 +201,7 @@ impl SqlDumpView {
             });
         }
 
-        // 授权角色只影响结构导出；留空表示不追加 GRANT，仍记住上次输入。
-        let grant_role_input = self.grant_role.read(cx).value().trim().to_string();
-        let grant_role = (!grant_role_input.is_empty()).then_some(grant_role_input.clone());
-        AppSettings::update_and_save(cx, |settings| {
-            settings.sql_export_grant_role = grant_role_input;
-        });
+        let drop_tables = self.drop_tables;
 
         self.is_running.update(cx, |r, cx| {
             *r = true;
@@ -352,7 +343,7 @@ impl SqlDumpView {
                 where_clause: None,
                 limit: None,
                 rows_per_statement,
-                grant_role: grant_role.clone(),
+                drop_tables,
                 csv_config: None,
             };
 
@@ -600,7 +591,7 @@ impl Clone for SqlDumpView {
             mode: self.mode,
             supports_multi_row_values: self.supports_multi_row_values,
             rows_per_statement: self.rows_per_statement.clone(),
-            grant_role: self.grant_role.clone(),
+            drop_tables: self.drop_tables,
             logs: self.logs.clone(),
             scroll_handle: self.scroll_handle.clone(),
             processed_records: self.processed_records.clone(),
@@ -686,7 +677,7 @@ impl Render for SqlDumpView {
                                 ),
                         )
                     })
-                    .when(Self::shows_grant_role(self.mode), |this| {
+                    .when(Self::shows_drop_tables(self.mode), |this| {
                         this.child(
                             h_flex()
                                 .gap_2()
@@ -695,12 +686,16 @@ impl Render for SqlDumpView {
                                     div()
                                         .w_24()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(t!("SqlDump.grant_role").to_string()),
+                                        .child(t!("SqlDump.drop_tables").to_string()),
                                 )
                                 .child(
-                                    Input::new(&self.grant_role)
+                                    Checkbox::new("sql-dump-drop-tables")
+                                        .checked(self.drop_tables)
                                         .disabled(is_running)
-                                        .w(px(GRANT_ROLE_INPUT_WIDTH)),
+                                        .on_click(cx.listener(|this, checked, _, cx| {
+                                            this.drop_tables = *checked;
+                                            cx.notify();
+                                        })),
                                 ),
                         )
                     }),
