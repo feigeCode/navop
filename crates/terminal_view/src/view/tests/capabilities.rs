@@ -792,7 +792,7 @@ fn playback_mouse_reporting_is_rejected_before_report_side_effects() {
         "pub(super) fn try_report_mouse_button",
         "pub(super) fn write_mouse_button_report",
         "if !self.accepts_live_terminal_input(cx)",
-        "self.terminal_frame_snapshot.mode",
+        "self.live_term_mode(cx)",
         "terminal mouse reporting",
     );
     assert_function_guard_precedes(

@@ -235,7 +235,7 @@ impl TerminalView {
                     PendingTerminalSelectionAction::Clear,
                     cx,
                 );
-                if sgr_mouse_mode_enabled(self.terminal_frame_snapshot.mode) {
+                if sgr_mouse_mode_enabled(self.live_term_mode(cx)) {
                     self.write_mouse_button_report(
                         MouseButton::Left,
                         pending.position,

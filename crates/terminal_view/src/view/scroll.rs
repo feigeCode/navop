@@ -50,7 +50,7 @@ impl TerminalView {
         self.scroll_lines_accumulated += delta_lines;
 
         let accepts_live_input = self.accepts_live_terminal_input(cx);
-        let mode = self.terminal_frame_snapshot.mode;
+        let mode = self.live_term_mode(cx);
         let lines = take_whole_scroll_lines(&mut self.scroll_lines_accumulated);
         tracing::debug!(
             target: "terminal.history_prompt",
@@ -179,7 +179,7 @@ impl TerminalView {
         {
             return false;
         }
-        let mode = self.terminal_frame_snapshot.mode;
+        let mode = self.live_term_mode(cx);
         if !mouse_reporting_enabled(mode) {
             return false;
         }
@@ -202,7 +202,7 @@ impl TerminalView {
         };
         let point = self.pixel_to_point(position, self.terminal_bounds, cx);
         let encoded = base | encode_mouse_modifiers(modifiers);
-        let mode = self.terminal_frame_snapshot.mode;
+        let mode = self.live_term_mode(cx);
         let Some(report) = mouse_button_report(
             encoded,
             point.column.0,
