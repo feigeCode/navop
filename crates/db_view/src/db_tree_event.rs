@@ -20,6 +20,7 @@ use gpui::{
     App, AppContext, AsyncApp, Context, Entity, ParentElement, PathPromptOptions, Styled,
     Subscription, Window, div, px,
 };
+use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::DialogButtonProps;
 use gpui_component::input::{Input, InputState};
 use gpui_component::{WindowExt, h_flex, notification::Notification, v_flex};
@@ -2060,11 +2061,27 @@ impl DatabaseEventHandler {
             InputState::new(window, cx)
                 .default_value(AppSettings::current(cx).create_database_grant_role.clone())
         });
+        let grant_enabled = cx.new(|cx| {
+            !AppSettings::current(cx)
+                .create_database_grant_role
+                .trim()
+                .is_empty()
+        });
+        editor_view.update(cx, |view, cx| {
+            view.bind_grant_source(
+                grant_enabled.clone(),
+                grant_role_input.clone(),
+                database_type.clone(),
+                window,
+                cx,
+            );
+        });
 
         let global_state_clone = global_state.clone();
         let connection_id_clone = connection_id.clone();
         let tree_view_clone = tree_view.clone();
         let grant_role_input_for_ok = grant_role_input.clone();
+        let grant_enabled_for_ok = grant_enabled.clone();
         let database_type_for_ok = database_type.clone();
 
         let editor_view_for_ok = editor_view.clone();
@@ -2075,6 +2092,7 @@ impl DatabaseEventHandler {
             let tree_view_for_ok = tree_view_clone.clone();
             let panel = objects_panel.clone();
             let grant_role_input = grant_role_input_for_ok.clone();
+            let grant_enabled = grant_enabled_for_ok.clone();
             let database_type = database_type_for_ok.clone();
 
             dialog
@@ -2089,12 +2107,29 @@ impl DatabaseEventHandler {
                             h_flex()
                                 .gap_2()
                                 .items_center()
+                                .child({
+                                    let grant_enabled_for_click = grant_enabled.clone();
+                                    let editor_view_for_click = editor_view.clone();
+                                    Checkbox::new("create-db-grant")
+                                        .checked(*grant_enabled.read(_cx))
+                                        .on_click(move |checked, window, cx| {
+                                            grant_enabled_for_click
+                                                .update(cx, |value, _| *value = *checked);
+                                            editor_view_for_click.update(cx, |view, cx| {
+                                                view.refresh_grant_preview(window, cx);
+                                            });
+                                        })
+                                })
                                 .child(
                                     div()
                                         .text_sm()
-                                        .child(t!("DbTreeEvent.grant_role").to_string()),
+                                        .child(t!("DbTreeEvent.grant_enabled").to_string()),
                                 )
-                                .child(Input::new(&grant_role_input).w(px(280.0))),
+                                .child(
+                                    Input::new(&grant_role_input)
+                                        .w(px(240.0))
+                                        .disabled(!*grant_enabled.read(_cx)),
+                                ),
                         ),
                 )
                 .width(px(700.0))
@@ -2103,7 +2138,11 @@ impl DatabaseEventHandler {
                 .on_ok(move |_, _window, cx| {
                     let sql = editor_view_ok.read(cx).get_sql(cx);
                     let database_name = editor_view_ok.read(cx).get_database_name(cx);
-                    let grant_role = grant_role_input.read(cx).value().trim().to_string();
+                    let grant_role = if *grant_enabled.read(cx) {
+                        grant_role_input.read(cx).value().trim().to_string()
+                    } else {
+                        String::new()
+                    };
                     if sql.trim().is_empty() {
                         editor_view_ok.update(cx, |view, cx| {
                             view.set_save_error(t!("DbTreeEvent.sql_empty").to_string(), cx);

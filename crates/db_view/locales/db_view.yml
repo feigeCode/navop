@@ -2235,6 +2235,10 @@ DbTreeEvent:
     en: Database created successfully
     zh-CN: 数据库创建成功
     zh-HK: 資料庫建立成功
+  grant_enabled:
+    en: "Grant privileges after creation"
+    zh-CN: "建库后自动授权"
+    zh-HK: "建立資料庫後自動授權"
   grant_role:
     en: "Grant to role (optional):"
     zh-CN: "授权角色（可选）:"
@@ -3203,6 +3207,10 @@ EditorView:
     en: SQL Preview
     zh-CN: SQL 预览
     zh-HK: SQL 預覽
+  grant_preview_header:
+    en: "The statements below run automatically against the new database after creation (shown as comments so this preview is never executed):"
+    zh-CN: "以下授权语句会在建库成功后连接到新库自动执行（这里以注释展示，不会在本库执行）："
+    zh-HK: "以下授權語句會在建立資料庫成功後連線到新資料庫自動執行（這裡以註解展示，不會在本資料庫執行）："
 DatabaseToolbar:
   show_objects:
     en: Show
