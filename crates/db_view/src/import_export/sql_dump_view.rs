@@ -514,7 +514,7 @@ impl SqlDumpView {
                                 l.push(LogEntry {
                                     table: "".to_string(),
                                     message: format!(
-                                        "Export completed: {} rows in {}ms",
+                                        "Export finished: {} rows in {}ms",
                                         total_rows, elapsed_ms
                                     ),
                                 });
@@ -529,6 +529,25 @@ impl SqlDumpView {
 
             let result = export_handle.await;
 
+            // 流式导出在收尾时才知道是否完整；失败时给已写入的文件补一条标记。
+            let incomplete_errors = match &result {
+                Ok(result) if !result.success => {
+                    if file_created {
+                        let marker = format!(
+                            "-- EXPORT INCOMPLETE: {} error(s); this dump is not complete\n",
+                            result.errors.len()
+                        );
+                        let _ = Self::append_dump_chunk(
+                            &file_path_for_write,
+                            &marker,
+                            &mut file_created,
+                        );
+                    }
+                    result.errors.len() as u32
+                }
+                _ => 0,
+            };
+
             let _ = cx.update(|cx| {
                 is_running.update(cx, |r, cx| {
                     *r = false;
@@ -540,13 +559,30 @@ impl SqlDumpView {
                 });
 
                 match result {
-                    Ok(_) => {
-                        if file_created {
+                    Ok(result) => {
+                        if result.success {
+                            if file_created {
+                                logs.update(cx, |l, cx| {
+                                    l.push(LogEntry {
+                                        table: "".to_string(),
+                                        message: format!("File saved: {}", full_path.display()),
+                                    });
+                                    cx.notify();
+                                });
+                            }
+                        } else {
                             logs.update(cx, |l, cx| {
                                 l.push(LogEntry {
                                     table: "".to_string(),
-                                    message: format!("File saved: {}", full_path.display()),
+                                    message: format!(
+                                        "Export incomplete: {} error(s); the file is not a complete dump.",
+                                        result.errors.len()
+                                    ),
                                 });
+                                cx.notify();
+                            });
+                            error_count.update(cx, |e, cx| {
+                                *e += incomplete_errors;
                                 cx.notify();
                             });
                         }

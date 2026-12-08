@@ -410,6 +410,94 @@ fn test_config() -> DbConnectionConfig {
     }
 }
 
+/// 所有查询都失败的连接：用来验证导出失败时结果不再谎报成功。
+struct FailingQueryConnection {
+    config: DbConnectionConfig,
+}
+
+impl FailingQueryConnection {
+    fn new() -> Self {
+        Self {
+            config: test_config(),
+        }
+    }
+}
+
+#[async_trait]
+impl DbConnection for FailingQueryConnection {
+    fn config(&self) -> &DbConnectionConfig {
+        &self.config
+    }
+
+    fn set_config_database(&mut self, database: Option<String>) {
+        self.config.database = database;
+    }
+
+    async fn connect(&mut self) -> std::result::Result<(), DbError> {
+        Ok(())
+    }
+
+    async fn disconnect(&mut self) -> std::result::Result<(), DbError> {
+        Ok(())
+    }
+
+    async fn execute(
+        &self,
+        _plugin: &dyn DatabasePlugin,
+        _script: &str,
+        _options: ExecOptions,
+    ) -> std::result::Result<Vec<SqlResult>, DbError> {
+        Ok(Vec::new())
+    }
+
+    async fn query(&self, _query: &str) -> std::result::Result<SqlResult, DbError> {
+        Err(DbError::query("metadata query failed"))
+    }
+
+    async fn current_database(&self) -> std::result::Result<Option<String>, DbError> {
+        Ok(Some("app".to_string()))
+    }
+
+    async fn switch_database(&self, _database: &str) -> std::result::Result<(), DbError> {
+        Ok(())
+    }
+
+    async fn execute_streaming(
+        &self,
+        _plugin: &dyn DatabasePlugin,
+        _source: SqlSource,
+        _options: ExecOptions,
+        _sender: mpsc::Sender<StreamingProgress>,
+    ) -> std::result::Result<(), DbError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn sql_export_reports_failure_instead_of_claiming_success() {
+    let connection = FailingQueryConnection::new();
+    let config = ExportConfig {
+        database: "app".to_string(),
+        tables: vec!["users".to_string()],
+        ..ExportConfig::default()
+    };
+
+    let result = SqlFormatHandler
+        .export(&MySqlPlugin::new(), &connection, &config)
+        .await
+        .expect("部分失败仍应返回脚本，但 success 必须为 false");
+
+    assert!(!result.success);
+    assert!(!result.errors.is_empty());
+    assert!(
+        result
+            .output
+            .contains("-- Failed to export structure for users"),
+        "失败原因应写进脚本，实际输出:\n{}",
+        result.output
+    );
+}
+
 #[tokio::test]
 async fn sql_export_output_starts_with_database_header() {
     let connection = PagedConnection::new(Vec::new());
@@ -1222,4 +1310,22 @@ async fn sqlite_sql_export_round_trips_binary_bytes_and_preserves_hex_like_text(
         .disconnect()
         .await
         .expect("target SQLite should disconnect");
+}
+
+#[test]
+fn keyset_filter_sql_uses_row_constructor_for_composite_primary_keys() {
+    let single = vec![("id".to_string(), "\"id\"".to_string())];
+    assert_eq!(
+        keyset_filter_sql(&single, &["1000".to_string()]),
+        "\"id\" > 1000"
+    );
+
+    let composite = vec![
+        ("tenant".to_string(), "\"tenant\"".to_string()),
+        ("id".to_string(), "\"id\"".to_string()),
+    ];
+    assert_eq!(
+        keyset_filter_sql(&composite, &["1".to_string(), "'row-1'".to_string()]),
+        "(\"tenant\", \"id\") > (1, 'row-1')"
+    );
 }

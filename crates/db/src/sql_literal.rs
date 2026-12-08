@@ -8,6 +8,20 @@ pub(crate) fn quote_string(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// 把已经渲染好的 PostgreSQL 字符串字面量升级成 `E'...'`（导出专用）。
+///
+/// 非默认配置 `standard_conforming_strings=off` 时 `\` 是转义符，只双写单引号
+/// 会把数据里的反斜杠吃掉。只处理整体就是 `'...'` 的朴素字面量：数字、
+/// 布尔、`decode(...)`、`'...'::type` 等类型化输出保持原样。
+pub(crate) fn escape_postgres_export_literal(formatted: &str) -> String {
+    let bytes = formatted.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'\'' || bytes[bytes.len() - 1] != b'\'' {
+        return formatted.to_string();
+    }
+    let inner = &formatted[1..formatted.len() - 1];
+    format!("E'{}'", inner.replace('\\', "\\\\"))
+}
+
 pub(crate) fn parse_boolean(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "t" | "1" => Some(true),

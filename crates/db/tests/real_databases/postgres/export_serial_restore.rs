@@ -83,8 +83,9 @@ INSERT INTO "public"."{events}" (note) VALUES ('created'), ('updated');"#
         .expect("export schema dump");
 
     assert!(
-        dump.output
-            .contains(&format!("CREATE SEQUENCE IF NOT EXISTS {users}_id_seq")),
+        dump.output.contains(&format!(
+            "CREATE SEQUENCE IF NOT EXISTS \"public\".\"{users}_id_seq\""
+        )),
         "dump should create the serial sequence before the table:\n{}",
         dump.output
     );

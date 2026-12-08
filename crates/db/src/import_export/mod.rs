@@ -191,7 +191,13 @@ pub struct ImportResult {
 /// 导出结果
 #[derive(Debug, Clone)]
 pub struct ExportResult {
+    /// 只有全部表的结构、数据和序列状态都成功时才为 `true`。
+    ///
+    /// 部分失败时脚本仍然会返回（调用方可能已经流式写入文件），但文件不完整，
+    /// 调用方必须依据本字段决定是否把结果当作可用产物。
     pub success: bool,
+    /// 导出过程中的失败项，按发生顺序记录；`success == errors.is_empty()`。
+    pub errors: Vec<String>,
     pub output: String,
     pub rows_exported: u64,
     pub elapsed_ms: u128,

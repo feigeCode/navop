@@ -19,7 +19,9 @@ use crate::manifest_helpers::{
     schema_preference_fields, ssh_auth_options, ssh_auth_rules, ssh_enabled_rules, ssh_field,
     ssh_number_field, ssh_password_field, tab, yes_no_options,
 };
-use crate::plugin::{DatabasePlugin, DatabaseUserOperationRequest, SqlCompletionInfo};
+use crate::plugin::{
+    DatabasePlugin, DatabaseUserOperationRequest, SqlCompletionInfo, TableDdlExport,
+};
 use crate::plugin_manifest::{
     DatabaseActionId, DatabaseActionManifest, DatabaseActionPlacement, DatabaseActionToolbarScope,
     DatabaseCapabilities, DatabaseFormFieldType, DatabaseFormKind, DatabaseFormManifest,
@@ -622,6 +624,14 @@ fn postgres_routine_string_literal(value: &str) -> String {
     format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
 
+/// 布尔列在 legacy 投影里可能是 `t`/`true`，两种写法都当作真。
+fn postgres_metadata_bool(row: &[Option<String>], index: usize) -> bool {
+    matches!(
+        postgres_metadata_row_value(row, index).as_str(),
+        "t" | "true" | "TRUE"
+    )
+}
+
 fn postgres_metadata_row_value(row: &[Option<String>], index: usize) -> String {
     row.get(index)
         .and_then(|value| value.clone())
@@ -689,6 +699,55 @@ fn parse_postgres_foreign_keys(rows: Vec<Vec<Option<String>>>) -> Vec<ForeignKey
 }
 
 /// 从 `nextval('schema.seq'::regclass)` 形式的列默认值里取出序列引用。
+/// 取序列名的裸名部分，用于把 `public.orders_id_seq` 与 `orders_id_seq` 视为同一条序列。
+/// 导出的列是否需要在服务端 `::text`。
+///
+/// 只把编解码器能类型化还原的列排除在外；其余（xml/inet/cidr/interval/timetz/
+/// 几何/范围/数组/枚举/组合类型等）统一走文本，避免导出占位符。
+fn postgres_export_needs_text_cast(data_type: &str) -> bool {
+    // 数组仍然走文本：`format_type` 给的是 `text[]`，按方括号切开会误判成基础类型。
+    if data_type.contains('[') {
+        return true;
+    }
+    let base = data_type
+        .split(['(', '['])
+        .next()
+        .unwrap_or(data_type)
+        .trim()
+        .to_ascii_uppercase();
+    !matches!(
+        base.as_str(),
+        "BOOLEAN"
+            | "SMALLINT"
+            | "INTEGER"
+            | "BIGINT"
+            | "REAL"
+            | "DOUBLE PRECISION"
+            | "NUMERIC"
+            | "TEXT"
+            | "CHARACTER VARYING"
+            | "CHARACTER"
+            | "NAME"
+            | "TIMESTAMP WITHOUT TIME ZONE"
+            | "TIMESTAMP WITH TIME ZONE"
+            | "DATE"
+            | "TIME WITHOUT TIME ZONE"
+            | "BYTEA"
+            | "JSON"
+            | "JSONB"
+            | "UUID"
+            | "\"CHAR\""
+    )
+}
+
+fn sequence_bare_name(sequence: &str) -> &str {
+    sequence
+        .rsplit('.')
+        .next()
+        .unwrap_or(sequence)
+        .trim_matches('"')
+}
+
 fn postgres_sequence_reference_from_default(default: &str) -> Option<&str> {
     let reference = default.trim().strip_prefix("nextval('")?;
     let end = reference.find("'::regclass")?;
@@ -1533,6 +1592,917 @@ fn postgresql_action_manifest() -> DatabaseActionManifest {
             )
             .with_toolbar_scope(DatabaseActionToolbarScope::SelectedRow),
         ],
+    }
+}
+
+/// 序列结构元数据（不含当前值），用于导出完整的 `CREATE SEQUENCE`。
+#[derive(Debug, Clone)]
+struct PostgresSequenceMetadata {
+    schema: String,
+    name: String,
+    qualified_name: String,
+    data_type: String,
+    start_value: String,
+    increment_by: String,
+    min_value: String,
+    max_value: String,
+    cache_size: String,
+    cycle: bool,
+    owner_schema: Option<String>,
+    owner_table: Option<String>,
+    owner_column: Option<String>,
+}
+
+/// 列的真实 identity/生成列信息；`ColumnInfo` 不扩字段，导出时单独读取。
+#[derive(Debug, Default, Clone)]
+struct PostgresColumnAttributes {
+    /// `pg_attribute.attidentity`：`a` = ALWAYS，`d` = BY DEFAULT，空串 = 非 identity。
+    identity: String,
+    /// `pg_attribute.attgenerated`：`s` = STORED 生成列，空串 = 普通列。
+    generated: String,
+    generation_expression: Option<String>,
+}
+
+/// 表的分区/继承信息。
+#[derive(Debug, Clone, Default)]
+struct PostgresPartitionInfo {
+    /// 父表的 `PARTITION BY` 子句（`pg_get_partkeydef`）。
+    partition_key: Option<String>,
+    /// 子分区的 `FOR VALUES` 边界表达式。
+    partition_bound: Option<String>,
+    /// 子分区的父表 `(schema, table)`。
+    parent: Option<(String, String)>,
+}
+
+/// 单表 DDL 的三段结果，对应 `TableDdlExport`。
+#[derive(Debug, Clone, Default)]
+struct PostgresTableDdl {
+    create_sql: String,
+    /// 是否为分区子表：子表不单独创建数据/序列，DDL 需排在父表之后。
+    partition_child: bool,
+    /// 需要在灌数据前临时改成 BY DEFAULT 的 `GENERATED ALWAYS` identity 列。
+    always_identity_columns: Vec<String>,
+    foreign_key_sql: Vec<String>,
+}
+
+impl PostgresPlugin {
+    /// 读取 schema 内全部序列的结构与归属。
+    ///
+    /// 归属来自 `pg_depend`（`a` 自动 / `i` 内部依赖）：只有真正被某列拥有的
+    /// serial/identity 序列才该回写 `OWNED BY`，多列共享或独立序列不能抢归属。
+    async fn load_sequence_metadata(
+        &self,
+        connection: &dyn DbConnection,
+        schema_name: &str,
+    ) -> Result<Vec<PostgresSequenceMetadata>> {
+        let escaped_schema = schema_name.replace('\'', "''");
+        let sql = format!(
+            "SELECT \
+                n.nspname AS sequence_schema, \
+                c.relname AS sequence_name, \
+                format_type(s.seqtypid, NULL) AS data_type, \
+                s.seqstart::text AS start_value, \
+                s.seqincrement::text AS increment_by, \
+                s.seqmin::text AS min_value, \
+                s.seqmax::text AS max_value, \
+                s.seqcache::text AS cache_size, \
+                s.seqcycle AS cycle, \
+                owner_ns.nspname AS owner_schema, \
+                owner.relname AS owner_table, \
+                owner_attr.attname AS owner_column \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_catalog.pg_sequence s ON s.seqrelid = c.oid \
+             LEFT JOIN pg_catalog.pg_depend d \
+                ON d.classid = 'pg_class'::regclass \
+               AND d.objid = c.oid \
+               AND d.refclassid = 'pg_class'::regclass \
+               AND d.deptype IN ('a', 'i') \
+             LEFT JOIN pg_catalog.pg_class owner ON owner.oid = d.refobjid \
+             LEFT JOIN pg_catalog.pg_namespace owner_ns ON owner_ns.oid = owner.relnamespace \
+             LEFT JOIN pg_catalog.pg_attribute owner_attr \
+                ON owner_attr.attrelid = d.refobjid \
+               AND owner_attr.attnum = d.refobjsubid \
+             WHERE n.nspname = '{}' \
+               AND c.relkind = 'S' \
+             ORDER BY c.relname",
+            escaped_schema
+        );
+        let rows = match connection
+            .query(&sql)
+            .await
+            .map_err(|error| anyhow::anyhow!("Failed to export sequence metadata: {}", error))?
+        {
+            SqlResult::Query(result) => result.rows,
+            _ => return Err(anyhow::anyhow!("Unexpected sequence metadata result type")),
+        };
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let schema = postgres_metadata_row_value(&row, 0);
+                let name = postgres_metadata_row_value(&row, 1);
+                if schema.is_empty() || name.is_empty() {
+                    return None;
+                }
+                let owner_schema = postgres_metadata_row_value(&row, 9);
+                let owner_schema = (!owner_schema.is_empty()).then_some(owner_schema);
+                let owner_table = postgres_metadata_row_value(&row, 10);
+                let owner_table = (!owner_table.is_empty()).then_some(owner_table);
+                let owner_column = postgres_metadata_row_value(&row, 11);
+                let owner_column = (!owner_column.is_empty()).then_some(owner_column);
+                let owned = owner_table.is_some() && owner_column.is_some();
+                Some(PostgresSequenceMetadata {
+                    qualified_name: format!(
+                        "{}.{}",
+                        self.quote_identifier(&schema),
+                        self.quote_identifier(&name)
+                    ),
+                    data_type: postgres_metadata_row_value(&row, 2),
+                    start_value: postgres_metadata_row_value(&row, 3),
+                    increment_by: postgres_metadata_row_value(&row, 4),
+                    min_value: postgres_metadata_row_value(&row, 5),
+                    max_value: postgres_metadata_row_value(&row, 6),
+                    cache_size: postgres_metadata_row_value(&row, 7),
+                    cycle: postgres_metadata_row_value(&row, 8) == "t",
+                    owner_schema: owner_schema.filter(|_| owned),
+                    owner_table: owner_table.filter(|_| owned),
+                    owner_column: owner_column.filter(|_| owned),
+                    schema,
+                    name,
+                })
+            })
+            .collect())
+    }
+
+    /// 生成带完整参数的 `CREATE SEQUENCE`，保留原序列的边界与步长。
+    fn render_create_sequence(metadata: &PostgresSequenceMetadata) -> String {
+        format!(
+            "CREATE SEQUENCE IF NOT EXISTS {}\n AS {}\n START WITH {}\n INCREMENT BY {}\n MINVALUE {}\n MAXVALUE {}\n CACHE {}\n {}",
+            metadata.qualified_name,
+            metadata.data_type,
+            metadata.start_value,
+            metadata.increment_by,
+            metadata.min_value,
+            metadata.max_value,
+            metadata.cache_size,
+            if metadata.cycle { "CYCLE" } else { "NO CYCLE" }
+        )
+    }
+
+    /// identity 列的序列参数；语法与 CREATE SEQUENCE 相同但不带 `AS <type>`
+    /// （identity 序列的类型由列类型决定）。
+    fn render_identity_sequence_options(metadata: &PostgresSequenceMetadata) -> String {
+        format!(
+            "START WITH {} INCREMENT BY {} MINVALUE {} MAXVALUE {} CACHE {} {}",
+            metadata.start_value,
+            metadata.increment_by,
+            metadata.min_value,
+            metadata.max_value,
+            metadata.cache_size,
+            if metadata.cycle { "CYCLE" } else { "NO CYCLE" }
+        )
+    }
+
+    /// 在 schema 序列清单里按默认值里的引用查找序列。
+    ///
+    /// 默认值可能写成 `orders_id_seq`（走 search_path）或 `app.orders_id_seq`。
+    fn find_sequence_metadata<'a>(
+        items: &'a [PostgresSequenceMetadata],
+        reference: &str,
+        schema_name: &str,
+    ) -> Option<&'a PostgresSequenceMetadata> {
+        match reference.split_once('.') {
+            Some((schema, name)) => items
+                .iter()
+                .find(|item| item.schema == schema && item.name == name),
+            None => items
+                .iter()
+                .find(|item| item.schema == schema_name && item.name == reference),
+        }
+    }
+
+    /// 读取序列自身的 `last_value`/`is_called`，生成精确的 `setval` 语句。
+    ///
+    /// 这比按 `MAX(col)` 推断更可靠：空表但序列已推进、删除过大 ID、自定义
+    /// 起点、负数/递减序列都能原样恢复。
+    async fn sequence_state_setval_sql(
+        &self,
+        connection: &dyn DbConnection,
+        sequence: &str,
+    ) -> Option<String> {
+        let query = format!("SELECT last_value, is_called FROM {}", sequence);
+        let SqlResult::Query(result) = connection.query(&query).await.ok()? else {
+            return None;
+        };
+        let row = result.rows.first()?;
+        let last_value = postgres_metadata_row_value(row, 0);
+        if last_value.is_empty() {
+            return None;
+        }
+        let is_called = postgres_metadata_bool(row, 1);
+        Some(format!(
+            "SELECT pg_catalog.setval('{}', {}, {})",
+            sequence.replace('\'', "''"),
+            last_value,
+            is_called
+        ))
+    }
+
+    fn build_column_definition_with_attributes(
+        &self,
+        column: &ColumnInfo,
+        include_name: bool,
+        attributes: Option<&PostgresColumnAttributes>,
+        identity_sequence: Option<&PostgresSequenceMetadata>,
+    ) -> String {
+        let mut def = String::new();
+
+        if include_name {
+            def.push_str(&self.quote_identifier(&column.name));
+            def.push(' ');
+        }
+
+        def.push_str(&column.data_type);
+
+        let generated = attributes.is_some_and(|item| item.generated == "s");
+        let identity = attributes
+            .map(|item| item.identity.as_str())
+            .unwrap_or_default();
+        if generated {
+            // 生成列表达式由其他列计算，回放时既不能有 DEFAULT，也不能当普通列导数据。
+            if let Some(expression) =
+                attributes.and_then(|item| item.generation_expression.as_deref())
+            {
+                def.push_str(&format!(" GENERATED ALWAYS AS ({}) STORED", expression));
+            } else if column.is_auto_increment && column.default_value.is_none() {
+                def.push_str(" GENERATED BY DEFAULT AS IDENTITY");
+            }
+        } else if identity == "a" {
+            // 保留原始 GENERATED ALWAYS；导入时由 pre_data 临时降级、post_data 恢复。
+            def.push_str(" GENERATED ALWAYS AS IDENTITY");
+            if let Some(sequence) = identity_sequence {
+                def.push_str(&format!(
+                    " ({})",
+                    Self::render_identity_sequence_options(sequence)
+                ));
+            }
+        } else if identity == "d" {
+            def.push_str(" GENERATED BY DEFAULT AS IDENTITY");
+            if let Some(sequence) = identity_sequence {
+                def.push_str(&format!(
+                    " ({})",
+                    Self::render_identity_sequence_options(sequence)
+                ));
+            }
+        } else if column.is_auto_increment && column.default_value.is_none() {
+            def.push_str(" GENERATED BY DEFAULT AS IDENTITY");
+        }
+
+        if !column.is_nullable {
+            def.push_str(" NOT NULL");
+        }
+
+        if !generated {
+            if let Some(default) = &column.default_value {
+                def.push_str(&format!(
+                    " DEFAULT {}",
+                    Self::executable_default_for_type(&column.data_type, default)
+                ));
+            }
+        }
+
+        if column.is_primary_key {
+            def.push_str(" PRIMARY KEY");
+        }
+
+        def
+    }
+    /// 读取单表的分区/继承信息；查询失败或表不存在时返回 `None`，保持旧行为。
+    /// 导出自定义类型：enum → 范围 → 复合 → 域（后面的可能引用前面的）。
+    async fn export_schema_type_ddl(
+        &self,
+        connection: &dyn DbConnection,
+        schema: &str,
+    ) -> Vec<String> {
+        let schema = schema.replace('\'', "''");
+        let mut statements = self.export_enum_type_ddl(connection, &schema).await;
+        statements.extend(self.export_range_type_ddl(connection, &schema).await);
+        statements.extend(self.export_composite_type_ddl(connection, &schema).await);
+        statements.extend(self.export_domain_type_ddl(connection, &schema).await);
+        statements
+    }
+
+    async fn export_enum_type_ddl(
+        &self,
+        connection: &dyn DbConnection,
+        schema: &str,
+    ) -> Vec<String> {
+        let query = format!(
+            "SELECT n.nspname, t.typname, \
+                    string_agg(quote_literal(e.enumlabel), ', ' ORDER BY e.enumsortorder) \
+             FROM pg_catalog.pg_type t \
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+             JOIN pg_catalog.pg_enum e ON e.enumtypid = t.oid \
+             WHERE t.typtype = 'e' AND n.nspname = '{}' \
+             GROUP BY n.nspname, t.typname ORDER BY t.typname",
+            schema
+        );
+        let Ok(SqlResult::Query(result)) = connection.query(&query).await else {
+            return Vec::new();
+        };
+        result
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let labels = postgres_metadata_row_value(row, 2);
+                (!labels.is_empty()).then(|| {
+                    format!(
+                        "CREATE TYPE {} AS ENUM ({labels})",
+                        self.qualified_type_reference(row)
+                    )
+                })
+            })
+            .collect()
+    }
+
+    async fn export_range_type_ddl(
+        &self,
+        connection: &dyn DbConnection,
+        schema: &str,
+    ) -> Vec<String> {
+        let query = format!(
+            "SELECT n.nspname, t.typname, pg_catalog.format_type(r.rngsubtype, NULL) \
+             FROM pg_catalog.pg_type t \
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+             JOIN pg_catalog.pg_range r ON r.rngtypid = t.oid \
+             WHERE t.typtype = 'r' AND n.nspname = '{}' ORDER BY t.typname",
+            schema
+        );
+        let Ok(SqlResult::Query(result)) = connection.query(&query).await else {
+            return Vec::new();
+        };
+        result
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let subtype = postgres_metadata_row_value(row, 2);
+                (!subtype.is_empty()).then(|| {
+                    format!(
+                        "CREATE TYPE {} AS RANGE (subtype = {subtype})",
+                        self.qualified_type_reference(row)
+                    )
+                })
+            })
+            .collect()
+    }
+
+    async fn export_composite_type_ddl(
+        &self,
+        connection: &dyn DbConnection,
+        schema: &str,
+    ) -> Vec<String> {
+        let query = format!(
+            "SELECT n.nspname, t.typname, \
+                    string_agg(quote_ident(a.attname) || ' ' || \
+                               pg_catalog.format_type(a.atttypid, a.atttypmod), ', ' \
+                               ORDER BY a.attnum) \
+             FROM pg_catalog.pg_type t \
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+             JOIN pg_catalog.pg_class c ON c.oid = t.typrelid \
+             JOIN pg_catalog.pg_attribute a \
+                  ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
+             WHERE t.typtype = 'c' AND c.relkind = 'c' AND n.nspname = '{}' \
+             GROUP BY n.nspname, t.typname ORDER BY t.typname",
+            schema
+        );
+        let Ok(SqlResult::Query(result)) = connection.query(&query).await else {
+            return Vec::new();
+        };
+        result
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let attributes = postgres_metadata_row_value(row, 2);
+                (!attributes.is_empty()).then(|| {
+                    format!(
+                        "CREATE TYPE {} AS ({attributes})",
+                        self.qualified_type_reference(row)
+                    )
+                })
+            })
+            .collect()
+    }
+
+    async fn export_domain_type_ddl(
+        &self,
+        connection: &dyn DbConnection,
+        schema: &str,
+    ) -> Vec<String> {
+        let query = format!(
+            "SELECT n.nspname, t.typname, \
+                    pg_catalog.format_type(t.typbasetype, t.typtypmod), t.typnotnull, \
+                    pg_catalog.pg_get_expr(t.typdefaultbin, 0) AS domain_default, \
+                    (SELECT string_agg('CONSTRAINT ' || quote_ident(con.conname) || ' ' || \
+                                       pg_catalog.pg_get_constraintdef(con.oid), ' ' \
+                                       ORDER BY con.conname) \
+                     FROM pg_catalog.pg_constraint con \
+                     WHERE con.contypid = t.oid AND con.contype = 'c') AS domain_constraints \
+             FROM pg_catalog.pg_type t \
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+             WHERE t.typtype = 'd' AND n.nspname = '{}' ORDER BY t.typname",
+            schema
+        );
+        let Ok(SqlResult::Query(result)) = connection.query(&query).await else {
+            return Vec::new();
+        };
+        result
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let base_type = postgres_metadata_row_value(row, 2);
+                if base_type.is_empty() {
+                    return None;
+                }
+                let mut statement = format!(
+                    "CREATE DOMAIN {} AS {base_type}",
+                    self.qualified_type_reference(row)
+                );
+                if postgres_metadata_bool(row, 3) {
+                    statement.push_str(" NOT NULL");
+                }
+                let domain_default = postgres_metadata_row_value(row, 4);
+                if !domain_default.is_empty() {
+                    statement.push_str(" DEFAULT ");
+                    statement.push_str(&domain_default);
+                }
+                let constraints = postgres_metadata_row_value(row, 5);
+                if !constraints.is_empty() {
+                    statement.push(' ');
+                    statement.push_str(&constraints);
+                }
+                Some(statement)
+            })
+            .collect()
+    }
+
+    /// 把 `<schema, type>` 两列渲染成带引号的 `"schema"."type"`。
+    fn qualified_type_reference(&self, row: &[Option<String>]) -> String {
+        format!(
+            "{}.{}",
+            self.quote_identifier(&postgres_metadata_row_value(row, 0)),
+            self.quote_identifier(&postgres_metadata_row_value(row, 1))
+        )
+    }
+
+    async fn load_partition_info(
+        &self,
+        connection: &dyn DbConnection,
+        schema: &str,
+        table: &str,
+    ) -> Option<PostgresPartitionInfo> {
+        let query = format!(
+            "SELECT c.relkind, c.relispartition, \
+                    pg_get_partkeydef(c.oid) AS partition_key, \
+                    pg_get_expr(c.relpartbound, c.oid) AS partition_bound, \
+                    parent_ns.nspname AS parent_schema, \
+                    parent.relname AS parent_table \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             LEFT JOIN pg_catalog.pg_inherits i ON i.inhrelid = c.oid \
+             LEFT JOIN pg_catalog.pg_class parent ON parent.oid = i.inhparent \
+             LEFT JOIN pg_catalog.pg_namespace parent_ns ON parent_ns.oid = parent.relnamespace \
+             WHERE n.nspname = '{}' AND c.relname = '{}'",
+            schema.replace('\'', "''"),
+            table.replace('\'', "''")
+        );
+        let Ok(SqlResult::Query(result)) = connection.query(&query).await else {
+            return None;
+        };
+        let row = result.rows.first()?;
+        let partition_key =
+            Some(postgres_metadata_row_value(row, 2)).filter(|value| !value.is_empty());
+        let partition_bound =
+            Some(postgres_metadata_row_value(row, 3)).filter(|value| !value.is_empty());
+        let parent_schema = postgres_metadata_row_value(row, 4);
+        let parent_table = postgres_metadata_row_value(row, 5);
+        let parent = (!parent_schema.is_empty() && !parent_table.is_empty())
+            .then_some((parent_schema, parent_table));
+        Some(PostgresPartitionInfo {
+            partition_key,
+            partition_bound,
+            parent,
+        })
+    }
+
+    /// 读取 identity 种类与生成列表达式；查询失败时返回空表，退回旧行为。
+    async fn load_column_attributes(
+        &self,
+        connection: &dyn DbConnection,
+        schema: &str,
+        table: &str,
+    ) -> HashMap<String, PostgresColumnAttributes> {
+        let query = format!(
+            "SELECT a.attname AS column_name, \
+                    a.attidentity AS identity_kind, \
+                    a.attgenerated AS generated_kind, \
+                    pg_get_expr(ad.adbin, ad.adrelid) AS generation_expression \
+             FROM pg_catalog.pg_attribute a \
+             JOIN pg_catalog.pg_class t ON t.oid = a.attrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+             LEFT JOIN pg_catalog.pg_attrdef ad \
+                ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
+             WHERE n.nspname = '{}' AND t.relname = '{}' \
+               AND a.attnum > 0 AND NOT a.attisdropped",
+            schema.replace('\'', "''"),
+            table.replace('\'', "''")
+        );
+        let Ok(SqlResult::Query(result)) = connection.query(&query).await else {
+            return HashMap::new();
+        };
+        result
+            .rows
+            .into_iter()
+            .filter_map(|row| {
+                let name = postgres_metadata_row_value(&row, 0);
+                (!name.is_empty()).then(|| {
+                    (
+                        name,
+                        PostgresColumnAttributes {
+                            identity: postgres_metadata_row_value(&row, 1),
+                            generated: postgres_metadata_row_value(&row, 2),
+                            generation_expression: Some(postgres_metadata_row_value(&row, 3))
+                                .filter(|value| !value.is_empty()),
+                        },
+                    )
+                })
+            })
+            .collect()
+    }
+
+    async fn build_table_create_sql(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+        inline_foreign_keys: bool,
+    ) -> Result<PostgresTableDdl> {
+        let schema_name = schema.unwrap_or("public");
+        let escaped_schema = schema_name.replace('\'', "''");
+        let escaped_table = table.replace('\'', "''");
+        let columns = self
+            .list_columns(connection, database, Some(schema_name.to_string()), table)
+            .await?;
+        if columns.is_empty() {
+            return Ok(PostgresTableDdl::default());
+        }
+
+        let constraint_sql = format!(
+            "SELECT \
+                c.conname AS constraint_name, \
+                c.contype AS constraint_type, \
+                pg_get_constraintdef(c.oid, true) AS definition, \
+                referenced_ns.nspname AS referenced_schema, \
+                referenced.relname AS referenced_table \
+             FROM pg_catalog.pg_constraint c \
+             JOIN pg_catalog.pg_class t ON t.oid = c.conrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+             LEFT JOIN pg_catalog.pg_class referenced ON referenced.oid = c.confrelid \
+             LEFT JOIN pg_catalog.pg_namespace referenced_ns \
+                ON referenced_ns.oid = referenced.relnamespace \
+             WHERE n.nspname = '{}' \
+               AND t.relname = '{}' \
+               AND t.relkind IN ('r', 'p') \
+               AND c.contype IN ('p', 'u', 'c', 'f', 'x') \
+             ORDER BY \
+                CASE c.contype \
+                    WHEN 'p' THEN 0 \
+                    WHEN 'u' THEN 1 \
+                    WHEN 'c' THEN 2 \
+                    WHEN 'x' THEN 3 \
+                    WHEN 'f' THEN 4 \
+                    ELSE 5 \
+                END, \
+                c.conname",
+            escaped_schema, escaped_table
+        );
+        let constraints = match connection
+            .query(&constraint_sql)
+            .await
+            .map_err(|error| anyhow::anyhow!("Failed to export table constraints: {}", error))?
+        {
+            // 保留 legacy：SHOW CREATE 约束行整体交给外键/约束限定解析，暂不改动。
+            SqlResult::Query(result) => result
+                .rows
+                .into_iter()
+                .filter_map(|row| {
+                    let name = postgres_metadata_row_value(&row, 0);
+                    let constraint_type = postgres_metadata_row_value(&row, 1);
+                    let mut definition = postgres_metadata_row_value(&row, 2);
+                    if constraint_type == "f" {
+                        let referenced_schema = postgres_metadata_row_value(&row, 3);
+                        let referenced_table = postgres_metadata_row_value(&row, 4);
+                        if !referenced_schema.is_empty() && !referenced_table.is_empty() {
+                            let referenced_table = format!(
+                                "{}.{}",
+                                self.quote_identifier(&referenced_schema),
+                                self.quote_identifier(&referenced_table)
+                            );
+                            definition = qualify_postgres_foreign_key_reference(
+                                &definition,
+                                &referenced_table,
+                            );
+                        }
+                    }
+                    (!name.is_empty() && !definition.is_empty()).then_some((
+                        name,
+                        constraint_type,
+                        definition,
+                    ))
+                })
+                .collect::<Vec<_>>(),
+            _ => return Err(anyhow::anyhow!("Unexpected constraint result type")),
+        };
+
+        let table_comment_sql = format!(
+            "SELECT obj_description(t.oid, 'pg_class') AS export_table_comment \
+             FROM pg_catalog.pg_class t \
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+             WHERE n.nspname = '{}' \
+               AND t.relname = '{}'",
+            escaped_schema, escaped_table
+        );
+        let table_comment = match connection
+            .query(&table_comment_sql)
+            .await
+            .map_err(|error| anyhow::anyhow!("Failed to export table comment: {}", error))?
+        {
+            SqlResult::Query(result) => {
+                crate::metadata_read::metadata_text(&result, 0, 0, "utf8mb4")?
+            }
+            _ => return Err(anyhow::anyhow!("Unexpected table comment result type")),
+        };
+
+        let index_sql = format!(
+            "SELECT pg_get_indexdef(i.indexrelid, 0, true) AS index_definition \
+             FROM pg_catalog.pg_index i \
+             JOIN pg_catalog.pg_class t ON t.oid = i.indrelid \
+             JOIN pg_catalog.pg_class index_class ON index_class.oid = i.indexrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+             WHERE n.nspname = '{}' \
+               AND t.relname = '{}' \
+               AND t.relkind IN ('r', 'p') \
+               AND i.indisvalid \
+               AND i.indisready \
+               AND i.indislive \
+               AND NOT EXISTS ( \
+                    SELECT 1 \
+                    FROM pg_catalog.pg_constraint c \
+                    WHERE c.conindid = i.indexrelid \
+               ) \
+             ORDER BY index_class.relname",
+            escaped_schema, escaped_table
+        );
+        let indexes = match connection
+            .query(&index_sql)
+            .await
+            .map_err(|error| anyhow::anyhow!("Failed to export table indexes: {}", error))?
+        {
+            // 保留 legacy：SHOW CREATE 索引定义行整体交给表引用限定解析，暂不改动。
+            SqlResult::Query(result) => result
+                .rows
+                .into_iter()
+                .filter_map(|row| {
+                    row.first()
+                        .and_then(|value| value.clone())
+                        .map(|definition| {
+                            qualify_postgres_index_table_reference(
+                                definition.trim_end_matches(';'),
+                                &self.format_export_table_reference(
+                                    database,
+                                    Some(schema_name),
+                                    table,
+                                ),
+                            )
+                        })
+                        .filter(|definition| !definition.is_empty())
+                })
+                .collect::<Vec<_>>(),
+            _ => return Err(anyhow::anyhow!("Unexpected index result type")),
+        };
+
+        let table_ref = self.format_export_table_reference(database, Some(schema_name), table);
+        // serial 列的默认值是 nextval('...')，回放时序列必须先存在；identity 列
+        // 的序列由列定义自带，不需要这里补。
+        let partition = self
+            .load_partition_info(connection, schema_name, table)
+            .await;
+        let column_attributes = self
+            .load_column_attributes(connection, schema_name, table)
+            .await;
+
+        // 分区子表不重复建结构、导数据：父表的 CREATE 会带 PARTITION BY，
+        // 子表只用 PARTITION OF 补边界，数据随父表一起导出。
+        if let Some((parent_schema, parent_table)) =
+            partition.as_ref().and_then(|info| info.parent.clone())
+        {
+            let parent_ref =
+                self.format_export_table_reference(database, Some(&parent_schema), &parent_table);
+            let bound = partition
+                .as_ref()
+                .and_then(|info| info.partition_bound.as_deref())
+                .unwrap_or_default();
+            // `pg_get_expr(relpartbound)` 已经带上 `FOR VALUES`，不能再加一次。
+            let bound_clause = if bound
+                .trim_start()
+                .to_ascii_uppercase()
+                .starts_with("FOR VALUES")
+            {
+                bound.to_string()
+            } else {
+                format!("FOR VALUES {}", bound)
+            };
+            return Ok(PostgresTableDdl {
+                create_sql: format!(
+                    "CREATE TABLE {} PARTITION OF {} {}",
+                    table_ref, parent_ref, bound_clause
+                ),
+                partition_child: true,
+                ..PostgresTableDdl::default()
+            });
+        }
+
+        let (sequence_metadata, owner_verified) = match self
+            .load_sequence_metadata(connection, schema_name)
+            .await
+        {
+            Ok(metadata) => (metadata, true),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "failed to load PostgreSQL sequence metadata; exporting bare CREATE SEQUENCE"
+                );
+                (Vec::new(), false)
+            }
+        };
+        let mut sequences: Vec<(String, String, Option<PostgresSequenceMetadata>)> = Vec::new();
+        for column in &columns {
+            let Some(reference) = column
+                .default_value
+                .as_deref()
+                .and_then(postgres_sequence_reference_from_default)
+            else {
+                continue;
+            };
+            if sequences.iter().any(|(name, _, _)| name == reference) {
+                continue;
+            }
+            let metadata =
+                Self::find_sequence_metadata(&sequence_metadata, reference, schema_name).cloned();
+            let qualified_name = metadata
+                .as_ref()
+                .map(|item| item.qualified_name.clone())
+                .unwrap_or_else(|| reference.to_string());
+            sequences.push((qualified_name, column.name.clone(), metadata));
+        }
+
+        let mut always_identity_columns = Vec::new();
+        let mut definitions = columns
+            .iter()
+            .map(|column| {
+                let mut column_without_primary_key = column.clone();
+                column_without_primary_key.is_primary_key = false;
+                let attributes = column_attributes.get(&column.name);
+                if attributes.is_some_and(|item| item.identity == "a") {
+                    always_identity_columns.push(column.name.clone());
+                }
+                let identity_sequence = match attributes.map(|item| item.identity.as_str()) {
+                    Some("a") | Some("d") => sequence_metadata.iter().find(|item| {
+                        item.owner_schema.as_deref() == Some(schema_name)
+                            && item.owner_table.as_deref() == Some(table)
+                            && item.owner_column.as_deref() == Some(column.name.as_str())
+                    }),
+                    _ => None,
+                };
+                format!(
+                    "    {}",
+                    self.build_column_definition_with_attributes(
+                        &column_without_primary_key,
+                        true,
+                        attributes,
+                        identity_sequence,
+                    )
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let (foreign_key_constraints, inline_constraints): (Vec<_>, Vec<_>) = constraints
+            .into_iter()
+            .partition(|(_, constraint_type, _)| constraint_type == "f");
+        definitions.extend(inline_constraints.iter().map(|(name, _, definition)| {
+            format!(
+                "    CONSTRAINT {} {}",
+                self.quote_identifier(name),
+                definition
+            )
+        }));
+        if inline_foreign_keys {
+            definitions.extend(foreign_key_constraints.iter().map(|(name, _, definition)| {
+                format!(
+                    "    CONSTRAINT {} {}",
+                    self.quote_identifier(name),
+                    definition
+                )
+            }));
+        }
+
+        let mut statements = sequences
+            .iter()
+            .map(|(sequence, _, metadata)| {
+                metadata
+                    .as_ref()
+                    .map(Self::render_create_sequence)
+                    .unwrap_or_else(|| format!("CREATE SEQUENCE IF NOT EXISTS {}", sequence))
+            })
+            .collect::<Vec<_>>();
+        statements.push(
+            match partition
+                .as_ref()
+                .and_then(|info| info.partition_key.as_deref())
+            {
+                Some(partition_key) => format!(
+                    "CREATE TABLE {} (\n{}\n) PARTITION BY {}",
+                    table_ref,
+                    definitions.join(",\n"),
+                    partition_key
+                ),
+                None => format!(
+                    "CREATE TABLE {} (\n{}\n)",
+                    table_ref,
+                    definitions.join(",\n")
+                ),
+            },
+        );
+        // 序列归属关系决定 DROP TABLE 是否连带删除序列，也决定回放后 col_default
+        // 与序列的绑定；只有 pg_depend 证明属于当前列时才回写，避免多列共享或
+        // 独立序列被最后一个处理它的列抢走所有权。元数据查询失败时退回旧行为。
+        statements.extend(sequences.iter().filter_map(|(sequence, column, metadata)| {
+            let owned_here = metadata.as_ref().is_some_and(|item| {
+                item.owner_table.as_deref() == Some(table)
+                    && item.owner_column.as_deref() == Some(column.as_str())
+                    && item.owner_schema.as_deref() == Some(schema_name)
+            });
+            (!owner_verified || owned_here).then(|| {
+                format!(
+                    "ALTER SEQUENCE {} OWNED BY {}.{}",
+                    sequence,
+                    table_ref,
+                    self.quote_identifier(column)
+                )
+            })
+        }));
+        if let Some(comment) = table_comment {
+            statements.push(format!(
+                "COMMENT ON TABLE {} IS {}",
+                table_ref,
+                Self::comment_literal(&comment)
+            ));
+        }
+        statements.extend(columns.iter().filter_map(|column| {
+            column.comment.as_ref().map(|comment| {
+                format!(
+                    "COMMENT ON COLUMN {}.{} IS {}",
+                    table_ref,
+                    self.quote_identifier(&column.name),
+                    Self::comment_literal(comment)
+                )
+            })
+        }));
+        statements.extend(indexes);
+
+        // 外键放到数据之后执行，循环外键和任意建表顺序都能回放。
+        let foreign_key_sql = if inline_foreign_keys {
+            Vec::new()
+        } else {
+            foreign_key_constraints
+                .iter()
+                .map(|(name, _, definition)| {
+                    format!(
+                        "ALTER TABLE {} ADD CONSTRAINT {} {}",
+                        table_ref,
+                        self.quote_identifier(name),
+                        definition
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        Ok(PostgresTableDdl {
+            create_sql: statements.join(";\n"),
+            partition_child: false,
+            always_identity_columns,
+            foreign_key_sql,
+        })
     }
 }
 
@@ -3054,37 +4024,7 @@ impl DatabasePlugin for PostgresPlugin {
     }
 
     fn build_column_definition(&self, column: &ColumnInfo, include_name: bool) -> String {
-        let mut def = String::new();
-
-        if include_name {
-            def.push_str(&self.quote_identifier(&column.name));
-            def.push(' ');
-        }
-
-        def.push_str(&column.data_type);
-
-        // identity 列没有 default，序列由 PostgreSQL 内部维护；导出成 BY DEFAULT
-        // 才能回放带显式 id 的 INSERT（GENERATED ALWAYS 会拒绝显式写入）。
-        if column.is_auto_increment && column.default_value.is_none() {
-            def.push_str(" GENERATED BY DEFAULT AS IDENTITY");
-        }
-
-        if !column.is_nullable {
-            def.push_str(" NOT NULL");
-        }
-
-        if let Some(default) = &column.default_value {
-            def.push_str(&format!(
-                " DEFAULT {}",
-                Self::executable_default_for_type(&column.data_type, default)
-            ));
-        }
-
-        if column.is_primary_key {
-            def.push_str(" PRIMARY KEY");
-        }
-
-        def
+        self.build_column_definition_with_attributes(column, include_name, None, None)
     }
 
     async fn export_table_create_sql(
@@ -3094,214 +4034,62 @@ impl DatabasePlugin for PostgresPlugin {
         schema: Option<&str>,
         table: &str,
     ) -> Result<String> {
-        let schema_name = schema.unwrap_or("public");
-        let escaped_schema = schema_name.replace('\'', "''");
-        let escaped_table = table.replace('\'', "''");
-        let columns = self
-            .list_columns(connection, database, Some(schema_name.to_string()), table)
+        let ddl = self
+            .build_table_create_sql(connection, database, schema, table, true)
             .await?;
-        if columns.is_empty() {
-            return Ok(String::new());
-        }
+        let mut statements = vec![ddl.create_sql];
+        statements.extend(ddl.foreign_key_sql);
+        Ok(statements.join(";\n"))
+    }
 
-        let constraint_sql = format!(
-            "SELECT \
-                c.conname AS constraint_name, \
-                c.contype AS constraint_type, \
-                pg_get_constraintdef(c.oid, true) AS definition, \
-                referenced_ns.nspname AS referenced_schema, \
-                referenced.relname AS referenced_table \
-             FROM pg_catalog.pg_constraint c \
-             JOIN pg_catalog.pg_class t ON t.oid = c.conrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
-             LEFT JOIN pg_catalog.pg_class referenced ON referenced.oid = c.confrelid \
-             LEFT JOIN pg_catalog.pg_namespace referenced_ns \
-                ON referenced_ns.oid = referenced.relnamespace \
-             WHERE n.nspname = '{}' \
-               AND t.relname = '{}' \
-               AND t.relkind IN ('r', 'p') \
-               AND c.contype IN ('p', 'u', 'c', 'f', 'x') \
-             ORDER BY \
-                CASE c.contype \
-                    WHEN 'p' THEN 0 \
-                    WHEN 'u' THEN 1 \
-                    WHEN 'c' THEN 2 \
-                    WHEN 'x' THEN 3 \
-                    WHEN 'f' THEN 4 \
-                    ELSE 5 \
-                END, \
-                c.conname",
-            escaped_schema, escaped_table
-        );
-        let constraints = match connection
-            .query(&constraint_sql)
-            .await
-            .map_err(|error| anyhow::anyhow!("Failed to export table constraints: {}", error))?
-        {
-            // 保留 legacy：SHOW CREATE 约束行整体交给外键/约束限定解析，暂不改动。
-            SqlResult::Query(result) => result
-                .rows
-                .into_iter()
-                .filter_map(|row| {
-                    let name = postgres_metadata_row_value(&row, 0);
-                    let constraint_type = postgres_metadata_row_value(&row, 1);
-                    let mut definition = postgres_metadata_row_value(&row, 2);
-                    if constraint_type == "f" {
-                        let referenced_schema = postgres_metadata_row_value(&row, 3);
-                        let referenced_table = postgres_metadata_row_value(&row, 4);
-                        if !referenced_schema.is_empty() && !referenced_table.is_empty() {
-                            let referenced_table = format!(
-                                "{}.{}",
-                                self.quote_identifier(&referenced_schema),
-                                self.quote_identifier(&referenced_table)
-                            );
-                            definition = qualify_postgres_foreign_key_reference(
-                                &definition,
-                                &referenced_table,
-                            );
-                        }
-                    }
-                    (!name.is_empty() && !definition.is_empty()).then_some((name, definition))
-                })
-                .collect::<Vec<_>>(),
-            _ => return Err(anyhow::anyhow!("Unexpected constraint result type")),
-        };
-
-        let table_comment_sql = format!(
-            "SELECT obj_description(t.oid, 'pg_class') AS export_table_comment \
-             FROM pg_catalog.pg_class t \
-             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
-             WHERE n.nspname = '{}' \
-               AND t.relname = '{}'",
-            escaped_schema, escaped_table
-        );
-        let table_comment = match connection
-            .query(&table_comment_sql)
-            .await
-            .map_err(|error| anyhow::anyhow!("Failed to export table comment: {}", error))?
-        {
-            SqlResult::Query(result) => {
-                crate::metadata_read::metadata_text(&result, 0, 0, "utf8mb4")?
-            }
-            _ => return Err(anyhow::anyhow!("Unexpected table comment result type")),
-        };
-
-        let index_sql = format!(
-            "SELECT pg_get_indexdef(i.indexrelid, 0, true) AS index_definition \
-             FROM pg_catalog.pg_index i \
-             JOIN pg_catalog.pg_class t ON t.oid = i.indrelid \
-             JOIN pg_catalog.pg_class index_class ON index_class.oid = i.indexrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
-             WHERE n.nspname = '{}' \
-               AND t.relname = '{}' \
-               AND t.relkind IN ('r', 'p') \
-               AND i.indisvalid \
-               AND i.indisready \
-               AND i.indislive \
-               AND NOT EXISTS ( \
-                    SELECT 1 \
-                    FROM pg_catalog.pg_constraint c \
-                    WHERE c.conindid = i.indexrelid \
-               ) \
-             ORDER BY index_class.relname",
-            escaped_schema, escaped_table
-        );
-        let indexes = match connection
-            .query(&index_sql)
-            .await
-            .map_err(|error| anyhow::anyhow!("Failed to export table indexes: {}", error))?
-        {
-            // 保留 legacy：SHOW CREATE 索引定义行整体交给表引用限定解析，暂不改动。
-            SqlResult::Query(result) => result
-                .rows
-                .into_iter()
-                .filter_map(|row| {
-                    row.first()
-                        .and_then(|value| value.clone())
-                        .map(|definition| {
-                            qualify_postgres_index_table_reference(
-                                definition.trim_end_matches(';'),
-                                &self.format_export_table_reference(
-                                    database,
-                                    Some(schema_name),
-                                    table,
-                                ),
-                            )
-                        })
-                        .filter(|definition| !definition.is_empty())
-                })
-                .collect::<Vec<_>>(),
-            _ => return Err(anyhow::anyhow!("Unexpected index result type")),
-        };
-
+    async fn export_table_ddl(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<TableDdlExport> {
+        let ddl = self
+            .build_table_create_sql(connection, database, schema, table, false)
+            .await?;
+        let schema_name = schema.unwrap_or("public");
         let table_ref = self.format_export_table_reference(database, Some(schema_name), table);
-        // serial 列的默认值是 nextval('...')，回放时序列必须先存在；identity 列
-        // 的序列由列定义自带，不需要这里补。
-        let sequences = columns
-            .iter()
-            .filter_map(|column| {
-                postgres_sequence_reference_from_default(column.default_value.as_deref()?)
-                    .map(|sequence| (sequence.to_string(), column.name.clone()))
-            })
-            .collect::<Vec<_>>();
-        let mut definitions = columns
-            .iter()
-            .map(|column| {
-                let mut column_without_primary_key = column.clone();
-                column_without_primary_key.is_primary_key = false;
-                format!(
-                    "    {}",
-                    self.build_column_definition(&column_without_primary_key, true)
-                )
-            })
-            .collect::<Vec<_>>();
-        definitions.extend(constraints.into_iter().map(|(name, definition)| {
+        if ddl.partition_child {
+            // 子分区必须排在父表之后；放在 deferred_structure，由导入器在
+            // 所有表结构建完之后执行，早于任何数据写入。
+            return Ok(TableDdlExport {
+                pre_data: Vec::new(),
+                deferred_structure: vec![ddl.create_sql],
+                post_data: Vec::new(),
+            });
+        }
+        // GENERATED ALWAYS identity 会拒绝显式 id 的 INSERT：灌数据前临时
+        // 降为 BY DEFAULT，数据写完再恢复 ALWAYS，保真又不丢导入能力。
+        let mut pre_data = vec![ddl.create_sql];
+        pre_data.extend(ddl.always_identity_columns.iter().map(|column| {
             format!(
-                "    CONSTRAINT {} {}",
-                self.quote_identifier(&name),
-                definition
-            )
-        }));
-
-        let mut statements = sequences
-            .iter()
-            .map(|(sequence, _)| format!("CREATE SEQUENCE IF NOT EXISTS {}", sequence))
-            .collect::<Vec<_>>();
-        statements.push(format!(
-            "CREATE TABLE {} (\n{}\n)",
-            table_ref,
-            definitions.join(",\n")
-        ));
-        // 序列归属关系决定 DROP TABLE 是否连带删除序列，也决定回放后 col_default
-        // 与序列的绑定；缺失时 sequence 会变成游离对象。
-        statements.extend(sequences.iter().map(|(sequence, column)| {
-            format!(
-                "ALTER SEQUENCE {} OWNED BY {}.{}",
-                sequence,
+                "ALTER TABLE {} ALTER COLUMN {} SET GENERATED BY DEFAULT",
                 table_ref,
                 self.quote_identifier(column)
             )
         }));
-        if let Some(comment) = table_comment {
-            statements.push(format!(
-                "COMMENT ON TABLE {} IS {}",
-                table_ref,
-                Self::comment_literal(&comment)
-            ));
-        }
-        statements.extend(columns.iter().filter_map(|column| {
-            column.comment.as_ref().map(|comment| {
+        let mut post_data = ddl
+            .always_identity_columns
+            .iter()
+            .map(|column| {
                 format!(
-                    "COMMENT ON COLUMN {}.{} IS {}",
+                    "ALTER TABLE {} ALTER COLUMN {} SET GENERATED ALWAYS",
                     table_ref,
-                    self.quote_identifier(&column.name),
-                    Self::comment_literal(comment)
+                    self.quote_identifier(column)
                 )
             })
-        }));
-        statements.extend(indexes);
-
-        Ok(statements.join(";\n"))
+            .collect::<Vec<_>>();
+        post_data.extend(ddl.foreign_key_sql);
+        Ok(TableDdlExport {
+            pre_data,
+            deferred_structure: Vec::new(),
+            post_data,
+        })
     }
 
     fn export_table_drop_sql(
@@ -3316,6 +4104,160 @@ impl DatabasePlugin for PostgresPlugin {
         Some(format!("DROP TABLE IF EXISTS {} CASCADE", table_ref))
     }
 
+    async fn export_schema_objects_ddl(
+        &self,
+        connection: &dyn DbConnection,
+        _database: &str,
+        schema: &str,
+    ) -> Result<Vec<String>> {
+        Ok(self.export_schema_type_ddl(connection, schema).await)
+    }
+
+    fn export_uses_column_expressions(&self) -> bool {
+        true
+    }
+
+    async fn export_data_columns(
+        &self,
+        connection: &dyn DbConnection,
+        _database: &str,
+        schema: Option<&str>,
+        table: &str,
+        mut columns: Vec<ColumnInfo>,
+    ) -> Result<Vec<ColumnInfo>> {
+        let schema_name = schema.unwrap_or("public");
+        let attributes = self
+            .load_column_attributes(connection, schema_name, table)
+            .await;
+        columns.retain(|column| {
+            attributes
+                .get(&column.name)
+                .map(|attributes| attributes.generated != "s")
+                .unwrap_or(true)
+        });
+        Ok(columns)
+    }
+
+    fn export_select_expression(&self, column_identifier: &str, column: &ColumnInfo) -> String {
+        // 驱动对 xml/inet/interval/数组等类型只给出 `<type>` 占位符，导出前在服务端
+        // 转成文本才是真实值；文本形式对这些类型也是合法的输入字面量。
+        if postgres_export_needs_text_cast(&column.data_type) {
+            return format!("({})::text", column_identifier);
+        }
+        column_identifier.to_string()
+    }
+
+    async fn export_pagination_order_clause(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+        _columns: Option<&[String]>,
+    ) -> Result<String> {
+        let schema_name = schema.unwrap_or("public");
+        let Ok(columns) = self
+            .list_columns(connection, database, Some(schema_name.to_string()), table)
+            .await
+        else {
+            return Ok(String::new());
+        };
+        let primary_keys = columns
+            .iter()
+            .filter(|column| column.is_primary_key)
+            .map(|column| self.quote_identifier(&column.name))
+            .collect::<Vec<_>>();
+        if primary_keys.is_empty() {
+            // 没有主键时只能用物理行号；视图/外部表没有 ctid，交给外层按无排序处理。
+            return Ok(String::new());
+        }
+        Ok(format!(" ORDER BY {}", primary_keys.join(", ")))
+    }
+
+    async fn export_snapshot_connection(
+        &self,
+        connection: &dyn DbConnection,
+    ) -> Result<Option<Box<dyn DbConnection + Send + Sync>>> {
+        // 导出可能跑很久，快照必须用独立连接：会话连接还要给 UI 的其它查询用。
+        let config = connection.config().clone();
+        let snapshot = match self.create_connection(config).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!("could not open an export snapshot connection: {error}");
+                return Ok(None);
+            }
+        };
+        match snapshot
+            .query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await
+        {
+            Ok(_) => Ok(Some(snapshot)),
+            Err(error) => {
+                // 拿不到快照就退回普通分页，不能因此让整次导出失败。
+                tracing::warn!("could not start an export snapshot: {error}");
+                Ok(None)
+            }
+        }
+    }
+
+    async fn export_table_data_enabled(
+        &self,
+        connection: &dyn DbConnection,
+        _database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<bool> {
+        let schema_name = schema.unwrap_or("public");
+        let query = format!(
+            "SELECT c.relispartition \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = '{}' AND c.relname = '{}'",
+            schema_name.replace('\'', "''"),
+            table.replace('\'', "''")
+        );
+        let Ok(SqlResult::Query(result)) = connection.query(&query).await else {
+            return Ok(true);
+        };
+        let Some(row) = result.rows.first() else {
+            return Ok(true);
+        };
+        Ok(!postgres_metadata_bool(row, 0))
+    }
+
+    async fn export_table_skip_reason(
+        &self,
+        connection: &dyn DbConnection,
+        _database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<Option<String>> {
+        let query = format!(
+            "SELECT c.relkind \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = '{}' AND c.relname = '{}'",
+            schema.unwrap_or("public").replace('\'', "''"),
+            table.replace('\'', "''")
+        );
+        let Ok(SqlResult::Query(result)) = connection.query(&query).await else {
+            return Ok(None);
+        };
+        let relkind = result
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|value| value.as_deref());
+        if relkind == Some("f") {
+            return Ok(Some(
+                "foreign tables need their FDW server and user mapping, which are not part of a SQL dump; \
+                 recreate the server, user mapping and foreign table on the target database first"
+                    .to_string(),
+            ));
+        }
+        Ok(None)
+    }
+
     async fn export_table_sequence_sync_sql(
         &self,
         connection: &dyn DbConnection,
@@ -3327,25 +4269,73 @@ impl DatabasePlugin for PostgresPlugin {
         let columns = self
             .list_columns(connection, database, Some(schema_name.to_string()), table)
             .await?;
-        // 结构导出只创建空序列，序列当前值随数据走；回放后必须按实际最大值回写，
-        // 否则下一次 nextval 从起始值开始并撞上已有主键。
+        if columns.is_empty() {
+            return Ok(Vec::new());
+        }
         let table_ref = self.format_export_table_reference(database, Some(schema_name), table);
         let table_literal = table_ref.replace('\'', "''");
-        Ok(columns
-            .iter()
-            .filter(|column| column.is_auto_increment)
-            .map(|column| {
-                let column_ref = self.quote_identifier(&column.name);
-                let column_literal = column.name.replace('\'', "''");
-                format!(
-                    "SELECT pg_catalog.setval(pg_get_serial_sequence('{}', '{}'), \
-                     GREATEST(COALESCE(MAX({column_ref}), 0), 1), \
-                     COALESCE(MAX({column_ref}), 0) > 0) \
-                     FROM {}",
-                    table_literal, column_literal, table_ref
-                )
-            })
-            .collect())
+
+        // serial/identity 列的真实序列由 pg_get_serial_sequence 给出；普通
+        // DEFAULT nextval(...) 可能是多列共享或独立序列，只能从默认值里取。
+        let serial_query = format!(
+            "SELECT a.attname AS column_name, \
+                    pg_get_serial_sequence('{}', a.attname) AS sequence_name \
+             FROM pg_catalog.pg_attribute a \
+             WHERE a.attrelid = '{}'::regclass \
+               AND a.attnum > 0 \
+               AND NOT a.attisdropped \
+               AND pg_get_serial_sequence('{}', a.attname) IS NOT NULL",
+            table_literal, table_literal, table_literal
+        );
+        let mut owned_sequences: Vec<(String, String)> = Vec::new(); // (sequence, column)
+        match connection.query(&serial_query).await {
+            Ok(SqlResult::Query(result)) => {
+                for row in result.rows {
+                    let column = postgres_metadata_row_value(&row, 0);
+                    let sequence = postgres_metadata_row_value(&row, 1);
+                    if !column.is_empty() && !sequence.is_empty() {
+                        owned_sequences.push((sequence, column));
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "failed to resolve PostgreSQL serial sequences");
+            }
+        }
+        for column in &columns {
+            let Some(reference) = column
+                .default_value
+                .as_deref()
+                .and_then(postgres_sequence_reference_from_default)
+            else {
+                continue;
+            };
+            let already_listed = owned_sequences
+                .iter()
+                .any(|(sequence, _)| sequence_bare_name(sequence) == reference);
+            if !already_listed {
+                owned_sequences.push((reference.to_string(), column.name.clone()));
+            }
+        }
+
+        let mut statements = Vec::with_capacity(owned_sequences.len());
+        for (sequence, column) in owned_sequences {
+            if let Some(statement) = self.sequence_state_setval_sql(connection, &sequence).await {
+                statements.push(statement);
+                continue;
+            }
+            // 读不到序列当前值（权限不足/序列已丢失）时退回按数据最大值回写，
+            // 至少保证回放后第一次 nextval 不撞主键。
+            let column_ref = self.quote_identifier(&column);
+            statements.push(format!(
+                "SELECT pg_catalog.setval('{}', GREATEST(COALESCE(MAX({column_ref}), 0), 1), \
+                 COALESCE(MAX({column_ref}), 0) > 0) FROM {}",
+                sequence.replace('\'', "''"),
+                table_ref
+            ));
+        }
+        Ok(statements)
     }
 
     fn build_schema_grant_sql(&self, schema: Option<&str>, role: &str) -> Vec<String> {
@@ -3920,7 +4910,7 @@ ORDER BY rolname;"#
         config: &ExportConfig,
         progress_tx: Option<ExportProgressSender>,
     ) -> Result<ExportResult> {
-        crate::plugin::default_export_data_with_progress(self, connection, &config, progress_tx)
+        crate::plugin::default_export_data_with_progress(self, connection, config, progress_tx)
             .await
     }
 }
@@ -4431,6 +5421,28 @@ mod tests {
                 ]
             } else if query.contains("export_table_comment") {
                 vec![vec![Some("Customer's orders".to_string())]]
+            } else if query.contains("pg_catalog.pg_sequence") {
+                vec![vec![
+                    Some("public".to_string()),
+                    Some("orders_order_id_seq".to_string()),
+                    Some("bigint".to_string()),
+                    Some("1".to_string()),
+                    Some("1".to_string()),
+                    Some("1".to_string()),
+                    Some("9223372036854775807".to_string()),
+                    Some("1".to_string()),
+                    Some("f".to_string()),
+                    Some("public".to_string()),
+                    Some("orders".to_string()),
+                    Some("order_id".to_string()),
+                ]]
+            } else if query.contains("pg_get_serial_sequence") && query.contains("a.attname") {
+                vec![vec![
+                    Some("order_id".to_string()),
+                    Some("public.orders_order_id_seq".to_string()),
+                ]]
+            } else if query.starts_with("SELECT last_value, is_called FROM") {
+                vec![vec![Some("1000".to_string()), Some("t".to_string())]]
             } else {
                 return Err(DbError::query(format!(
                     "unexpected export DDL metadata query: {query}"
@@ -4942,11 +5954,13 @@ mod tests {
         // serial 列的默认值引用序列，序列必须先于 CREATE TABLE 创建；回放后还要把
         // 序列归属到表列，否则 DROP TABLE 会留下游离序列。
         assert!(
-            sql.starts_with("CREATE SEQUENCE IF NOT EXISTS orders_order_id_seq;"),
-            "serial 序列应在建表前创建，实际 DDL 开头为:\n{sql}"
+            sql.contains(
+                "CREATE SEQUENCE IF NOT EXISTS \"public\".\"orders_order_id_seq\"\n AS bigint\n START WITH 1\n INCREMENT BY 1\n MINVALUE 1\n"
+            ),
+            "serial 序列应在建表前按完整参数创建，实际 DDL 为:\n{sql}"
         );
         assert!(sql.contains(
-            r#"ALTER SEQUENCE orders_order_id_seq OWNED BY "public"."orders"."order_id""#
+            r#"ALTER SEQUENCE "public"."orders_order_id_seq" OWNED BY "public"."orders"."order_id""#
         ));
 
         let queries = connection.queries();
@@ -4970,6 +5984,31 @@ mod tests {
                 .iter()
                 .any(|query| query.contains("col_description"))
         );
+    }
+
+    #[tokio::test]
+    async fn postgres_export_table_ddl_defers_foreign_keys_until_after_data() {
+        let plugin = create_plugin();
+        let connection = ExportDdlMetadataConnection::new();
+
+        let ddl = plugin
+            .export_table_ddl(&connection, "app", None, "orders")
+            .await
+            .expect("export PostgreSQL table DDL");
+
+        let pre_data = ddl.pre_data.join(";\n");
+        assert!(pre_data.contains(r#"CREATE TABLE "public"."orders" ("#));
+        assert!(
+            !pre_data.contains("FOREIGN KEY"),
+            "外键必须推迟到数据之后，实际结构 DDL:\n{pre_data}"
+        );
+        // 非外键约束仍然内联在建表语句里。
+        assert!(pre_data.contains(r#"CONSTRAINT "orders_pkey" PRIMARY KEY"#));
+
+        let post_data = ddl.post_data.join(";\n");
+        assert!(post_data.contains(
+            r#"ALTER TABLE "public"."orders" ADD CONSTRAINT "fk_orders_customer" FOREIGN KEY (customer_id, part_id) REFERENCES "public"."customers"(id, part_id) ON UPDATE RESTRICT ON DELETE CASCADE"#
+        ));
     }
 
     #[test]
@@ -5012,6 +6051,80 @@ mod tests {
         );
     }
 
+    #[test]
+    fn postgres_generated_always_identity_is_preserved_with_sequence_options() {
+        let plugin = create_plugin();
+        let column = ColumnInfo {
+            name: "id".to_string(),
+            data_type: "bigint".to_string(),
+            is_nullable: false,
+            is_primary_key: false,
+            default_value: None,
+            comment: None,
+            charset: None,
+            collation: None,
+            is_auto_increment: true,
+        };
+        let attributes = PostgresColumnAttributes {
+            identity: "a".to_string(),
+            generated: String::new(),
+            generation_expression: None,
+        };
+        let sequence = PostgresSequenceMetadata {
+            schema: "public".to_string(),
+            name: "orders_id_seq".to_string(),
+            qualified_name: "\"public\".\"orders_id_seq\"".to_string(),
+            data_type: "bigint".to_string(),
+            start_value: "1".to_string(),
+            increment_by: "1".to_string(),
+            min_value: "1".to_string(),
+            max_value: "9223372036854775807".to_string(),
+            cache_size: "1".to_string(),
+            cycle: false,
+            owner_schema: Some("public".to_string()),
+            owner_table: Some("orders".to_string()),
+            owner_column: Some("id".to_string()),
+        };
+
+        // 原始 ALWAYS 语义必须保留；导入时靠 pre_data/post_data 临时降级与恢复。
+        assert_eq!(
+            r#""id" bigint GENERATED ALWAYS AS IDENTITY (START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1 NO CYCLE) NOT NULL"#,
+            plugin.build_column_definition_with_attributes(
+                &column,
+                true,
+                Some(&attributes),
+                Some(&sequence)
+            )
+        );
+    }
+
+    #[test]
+    fn postgres_generated_columns_render_stored_expression_without_default() {
+        let plugin = create_plugin();
+        let column = ColumnInfo {
+            name: "total".to_string(),
+            data_type: "numeric".to_string(),
+            is_nullable: true,
+            is_primary_key: false,
+            default_value: Some("0".to_string()),
+            comment: None,
+            charset: None,
+            collation: None,
+            is_auto_increment: false,
+        };
+        let attributes = PostgresColumnAttributes {
+            identity: String::new(),
+            generated: "s".to_string(),
+            generation_expression: Some("price * qty".to_string()),
+        };
+
+        // 生成列不能带 DEFAULT，表达式必须原样保留，否则回放会直接报错。
+        assert_eq!(
+            r#""total" numeric GENERATED ALWAYS AS (price * qty) STORED"#,
+            plugin.build_column_definition_with_attributes(&column, true, Some(&attributes), None)
+        );
+    }
+
     #[tokio::test]
     async fn postgres_export_table_sequence_sync_realigns_serial_sequences() {
         let plugin = create_plugin();
@@ -5024,8 +6137,7 @@ mod tests {
 
         assert_eq!(
             vec![
-                r#"SELECT pg_catalog.setval(pg_get_serial_sequence('"public"."orders"', 'order_id'), GREATEST(COALESCE(MAX("order_id"), 0), 1), COALESCE(MAX("order_id"), 0) > 0) FROM "public"."orders""#
-                    .to_string(),
+                r#"SELECT pg_catalog.setval('public.orders_order_id_seq', 1000, true)"#.to_string(),
             ],
             statements
         );

@@ -372,6 +372,12 @@ mod tests {
     /// macOS 上 /etc 与 /private/etc 是同一处：nsh 按文本比较根，只给
     /// canonical 文本会让页面读 /etc/hosts 判成未授权，所以清单里写的
     /// 原样路径必须保留。
+    ///
+    /// 只在 Unix 上跑：Windows 没有 `/etc/hosts` 这层符号链接语义，且
+    /// `/etc/hosts` 不是绝对路径，`expand_path` 会按 fail-closed 跳过；
+    /// Windows 的路径展开由 `windows_environment_paths_expand_without_
+    /// granting_unresolved_paths` 覆盖。
+    #[cfg(unix)]
     #[test]
     fn fs_root_keeps_authored_text_next_to_canonical() {
         let (capabilities, _) = granted(&view(&["fs:read:/etc/hosts"], &[]));

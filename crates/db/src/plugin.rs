@@ -395,6 +395,19 @@ fn routine_node(
     .with_metadata(metadata)
 }
 
+/// 单表结构导出的三段式 DDL。
+///
+/// `pre_data` 在导入数据之前执行（建表、建序列等），`deferred_structure` 在
+/// 全部表结构建完之后、灌数据之前执行（外键依赖之外的后续结构，例如分区子表），
+/// `post_data` 在全部表的数据写入之后执行（外键、identity 恢复等），从而支持
+/// 循环外键与任意建表顺序。
+#[derive(Debug, Default, Clone)]
+pub struct TableDdlExport {
+    pub pre_data: Vec<String>,
+    pub deferred_structure: Vec<String>,
+    pub post_data: Vec<String>,
+}
+
 /// Database plugin trait for supporting multiple database types
 #[async_trait]
 pub trait DatabasePlugin: Send + Sync {
@@ -2948,6 +2961,28 @@ pub trait DatabasePlugin: Send + Sync {
         )
     }
 
+    /// 单表 DDL 导出结果，按「数据前 / 数据后」分两段。
+    ///
+    /// 外键必须晚于所有被引用表存在的那一刻，而循环外键（A → B → A）没有任何
+    /// 拓扑序能满足内联 FK 的建表顺序。把外键放到 `post_data`，就能对所有表
+    /// 先建结构、再灌数据、最后补约束。`pre_data` 内各语句按顺序执行。
+    async fn export_table_ddl(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<TableDdlExport> {
+        let ddl = self
+            .export_table_create_sql(connection, database, schema, table)
+            .await?;
+        Ok(TableDdlExport {
+            pre_data: vec![ddl],
+            deferred_structure: Vec::new(),
+            post_data: Vec::new(),
+        })
+    }
+
     /// schema 级授权语句。
     ///
     /// 用于两处：SQL 结构导出末尾追加授权、新建数据库后自动给业务角色授权。
@@ -2967,6 +3002,103 @@ pub trait DatabasePlugin: Send + Sync {
         _table: &str,
     ) -> Option<String> {
         None
+    }
+
+    /// 导出 schema 级对象（自定义类型、域等）的 DDL，默认没有。
+    ///
+    /// SQL 导出会在所有表结构之前输出这些语句，保证引用自定义类型的表能回放。
+    async fn export_schema_objects_ddl(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: &str,
+    ) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// 导出数据时真正要写入的列（默认全部）。
+    ///
+    /// 生成列不能出现在 `INSERT` 的列清单里，目标库会直接拒绝；方言可以在这里剔除。
+    async fn export_data_columns(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<&str>,
+        _table: &str,
+        columns: Vec<ColumnInfo>,
+    ) -> Result<Vec<ColumnInfo>> {
+        Ok(columns)
+    }
+
+    /// 导出分页的 `SELECT` 是否按列展开（默认用 `*`）。
+    ///
+    /// 只有需要改写取值表达式的方言（例如把驱动不解码的类型转成文本）才返回 `true`；
+    /// 其余方言保持 `SELECT *`，避免为每张表多加一次元数据查询。
+    fn export_uses_column_expressions(&self) -> bool {
+        false
+    }
+
+    /// SQL 导出时取单列值的表达式。
+    ///
+    /// 驱动通常只对已知类型做类型化解码，其余类型会退化成占位符；方言可以把这些列
+    /// 在服务端转成文本再导出。默认原样引用列名。
+    fn export_select_expression(&self, column_identifier: &str, _column: &ColumnInfo) -> String {
+        column_identifier.to_string()
+    }
+
+    /// 导出分页用的稳定排序子句（含前导空格与 `ORDER BY`）。
+    ///
+    /// 导出按 OFFSET 逐页读取，没有排序时 PostgreSQL/MySQL 都不保证页间顺序，
+    /// 并发写入或计划切换会造成行重复或丢失。默认不加排序，由插件按主键等
+    /// 唯一列实现。
+    async fn export_pagination_order_clause(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<&str>,
+        _table: &str,
+        _columns: Option<&[String]>,
+    ) -> Result<String> {
+        Ok(String::new())
+    }
+
+    /// 为一整张表的数据导出建立一个一致性快照连接。
+    ///
+    /// 分页查询跨越多页，没有快照时并发写入会让行重复或丢失；返回的连接由导出
+    /// 流程独占使用（默认 [`None`]，表示直接在传入的连接上分页）。
+    async fn export_snapshot_connection(
+        &self,
+        _connection: &dyn DbConnection,
+    ) -> Result<Option<Box<dyn DbConnection + Send + Sync>>> {
+        Ok(None)
+    }
+
+    /// 该表的数据是否需要单独导出。
+    ///
+    /// 分区子表的数据随父表一起导出（父表查询已包含所有分区），单独导出会把
+    /// 同一行写两遍。默认所有表都导出数据。
+    async fn export_table_data_enabled(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<&str>,
+        _table: &str,
+    ) -> Result<bool> {
+        Ok(true)
+    }
+
+    /// 该对象为什么无法用 SQL dump 重建（`Some(reason)` 时跳过结构、数据与序列状态）。
+    ///
+    /// 典型是 PostgreSQL 外部表：没有 FDW 服务器和用户映射就建不出来，导出
+    /// `CREATE TABLE` 反而会在目标库造出一张名字相同的普通表。默认不跳过。
+    async fn export_table_skip_reason(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<&str>,
+        _table: &str,
+    ) -> Result<Option<String>> {
+        Ok(None)
     }
 
     /// Export statements that realign table-owned sequences with the exported data.

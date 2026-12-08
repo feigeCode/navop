@@ -101,6 +101,7 @@ async fn export_via_driver(
     );
     Ok(ExportResult {
         success: true,
+        errors: Vec::new(),
         output,
         rows_exported: total_rows,
         elapsed_ms,
