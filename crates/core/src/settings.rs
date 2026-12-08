@@ -1831,16 +1831,12 @@ pub struct AppSettings {
     /// Navicat 的「每条语句的数据行数」一致（100）。
     #[serde(default = "default_sql_export_rows_per_statement")]
     pub sql_export_rows_per_statement: usize,
-    /// 「导出 SQL 文件」窗口里「授权角色」参数的初始值（上次使用的角色名）。
+    /// 新建数据库对话框「建库后自动授权」开关的默认状态。
     ///
-    /// 留空表示导出结构时不追加 `GRANT` 语句；非空时会在每次导出时写回。
-    #[serde(default)]
-    pub sql_export_grant_role: String,
-    /// 新建数据库对话框里记住的授权角色；留空表示建库后不追加 GRANT。
-    ///
-    /// 建库成功后用于在该库里执行 schema 级授权，下次打开对话框时回填。
-    #[serde(default)]
-    pub create_database_grant_role: String,
+    /// 开启时建库成功后会把 public schema 的使用/建表权限授给与库同名的角色，
+    /// 下次打开对话框时沿用上次的选择。
+    #[serde(default = "default_create_database_grant_enabled")]
+    pub create_database_grant_enabled: bool,
     /// SQL 美化格式化设置
     #[serde(default)]
     pub sql_format: SqlFormatSettings,
@@ -2199,6 +2195,10 @@ fn default_sql_export_rows_per_statement() -> usize {
     DEFAULT_SQL_EXPORT_ROWS_PER_STATEMENT
 }
 
+fn default_create_database_grant_enabled() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -2308,8 +2308,7 @@ impl Default for AppSettings {
             table_show_column_comment: false,
             sql_query_max_rows: default_sql_query_max_rows(),
             sql_export_rows_per_statement: default_sql_export_rows_per_statement(),
-            sql_export_grant_role: String::new(),
-            create_database_grant_role: String::new(),
+            create_database_grant_enabled: default_create_database_grant_enabled(),
             sql_format: SqlFormatSettings::default(),
             custom_keybindings: HashMap::new(),
         }

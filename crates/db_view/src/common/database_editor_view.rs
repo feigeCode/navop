@@ -28,7 +28,6 @@ pub struct DatabaseEditorView {
     /// 追加到 SQL 预览末尾的授权注释块。
     grant_sql: Entity<String>,
     grant_enabled: Option<Entity<bool>>,
-    grant_role_input: Option<Entity<InputState>>,
     grant_database_type: Option<DatabaseType>,
     _subscriptions: Vec<Subscription>,
 }
@@ -95,7 +94,6 @@ impl DatabaseEditorView {
             base_sql,
             grant_sql,
             grant_enabled: None,
-            grant_role_input: None,
             grant_database_type: None,
             _subscriptions: vec![form_subscription],
         }
@@ -120,25 +118,46 @@ impl DatabaseEditorView {
             state.set_value(String::new(), window, cx);
         });
 
+        let grant_enabled = self
+            .grant_enabled
+            .as_ref()
+            .map(|enabled| *enabled.read(cx))
+            .unwrap_or(false);
+        let role = request.database_name.trim().to_string();
+
         let preview_task = Tokio::spawn_result(cx, async move {
             let plugin = db_manager.get_plugin(&database_type)?;
-            if is_edit_mode {
-                Ok(plugin.build_modify_database_sql(&request))
+            let sql = if is_edit_mode {
+                plugin.build_modify_database_sql(&request)
             } else {
-                plugin.build_create_database_sql_async(&request).await
-            }
+                plugin.build_create_database_sql_async(&request).await?
+            };
+            let grant = if is_edit_mode || !grant_enabled || role.is_empty() {
+                String::new()
+            } else {
+                let statements = plugin.build_schema_grant_sql(Some("public"), &role);
+                if statements.is_empty() {
+                    String::new()
+                } else {
+                    grant_preview_comment(&statements)
+                }
+            };
+            Ok((sql, grant))
         });
 
         cx.spawn(async move |_this, cx: &mut AsyncApp| {
-            let sql = preview_task
-                .await
-                .unwrap_or_else(|error| format!("-- Failed to build SQL preview: {error}"));
+            let (sql, grant) = preview_task.await.unwrap_or_else(|error| {
+                (
+                    format!("-- Failed to build SQL preview: {error}"),
+                    String::new(),
+                )
+            });
 
             let Some(window_id) = window_id else {
                 return;
             };
             let _ = cx.update_window(window_id, |_entity, window, cx| {
-                let grant = grant_sql.read(cx).clone();
+                grant_sql.update(cx, |current, _| *current = grant.clone());
                 base_sql.update(cx, |base, _| *base = sql.clone());
                 let preview = compose_preview(&sql, &grant);
                 sql_preview.update(cx, |state, cx| {
@@ -171,43 +190,26 @@ impl DatabaseEditorView {
         });
     }
 
-    /// 绑定「建库后自动授权」开关与角色输入，实时把授权语句以注释形式追加到 SQL 预览。
+    /// 绑定「建库后自动授权」开关，实时把授权语句以注释形式追加到 SQL 预览。
     pub fn bind_grant_source(
         &mut self,
         grant_enabled: Entity<bool>,
-        grant_role_input: Entity<InputState>,
         database_type: DatabaseType,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let subscription = cx.subscribe_in(
-            &grant_role_input,
-            window,
-            |this, _input, event: &InputEvent, window, cx| {
-                if let InputEvent::Change = event {
-                    this.refresh_grant_preview(window, cx);
-                    cx.notify();
-                }
-            },
-        );
-        self._subscriptions.push(subscription);
         self.grant_enabled = Some(grant_enabled);
-        self.grant_role_input = Some(grant_role_input);
         self.grant_database_type = Some(database_type);
         self.refresh_grant_preview(window, cx);
     }
 
-    /// 按当前开关与角色刷新预览末尾的授权注释块。
+    /// 按当前开关与库名刷新预览末尾的授权注释块。
     pub fn refresh_grant_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(grant_enabled) = self.grant_enabled.as_ref() else {
             return;
         };
         let enabled = *grant_enabled.read(cx);
-        let role = self
-            .grant_role_input
-            .as_ref()
-            .map(|input| input.read(cx).value().trim().to_string())
-            .unwrap_or_default();
+        let role = self.get_database_name(cx).trim().to_string();
         let text = if enabled && !role.is_empty() {
             let statements = self
                 .grant_database_type

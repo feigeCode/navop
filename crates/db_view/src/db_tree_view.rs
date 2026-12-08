@@ -2704,8 +2704,9 @@ impl DbTreeView {
         // 添加到 db_nodes
         self.db_nodes.insert(db_node_id.clone(), db_node.clone());
 
-        // 添加到连接节点的子节点列表
+        // 添加到连接节点的子节点列表；同一数据库可能被建库流程和刷新流程各加一次，先按 id 去重
         if let Some(conn_node) = self.db_nodes.get_mut(connection_id) {
+            conn_node.children.retain(|child| child.id != db_node_id);
             conn_node.children.push(db_node);
             conn_node.children.sort();
         }

@@ -349,44 +349,6 @@ impl FormatHandler for SqlFormatHandler {
             });
         }
 
-        // 结构导出收尾：按需追加授权语句，让目标角色在导入后能访问对象并继续
-        // 新建表/序列；只对结构导出有意义，角色留空时不追加。
-        if config.include_schema {
-            if let Some(role) = config
-                .grant_role
-                .as_deref()
-                .map(str::trim)
-                .filter(|role| !role.is_empty())
-            {
-                let statements = plugin.build_schema_grant_sql(config.schema.as_deref(), role);
-                if !statements.is_empty() {
-                    let mut grant_output = String::new();
-                    grant_output.push_str("-- Privileges for role ");
-                    // 角色名来自用户输入，只出现在注释行；换行会把后续语句挤进注释。
-                    grant_output.push_str(&role.replace(['\r', '\n'], " "));
-                    grant_output.push('\n');
-                    for statement in statements {
-                        grant_output.push_str(&statement);
-                        grant_output.push_str(";\n");
-                    }
-                    grant_output.push('\n');
-                    let progress_data = if is_streaming {
-                        std::mem::take(&mut grant_output)
-                    } else {
-                        grant_output.clone()
-                    };
-                    send_progress(ExportProgressEvent::DataExported {
-                        table: String::new(),
-                        rows: 0,
-                        data: progress_data,
-                    });
-                    if !is_streaming {
-                        output.push_str(&grant_output);
-                    }
-                }
-            }
-        }
-
         let elapsed_ms = start.elapsed().as_millis();
         send_progress(ExportProgressEvent::Finished {
             total_rows,

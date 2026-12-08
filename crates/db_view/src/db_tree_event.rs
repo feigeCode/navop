@@ -216,6 +216,27 @@ async fn grant_new_database(
     if statements.is_empty() {
         return None;
     }
+    // 约定给「与库同名的角色」授权；角色不存在时跳过，避免建库成功却弹授权失败。
+    let role_literal = role.replace('\'', "''");
+    let check_sql = format!("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = '{role_literal}'");
+    let role_exists = match global_state
+        .execute_single(cx, connection_id.to_string(), check_sql, None, None)
+        .await
+    {
+        Ok(SqlResult::Query(result)) => !result.rows.is_empty(),
+        Ok(SqlResult::Exec(_)) => true,
+        Ok(SqlResult::Error(error)) => return Some(error.message),
+        Err(error) => return Some(error.to_string()),
+    };
+    if !role_exists {
+        return Some(
+            t!(
+                "DbTreeEvent.create_database_grant_role_missing",
+                role = role
+            )
+            .to_string(),
+        );
+    }
     let script = statements
         .iter()
         .map(|statement| format!("{statement};"))
@@ -2056,31 +2077,15 @@ impl DatabaseEventHandler {
             cx,
         );
 
-        // 建库成功后是否顺手授权给业务角色；上次输入过的角色回填，方便连续建库。
-        let grant_role_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(AppSettings::current(cx).create_database_grant_role.clone())
-        });
-        let grant_enabled = cx.new(|cx| {
-            !AppSettings::current(cx)
-                .create_database_grant_role
-                .trim()
-                .is_empty()
-        });
+        // 建库成功后把 public 权限授给「与库同名」的角色；开关状态会被记住。
+        let grant_enabled = cx.new(|cx| AppSettings::current(cx).create_database_grant_enabled);
         editor_view.update(cx, |view, cx| {
-            view.bind_grant_source(
-                grant_enabled.clone(),
-                grant_role_input.clone(),
-                database_type.clone(),
-                window,
-                cx,
-            );
+            view.bind_grant_source(grant_enabled.clone(), database_type.clone(), window, cx);
         });
 
         let global_state_clone = global_state.clone();
         let connection_id_clone = connection_id.clone();
         let tree_view_clone = tree_view.clone();
-        let grant_role_input_for_ok = grant_role_input.clone();
         let grant_enabled_for_ok = grant_enabled.clone();
         let database_type_for_ok = database_type.clone();
 
@@ -2091,7 +2096,6 @@ impl DatabaseEventHandler {
             let global_state_for_ok = global_state_clone.clone();
             let tree_view_for_ok = tree_view_clone.clone();
             let panel = objects_panel.clone();
-            let grant_role_input = grant_role_input_for_ok.clone();
             let grant_enabled = grant_enabled_for_ok.clone();
             let database_type = database_type_for_ok.clone();
 
@@ -2124,11 +2128,6 @@ impl DatabaseEventHandler {
                                     div()
                                         .text_sm()
                                         .child(t!("DbTreeEvent.grant_enabled").to_string()),
-                                )
-                                .child(
-                                    Input::new(&grant_role_input)
-                                        .w(px(240.0))
-                                        .disabled(!*grant_enabled.read(_cx)),
                                 ),
                         ),
                 )
@@ -2139,7 +2138,7 @@ impl DatabaseEventHandler {
                     let sql = editor_view_ok.read(cx).get_sql(cx);
                     let database_name = editor_view_ok.read(cx).get_database_name(cx);
                     let grant_role = if *grant_enabled.read(cx) {
-                        grant_role_input.read(cx).value().trim().to_string()
+                        database_name.trim().to_string()
                     } else {
                         String::new()
                     };
@@ -2157,6 +2156,7 @@ impl DatabaseEventHandler {
                     let window_id = cx.active_window();
                     let panel = panel.clone();
                     let grant_role_for_spawn = grant_role.clone();
+                    let grant_enabled_saved = *grant_enabled.read(cx);
                     let database_type_for_spawn = database_type.clone();
 
                     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -2182,14 +2182,12 @@ impl DatabaseEventHandler {
                                     )
                                     .await;
                                     let state_for_refresh = global_state.clone();
-                                    let role_for_save = grant_role.clone();
+                                    let grant_enabled_for_save = grant_enabled_saved;
                                     let _ = cx.update_window(window_id, |_entity, window, cx| {
-                                        if !role_for_save.is_empty() {
-                                            AppSettings::update_and_save(cx, |settings| {
-                                                settings.create_database_grant_role =
-                                                    role_for_save.clone();
-                                            });
-                                        }
+                                        AppSettings::update_and_save(cx, |settings| {
+                                            settings.create_database_grant_enabled =
+                                                grant_enabled_for_save;
+                                        });
                                         window.close_dialog(cx);
                                         tree_view.update(cx, |tree, cx| {
                                             tree.add_database_to_selection(

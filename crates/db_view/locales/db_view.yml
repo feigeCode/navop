@@ -2239,10 +2239,10 @@ DbTreeEvent:
     en: "Grant privileges after creation"
     zh-CN: "建库后自动授权"
     zh-HK: "建立資料庫後自動授權"
-  grant_role:
-    en: "Grant to role (optional):"
-    zh-CN: "授权角色（可选）:"
-    zh-HK: "授權角色（可選）:"
+  create_database_grant_role_missing:
+    en: "Database created, but role %{role} does not exist; privileges were not granted."
+    zh-CN: "数据库创建成功，但角色 %{role} 不存在，已跳过授权。"
+    zh-HK: "資料庫建立成功，但角色 %{role} 不存在，已略過授權。"
   create_database_and_grant_success:
     en: "Database created and privileges granted to %{role}"
     zh-CN: "数据库创建成功，已授权给 %{role}"
@@ -3124,10 +3124,6 @@ SqlDump:
     en: "Rows per statement:"
     zh-CN: "每条语句的数据行数:"
     zh-HK: "每條語句的資料行數:"
-  grant_role:
-    en: "Grant to role:"
-    zh-CN: "授权角色:"
-    zh-HK: "授權角色:"
   drop_tables:
     en: "Drop existing tables"
     zh-CN: "覆盖同名表"
