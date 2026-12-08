@@ -602,6 +602,7 @@ impl DataExportView {
                 // SQL 格式，该参数不生效；保持默认值以免误以为这里可以配批量。
                 rows_per_statement: db::DEFAULT_ROWS_PER_INSERT_STATEMENT,
                 grant_role: None,
+                drop_tables: false,
                 csv_config,
             };
 

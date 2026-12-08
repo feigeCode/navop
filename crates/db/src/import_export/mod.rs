@@ -159,6 +159,10 @@ pub struct ExportConfig {
     /// 能访问 schema 内的表与序列，并继续新建对象。仅 [`DataFormat::Sql`]
     /// 且导出结构时生效；`None` 表示不追加。
     pub grant_role: Option<String>,
+    /// 结构导出时先在每张表前写 `DROP TABLE IF EXISTS`，让脚本可以重复导入。
+    ///
+    /// 仅 [`DataFormat::Sql`] 且导出结构时生效；默认关闭，避免误删目标库已有对象。
+    pub drop_tables: bool,
     pub csv_config: Option<CsvExportConfig>,
 }
 
@@ -176,6 +180,7 @@ impl Default for ExportConfig {
             limit: None,
             rows_per_statement: DEFAULT_ROWS_PER_INSERT_STATEMENT,
             grant_role: None,
+            drop_tables: false,
             csv_config: None,
         }
     }

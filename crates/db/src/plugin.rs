@@ -2948,12 +2948,25 @@ pub trait DatabasePlugin: Send + Sync {
         )
     }
 
-    /// SQL 结构导出末尾追加的授权语句。
+    /// schema 级授权语句。
     ///
+    /// 用于两处：SQL 结构导出末尾追加授权、新建数据库后自动给业务角色授权。
     /// 导入到新库后对象归执行导入的角色所有，业务角色需要显式授权才能访问，
     /// 这里按数据库方言生成 `GRANT`/默认权限语句。默认不产出语句。
-    fn build_export_grant_sql(&self, _schema: Option<&str>, _role: &str) -> Vec<String> {
+    fn build_schema_grant_sql(&self, _schema: Option<&str>, _role: &str) -> Vec<String> {
         Vec::new()
+    }
+
+    /// 结构导出时「先删同名表」的语句；`None` 表示该方言不支持。
+    ///
+    /// 仅在导出配置显式要求覆盖同名对象时调用，用于让转储脚本可以重复导入。
+    fn export_table_drop_sql(
+        &self,
+        _database: &str,
+        _schema: Option<&str>,
+        _table: &str,
+    ) -> Option<String> {
+        None
     }
 
     /// Export statements that realign table-owned sequences with the exported data.

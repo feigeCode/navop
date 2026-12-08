@@ -1239,6 +1239,18 @@ Table:
     en: Length
     zh-CN: 长度
     zh-HK: 長度
+  length_unit:
+    en: Length unit
+    zh-CN: 长度单位
+    zh-HK: 長度單位
+  length_unit_default:
+    en: Default
+    zh-CN: 默认
+    zh-HK: 預設
+  length_unit_char:
+    en: CHAR
+    zh-CN: CHAR
+    zh-HK: CHAR
   decimal_places:
     en: Decimal Places
     zh-CN: 小数位
@@ -2223,6 +2235,18 @@ DbTreeEvent:
     en: Database created successfully
     zh-CN: 数据库创建成功
     zh-HK: 資料庫建立成功
+  grant_role:
+    en: "Grant to role (optional):"
+    zh-CN: "授权角色（可选）:"
+    zh-HK: "授權角色（可選）:"
+  create_database_and_grant_success:
+    en: "Database created and privileges granted to %{role}"
+    zh-CN: "数据库创建成功，已授权给 %{role}"
+    zh-HK: "資料庫建立成功，已授權給 %{role}"
+  create_database_grant_failed:
+    en: "Database created, but granting privileges failed: %{error}"
+    zh-CN: "数据库创建成功，但授权失败: %{error}"
+    zh-HK: "資料庫建立成功，但授權失敗: %{error}"
   create_database_failed:
     en: "Failed to create database: %{error}"
     zh-CN: "创建数据库失败: %{error}"
@@ -2243,6 +2267,10 @@ DbTreeEvent:
     en: "Database %{name} closed"
     zh-CN: "数据库 %{name} 已关闭"
     zh-HK: "資料庫 %{name} 已關閉"
+  close_database_failed:
+    en: "Failed to close database: %{error}"
+    zh-CN: "关闭数据库失败: %{error}"
+    zh-HK: "關閉資料庫失敗: %{error}"
   confirm_delete_database_message:
     en: "Are you sure you want to delete database \"%{name}\"?"
     zh-CN: "确定要删除数据库 \"%{name}\" 吗？"
@@ -3096,6 +3124,10 @@ SqlDump:
     en: "Grant to role:"
     zh-CN: "授权角色:"
     zh-HK: "授權角色:"
+  drop_tables:
+    en: "Drop existing tables"
+    zh-CN: "覆盖同名表"
+    zh-HK: "覆蓋同名表"
   processed_records:
     en: "Processed records:"
     zh-CN: "已处理记录:"

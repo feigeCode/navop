@@ -1836,6 +1836,11 @@ pub struct AppSettings {
     /// 留空表示导出结构时不追加 `GRANT` 语句；非空时会在每次导出时写回。
     #[serde(default)]
     pub sql_export_grant_role: String,
+    /// 新建数据库对话框里记住的授权角色；留空表示建库后不追加 GRANT。
+    ///
+    /// 建库成功后用于在该库里执行 schema 级授权，下次打开对话框时回填。
+    #[serde(default)]
+    pub create_database_grant_role: String,
     /// SQL 美化格式化设置
     #[serde(default)]
     pub sql_format: SqlFormatSettings,
@@ -2304,6 +2309,7 @@ impl Default for AppSettings {
             sql_query_max_rows: default_sql_query_max_rows(),
             sql_export_rows_per_statement: default_sql_export_rows_per_statement(),
             sql_export_grant_role: String::new(),
+            create_database_grant_role: String::new(),
             sql_format: SqlFormatSettings::default(),
             custom_keybindings: HashMap::new(),
         }

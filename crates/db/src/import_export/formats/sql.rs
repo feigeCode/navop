@@ -220,6 +220,16 @@ impl FormatHandler for SqlFormatHandler {
                 {
                     Ok(schema_sql) => {
                         let mut schema_output = String::new();
+                        if config.drop_tables {
+                            if let Some(drop_sql) = plugin.export_table_drop_sql(
+                                &config.database,
+                                config.schema.as_deref(),
+                                table,
+                            ) {
+                                schema_output.push_str(&drop_sql);
+                                schema_output.push_str(";\n");
+                            }
+                        }
                         if !schema_sql.is_empty() {
                             schema_output.push_str("-- Table structure for ");
                             schema_output.push_str(table);
@@ -348,7 +358,7 @@ impl FormatHandler for SqlFormatHandler {
                 .map(str::trim)
                 .filter(|role| !role.is_empty())
             {
-                let statements = plugin.build_export_grant_sql(config.schema.as_deref(), role);
+                let statements = plugin.build_schema_grant_sql(config.schema.as_deref(), role);
                 if !statements.is_empty() {
                     let mut grant_output = String::new();
                     grant_output.push_str("-- Privileges for role ");
