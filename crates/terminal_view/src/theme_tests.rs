@@ -88,6 +88,31 @@ fn every_terminal_theme_entry_point_carries_window_opacity() {
 }
 
 #[test]
+fn terminal_background_is_painted_exactly_once() {
+    // 终端底色只能由 dock 根容器绘制一次。surface 与 TerminalElement 再各铺一层
+    // 同色半透明底时，窗口透明度会被 alpha 叠加成 1-(1-a)^3，看起来接近不透明。
+    let layout = include_str!("view/render_layout.rs");
+    let surface = include_str!("view/render_surface.rs");
+    let element = include_str!("terminal_element.rs");
+
+    assert_eq!(
+        1,
+        surface
+            .matches(".bg(self.current_theme.background)")
+            .count(),
+        "render_terminal_surface 不应再铺一层终端背景，只剩会话锁覆盖层需要挡住内容"
+    );
+    assert!(
+        !element.contains("paint_quad(fill(content_mask, self.custom_background))"),
+        "TerminalElement 不应整块重铺终端背景，cell 之外由父级背景透出"
+    );
+    assert!(
+        layout.contains(".bg(bg_color)"),
+        "render_tool_dock 根容器必须保留唯一的终端背景绘制"
+    );
+}
+
+#[test]
 fn unknown_terminal_theme_falls_back_to_application() {
     let app_theme = Theme::from(ThemeColor::dark().as_ref());
 
