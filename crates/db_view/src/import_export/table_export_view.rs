@@ -774,7 +774,7 @@ impl DataExportView {
                                 l.push(LogEntry {
                                     table: "".to_string(),
                                     message: t!(
-                                        "ImportExport.export_complete_summary",
+                                        "ImportExport.export_finished_summary",
                                         rows = total_rows,
                                         elapsed_ms = elapsed_ms
                                     )
@@ -792,6 +792,24 @@ impl DataExportView {
 
             let result = export_handle.await;
 
+            // 流式导出在收尾时才知道是否完整；失败时给已写入的文件补一条标记。
+            let incomplete_errors = match &result {
+                Ok(result) if !result.success => {
+                    if file_created {
+                        let marker = format!(
+                            "\n-- EXPORT INCOMPLETE: {} error(s); this dump is not complete\n",
+                            result.errors.len()
+                        );
+                        let _ = std::fs::OpenOptions::new()
+                            .append(true)
+                            .open(&file_path_for_write)
+                            .and_then(|mut f| f.write_all(marker.as_bytes()));
+                    }
+                    result.errors.len() as u32
+                }
+                _ => 0,
+            };
+
             let _ = cx.update(|cx| {
                 is_running.update(cx, |r, cx| {
                     *r = false;
@@ -803,17 +821,35 @@ impl DataExportView {
                 });
 
                 match result {
-                    Ok(_) => {
-                        if file_created {
+                    Ok(result) => {
+                        if result.success {
+                            if file_created {
+                                logs.update(cx, |l, cx| {
+                                    l.push(LogEntry {
+                                        table: "".to_string(),
+                                        message: t!(
+                                            "ImportExport.file_saved",
+                                            path = full_path.display()
+                                        )
+                                        .to_string(),
+                                    });
+                                    cx.notify();
+                                });
+                            }
+                        } else {
                             logs.update(cx, |l, cx| {
                                 l.push(LogEntry {
                                     table: "".to_string(),
                                     message: t!(
-                                        "ImportExport.file_saved",
-                                        path = full_path.display()
+                                        "ImportExport.export_incomplete_summary",
+                                        errors = result.errors.len()
                                     )
                                     .to_string(),
                                 });
+                                cx.notify();
+                            });
+                            error_count.update(cx, |e, cx| {
+                                *e += incomplete_errors;
                                 cx.notify();
                             });
                         }

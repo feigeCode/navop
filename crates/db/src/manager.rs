@@ -5232,6 +5232,7 @@ mod tests {
         ) -> anyhow::Result<ExportResult> {
             Ok(ExportResult {
                 success: true,
+                errors: Vec::new(),
                 output: String::new(),
                 rows_exported: 0,
                 elapsed_ms: 0,

@@ -2003,6 +2003,14 @@ ImportExport:
     en: "Export complete: %{rows} rows, %{elapsed_ms} ms"
     zh-CN: "导出完成: %{rows} 行, 耗时 %{elapsed_ms}ms"
     zh-HK: "匯出完成: %{rows} 行, 耗時 %{elapsed_ms}ms"
+  export_finished_summary:
+    en: "Export finished: %{rows} rows, %{elapsed_ms} ms"
+    zh-CN: "导出结束: %{rows} 行, 耗时 %{elapsed_ms}ms"
+    zh-HK: "匯出結束: %{rows} 行, 耗時 %{elapsed_ms}ms"
+  export_incomplete_summary:
+    en: "Export incomplete: %{errors} error(s). The file is not a complete dump."
+    zh-CN: "导出不完整: %{errors} 个错误，文件不是完整转储。"
+    zh-HK: "匯出不完整: %{errors} 個錯誤，檔案不是完整轉儲。"
   file_saved:
     en: "File saved: %{path}"
     zh-CN: "文件已保存: %{path}"

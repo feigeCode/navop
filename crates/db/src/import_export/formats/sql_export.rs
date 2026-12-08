@@ -13,6 +13,10 @@ use one_core::storage::DatabaseType;
 
 const SQL_EXPORT_PAGE_SIZE: usize = 1000;
 
+/// 单条 `INSERT ... VALUES` 的字节上限。行数上限管不住宽表大字段，超过这个量
+/// 就先落一条语句，避免一批数据在内存里无限膨胀。
+const MAX_INSERT_STATEMENT_BYTES: usize = 4 * 1024 * 1024;
+
 pub(super) async fn export_table_data_in_pages(
     plugin: &dyn DatabasePlugin,
     connection: &dyn DbConnection,
@@ -30,19 +34,100 @@ pub(super) async fn export_table_data_in_pages(
     let mut remaining = config.limit;
     let mut wrote_header = false;
     let mut schema_columns: Option<Vec<ColumnInfo>> = None;
+    // 列元数据用于给驱动不解码的类型生成文本取值表达式（见 `export_select_columns`），
+    // 并让方言剔除生成列等不可写入的列。
+    let column_meta = if plugin.export_uses_column_expressions() || config.columns.is_some() {
+        match plugin
+            .list_columns(connection, &config.database, config.schema.clone(), table)
+            .await
+        {
+            Ok(columns) => plugin
+                .export_data_columns(
+                    connection,
+                    &config.database,
+                    config.schema.as_deref(),
+                    table,
+                    columns,
+                )
+                .await
+                .ok(),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    // 每页独立 OFFSET 查询必须带稳定排序，否则并发写入或计划变化会让行重复/丢失。
+    let order_clause = plugin
+        .export_pagination_order_clause(
+            connection,
+            &config.database,
+            config.schema.as_deref(),
+            table,
+            config.columns.as_deref(),
+        )
+        .await
+        .unwrap_or_default();
+    // 有主键时用 keyset 游标翻页，深分页不再依赖 OFFSET。
+    let primary_keys: Vec<(String, String)> = column_meta
+        .as_deref()
+        .map(|meta| {
+            meta.iter()
+                .filter(|column| column.is_primary_key)
+                .map(|column| (column.name.clone(), plugin.quote_identifier(&column.name)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut keyset_literals: Option<Vec<String>> = None;
+    let mut keyset_active = false;
+    // 分页查询全部走这条连接：PostgreSQL 用独立连接开 READ ONLY 快照，
+    // 保证多页读到同一时刻的数据。
+    let snapshot = plugin
+        .export_snapshot_connection(connection)
+        .await
+        .ok()
+        .flatten();
+    let page_connection: &dyn DbConnection = snapshot
+        .as_deref()
+        .map(|connection| connection as &dyn DbConnection)
+        .unwrap_or(connection);
 
     loop {
         let Some(page_limit) = next_export_page_limit(remaining, rows_per_statement) else {
             break;
         };
-        let paginated_query =
-            export_page_select_sql(plugin, connection, config, table, page_limit, offset).await?;
-        let mut query_result = query_export_page(connection, &paginated_query).await?;
+        let keyset_filter = if keyset_active {
+            keyset_literals
+                .as_ref()
+                .map(|literals| keyset_filter_sql(&primary_keys, literals))
+        } else {
+            None
+        };
+        let page_offset = if keyset_active { 0 } else { offset };
+        let paginated_query = export_page_select_sql(
+            plugin,
+            page_connection,
+            ExportPageSelect {
+                config,
+                table,
+                page_limit,
+                offset: page_offset,
+                order_clause: &order_clause,
+                column_meta: column_meta.as_deref(),
+                keyset_filter: keyset_filter.as_deref(),
+            },
+        )
+        .await?;
+        let mut query_result = query_export_page(page_connection, &paginated_query).await?;
         if plugin.name() == DatabaseType::MySQL {
             if schema_columns.is_none() {
                 schema_columns = Some(
                     plugin
-                        .list_columns(connection, &config.database, config.schema.clone(), table)
+                        .list_columns(
+                            page_connection,
+                            &config.database,
+                            config.schema.clone(),
+                            table,
+                        )
                         .await?,
                 );
             }
@@ -76,11 +161,72 @@ pub(super) async fn export_table_data_in_pages(
         if rows_count < page_limit as u64 {
             break;
         }
+        if !primary_keys.is_empty() {
+            match export_keyset_literals(plugin, &query_result, &primary_keys) {
+                Ok(literals) => {
+                    keyset_literals = Some(literals);
+                    keyset_active = true;
+                }
+                // 拿不到主键字面量就退回 OFFSET 分页，本页已导出的行不会重复。
+                Err(_) => keyset_active = false,
+            }
+        }
         offset += page_limit;
         remaining = remaining.map(|limit| limit.saturating_sub(page_limit));
     }
 
+    if let Some(snapshot) = snapshot {
+        let _ = snapshot.query("COMMIT").await;
+    }
     Ok(total_rows)
+}
+
+/// keyset 游标条件：单列用 `pk > literal`，复合主键用行构造器比较。
+pub(super) fn keyset_filter_sql(primary_keys: &[(String, String)], literals: &[String]) -> String {
+    if primary_keys.len() == 1 {
+        return format!("{} > {}", primary_keys[0].1, literals[0]);
+    }
+    let columns = primary_keys
+        .iter()
+        .map(|(_, quoted)| quoted.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("({}) > ({})", columns, literals.join(", "))
+}
+
+/// 把一页最后一行的主键取成 SQL 字面量，作为下一页的游标。
+fn export_keyset_literals<P>(
+    plugin: &P,
+    query_result: &QueryResult,
+    primary_keys: &[(String, String)],
+) -> Result<Vec<String>>
+where
+    P: DatabasePlugin + ?Sized,
+{
+    let cells = ResultCells::new(query_result, "SQL")?;
+    let last_row = query_result
+        .rows
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| anyhow::anyhow!("keyset pagination requires a non-empty page"))?;
+    let context = InsertRenderContext {
+        plugin,
+        table_ident: "",
+        columns: &query_result.columns,
+        quoted_columns: "",
+        column_meta: &query_result.column_meta,
+        cells: &cells,
+    };
+    let mut literals = Vec::with_capacity(primary_keys.len());
+    for (name, _) in primary_keys {
+        let index = query_result
+            .columns
+            .iter()
+            .position(|column| column == name)
+            .ok_or_else(|| anyhow::anyhow!("primary key column {name} is missing from the page"))?;
+        literals.push(format_export_value(&context, last_row, index));
+    }
+    Ok(literals)
 }
 
 /// 计算下一页要取多少行。
@@ -110,42 +256,91 @@ where
     }
 }
 
+/// 单页取数的参数集合，避免 `export_page_select_sql` 参数过多。
+struct ExportPageSelect<'a> {
+    config: &'a ExportConfig,
+    table: &'a str,
+    page_limit: usize,
+    offset: usize,
+    order_clause: &'a str,
+    column_meta: Option<&'a [ColumnInfo]>,
+    keyset_filter: Option<&'a str>,
+}
+
 async fn export_page_select_sql(
     plugin: &dyn DatabasePlugin,
     connection: &dyn DbConnection,
-    config: &ExportConfig,
-    table: &str,
-    page_limit: usize,
-    offset: usize,
+    page: ExportPageSelect<'_>,
 ) -> Result<PaginatedQuery> {
-    let table_ref =
-        plugin.format_table_reference(&config.database, config.schema.as_deref(), table);
-    let columns = config
-        .columns
-        .as_ref()
-        .map(|columns| {
-            columns
-                .iter()
-                .map(|column| plugin.quote_identifier(column))
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_else(|| "*".to_string());
+    let table_ref = plugin.format_table_reference(
+        &page.config.database,
+        page.config.schema.as_deref(),
+        page.table,
+    );
+    let columns = export_select_columns(plugin, page.config, page.column_meta);
     let mut select_sql = format!("SELECT {columns} FROM {table_ref}");
-    if let Some(where_c) = &config.where_clause {
+    let mut where_parts: Vec<&str> = Vec::new();
+    if let Some(where_c) = &page.config.where_clause {
+        where_parts.push(where_c);
+    }
+    if let Some(keyset) = page.keyset_filter {
+        where_parts.push(keyset);
+    }
+    if !where_parts.is_empty() {
         select_sql.push_str(" WHERE ");
-        select_sql.push_str(where_c);
+        select_sql.push_str(&where_parts.join(" AND "));
     }
     plugin
         .paginated_query_for_connection(
             connection,
-            &config.database,
+            &page.config.database,
             &select_sql,
-            page_limit,
-            offset,
-            "",
+            page.page_limit,
+            page.offset,
+            page.order_clause,
         )
         .await
+}
+
+/// 生成 `SELECT` 的列表。
+///
+/// 有列元数据时交给插件决定每列的取值表达式（PostgreSQL 会把复杂类型转成文本，
+/// 否则驱动只会给出 `<type>` 占位符）；拿不到元数据时退回旧的 `*` / 列名列表。
+fn export_select_columns(
+    plugin: &dyn DatabasePlugin,
+    config: &ExportConfig,
+    column_meta: Option<&[ColumnInfo]>,
+) -> String {
+    let Some(meta) = column_meta else {
+        return config
+            .columns
+            .as_ref()
+            .map(|columns| {
+                columns
+                    .iter()
+                    .map(|column| plugin.quote_identifier(column))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_else(|| "*".to_string());
+    };
+    let selected: Vec<&ColumnInfo> = match &config.columns {
+        Some(columns) => columns
+            .iter()
+            .filter_map(|name| meta.iter().find(|column| &column.name == name))
+            .collect(),
+        None => meta.iter().collect(),
+    };
+    if selected.is_empty() {
+        return "*".to_string();
+    }
+    selected
+        .into_iter()
+        .map(|column| {
+            plugin.export_select_expression(&plugin.quote_identifier(&column.name), column)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 async fn query_export_page(
@@ -243,16 +438,26 @@ where
     let mut output = String::new();
     let mut batch_start = 0usize;
     while batch_start < row_count {
-        let batch_end = row_count.min(batch_start + rows_per_statement);
         let mut values = String::new();
-        for row_index in batch_start..batch_end {
+        let mut row_index = batch_start;
+        while row_index < row_count && row_index - batch_start < rows_per_statement {
+            let row_values = format_row_values(&context, row_index);
+            let separator_bytes = if row_index == batch_start { 0 } else { 2 };
+            // 行数上限之外再加字节上限：单行大字段（JSON/文本/二进制）堆到
+            // 十万行会把整条 INSERT 撑到几百 MB，流式写盘时内存直接爆掉。
+            if row_index > batch_start
+                && values.len() + row_values.len() + separator_bytes > MAX_INSERT_STATEMENT_BYTES
+            {
+                break;
+            }
             if row_index > batch_start {
                 values.push_str(", ");
             }
-            values.push_str(&format_row_values(&context, row_index));
+            values.push_str(&row_values);
+            row_index += 1;
         }
         push_insert_statement(&mut output, &context, table_comment, wrote_header, &values);
-        batch_start = batch_end;
+        batch_start = row_index;
     }
     Ok(output)
 }
@@ -322,11 +527,19 @@ where
     match context.cells.cell(row_index, column_index) {
         Some(RenderCell::Null) => "NULL".to_string(),
         Some(RenderCell::Binary(bytes)) => context.plugin.format_binary_literal(bytes),
-        Some(RenderCell::Text(value)) => crate::sql_literal::format_query_text_value(
-            context.plugin,
-            Some(value),
-            context.column_meta.get(column_index),
-        ),
+        Some(RenderCell::Text(value)) => {
+            let formatted = crate::sql_literal::format_query_text_value(
+                context.plugin,
+                Some(value),
+                context.column_meta.get(column_index),
+            );
+            // PostgreSQL 导出统一用 E'...' 兜住 standard_conforming_strings=off。
+            if context.plugin.name() == DatabaseType::PostgreSQL {
+                crate::sql_literal::escape_postgres_export_literal(&formatted)
+            } else {
+                formatted
+            }
+        }
         None => unreachable!("result cells validated row and column bounds"),
     }
 }
