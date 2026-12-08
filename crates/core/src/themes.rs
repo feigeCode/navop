@@ -317,9 +317,9 @@ pub fn apply_appearance(settings: &AppSettings, cx: &mut App) {
         theme.dark_theme = dark_theme;
     }
     Theme::change(mode, None, cx);
-    // 窗口右上角是新建连接、终端操作等高频控件；通知底部居中，
-    // 既离开右侧操作区和顶部搜索区，也保持消息提示在视觉中心。
-    Theme::global_mut(cx).notification.placement = Anchor::BottomCenter;
+    // 窗口右上角是新建连接、终端操作等高频控件；通知统一在顶部居中，
+    // 避开右侧操作区，也不压住底部状态栏和被操作的内容。
+    Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
     // Navop's dense desktop layouts use the focused border without an
     // additional ring outside the control bounds.
     Theme::global_mut(cx).focus_ring = false;
@@ -542,7 +542,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn notifications_are_centered_and_avoid_the_top_right_action_rail(
+    fn notifications_are_top_centered_and_avoid_the_top_right_action_rail(
         cx: &mut gpui::TestAppContext,
     ) {
         cx.update(|cx| {
@@ -552,7 +552,7 @@ mod tests {
             super::apply_appearance(&crate::settings::AppSettings::default(), cx);
 
             assert_eq!(
-                gpui::Anchor::BottomCenter,
+                gpui::Anchor::TopCenter,
                 gpui_component::Theme::global(cx).notification.placement
             );
         });
