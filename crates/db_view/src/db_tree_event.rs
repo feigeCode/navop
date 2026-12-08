@@ -2089,6 +2089,7 @@ impl DatabaseEventHandler {
         // 建库成功后是否顺手给业务角色授权；角色与开关都会记住，方便连续建库。
         let grant_role_input = cx.new(|cx| {
             InputState::new(window, cx)
+                .placeholder(t!("DbTreeEvent.grant_role_placeholder").to_string())
                 .default_value(AppSettings::current(cx).create_database_grant_role.clone())
         });
         let grant_enabled = cx.new(|cx| AppSettings::current(cx).create_database_grant_enabled);
