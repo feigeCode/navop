@@ -198,7 +198,17 @@ impl DatabaseEventHandler {
     }
 }
 
-/// 建库成功后连到新库执行 schema 级授权；返回失败信息，合法完成或未配置角色时返回 `None`。
+/// 建库后自动授权的执行结果。
+enum GrantOutcome {
+    /// 未配置角色或方言不支持，不需要授权。
+    Skipped,
+    /// 与库同名的角色不存在，已跳过授权。
+    RoleMissing(String),
+    /// 授权语句执行失败。
+    Failed(String),
+}
+
+/// 建库成功后连到新库执行 schema 级授权。
 async fn grant_new_database(
     global_state: &GlobalDbState,
     database_type: &DatabaseType,
@@ -206,15 +216,17 @@ async fn grant_new_database(
     database: &str,
     role: &str,
     cx: &mut AsyncApp,
-) -> Option<String> {
+) -> GrantOutcome {
     let role = role.trim();
     if role.is_empty() {
-        return None;
+        return GrantOutcome::Skipped;
     }
-    let plugin = global_state.db_manager.get_plugin(database_type).ok()?;
+    let Ok(plugin) = global_state.db_manager.get_plugin(database_type) else {
+        return GrantOutcome::Skipped;
+    };
     let statements = plugin.build_schema_grant_sql(Some("public"), role);
     if statements.is_empty() {
-        return None;
+        return GrantOutcome::Skipped;
     }
     // 约定给「与库同名的角色」授权；角色不存在时跳过，避免建库成功却弹授权失败。
     let role_literal = role.replace('\'', "''");
@@ -225,17 +237,11 @@ async fn grant_new_database(
     {
         Ok(SqlResult::Query(result)) => !result.rows.is_empty(),
         Ok(SqlResult::Exec(_)) => true,
-        Ok(SqlResult::Error(error)) => return Some(error.message),
-        Err(error) => return Some(error.to_string()),
+        Ok(SqlResult::Error(error)) => return GrantOutcome::Failed(error.message),
+        Err(error) => return GrantOutcome::Failed(error.to_string()),
     };
     if !role_exists {
-        return Some(
-            t!(
-                "DbTreeEvent.create_database_grant_role_missing",
-                role = role
-            )
-            .to_string(),
-        );
+        return GrantOutcome::RoleMissing(role.to_string());
     }
     let script = statements
         .iter()
@@ -253,11 +259,14 @@ async fn grant_new_database(
         )
         .await
     {
-        Ok(results) => results.into_iter().find_map(|result| match result {
-            SqlResult::Error(error) => Some(error.message),
-            _ => None,
-        }),
-        Err(error) => Some(error.to_string()),
+        Ok(results) => results
+            .into_iter()
+            .find_map(|result| match result {
+                SqlResult::Error(error) => Some(error.message),
+                _ => None,
+            })
+            .map_or(GrantOutcome::Skipped, GrantOutcome::Failed),
+        Err(error) => GrantOutcome::Failed(error.to_string()),
     }
 }
 
@@ -2172,7 +2181,7 @@ impl DatabaseEventHandler {
                                 SqlResult::Query(_) => {}
                                 SqlResult::Exec(_) => {
                                     // 建库成功后再连到新库执行 schema 级授权；授权失败不回滚建库。
-                                    let grant_error = grant_new_database(
+                                    let grant_outcome = grant_new_database(
                                         &global_state,
                                         &database_type,
                                         &connection_id,
@@ -2206,39 +2215,56 @@ impl DatabaseEventHandler {
                                                 panel.refresh(state_for_refresh, cx);
                                             });
                                         }
-                                        if let Some(error) = grant_error {
-                                            window.push_notification(
-                                                Notification::warning(
-                                                    t!(
-                                                        "DbTreeEvent.create_database_grant_failed",
-                                                        error = error
-                                                    )
-                                                    .to_string(),
-                                                )
-                                                .autohide(true),
-                                                cx,
-                                            );
-                                        } else if grant_role.is_empty() {
-                                            window.push_notification(
-                                                Notification::success(
-                                                    t!("DbTreeEvent.create_database_success")
+                                        match grant_outcome {
+                                            GrantOutcome::Failed(error) => {
+                                                window.push_notification(
+                                                    Notification::warning(
+                                                        t!(
+                                                            "DbTreeEvent.create_database_grant_failed",
+                                                            error = error
+                                                        )
                                                         .to_string(),
-                                                )
-                                                .autohide(true),
-                                                cx,
-                                            );
-                                        } else {
-                                            window.push_notification(
-                                                Notification::success(
-                                                    t!(
-                                                        "DbTreeEvent.create_database_and_grant_success",
-                                                        role = grant_role
                                                     )
-                                                    .to_string(),
-                                                )
-                                                .autohide(true),
-                                                cx,
-                                            );
+                                                    .autohide(true),
+                                                    cx,
+                                                );
+                                            }
+                                            GrantOutcome::RoleMissing(role) => {
+                                                window.push_notification(
+                                                    Notification::warning(
+                                                        t!(
+                                                            "DbTreeEvent.create_database_grant_role_missing",
+                                                            role = role
+                                                        )
+                                                        .to_string(),
+                                                    )
+                                                    .autohide(true),
+                                                    cx,
+                                                );
+                                            }
+                                            GrantOutcome::Skipped if grant_role.is_empty() => {
+                                                window.push_notification(
+                                                    Notification::success(
+                                                        t!("DbTreeEvent.create_database_success")
+                                                            .to_string(),
+                                                    )
+                                                    .autohide(true),
+                                                    cx,
+                                                );
+                                            }
+                                            GrantOutcome::Skipped => {
+                                                window.push_notification(
+                                                    Notification::success(
+                                                        t!(
+                                                            "DbTreeEvent.create_database_and_grant_success",
+                                                            role = grant_role
+                                                        )
+                                                        .to_string(),
+                                                    )
+                                                    .autohide(true),
+                                                    cx,
+                                                );
+                                            }
                                         }
                                     });
                                 }
