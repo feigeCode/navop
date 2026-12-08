@@ -1,13 +1,15 @@
 use super::*;
 use crate::view::command_bar::quick_render::group_color;
-use crate::view::command_bar_model::QuickCommandGroup;
+use crate::view::command_bar_model::{
+    QuickCommandGroup, quick_command_display_name, quick_command_row_tooltip,
+};
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme, Icon, Sizable, Size, button::Button, h_flex, input::Input,
-    scroll::ScrollableElement, v_flex, v_virtual_list,
+    scroll::ScrollableElement, tooltip::Tooltip, v_flex, v_virtual_list,
 };
 use one_assets::IconName;
 use one_ui::{IconButton, IconButtonRole};
@@ -17,7 +19,6 @@ use std::rc::Rc;
 const QUICK_POPOVER_HEADER_HEIGHT: f32 = 48.0;
 const QUICK_GROUP_ROW_HEIGHT: f32 = 32.0;
 const QUICK_COMMAND_BASE_ROW_HEIGHT: f32 = 40.0;
-const QUICK_COMMAND_METADATA_ROW_HEIGHT: f32 = 20.0;
 const QUICK_COMMAND_GROUP_ID_STRIDE: usize = 10_000;
 
 #[derive(Clone)]
@@ -38,17 +39,7 @@ impl QuickCommandListItem {
     fn height(&self) -> f32 {
         match self {
             Self::Group { .. } => QUICK_GROUP_ROW_HEIGHT,
-            Self::Command { command, .. } => {
-                let value = command.command.trim();
-                let has_label = command
-                    .name
-                    .as_deref()
-                    .is_some_and(|name| name.trim() != value);
-                let metadata_rows =
-                    usize::from(has_label) + usize::from(command.description.is_some());
-                QUICK_COMMAND_BASE_ROW_HEIGHT
-                    + metadata_rows as f32 * QUICK_COMMAND_METADATA_ROW_HEIGHT
-            }
+            Self::Command { .. } => QUICK_COMMAND_BASE_ROW_HEIGHT,
         }
     }
 }
@@ -250,16 +241,9 @@ impl TerminalCommandBar {
         let hover_group = SharedString::from(format!(
             "terminal-quick-command-hover-{group_index}-{command_index}"
         ));
-        let label = command
-            .name
-            .clone()
-            .filter(|name| name.trim() != value.trim());
-        let row_height = QUICK_COMMAND_BASE_ROW_HEIGHT
-            + (usize::from(label.is_some()) + usize::from(command.description.is_some())) as f32
-                * QUICK_COMMAND_METADATA_ROW_HEIGHT;
         div()
             .w_full()
-            .h(px(row_height))
+            .h(px(QUICK_COMMAND_BASE_ROW_HEIGHT))
             .px_2()
             .pb_1()
             .child(
@@ -282,7 +266,7 @@ impl TerminalCommandBar {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.choose_command(value.clone(), window, cx);
                     }))
-                    .child(self.render_quick_command_text(label, command))
+                    .child(self.render_quick_command_name(id, &command))
                     .child(
                         h_flex()
                             .flex_shrink_0()
@@ -398,42 +382,24 @@ impl TerminalCommandBar {
             .into_any_element()
     }
 
-    fn render_quick_command_text(
-        &self,
-        label: Option<String>,
-        command: QuickCommand,
-    ) -> AnyElement {
-        v_flex()
+    /// 名称行只显示单行名称，完整命令放在 tooltip 里，避免多行命令撑破固定行高。
+    fn render_quick_command_name(&self, id: i64, command: &QuickCommand) -> AnyElement {
+        let tooltip = quick_command_row_tooltip(command);
+        div()
+            .id(SharedString::from(format!(
+                "terminal-quick-command-name-{id}"
+            )))
             .min_w_0()
             .flex_1()
-            .gap_1()
-            .child(
-                div()
-                    .truncate()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .font_family("monospace")
-                    .text_color(self.colors.foreground)
-                    .child(command.command),
-            )
-            .when_some(label, |row, label| {
-                row.child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(self.colors.accent)
-                        .child(label),
-                )
-            })
-            .when_some(command.description, |row, description| {
-                row.child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(self.colors.muted_foreground)
-                        .child(description),
-                )
-            })
+            .truncate()
+            .text_sm()
+            .text_color(self.colors.foreground)
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .child(quick_command_display_name(command))
             .into_any_element()
     }
 }
+
+#[cfg(test)]
+#[path = "quick_render_list_tests.rs"]
+mod tests;

@@ -56,6 +56,65 @@ fn suggestions_normalize_recorded_line_endings_before_display() {
 }
 
 #[test]
+fn suggestions_label_unnamed_multiline_commands_with_the_first_line() {
+    let unnamed = command("cd /tmp\ntail -f log\n", None, None, false, 0);
+
+    let suggestions = build_command_suggestions("tail", &[unnamed], &[]);
+
+    assert_eq!(1, suggestions.len());
+    assert_eq!("cd /tmp", suggestions[0].label);
+}
+
+#[test]
+fn display_name_prefers_the_trimmed_name_and_falls_back_to_the_first_line() {
+    let mut command = command(
+        "cd /tmp\ntail -f log\n",
+        Some("  View log  "),
+        None,
+        false,
+        0,
+    );
+    assert_eq!("View log", quick_command_display_name(&command));
+
+    command.name = Some("   ".to_string());
+    assert_eq!("cd /tmp", quick_command_display_name(&command));
+
+    command.name = None;
+    assert_eq!("cd /tmp", quick_command_display_name(&command));
+}
+
+#[test]
+fn display_name_stays_single_line_for_windows_line_endings_and_blank_commands() {
+    let mut command = command("  cd /tmp  \r\n\r\ntail -f log\r\n", None, None, false, 0);
+    assert_eq!("cd /tmp", quick_command_display_name(&command));
+
+    command.command = "\r\n".to_string();
+    assert_eq!("", quick_command_display_name(&command));
+}
+
+#[test]
+fn row_tooltip_shows_the_full_command_without_the_auto_run_marker() {
+    let mut command = command("cd /tmp\ntail -f log\n", Some("View log"), None, false, 0);
+    assert_eq!("cd /tmp\ntail -f log", quick_command_row_tooltip(&command));
+
+    command.command = "cd /tmp\r\ntail -f log\r\n".to_string();
+    assert_eq!("cd /tmp\ntail -f log", quick_command_row_tooltip(&command));
+}
+
+#[test]
+fn row_tooltip_appends_the_trimmed_description_when_present() {
+    let mut command = command("ls\n", Some("List"), None, false, 0);
+    command.description = Some("  List files\nwith details  ".to_string());
+    assert_eq!(
+        "ls\n\nList files\nwith details",
+        quick_command_row_tooltip(&command)
+    );
+
+    command.description = Some("  \n".to_string());
+    assert_eq!("ls", quick_command_row_tooltip(&command));
+}
+
+#[test]
 fn inline_suffix_uses_the_first_prefix_completion_only() {
     let suggestions = build_command_suggestions(
         "df",

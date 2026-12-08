@@ -1583,9 +1583,9 @@ QuickCommand:
     zh-CN: 名称
     zh-HK: 名稱
   name_placeholder:
-    en: Enter a short name (optional)
-    zh-CN: 输入简短名称（可选）
-    zh-HK: 輸入簡短名稱（選填）
+    en: Enter a short name
+    zh-CN: 输入简短名称
+    zh-HK: 輸入簡短名稱
   description:
     en: Description
     zh-CN: 说明
@@ -1690,6 +1690,10 @@ QuickCommand:
     en: Command is required
     zh-CN: 命令不能为空
     zh-HK: 命令不能為空
+  name_required:
+    en: Name is required
+    zh-CN: 名称不能为空
+    zh-HK: 名稱不能為空
   save_failed:
     en: "Failed to save quick command: %{error}"
     zh-CN: "保存快捷命令失败：%{error}"
