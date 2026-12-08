@@ -26,7 +26,9 @@ impl TerminalView {
             cx.notify();
             return;
         }
-        let mode = self.terminal_frame_snapshot.mode;
+        // 鼠标报告模式也可能在 TUI 退出时立刻翻转；渲染快照滞后会把
+        // SGR press/release 当成普通输入发给 shell（表现为 `0;62;21M`）。
+        let mode = self.live_term_mode(cx);
         if accepts_live_input && should_defer_sgr_left_press(event.button, event.modifiers, mode) {
             self.mouse_state.pending_sgr_left_press = Some(PendingSgrMousePress {
                 point: self.pixel_to_point(event.position, self.terminal_bounds, cx),

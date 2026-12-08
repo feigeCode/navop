@@ -175,6 +175,34 @@ fn resolve_live_term_mode_falls_back_to_snapshot_when_term_locked() {
 }
 
 #[test]
+fn resolve_live_term_mode_tracks_mouse_reporting_after_tui_exit() {
+    let (locked, mut processor) = paste_mode_test_term();
+
+    {
+        let mut term = locked.lock_unfair();
+        processor.advance(&mut *term, b"\x1b[?1000h\x1b[?1006h");
+        assert!(mouse_reporting_enabled(*term.mode()));
+    }
+    assert!(mouse_reporting_enabled(resolve_live_term_mode(
+        &locked,
+        TermMode::empty()
+    )));
+
+    // TUI 退出后远端已关闭鼠标上报，快照可能仍停留在开启状态；实时模式
+    // 必须阻止把 SGR press/release 当普通输入泄漏到 shell prompt。
+    {
+        let mut term = locked.lock_unfair();
+        processor.advance(&mut *term, b"\x1b[?1006l\x1b[?1000l");
+        assert!(!mouse_reporting_enabled(*term.mode()));
+    }
+    let stale_snapshot = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+    assert!(!mouse_reporting_enabled(resolve_live_term_mode(
+        &locked,
+        stale_snapshot
+    )));
+}
+
+#[test]
 fn join_paste_as_single_line_collapses_blank_lines() {
     assert_eq!(
         join_paste_as_single_line("  echo 1 \n\n  echo 2  \n"),

@@ -120,7 +120,7 @@ pub(super) fn terminal_paste_bytes(text: &str, mode: TermMode) -> Vec<u8> {
     }
 }
 
-/// 粘贴等一次性输入决策用的实时终端模式。
+/// 粘贴、鼠标上报等输入事件决策用的实时终端模式。
 ///
 /// 渲染帧缓存的 `terminal_frame_snapshot.mode` 在解析线程持锁时会保留旧值
 /// （见 `terminal_render.rs` 的 with_terminal_if_ready 注释），而 bash 5.1+

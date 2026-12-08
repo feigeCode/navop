@@ -409,3 +409,21 @@ fn link_click_release_is_not_forwarded_to_the_tui() {
         .expect("other releases in mouse-reporting mode must still be reported");
     assert!(consumed < release);
 }
+
+#[test]
+fn mouse_reporting_paths_read_live_term_mode_instead_of_stale_snapshot() {
+    for source in [
+        include_str!("../mouse_down.rs"),
+        include_str!("../mouse_selection.rs"),
+        include_str!("../scroll.rs"),
+    ] {
+        assert!(
+            source.contains("self.live_term_mode(cx)"),
+            "mouse reporting must use the live terminal mode"
+        );
+        assert!(
+            !source.contains("self.terminal_frame_snapshot.mode"),
+            "mouse reporting must not trust the stale render-frame mode"
+        );
+    }
+}
