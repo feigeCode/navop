@@ -6,7 +6,7 @@ use super::{OPEN_SETTINGS_ACTION_ID, ShortcutAction, action_for};
 use crate::actions;
 
 /// 独立产品会真正绑定的动作 ID。
-fn bound_action_ids() -> [&'static str; 9] {
+fn bound_action_ids() -> [&'static str; 10] {
     [
         action_id::HOME_NEW_CONNECTION,
         OPEN_SETTINGS_ACTION_ID,
@@ -15,6 +15,7 @@ fn bound_action_ids() -> [&'static str; 9] {
         action_id::APP_SWITCH_PREVIOUS_TAB,
         action_id::APP_MOVE_TAB_LEFT,
         action_id::APP_MOVE_TAB_RIGHT,
+        action_id::APP_RENAME_TAB,
         action_id::APP_QUIT,
         action_id::WINDOW_TOGGLE_ZOOM,
     ]

@@ -13,7 +13,6 @@ use rust_i18n::t;
 
 use crate::connection_sort::{connection_name_cmp, lru_sort_key, manual_order_name_cmp};
 
-use super::batch_toolbar::{auto_hide_tree_toggle, batch_mode_toggle};
 use super::tree_model::{
     ConnectionNodeInput, ConnectionTreeRow, TreeSectionOptions, WorkspaceNodeInput,
     build_connection_tree_rows, filter_connection_tree_inputs, hide_empty_workspace_inputs,
@@ -364,9 +363,6 @@ impl PersistentConnectionSidebar {
                 })
                 .count()
         };
-        let view_for_batch = cx.entity();
-        let home_for_batch = self.home_page.clone();
-        let batch_active = self.home_page.read(cx).batch_mode_active();
         let view_for_actions = cx.entity();
         // macOS 红绿灯避让由最左应用导航负责，连接树不再叠加避让。
         h_flex()
@@ -403,13 +399,11 @@ impl PersistentConnectionSidebar {
                 h_flex()
                     .gap_1()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(auto_hide_tree_toggle(
-                        view_for_batch.clone(),
-                        self.auto_hide_tree,
-                        palette,
-                    ))
-                    .child(batch_mode_toggle(home_for_batch, batch_active, palette))
-                    .child(self.header_actions_menu(view_for_actions, palette)),
+                    .child(self.header_new_connection_button())
+                    .child(self.header_new_workspace_button())
+                    .child(self.header_refresh_button())
+                    .child(self.header_toggle_all_groups_button(palette, cx))
+                    .child(self.header_actions_menu(view_for_actions, palette, cx)),
             )
             .into_any_element()
     }
@@ -426,14 +420,13 @@ mod tests {
     }
 
     #[test]
-    fn connection_header_routes_secondary_actions_through_overflow_menu() {
+    fn connection_header_exposes_connection_and_group_creation() {
         let source = include_str!("tree.rs");
+        let actions = include_str!("header_actions.rs");
         let implementation = source.split("#[cfg(test)]").next().unwrap();
         assert!(implementation.contains("header_actions_menu("));
-        assert!(!implementation.contains("persistent-collapse-all-groups"));
-        assert!(!implementation.contains("persistent-hide-empty-workspaces"));
-        assert!(!implementation.contains("persistent-new-root-group"));
-        assert!(!implementation.contains("persistent-refresh-connections"));
+        assert!(actions.contains("persistent-new-connection"));
+        assert!(actions.contains("persistent-new-root-group"));
     }
 
     #[test]
@@ -449,16 +442,14 @@ mod tests {
     }
 
     #[test]
-    fn connection_header_exposes_auto_hide_toggle_left_of_batch_operations() {
+    fn connection_header_keeps_view_controls_out_of_the_action_rail() {
         let source = include_str!("tree.rs");
+        let actions = include_str!("header_actions.rs");
         let implementation = source.split("#[cfg(test)]").next().unwrap();
-        let toggle = implementation
-            .find("auto_hide_tree_toggle(")
-            .expect("连接树头部应渲染自动隐藏开关");
-        let batch = implementation
-            .find("batch_mode_toggle(")
-            .expect("连接树头部应渲染批量操作开关");
-        assert!(toggle < batch, "自动隐藏开关应位于批量操作开关的左侧");
+        assert!(!implementation.contains("auto_hide_tree_toggle("));
+        assert!(!implementation.contains("batch_mode_toggle("));
+        assert!(actions.contains("persistent-refresh-connections"));
+        assert!(actions.contains("persistent-toggle-all-groups"));
     }
 
     #[test]
