@@ -16,6 +16,14 @@ use tokio::runtime::Handle;
 /// SSH channel 事件的默认 exec 超时，单位毫秒。
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
+/// 收到 `ExitStatus` 之后，再等剩余输出/关闭事件的收尾上限。
+///
+/// 正常的 sshd 会在 `ExitStatus` 后补发剩余输出，再发 `EOF` / `Close`；但
+/// 一些受限 sshd、堡垒机或代理不会发关闭事件。以前这里要一直等到命令的
+/// 硬超时（默认 30s，插件侧 15s）才返回，于是「命令明明 200ms 就跑完了」
+/// 也会被报成「命令超时」。
+const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(1_500);
+
 /// 默认非交互环境，避免 pager 进入交互模式导致自动化卡住。
 fn default_env() -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
@@ -191,9 +199,9 @@ impl SshRemoteOpsHandle {
         &self,
         full_command: String,
         env: BTreeMap<String, String>,
-        timeout_ms: u64,
+        timeout_ms: Option<u64>,
     ) -> Result<RemoteExecResult> {
-        let spawned = self.spawn_command(full_command, env, Some(timeout_ms))?;
+        let spawned = self.spawn_command(full_command, env, timeout_ms)?;
         Ok(RemoteExecResult::background(
             spawned.command_id,
             spawned.started_at_ms,
@@ -241,7 +249,10 @@ impl RemoteOpsSessionHandle for SshRemoteOpsHandle {
         let env = merged_env(&request.env);
 
         if matches!(request.mode, RemoteCommandMode::Background) {
-            return self.spawn_background(full_command, env, timeout_ms);
+            // `timeoutMs: 0` 表示不设截止时间（长跑跟随，如 `docker logs -f`）；
+            // 缺省仍是 30s，保持既有语义。
+            let background_timeout = (timeout_ms > 0).then_some(timeout_ms);
+            return self.spawn_background(full_command, env, background_timeout);
         }
 
         let spawned = self.spawn_command(full_command, env, None)?;
@@ -397,6 +408,8 @@ async fn run_exec_channel_with_cancel<C: SshChannel + ?Sized>(
     let mut exit_code: Option<i32> = None;
     let mut cancelled = false;
     let mut timed_out = false;
+    // 命令退出后，最多再等这么久收尾；见 `EXIT_DRAIN_GRACE`。
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
 
     let deadline = hard_timeout_ms
         .map(|timeout_ms| tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
@@ -419,6 +432,15 @@ async fn run_exec_channel_with_cancel<C: SshChannel + ?Sized>(
                 timed_out = true;
                 break;
             }
+            _ = async {
+                if let Some(drain_deadline) = drain_deadline {
+                    tokio::time::sleep_until(drain_deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if drain_deadline.is_some() => {
+                break;
+            }
             event = channel.recv() => {
                 match event {
                     Some(ChannelEvent::Data(data)) => {
@@ -431,9 +453,11 @@ async fn run_exec_channel_with_cancel<C: SshChannel + ?Sized>(
                     }
                     Some(ChannelEvent::ExitStatus(code)) => {
                         exit_code = Some(code as i32);
+                        drain_deadline = Some(tokio::time::Instant::now() + EXIT_DRAIN_GRACE);
                     }
                     Some(ChannelEvent::ExitSignal { signal_name, error_message }) => {
                         exit_code = Some(130);
+                        drain_deadline = Some(tokio::time::Instant::now() + EXIT_DRAIN_GRACE);
                         if !error_message.is_empty() {
                             entry.push_stderr(error_message.as_bytes());
                         }
@@ -523,6 +547,8 @@ mod tests {
     struct FakeSshChannel {
         ops: Vec<ChannelOp>,
         events: VecDeque<ChannelEvent>,
+        /// 事件耗尽后是否挂起，用于模拟不发 Eof/Close 的 sshd。
+        hang_on_empty: bool,
     }
 
     #[async_trait]
@@ -556,7 +582,11 @@ mod tests {
 
         async fn recv(&mut self) -> Option<ChannelEvent> {
             self.ops.push(ChannelOp::Recv);
-            self.events.pop_front()
+            match self.events.pop_front() {
+                Some(event) => Some(event),
+                None if self.hang_on_empty => std::future::pending().await,
+                None => None,
+            }
         }
 
         async fn eof(&mut self) -> Result<()> {
@@ -677,6 +707,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exit_status_without_close_finishes_without_waiting_for_deadline() {
+        let store = RemoteCommandStore::default();
+        let (id, entry) = store.register_observed("ssh-1", "docker ps -a");
+        let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let mut channel = FakeSshChannel {
+            ops: Vec::new(),
+            events: VecDeque::from([
+                ChannelEvent::Data(b"CONTAINER ID\n".to_vec()),
+                ChannelEvent::ExitStatus(0),
+            ]),
+            hang_on_empty: true,
+        };
+
+        let started = std::time::Instant::now();
+        let result = run_exec_channel_with_cancel(
+            &mut channel,
+            "docker ps -a",
+            &BTreeMap::new(),
+            None,
+            &mut cancel_rx,
+            &entry,
+        )
+        .await
+        .expect("ExitStatus 之后应当收尾返回");
+
+        assert_eq!((RemoteCommandStatus::Exited, Some(0)), result);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "不该等满超时才返回（耗时 {:?}）",
+            started.elapsed()
+        );
+        assert_eq!(
+            "CONTAINER ID\n",
+            store
+                .output(&RemoteCommandOutputRequest {
+                    command_id: id,
+                    stdout_offset: 0,
+                    stderr_offset: 0,
+                    limit_bytes: None,
+                })
+                .expect("output")
+                .stdout
+        );
+    }
+
+    #[tokio::test]
     async fn structured_ssh_exec_closes_stdin_before_waiting_for_output() {
         let store = RemoteCommandStore::default();
         let (id, entry) = store.register_observed("ssh-1", "read value");
@@ -688,6 +764,7 @@ mod tests {
                 ChannelEvent::ExitStatus(0),
                 ChannelEvent::Eof,
             ]),
+            hang_on_empty: false,
         };
 
         let result = run_exec_channel_with_cancel(

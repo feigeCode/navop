@@ -4,7 +4,7 @@ use std::time::Instant;
 
 // 2. 外部 crate 导入（按字母顺序）
 use gpui::{
-    App, AppContext, AsyncApp, ClickEvent, Context, Entity, FocusHandle, Focusable,
+    App, AppContext, AsyncApp, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla,
     InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
@@ -21,8 +21,44 @@ use std::rc::Rc;
 
 // 3. 当前 crate 导入（按模块分组）
 use db::{ExecOptions, GlobalDbState, SqlResult, SqlSource};
+use one_core::storage::DatabaseType;
 
 const DEFAULT_STOP_ON_ERROR: bool = true;
+
+/// 连接或目标库无法确定时展示的占位符。
+const UNKNOWN_VALUE: &str = "—";
+
+/// 运行 SQL 文件时实际生效的目标库，以及它是否来自连接默认库而非右键的数据库节点。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TargetDatabase {
+    name: String,
+    from_connection_default: bool,
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// 解析运行 SQL 文件时真正生效的目标库。
+///
+/// 不是从数据库节点发起、或驱动不支持切库（如 Oracle）时会退回连接配置里的默认库，
+/// 这里把该事实显式暴露出来，避免用户以为脚本落在别的库。
+fn resolve_target_database(
+    node_database: Option<&str>,
+    connection_database: Option<&str>,
+    supports_database_override: bool,
+) -> Option<TargetDatabase> {
+    match (supports_database_override, non_empty(node_database)) {
+        (true, Some(name)) => Some(TargetDatabase {
+            name: name.to_string(),
+            from_connection_default: false,
+        }),
+        _ => non_empty(connection_database).map(|name| TargetDatabase {
+            name: name.to_string(),
+            from_connection_default: true,
+        }),
+    }
+}
 
 #[derive(Debug, Clone)]
 struct LogEntry {
@@ -86,6 +122,35 @@ impl SqlRunView {
 
             focus_handle: cx.focus_handle(),
         })
+    }
+
+    /// 连接名、连接默认库，以及该驱动是否支持按库覆盖。
+    fn connection_target_info(&self, cx: &App) -> (Option<String>, Option<String>, bool) {
+        match cx.global::<GlobalDbState>().get_config(&self.connection_id) {
+            Some(config) => (
+                Some(config.name.to_string()),
+                config.database.clone(),
+                config.database_type != DatabaseType::Oracle,
+            ),
+            None => (None, None, true),
+        }
+    }
+
+    /// 展示用目标信息：连接名、实际生效的库、是否退回了连接默认库。
+    fn target_summary(&self, cx: &App) -> (String, String, bool) {
+        let (connection_name, connection_database, supports_database_override) =
+            self.connection_target_info(cx);
+        let target = resolve_target_database(
+            self.database.as_deref(),
+            connection_database.as_deref(),
+            supports_database_override,
+        );
+        let (database, from_connection_default) = match target {
+            Some(target) => (target.name, target.from_connection_default),
+            None => (UNKNOWN_VALUE.to_string(), false),
+        };
+        let connection = connection_name.unwrap_or_else(|| UNKNOWN_VALUE.to_string());
+        (connection, database, from_connection_default)
     }
 
     fn add_log(
@@ -164,6 +229,86 @@ impl SqlRunView {
         .detach();
     }
 
+    /// 记录本次实际生效的目标库，便于事后核对 SQL 打到了哪个库。
+    fn log_target_database(&mut self, cx: &mut Context<Self>) {
+        let (_, connection_database, supports_database_override) = self.connection_target_info(cx);
+        let target = resolve_target_database(
+            self.database.as_deref(),
+            connection_database.as_deref(),
+            supports_database_override,
+        );
+        let Some(target) = target else {
+            return;
+        };
+        // 同时写日志文件：真机排查时能直接从运行日志确认 SQL 打到哪个库。
+        tracing::info!(
+            connection_id = %self.connection_id,
+            database = %target.name,
+            from_connection_default = target.from_connection_default,
+            schema = %self.schema.as_deref().unwrap_or_default(),
+            "运行 SQL 文件：目标库已确定"
+        );
+        let message = if target.from_connection_default {
+            t!("SqlRun.target_database_default_log", database = target.name).to_string()
+        } else {
+            t!("SqlRun.target_database_log", database = target.name).to_string()
+        };
+        self.logs.update(cx, |logs, cx| {
+            logs.push(LogEntry {
+                file: "".to_string(),
+                message,
+                is_error: false,
+            });
+            cx.notify();
+        });
+        self.scroll_handle.scroll_to_bottom();
+    }
+
+    /// 顶部只读目标信息（连接 / 数据库 / 模式），让用户在开始执行前就知道 SQL 打到哪个库。
+    fn render_target_summary(&self, cx: &App) -> impl IntoElement {
+        let (connection, database, uses_default_database) = self.target_summary(cx);
+        let schema = self
+            .schema
+            .clone()
+            .unwrap_or_else(|| UNKNOWN_VALUE.to_string());
+        let muted = cx.theme().muted_foreground;
+
+        h_flex()
+            .gap_4()
+            .items_center()
+            .child(Self::target_field(
+                t!("SqlRun.connection_label").to_string(),
+                connection,
+                muted,
+            ))
+            .child(Self::target_field(
+                t!("SqlRun.database_label").to_string(),
+                database,
+                muted,
+            ))
+            .when(uses_default_database, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t!("SqlRun.default_database_hint").to_string()),
+                )
+            })
+            .child(Self::target_field(
+                t!("SqlRun.schema_label").to_string(),
+                schema,
+                muted,
+            ))
+    }
+
+    fn target_field(label: String, value: String, muted: Hsla) -> impl IntoElement {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(div().text_color(muted).child(label))
+            .child(div().child(value))
+    }
+
     fn start_run(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if *self.is_running.read(cx) {
             return;
@@ -213,6 +358,8 @@ impl SqlRunView {
             });
             return;
         }
+
+        self.log_target_database(cx);
 
         cx.spawn(async move |_, cx: &mut AsyncApp| {
             let files: Vec<String> = file_path_str
@@ -486,12 +633,14 @@ impl Render for SqlRunView {
         let errors = *self.error_count.read(cx);
         let elapsed = self.elapsed_time.read(cx).clone();
         let logs = self.logs.read(cx).clone();
+        let target_summary = self.render_target_summary(cx);
 
         let content = v_flex()
             .w_full()
             .h(px(500.0))
             .gap_3()
             .p_4()
+            .child(target_summary)
             .child(
                 h_flex()
                     .gap_2()
@@ -749,5 +898,56 @@ mod tests {
         assert!(!options.transactional);
         assert!(options.max_rows.is_none());
         assert!(!options.streaming);
+    }
+
+    #[test]
+    fn target_database_prefers_the_clicked_database_node() {
+        let target = resolve_target_database(Some("gzss-pro"), Some("postgres"), true)
+            .expect("应当解析出目标库");
+
+        assert_eq!(target.name, "gzss-pro");
+        assert!(!target.from_connection_default);
+    }
+
+    #[test]
+    fn target_database_falls_back_to_the_connection_database() {
+        let target =
+            resolve_target_database(None, Some("postgres"), true).expect("应当退回连接默认库");
+
+        assert_eq!(target.name, "postgres");
+        assert!(target.from_connection_default);
+    }
+
+    #[test]
+    fn target_database_ignores_node_database_when_driver_cannot_switch() {
+        let target = resolve_target_database(Some("gzss-pro"), Some("ORCL"), false)
+            .expect("不支持切库时应使用连接默认库");
+
+        assert_eq!(target.name, "ORCL");
+        assert!(target.from_connection_default);
+    }
+
+    #[test]
+    fn target_database_is_unknown_without_any_database() {
+        assert_eq!(resolve_target_database(None, None, true), None);
+        assert_eq!(resolve_target_database(Some("  "), Some(""), true), None);
+    }
+
+    #[test]
+    fn target_database_treats_blank_node_database_as_missing() {
+        let target = resolve_target_database(Some(""), Some("postgres"), true)
+            .expect("空库名应当退回连接默认库");
+
+        assert_eq!(target.name, "postgres");
+        assert!(target.from_connection_default);
+    }
+
+    #[test]
+    fn target_database_uses_node_database_when_connection_has_none() {
+        let target =
+            resolve_target_database(Some("gzss-pro"), None, true).expect("节点带库名时应直接使用");
+
+        assert_eq!(target.name, "gzss-pro");
+        assert!(!target.from_connection_default);
     }
 }

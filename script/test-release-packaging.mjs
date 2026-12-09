@@ -2267,14 +2267,14 @@ test("standalone products ship their own Linux desktop identity and portable mar
 test("unified release workflow builds Shell and Data on every primary platform", () => {
   const release = read(".github/workflows/release.yml");
 
-  // 除 macOS arm64 外层内各平台只用一个 runner，各产品串行调用 Cargo、复用
-  // target/sccache；arm64 冷缓存要 7 小时、超过托管 runner 上限，才按产品拆成
+  // 除两个 macOS 平台外层内各平台只用一个 runner，各产品串行调用 Cargo、复用
+  // target/sccache；macOS 冷缓存下串行编译会超过托管 runner 上限，才按产品拆成
   // 三个并行 job。products 不含空格 bundle 名，因此矩阵仍可紧凑地表示为单行 JSON。
   assert.match(release, /all_products="navop navop-shell navop-data"/);
   assert.match(release, /standalone_products="navop-shell navop-data"/);
   assert.match(
     release,
-    /platforms=\("\$macos_arm64_navop" "\$macos_arm64_shell" "\$macos_arm64_data" "\$macos_x64"/,
+    /platforms=\("\$macos_arm64_navop" "\$macos_arm64_shell" "\$macos_arm64_data" "\$macos_x64_navop" "\$macos_x64_shell" "\$macos_x64_data"/,
   );
   const macosStep = workflowStep(release, "Create macOS app bundles and packages");
   assert.match(
@@ -2348,7 +2348,7 @@ test("unified release workflow builds Windows installers for both products", () 
   assert.doesNotMatch(script, /\$resolvedOutDir = Join-Path \$repoRoot \$OutDir/);
 });
 
-test("release matrix splits macOS arm64 into one runner per product", () => {
+test("release matrix splits each macOS platform into one runner per product", () => {
   const release = read(".github/workflows/release.yml");
   const step = workflowStep(release, "Resolve platform matrix");
 
@@ -2392,9 +2392,9 @@ test("release matrix splits macOS arm64 into one runner per product", () => {
   };
 
   const matrix = resolve("all");
-  // macOS arm64 冷缓存下三个产品串行要 7 小时，会撞上托管 runner 上限，所以
-  // 拆成三个只编单个产品的 job；其余平台仍是一个 runner 串行编三个产品。
-  assert.equal(matrix.length, 8);
+  // 两个 macOS 平台冷缓存下三个产品串行都逼近托管 runner 时间上限，所以 arm64
+  // 与 x64 各自拆成三个只编单个产品的 job；其余平台仍是一个 runner 串行编三个产品。
+  assert.equal(matrix.length, 10);
   assert.deepEqual(
     matrix.map((item) => item.public_label),
     [
@@ -2402,51 +2402,77 @@ test("release matrix splits macOS arm64 into one runner per product", () => {
       "macos-arm64",
       "macos-arm64",
       "macos-x64",
+      "macos-x64",
+      "macos-x64",
       "linux-x64",
       "linux-arm64",
       "windows-x64",
       "win32",
     ],
   );
-  // 三个 arm64 job 的 artifact 名必须互不相同，否则上传时互相覆盖。
-  assert.deepEqual(
-    matrix.slice(0, 3).map((item) => item.artifact_suffix),
-    ["-navop", "-navop-shell", "-navop-data"],
-  );
-  for (const [item, products] of [
-    [matrix[0], "navop"],
-    [matrix[1], "navop-shell"],
-    [matrix[2], "navop-data"],
-  ]) {
-    assert.equal(item.products, products);
-    assert.equal(item.has_full, products === "navop");
-    assert.equal(item.has_standalone, products !== "navop");
+  // 同一个 macOS 平台的三个 job，artifact 名必须互不相同，否则上传时互相覆盖。
+  for (const base of [0, 3]) {
+    assert.deepEqual(
+      matrix.slice(base, base + 3).map((item) => item.artifact_suffix),
+      ["-navop", "-navop-shell", "-navop-data"],
+    );
+    for (const [offset, products] of [
+      [0, "navop"],
+      [1, "navop-shell"],
+      [2, "navop-data"],
+    ]) {
+      const item = matrix[base + offset];
+      assert.equal(item.products, products);
+      assert.equal(item.has_full, products === "navop");
+      assert.equal(item.has_standalone, products !== "navop");
+    }
   }
-  for (const item of [matrix[3], matrix[4], matrix[6]]) {
+  for (const item of [matrix[6], matrix[8]]) {
     assert.equal(item.products, "navop navop-shell navop-data");
     assert.equal(item.has_full, true);
     assert.equal(item.has_standalone, true);
   }
-  for (const item of [matrix[5], matrix[7]]) {
+  for (const item of [matrix[7], matrix[9]]) {
     assert.equal(item.products, "navop");
     assert.equal(item.has_full, true);
     assert.equal(item.has_standalone, false);
   }
 
-  // 独立产品单独发布时不能在 linux-arm64 / win32 上退化出一个全量 job。
+  // 独立产品单独发布时不能在 linux-arm64 / win32 上退化出一个全量 job，
+  // 两个 macOS 平台也只保留 shell + data 两个 job。
   const standalone = resolve("standalone");
   assert.deepEqual(
     standalone.map((item) => item.public_label),
-    ["macos-arm64", "macos-arm64", "macos-x64", "linux-x64", "windows-x64"],
+    [
+      "macos-arm64",
+      "macos-arm64",
+      "macos-x64",
+      "macos-x64",
+      "linux-x64",
+      "windows-x64",
+    ],
   );
   for (const item of standalone) {
     assert.equal(item.has_full, false);
     assert.equal(item.has_standalone, true);
   }
-  for (const item of [standalone[2], standalone[3], standalone[4]]) {
+  for (const item of [standalone[4], standalone[5]]) {
     assert.equal(item.products, "navop-shell navop-data");
   }
-  // full 模式不能重复编独立产品：arm64 只留全量那一个 job。
+  assert.deepEqual(
+    standalone.slice(0, 4).map((item) => item.artifact_suffix),
+    ["-navop-shell", "-navop-data", "-navop-shell", "-navop-data"],
+  );
+  // 单平台修复：macos-x64 的 standalone 只跑两个独立产品，full 只跑全量那一个。
+  const standaloneX64 = resolve("standalone", "macos-x64");
+  assert.deepEqual(
+    standaloneX64.map((item) => item.artifact_suffix),
+    ["-navop-shell", "-navop-data"],
+  );
+  const fullX64 = resolve("full", "macos-x64");
+  assert.equal(fullX64.length, 1);
+  assert.equal(fullX64[0].products, "navop");
+  // full 模式不能重复编独立产品：每个平台只留全量那一个 job。
   const full = resolve("full");
   assert.deepEqual(
     full.map((item) => item.public_label),

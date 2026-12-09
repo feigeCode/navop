@@ -775,6 +775,97 @@ impl Terminal {
             "startedAtMs": result.started_at_ms,
         }))
     }
+
+    /// 轮询后台命令状态（`{ commandId }`），配合 `sshExec({ mode: "background" })`。
+    pub(crate) async fn ssh_poll(opts: Value) -> Result<Value, String> {
+        let api = SurfaceApi::current()?;
+        api.require("navop.terminal")?;
+        let command_id = required_str(&opts, "commandId", "Terminal.sshPoll")?;
+        let registry = terminal_registry(&api).await?;
+        let result = registry
+            .remote_command_poll(public_mcp::remote_ops::RemoteCommandPollRequest {
+                command_id: command_id.clone(),
+            })
+            .map_err(|error| format!("轮询后台命令失败: {error}"))?;
+        Ok(serde_json::json!({
+            "commandId": result.command_id,
+            "status": result.status,
+            "exitCode": result.exit_code,
+            "durationMs": result.duration_ms,
+            "stdoutBytes": result.stdout_bytes,
+            "stderrBytes": result.stderr_bytes,
+        }))
+    }
+
+    /// 增量读取后台命令输出（`{ commandId, stdoutOffset?, stderrOffset?, limitBytes? }`）。
+    ///
+    /// 返回绝对偏移与 `nextStdoutOffset` / `nextStderrOffset`：调用方回填这两个
+    /// 游标即可只读新增内容，配合 `sshPoll` 做流式跟随。
+    pub(crate) async fn ssh_read(opts: Value) -> Result<Value, String> {
+        let api = SurfaceApi::current()?;
+        api.require("navop.terminal")?;
+        let command_id = required_str(&opts, "commandId", "Terminal.sshRead")?;
+        let stdout_offset = opts
+            .get("stdoutOffset")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let stderr_offset = opts
+            .get("stderrOffset")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let limit_bytes = opts
+            .get("limitBytes")
+            .and_then(Value::as_u64)
+            .map(|limit| limit as usize);
+        let registry = terminal_registry(&api).await?;
+        let result = registry
+            .remote_command_output(public_mcp::remote_ops::RemoteCommandOutputRequest {
+                command_id: command_id.clone(),
+                stdout_offset,
+                stderr_offset,
+                limit_bytes,
+            })
+            .map_err(|error| format!("读取后台命令输出失败: {error}"))?;
+        Ok(serde_json::json!({
+            "commandId": result.command_id,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+            "stdoutStartOffset": result.stdout_start_offset,
+            "stderrStartOffset": result.stderr_start_offset,
+            "nextStdoutOffset": result.next_stdout_offset,
+            "nextStderrOffset": result.next_stderr_offset,
+            "stdoutDiscardedBytes": result.stdout_discarded_bytes,
+            "stderrDiscardedBytes": result.stderr_discarded_bytes,
+            "truncated": result.truncated,
+        }))
+    }
+
+    /// 取消后台命令（`{ commandId, signal? }`，signal 默认 `sigint`）。
+    pub(crate) async fn ssh_cancel(opts: Value) -> Result<Value, String> {
+        let api = SurfaceApi::current()?;
+        api.require("navop.terminal")?;
+        let command_id = required_str(&opts, "commandId", "Terminal.sshCancel")?;
+        let signal = match opts.get("signal").and_then(Value::as_str) {
+            Some("sigterm") => public_mcp::remote_ops::RemoteCommandSignal::Sigterm,
+            Some("sigint") | None => public_mcp::remote_ops::RemoteCommandSignal::Sigint,
+            Some(other) => {
+                return Err(format!(
+                    "INVALID_ARGUMENT: Terminal.sshCancel 的 signal 只能是 sigint/sigterm（收到 {other}）"
+                ))
+            }
+        };
+        let registry = terminal_registry(&api).await?;
+        let result = registry
+            .remote_command_cancel(public_mcp::remote_ops::RemoteCommandCancelRequest {
+                command_id: command_id.clone(),
+                signal,
+            })
+            .map_err(|error| format!("取消后台命令失败: {error}"))?;
+        Ok(serde_json::json!({
+            "commandId": result.command_id,
+            "status": result.status,
+        }))
+    }
 }
 
 /// 取终端注册表：它只挂在主线程的 GPUI 全局上，取完就能在 tokio 线程使用。

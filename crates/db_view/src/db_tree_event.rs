@@ -64,6 +64,18 @@ const TAB_KIND_NAMED_QUERY: &str = "named_query";
 const TAB_KIND_FUNCTION: &str = "function";
 const TAB_KIND_PROCEDURE: &str = "procedure";
 
+/// 运行 SQL 文件时的目标库与模式。
+///
+/// 数据库节点用自身名字，其余节点（模式、表……）从元数据里取所属库与模式；连接节点为空，
+/// 由执行层回退到连接配置里的默认库。旧实现只认数据库节点，导致在模式节点上运行 SQL 文件
+/// 会静默落到连接默认库（例如 `gzss-pro.public` 的脚本跑到 `postgres.public`）。
+fn run_sql_file_target(node: &DbNode) -> (Option<String>, Option<String>) {
+    (
+        crate::import_export::sql_dump_target::non_empty(node.get_database_name()),
+        crate::import_export::sql_dump_target::non_empty(node.get_schema_name()),
+    )
+}
+
 // Event handler for database tree view events
 pub struct DatabaseEventHandler {
     _tree_subscription: Subscription,
@@ -4606,17 +4618,7 @@ impl DatabaseEventHandler {
         use crate::import_export::sql_run_view::SqlRunView;
 
         let connection_id = node.connection_id.clone();
-        let database = if node.node_type == DbNodeType::Database {
-            Some(node.name.clone())
-        } else {
-            None
-        };
-
-        let schema = if node.node_type == DbNodeType::Schema {
-            Some(node.name.clone())
-        } else {
-            None
-        };
+        let (database, schema) = run_sql_file_target(&node);
 
         open_reusable_popup_window(
             PopupWindowOptions::new(t!("ImportExport.run_sql_file").to_string()).size(800.0, 520.0),
@@ -4785,10 +4787,92 @@ impl DatabaseEventHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::DatabaseEventHandler;
+    use super::{DatabaseEventHandler, run_sql_file_target};
     use db::{DbNode, DbNodeType, GlobalDbState};
     use one_core::storage::DatabaseType;
     use std::collections::HashMap;
+
+    fn node_with_metadata(node_type: DbNodeType, name: &str, metadata: &[(&str, &str)]) -> DbNode {
+        let metadata = metadata
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        DbNode::new(
+            format!("node:{name}"),
+            name,
+            node_type,
+            "conn-1".to_string(),
+            DatabaseType::PostgreSQL,
+        )
+        .with_metadata(metadata)
+    }
+
+    #[test]
+    fn run_sql_file_target_on_schema_node_keeps_its_database() {
+        let node = node_with_metadata(DbNodeType::Schema, "public", &[("database", "gzss-pro")]);
+
+        assert_eq!(
+            run_sql_file_target(&node),
+            (Some("gzss-pro".to_string()), Some("public".to_string()))
+        );
+    }
+
+    #[test]
+    fn run_sql_file_target_on_database_node_uses_its_own_name() {
+        let node = DbNode::new(
+            "conn-1:gzss-pro",
+            "gzss-pro",
+            DbNodeType::Database,
+            "conn-1".to_string(),
+            DatabaseType::PostgreSQL,
+        );
+
+        assert_eq!(
+            run_sql_file_target(&node),
+            (Some("gzss-pro".to_string()), None)
+        );
+    }
+
+    #[test]
+    fn run_sql_file_target_on_connection_node_defers_to_connection_default() {
+        let node = DbNode::new(
+            "conn-1",
+            "postgres",
+            DbNodeType::Connection,
+            "conn-1".to_string(),
+            DatabaseType::PostgreSQL,
+        );
+
+        assert_eq!(run_sql_file_target(&node), (None, None));
+    }
+
+    #[test]
+    fn run_sql_file_target_ignores_blank_database_metadata() {
+        let node = node_with_metadata(DbNodeType::Schema, "main", &[("database", "")]);
+
+        assert_eq!(run_sql_file_target(&node), (None, Some("main".to_string())));
+    }
+
+    #[test]
+    fn run_sql_file_target_on_table_node_inherits_parent_database() {
+        let node = node_with_metadata(
+            DbNodeType::Table,
+            "orders",
+            &[("database", "gzss-pro"), ("schema", "public")],
+        );
+
+        assert_eq!(
+            run_sql_file_target(&node),
+            (Some("gzss-pro".to_string()), Some("public".to_string()))
+        );
+    }
+
+    #[test]
+    fn run_sql_file_target_ignores_whitespace_database_metadata() {
+        let node = node_with_metadata(DbNodeType::Table, "orders", &[("database", "   ")]);
+
+        assert_eq!(run_sql_file_target(&node), (None, None));
+    }
 
     #[test]
     fn build_select_all_sql_uses_table_reference() {

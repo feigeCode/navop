@@ -229,6 +229,9 @@ provider 资源句柄），此时 `kind` 就是 topic 名，返回的句柄形�
 | `Terminal.wait` | `{ sessionId?, previous?, lines?, timeoutMs? }` | `TerminalReadResult` + `changed` |
 | `Terminal.exec` | `{ command, sessionId?, submit?, waitForOutput?, readyTimeoutMs?, timeoutMs? }` | `TerminalExecResult` |
 | `Terminal.sshExec` | `{ sessionId, command, cwd?, env?, timeoutMs?, mode? }` | `TerminalSshExecResult` |
+| `Terminal.sshPoll` | `{ commandId }` | `TerminalSshPollResult` |
+| `Terminal.sshRead` | `{ commandId, stdoutOffset?, stderrOffset?, limitBytes? }` | `TerminalSshReadResult` |
+| `Terminal.sshCancel` | `{ commandId, signal? }` | `TerminalSshCancelResult` |
 
 `TerminalSession`：`{ sessionId, connectionId, title, host, kind, connected,
 cwd, rows, cols }`（`kind` 为 `"Local"`/`"Ssh"`）。`TerminalReadResult`：
@@ -258,7 +261,14 @@ stdout / stderr 分开返回，可以带 `cwd`、`env`，`mode: "background"` �
 stdout, stderr, exitCode, durationMs, timedOut, commandId, startedAtMs }`，其中
 `status` 为 `running|exited|failed|cancel_requested|cancelled|timed_out`。
 前台执行会阻塞到命令结束，宿主把它放在 blocking 线程上，不会卡住页面。
-（后台命令的 poll/output/cancel 还没接到能力面，需要时先说一声。）
+
+后台命令用 `Terminal.sshPoll` / `Terminal.sshRead` / `Terminal.sshCancel`
+跟进：`sshRead` 按**绝对偏移**增量返回 stdout/stderr，回填上一次的
+`nextStdoutOffset` / `nextStderrOffset` 就只拿到新增部分；
+`stdoutDiscardedBytes` / `stderrDiscardedBytes` 表示滚动缓冲区已经丢弃、
+追不回来的字节数。`timeoutMs: 0` 表示不给后台命令设截止时间（长跑跟随，
+例如 `docker logs -f`）；缺省仍是 30s。前台命令在收到退出状态后最多再等
+1.5s 收尾，不会因为对端不发 `Close` 而拖到超时。
 
 ### 4.10 数据库（`Db`）
 
