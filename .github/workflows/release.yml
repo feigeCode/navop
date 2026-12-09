@@ -170,14 +170,19 @@ jobs:
           all_products="navop navop-shell navop-data"
           standalone_products="navop-shell navop-data"
           full_product="navop"
-          # macos-arm64 冷缓存下三个产品串行编译约 7 小时，会撞上托管 runner 的
-          # 单 job 上限（5 小时 timeout / 6 小时硬上限），所以按产品拆成三个
-          # 并行 job：每个 job 只编译一个产品（最慢的 navop 约 3.5 小时）。
-          # artifact_suffix 让三个 job 的 artifact 名不冲突。
+          # 两个 macOS 平台都按产品拆成三个并行 job，每个 job 只编译一个产品：
+          # - macos-arm64 冷缓存下三个产品串行编译约 7 小时，会撞上托管 runner
+          #   的单 job 上限（5 小时 timeout / 6 小时硬上限）；
+          # - macos-x64 在 macos-15-intel 上串行编译三个产品 v0.27.0 实测 4h37m，
+          #   相对 360min timeout 只剩约 1h23m 余量，runner 变慢或多一点代码就会
+          #   被超时砍掉。
+          # artifact_suffix 让同一平台三个 job 的 artifact 名不冲突。
           macos_arm64_navop='{"target":"aarch64-apple-darwin","os":"macos-latest","public_label":"macos-arm64","artifact_suffix":"-navop","fixed_products":"navop","arm_linux":false,"windows_arch":""}'
           macos_arm64_shell='{"target":"aarch64-apple-darwin","os":"macos-latest","public_label":"macos-arm64","artifact_suffix":"-navop-shell","fixed_products":"navop-shell","arm_linux":false,"windows_arch":""}'
           macos_arm64_data='{"target":"aarch64-apple-darwin","os":"macos-latest","public_label":"macos-arm64","artifact_suffix":"-navop-data","fixed_products":"navop-data","arm_linux":false,"windows_arch":""}'
-          macos_x64='{"target":"x86_64-apple-darwin","os":"macos-15-intel","public_label":"macos-x64","artifact_suffix":"","arm_linux":false,"windows_arch":""}'
+          macos_x64_navop='{"target":"x86_64-apple-darwin","os":"macos-15-intel","public_label":"macos-x64","artifact_suffix":"-navop","fixed_products":"navop","arm_linux":false,"windows_arch":""}'
+          macos_x64_shell='{"target":"x86_64-apple-darwin","os":"macos-15-intel","public_label":"macos-x64","artifact_suffix":"-navop-shell","fixed_products":"navop-shell","arm_linux":false,"windows_arch":""}'
+          macos_x64_data='{"target":"x86_64-apple-darwin","os":"macos-15-intel","public_label":"macos-x64","artifact_suffix":"-navop-data","fixed_products":"navop-data","arm_linux":false,"windows_arch":""}'
           linux_x64='{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-latest","public_label":"linux-x64","artifact_suffix":"","arm_linux":false,"windows_arch":""}'
           linux_arm64='{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","public_label":"linux-arm64","artifact_suffix":"","arm_linux":true,"windows_arch":""}'
           windows_x64='{"target":"x86_64-pc-windows-msvc","os":"windows-latest","public_label":"windows-x64","artifact_suffix":"","arm_linux":false,"windows_arch":"x64"}'
@@ -185,10 +190,10 @@ jobs:
 
           case "$RELEASE_PLATFORM" in
             all)
-              platforms=("$macos_arm64_navop" "$macos_arm64_shell" "$macos_arm64_data" "$macos_x64" "$linux_x64" "$linux_arm64" "$windows_x64" "$windows_x86")
+              platforms=("$macos_arm64_navop" "$macos_arm64_shell" "$macos_arm64_data" "$macos_x64_navop" "$macos_x64_shell" "$macos_x64_data" "$linux_x64" "$linux_arm64" "$windows_x64" "$windows_x86")
               ;;
             macos-arm64) platforms=("$macos_arm64_navop" "$macos_arm64_shell" "$macos_arm64_data") ;;
-            macos-x64) platforms=("$macos_x64") ;;
+            macos-x64) platforms=("$macos_x64_navop" "$macos_x64_shell" "$macos_x64_data") ;;
             linux-x64) platforms=("$linux_x64") ;;
             linux-arm64) platforms=("$linux_arm64") ;;
             windows-x64) platforms=("$windows_x64") ;;
@@ -213,7 +218,7 @@ jobs:
           # 选 all 时不要把这两个只做全量的平台也算进去，否则会把一次
           # standalone 发布在 linux-arm64 / win32 上白建一个全量包。
           if [ "$RELEASE_PRODUCTS" = "standalone" ] && [ "$RELEASE_PLATFORM" = "all" ]; then
-            platforms=("$macos_arm64_shell" "$macos_arm64_data" "$macos_x64" "$linux_x64" "$windows_x64")
+            platforms=("$macos_arm64_shell" "$macos_arm64_data" "$macos_x64_shell" "$macos_x64_data" "$linux_x64" "$windows_x64")
           fi
 
           entries=()
@@ -221,7 +226,7 @@ jobs:
             products="$selected_products"
             case "$platform" in
               *'"fixed_products":"navop"'*)
-                # 拆出来的 macos-arm64 job 只编译固定产品，按 products 输入过滤。
+                # 拆出来的 macOS job（arm64 / x64 各三个）只编译固定产品，按 products 输入过滤。
                 if [ "$RELEASE_PRODUCTS" = "standalone" ]; then
                   continue
                 fi
@@ -269,7 +274,9 @@ jobs:
         include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     # fat LTO + codegen-units=1 让链接阶段更慢（Windows x64 基线已 64min）；
-    # macOS arm64 全量产品冷构建会贴近 3h 上限（v0.26.0 实测超时），一律给 300min。
+    # macOS arm64 全量产品冷构建会贴近 3h 上限（v0.26.0 实测超时），一律给 360min。
+    # macOS 已按产品拆成单产品 job（单产品最慢约 3.5h，x64 拆前实测 4h37m），
+    # 360min 对单产品仍有充足余量；这里保留统一值以便各平台共用一套超时口径。
     timeout-minutes: 360
 
     steps:
