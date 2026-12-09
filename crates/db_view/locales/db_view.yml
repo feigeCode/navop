@@ -3059,6 +3059,30 @@ SqlRun:
     en: "SQL File:"
     zh-CN: "SQL文件:"
     zh-HK: "SQL檔案:"
+  connection_label:
+    en: "Connection:"
+    zh-CN: "连接:"
+    zh-HK: "連線:"
+  database_label:
+    en: "Database:"
+    zh-CN: "数据库:"
+    zh-HK: "資料庫:"
+  schema_label:
+    en: "Schema:"
+    zh-CN: "模式:"
+    zh-HK: "模式:"
+  default_database_hint:
+    en: (not specified, uses the connection default database)
+    zh-CN: （未指定，使用连接默认库）
+    zh-HK: （未指定，使用連線預設資料庫）
+  target_database_log:
+    en: "Target database: %{database}"
+    zh-CN: "目标数据库: %{database}"
+    zh-HK: "目標資料庫: %{database}"
+  target_database_default_log:
+    en: "Target database: %{database} (connection default)"
+    zh-CN: "目标数据库: %{database}（连接默认库）"
+    zh-HK: "目標資料庫: %{database}（連線預設資料庫）"
   browse:
     en: Browse
     zh-CN: 浏览
