@@ -4854,6 +4854,27 @@ mod tests {
     }
 
     #[test]
+    fn run_sql_file_target_on_table_node_inherits_parent_database() {
+        let node = node_with_metadata(
+            DbNodeType::Table,
+            "orders",
+            &[("database", "gzss-pro"), ("schema", "public")],
+        );
+
+        assert_eq!(
+            run_sql_file_target(&node),
+            (Some("gzss-pro".to_string()), Some("public".to_string()))
+        );
+    }
+
+    #[test]
+    fn run_sql_file_target_ignores_whitespace_database_metadata() {
+        let node = node_with_metadata(DbNodeType::Table, "orders", &[("database", "   ")]);
+
+        assert_eq!(run_sql_file_target(&node), (None, None));
+    }
+
+    #[test]
     fn build_select_all_sql_uses_table_reference() {
         assert_eq!(
             "select * from `app`.`users`;",

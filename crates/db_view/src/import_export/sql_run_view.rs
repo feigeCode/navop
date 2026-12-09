@@ -240,6 +240,14 @@ impl SqlRunView {
         let Some(target) = target else {
             return;
         };
+        // 同时写日志文件：真机排查时能直接从运行日志确认 SQL 打到哪个库。
+        tracing::info!(
+            connection_id = %self.connection_id,
+            database = %target.name,
+            from_connection_default = target.from_connection_default,
+            schema = %self.schema.as_deref().unwrap_or_default(),
+            "运行 SQL 文件：目标库已确定"
+        );
         let message = if target.from_connection_default {
             t!("SqlRun.target_database_default_log", database = target.name).to_string()
         } else {
@@ -923,5 +931,23 @@ mod tests {
     fn target_database_is_unknown_without_any_database() {
         assert_eq!(resolve_target_database(None, None, true), None);
         assert_eq!(resolve_target_database(Some("  "), Some(""), true), None);
+    }
+
+    #[test]
+    fn target_database_treats_blank_node_database_as_missing() {
+        let target = resolve_target_database(Some(""), Some("postgres"), true)
+            .expect("空库名应当退回连接默认库");
+
+        assert_eq!(target.name, "postgres");
+        assert!(target.from_connection_default);
+    }
+
+    #[test]
+    fn target_database_uses_node_database_when_connection_has_none() {
+        let target =
+            resolve_target_database(Some("gzss-pro"), None, true).expect("节点带库名时应直接使用");
+
+        assert_eq!(target.name, "gzss-pro");
+        assert!(!target.from_connection_default);
     }
 }
