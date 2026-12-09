@@ -17,6 +17,42 @@ use workspace_explorer::{
 
 use super::ai_workbench_composer::{composer_context_source, refresh_composer_git};
 
+/// 起手态的赞助商入口：只在工作台空态里出现，点开就是注册领额度页。
+///
+/// 文案与地址都从 [`crate::settings::sponsor_presets`] 取，和设置页的推荐卡片同源，
+/// 避免两处各写一份链接。
+fn infistar_promo() -> ai_chat_view::EmptyStatePromo {
+    ai_chat_view::EmptyStatePromo {
+        id: "infistar".into(),
+        title: rust_i18n::t!("Home.workbench_sponsor_title")
+            .to_string()
+            .into(),
+        description: rust_i18n::t!("Home.workbench_sponsor_description")
+            .to_string()
+            .into(),
+        action_label: rust_i18n::t!("Home.workbench_sponsor_action")
+            .to_string()
+            .into(),
+        url: crate::settings::sponsor_presets::INFISTAR
+            .api_key_url
+            .into(),
+    }
+}
+
+/// 输入框还没有模型可选时的引导项：紧挨着「选择模型」的位置放合作方入口。
+///
+/// 和空态推广位同源（[`infistar_promo`]），只是位置更贴近用户真正去点模型的地方。
+fn infistar_model_guide() -> ai_chat_view::ComposerModelGuide {
+    ai_chat_view::ComposerModelGuide::new(
+        "infistar",
+        rust_i18n::t!("Home.workbench_sponsor_chip").to_string(),
+        crate::settings::sponsor_presets::INFISTAR
+            .api_key_url
+            .to_string(),
+    )
+    .with_tooltip(rust_i18n::t!("Home.workbench_sponsor_chip_tooltip").to_string())
+}
+
 /// 工作区主题：面板背景、边框与强调色取应用主题，语义色同样取应用主题。
 pub(crate) fn workspace_theme(cx: &App) -> WorkspaceTheme {
     let theme = cx.theme();
@@ -110,6 +146,8 @@ pub(crate) fn build_ai_workbench_shell(
         )
         .with_tab_closeable(true)
         .with_workspace_root(workspace_root.clone())
+        .with_empty_state_promo(infistar_promo())
+        .with_empty_model_guide(infistar_model_guide())
     });
     let recents = recent_workspace_roots(cx);
     explorer.update(cx, |explorer, cx| explorer.set_recent_roots(recents, cx));

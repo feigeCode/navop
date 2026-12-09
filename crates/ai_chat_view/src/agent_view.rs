@@ -90,11 +90,12 @@ use crate::find_shortcut::{
 use crate::input::composer_chrome::CONTAINER_PADDING_BOTTOM;
 use crate::input::{
     AcpAgentInput, AgentComposerContext, AgentInput, AgentInputEvent, ComposerAgentOption,
-    ComposerBranchOption, ComposerMenuOption, ComposerModelOption, ComposerPlanItem,
-    ComposerResourcePoolItem, ComposerResourcePoolSummary, ComposerResourceSourceOption,
-    ComposerResourceTypeFilter, ComposerScope, ComposerSkillItem, ComposerSkillSummary,
-    ComposerSubAgentItem, ComposerTarget, ComposerWorkspaceInfo, ComposerWorkspaceOption,
-    ComposerWorktreeState, MentionItem, QueuedPromptPreview, SlashCommandItem,
+    ComposerBranchOption, ComposerMenuOption, ComposerModelGuide, ComposerModelOption,
+    ComposerPlanItem, ComposerResourcePoolItem, ComposerResourcePoolSummary,
+    ComposerResourceSourceOption, ComposerResourceTypeFilter, ComposerScope, ComposerSkillItem,
+    ComposerSkillSummary, ComposerSubAgentItem, ComposerTarget, ComposerWorkspaceInfo,
+    ComposerWorkspaceOption, ComposerWorktreeState, MentionItem, QueuedPromptPreview,
+    SlashCommandItem,
 };
 use crate::message::ChatMessageUI;
 use crate::message_turn_view::{
@@ -1347,6 +1348,12 @@ pub struct AgentChatViewConfig {
     pub theme: Option<AgentChatTheme>,
     /// ACP、资源浏览和工作区工具共用根目录。
     pub workspace_root: Option<std::path::PathBuf>,
+    /// 宿主注入的起手态推广位（例如合作方接入入口）；`None` 表示不展示。
+    ///
+    /// 文案与地址都由宿主给全，`ai_chat_view` 不认具体厂商。
+    pub empty_state_promo: Option<crate::empty_state::EmptyStatePromo>,
+    /// 输入框还没有任何模型可选时注入的引导项（如合作方领额度入口）。
+    pub empty_model_guide: Option<ComposerModelGuide>,
 }
 
 impl AgentChatViewConfig {
@@ -1372,6 +1379,8 @@ impl AgentChatViewConfig {
             acp_agents: Vec::new(),
             theme: None,
             workspace_root: None,
+            empty_state_promo: None,
+            empty_model_guide: None,
         }
     }
 
@@ -1427,6 +1436,18 @@ impl AgentChatViewConfig {
 
     pub fn with_available_resources(mut self, resources: Vec<ResourceRef>) -> Self {
         self.available_resources = resources;
+        self
+    }
+
+    /// 注入起手态推广位（宿主决定文案与地址，见 [`crate::empty_state::EmptyStatePromo`]）。
+    pub fn with_empty_state_promo(mut self, promo: crate::empty_state::EmptyStatePromo) -> Self {
+        self.empty_state_promo = Some(promo);
+        self
+    }
+
+    /// 输入框还没有模型可选时，摆一条宿主给的引导项（点开外部链接）。
+    pub fn with_empty_model_guide(mut self, guide: ComposerModelGuide) -> Self {
+        self.empty_model_guide = Some(guide);
         self
     }
 
@@ -1743,6 +1764,9 @@ pub struct AgentChatView {
     show_archived: bool,
     /// 侧边栏视图(窄面板)模式:头部走新建对话 / 历史记录紧凑布局,不常驻会话列表。
     sidebar_mode: bool,
+    /// 宿主注入的起手态推广位；只在起手态、且全宽面板里出现。
+    empty_state_promo: Option<crate::empty_state::EmptyStatePromo>,
+    empty_model_guide: Option<ComposerModelGuide>,
     /// 侧边栏视图是否显示内部头部。
     show_sidebar_header: bool,
     /// 侧边栏视图是否显示宿主 frame 控制入口。
@@ -1952,6 +1976,8 @@ impl AgentChatView {
         let workspace_root = config.workspace_root.unwrap_or_else(|| {
             std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
         });
+        let empty_state_promo = config.empty_state_promo;
+        let empty_model_guide = config.empty_model_guide.clone();
         let resources = config.resources;
         let available_resources = config.available_resources;
         let base_mentions = config.mentions;
@@ -2000,7 +2026,7 @@ impl AgentChatView {
         let tool_options = default_execution_mode_options();
 
         let skills = AgentSkillState::load_for_workspace(&workspace_root);
-        let init_ctx = build_composer_context(
+        let mut init_ctx = build_composer_context(
             &resources,
             ExecutionSelection::new(task_kind, tool_execution_mode),
             selected_model.as_ref(),
@@ -2017,6 +2043,7 @@ impl AgentChatView {
             // 构造时还没有任何模型采样,计量自然为空;之后的 sync_composer 会带上。
             None,
         );
+        init_ctx.model_guide = empty_model_guide.clone();
         let target_options: Vec<ComposerTarget> = resources
             .resources
             .iter()
@@ -2172,6 +2199,8 @@ impl AgentChatView {
             draft_save_task: None,
             show_archived: false,
             sidebar_mode,
+            empty_state_promo,
+            empty_model_guide,
             show_sidebar_header,
             show_sidebar_frame_controls,
             sidebar_frame_placement,
@@ -5328,6 +5357,7 @@ impl AgentChatView {
             _ => None,
         };
         apply_composer_snapshot(&mut ctx, self.composer_snapshot(cx));
+        ctx.model_guide = self.empty_model_guide.clone();
         // `/` 命令只有 ACP agent 声明得出来：与提问面板一样，只喂 ACP 那份。
         let commands = self.composer_slash_commands();
         self.acp_input
@@ -7167,6 +7197,8 @@ impl AgentChatView {
         self.input.update(cx, |input, cx| {
             input.set_target_options(target_options, cx);
         });
+        let mut ctx = ctx;
+        ctx.model_guide = self.empty_model_guide.clone();
         self.composer().set_context(ctx, cx);
     }
 
@@ -7288,6 +7320,8 @@ impl AgentChatView {
         self.input.update(cx, |input, cx| {
             input.set_target_options(target_options, cx);
         });
+        let mut ctx = ctx;
+        ctx.model_guide = self.empty_model_guide.clone();
         self.composer().set_context(ctx, cx);
         if self.sidebar_mode {
             self.request_scroll_to_bottom_until_layout_settles();
@@ -8283,6 +8317,7 @@ impl Render for AgentChatView {
                 list_layout,
                 self.sidebar_mode,
                 self.starter_flavor(),
+                self.empty_state_promo.as_ref(),
                 on_starter,
             ))
         } else {
@@ -8801,6 +8836,7 @@ fn build_context(
         subagent_items: Vec::new(),
         agent_options: Vec::new(),
         model: model.map(ComposerModelOption::to_composer_model),
+        model_guide: None,
         execution_mode_label: SharedString::from(selection.label()),
         reasoning_effort_label: None,
         workspace: Default::default(),
