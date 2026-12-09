@@ -5078,55 +5078,11 @@ impl TabContainer {
                                                     }
                                                 }
                                             } else if from_idx != to_idx {
-                                                // 拖到另一个标签页上时，优先尝试自动合并为分屏；
-                                                // 若目标/源标签不支持分屏合并，再回退为常规排序。
-                                                let target_content = this
-                                                    .tabs
-                                                    .get(to_idx)
-                                                    .map(|t| t.content().clone());
-                                                if let Some(target_content) = target_content
-                                                    && let Some(source_tab) =
-                                                        this.take_tab(from_idx, window, cx)
-                                                {
-                                                    match target_content.try_merge_tab_as_split(
-                                                        source_tab, window, cx,
-                                                    ) {
-                                                        Ok(()) => {
-                                                            let adjusted_target =
-                                                                if from_idx < to_idx {
-                                                                    to_idx.saturating_sub(1)
-                                                                } else {
-                                                                    to_idx
-                                                                };
-                                                            if adjusted_target < this.tabs.len() {
-                                                                this.set_active_index(
-                                                                    adjusted_target,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            }
-                                                            cx.emit(
-                                                                TabContainerEvent::LayoutChanged,
-                                                            );
-                                                            cx.notify();
-                                                        }
-                                                        Err(returned_tab) => {
-                                                            let insert_at =
-                                                                from_idx.min(this.tabs.len());
-                                                            this.subscribe_tab_content(
-                                                                &returned_tab,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                            this.tabs
-                                                                .insert(insert_at, returned_tab);
-                                                            this.move_tab(from_idx, to_idx, cx);
-                                                            this.set_active_index(
-                                                                to_idx, window, cx,
-                                                            );
-                                                        }
-                                                    }
-                                                }
+                                                // Dropping on a tab in the same bar always reorders.
+                                                // Terminal tabs split through their content drop zones or
+                                                // when transferred from another tab container.
+                                                this.move_tab(from_idx, to_idx, cx);
+                                                this.set_active_index(to_idx, window, cx);
                                             } else {
                                                 this.set_active_index(to_idx, window, cx);
                                             }
