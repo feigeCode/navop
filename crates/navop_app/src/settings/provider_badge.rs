@@ -27,6 +27,7 @@ pub fn provider_accent(provider_type: ProviderType) -> Hsla {
         ProviderType::Xinference => rgb(0x0E_A5E9),
         ProviderType::OpenCodeGo => rgb(0x22_C55E),
         ProviderType::AzureOpenAI => rgb(0x00_78D4),
+        ProviderType::Infistar => rgb(0x4C_5BF5),
         ProviderType::OpenAICompatible => rgb(0x6B_7280),
     };
     Hsla::from(color)
@@ -44,6 +45,14 @@ pub fn provider_monogram(provider_type: ProviderType) -> SharedString {
 
 /// 圆角品牌块：固定尺寸，白字。
 pub fn provider_badge(provider_type: ProviderType, size: f32) -> AnyElement {
+    brand_badge(
+        provider_accent(provider_type),
+        provider_monogram(provider_type),
+        size,
+    )
+}
+
+fn brand_badge(accent: Hsla, monogram: SharedString, size: f32) -> AnyElement {
     div()
         .flex()
         .flex_shrink_0()
@@ -51,11 +60,11 @@ pub fn provider_badge(provider_type: ProviderType, size: f32) -> AnyElement {
         .justify_center()
         .size(px(size))
         .rounded(px(size * 0.28))
-        .bg(provider_accent(provider_type))
+        .bg(accent)
         .text_color(rgb(0xFF_FFFF))
         .text_size(px(size * 0.42))
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .child(provider_monogram(provider_type))
+        .child(monogram)
         .into_any_element()
 }
 

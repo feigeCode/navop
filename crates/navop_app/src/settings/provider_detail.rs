@@ -11,7 +11,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, IndexPath, WindowExt,
+    ActiveTheme, Disableable, IndexPath, Sizable, WindowExt,
     button::{Button, ButtonVariant, ButtonVariants},
     checkbox::Checkbox,
     h_flex,
@@ -246,6 +246,54 @@ fn api_base_action_on_type_change(
         None => ApiBaseAction::Clear,
     }
 }
+/// 切换供应商类型后，名称与 api_base 各自该怎么变。
+#[derive(Debug, PartialEq)]
+struct TypeChangeUpdate {
+    name: Option<&'static str>,
+    api_base: ApiBaseAction,
+}
+
+/// 计算切换类型的副作用。
+///
+/// 名称只在没被用户改过时跟随；api_base 除了「空值 / 上次自动预填值」，还把
+/// 「等于上一家默认地址」也算作未改动——老客户库里存的正是上一家的默认值，
+/// 不这样处理，切到 Infistar 后请求还会发往 OpenAI。
+fn type_change_update(
+    current_name: &str,
+    current_base: &str,
+    last_applied_preset: Option<&str>,
+    previous_type: ProviderType,
+    new_type: ProviderType,
+) -> TypeChangeUpdate {
+    let base = current_base.trim();
+    let base_is_previous_default =
+        default_api_base(previous_type).is_some_and(|preset| preset == base);
+    let last_applied = if base_is_previous_default {
+        Some(base)
+    } else {
+        last_applied_preset
+    };
+
+    TypeChangeUpdate {
+        name: name_action_on_type_change(current_name, new_type),
+        api_base: api_base_action_on_type_change(base, last_applied, new_type),
+    }
+}
+
+/// 切换供应商类型后名称该不该跟着改。
+///
+/// 只在名称仍是空值、或恰好等于某个类型的默认名（说明用户没改过）时返回新默认名，
+/// 用户自己起的名字（如「公司网关」）永远保留。
+fn name_action_on_type_change(current: &str, new_type: ProviderType) -> Option<&'static str> {
+    let current = current.trim();
+    let untouched = current.is_empty()
+        || ProviderType::all()
+            .into_iter()
+            .any(|provider_type| provider_type.display_name() == current);
+
+    untouched.then(|| new_type.display_name())
+}
+
 /// 编辑已有 provider 时优先回填已保存地址，新建时才使用类型预设。
 fn initial_api_base(saved: Option<&str>, selected_type: ProviderType) -> Option<String> {
     saved
@@ -448,7 +496,18 @@ pub struct ProviderDetail {
     validation_error: Option<SharedString>,
     /// 当前 api_base 输入框里是不是上一次自动预填的值（用于判断能否安全改写）。
     last_applied_preset: Option<String>,
+    /// 下拉框上一次生效的类型：判断 api_base 里是不是「上一家的默认地址」。
+    current_type: ProviderType,
     _subscriptions: Vec<Subscription>,
+}
+
+/// 预设提示：合作方卡片带出的展示名。
+///
+/// 只影响新建时的名称初值，**不落库**：合作方现在有自己的 `ProviderType`，默认 Base
+/// URL、领 Key 链接都由类型推导，配置里不该多出「你是从哪个卡片来的」字段。
+#[derive(Clone, Debug, Default)]
+pub struct PresetHint {
+    pub name: Option<SharedString>,
 }
 
 impl ProviderDetail {
@@ -457,7 +516,7 @@ impl ProviderDetail {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(config, None, window, cx)
+        Self::build(config, None, PresetHint::default(), window, cx)
     }
 
     /// 从空态画廊的预设卡片新建：带出名称与默认 Base URL。
@@ -466,12 +525,25 @@ impl ProviderDetail {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(None, Some(provider_type), window, cx)
+        Self::build(None, Some(provider_type), PresetHint::default(), window, cx)
+    }
+
+    /// 从合作方预设新建：带出合作方的展示名。
+    pub fn for_sponsor_preset(
+        preset: &super::sponsor_presets::SponsorPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let hint = PresetHint {
+            name: Some(t!(preset.name_key).to_string().into()),
+        };
+        Self::build(None, Some(preset.provider_type), hint, window, cx)
     }
 
     fn build(
         config: Option<ProviderConfig>,
         preset: Option<ProviderType>,
+        hint: PresetHint,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -504,6 +576,8 @@ impl ProviderDetail {
                 InputState::new(window, cx).placeholder(t!("LlmProviders.name_placeholder"));
             if let Some(ref cfg) = config {
                 state = state.default_value(&cfg.name);
+            } else if let Some(name) = hint.name.clone() {
+                state = state.default_value(&name);
             } else if let Some(provider_type) = preset {
                 state = state.default_value(provider_type.display_name());
             }
@@ -620,6 +694,8 @@ impl ProviderDetail {
             None => (Vec::new(), Vec::new(), String::new()),
         };
 
+        // 记成「上一次自动预填」，用户随后切换类型时才敢安全地把它换掉
+        // （否则会把用户手填的地址清掉）。
         let last_applied_preset = initial_api_base_preset(saved_api_base.as_deref(), selected_type);
 
         // 切换供应商类型时把默认地址预填进 api_base，让用户知道该填什么。
@@ -632,13 +708,23 @@ impl ProviderDetail {
                 };
 
                 let current = form.api_base_input.read(cx).value().to_string();
-                let action = api_base_action_on_type_change(
+                let current_name = form.name_input.read(cx).value().to_string();
+                let update = type_change_update(
+                    &current_name,
                     &current,
                     form.last_applied_preset.as_deref(),
+                    form.current_type,
                     *provider_type,
                 );
+                form.current_type = *provider_type;
 
-                match action {
+                if let Some(name) = update.name {
+                    form.name_input.update(cx, |input, cx| {
+                        input.set_value(name, window, cx);
+                    });
+                }
+
+                match update.api_base {
                     ApiBaseAction::Keep => {}
                     ApiBaseAction::Clear => {
                         form.api_base_input.update(cx, |input, cx| {
@@ -706,6 +792,7 @@ impl ProviderDetail {
             status: None,
             validation_error: None,
             last_applied_preset,
+            current_type: selected_type,
             _subscriptions: vec![subscription, model_filter_subscription],
         }
     }
@@ -1200,10 +1287,36 @@ impl ProviderDetail {
     }
 
     fn render_connection(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let key_field = Self::field(
-            t!("LlmProviders.api_key_label").to_string().into(),
-            Input::new(&self.api_key_input).mask_toggle(),
-        );
+        // 领 Key 入口按当前选中的类型推导：从合作方卡片进来、以及老配置手动把类型
+        // 切成 Infistar，两条路都要能点到同一个邀请链接。
+        let key_url = super::sponsor_presets::api_key_url(self.selected_type(cx));
+        let key_label = h_flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(t!("LlmProviders.api_key_label").to_string()),
+            )
+            .when_some(key_url, |this, url| {
+                this.child(
+                    div()
+                        .id("provider-get-api-key")
+                        .debug_selector(|| "provider-get-api-key".to_string())
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(cx.theme().primary)
+                        .on_click(move |_, _window, cx| cx.open_url(url))
+                        .child(format!("{} ↗", t!("LlmProviders.get_api_key"))),
+                )
+            });
+        let key_field = v_flex()
+            .gap_1()
+            .min_w_0()
+            .child(key_label)
+            .child(Input::new(&self.api_key_input).mask_toggle())
+            .into_any_element();
         let base_field = Self::field(
             t!("LlmProviders.api_base_label").to_string().into(),
             v_flex()
@@ -1267,6 +1380,55 @@ impl ProviderDetail {
         )
     }
 
+    /// 还没拉取模型列表时给合作方类型垫一组候选模型，让没有 Key 的用户也能先挑默认模型。
+    fn render_suggested_models(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let suggestions = super::sponsor_presets::suggested_models(self.selected_type(cx));
+        if suggestions.is_empty() {
+            return div()
+                .py_6()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(t!("LlmProviders.model_empty_hint").to_string())
+                .into_any_element();
+        }
+        let entity = cx.entity();
+        let mut chips = h_flex().gap_2().flex_wrap();
+        for name in suggestions {
+            let checked = self.selected_models.iter().any(|item| item == name);
+            let entity = entity.clone();
+            let model = (*name).to_string();
+            let selector = format!("suggested-model-{name}");
+            chips = chips.child(
+                Button::new(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .small()
+                    .when(checked, |this| this.primary())
+                    .label(*name)
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |form, cx| {
+                            form.set_model_checked(&model, !checked, cx);
+                        });
+                    }),
+            );
+        }
+        v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().foreground)
+                    .child(t!("LlmProviders.suggested_models_title").to_string()),
+            )
+            .child(chips)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("LlmProviders.suggested_models_hint").to_string()),
+            )
+            .into_any_element()
+    }
+
     fn render_models(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let load_label = if self.models_loading {
@@ -1283,6 +1445,7 @@ impl ProviderDetail {
         let mut rows = v_flex().gap_0p5();
         let entity = cx.entity();
         if filtered.is_empty() {
+            rows = rows.child(self.render_suggested_models(cx));
             rows = rows.child(
                 div()
                     .py_6()
@@ -1470,6 +1633,18 @@ impl ProviderDetail {
                         })),
                 ),
             )
+            // 合作方类型：说明「填 Key 后点这里就能拉到全部模型」，省掉猜模型名的步骤。
+            .when_some(
+                super::sponsor_presets::api_key_url(self.selected_type(cx)),
+                |this, _| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t!("LlmProviders.sponsor_models_help").to_string()),
+                    )
+                },
+            )
             .child(custom_row);
 
         self.section(
@@ -1624,8 +1799,8 @@ mod tests {
         ApiBaseAction, ApiModeItem, EffortItem, ProviderDetail, SelectionAction,
         api_base_action_on_type_change, api_mode_items, apply_selection_action,
         filter_loaded_models, filter_models, format_header_lines, initial_api_base,
-        initial_api_base_preset, merge_models, parse_header_lines, parse_headers_for_provider,
-        reasoning_effort_items, toggle_model,
+        initial_api_base_preset, merge_models, name_action_on_type_change, parse_header_lines,
+        parse_headers_for_provider, reasoning_effort_items, toggle_model, type_change_update,
     };
     use gpui::TestAppContext;
     use gpui_component::select::SelectItem;
@@ -1939,5 +2114,129 @@ mod tests {
             !config.models.is_empty(),
             "拉取用配置仍需带一个占位模型，否则构造 provider 会失败"
         );
+    }
+
+    /// 老客户把已保存的 OpenAI 默认配置切到 Infistar：名称与地址都要跟着换。
+    #[test]
+    fn switching_to_infistar_updates_untouched_defaults() {
+        let update = type_change_update(
+            "OpenAI",
+            "https://api.openai.com/v1",
+            None,
+            ProviderType::OpenAI,
+            ProviderType::Infistar,
+        );
+        assert_eq!(Some("Infistar"), update.name);
+        assert_eq!(
+            ApiBaseAction::Set("https://infistar.cc/v1".to_string()),
+            update.api_base
+        );
+
+        // 用户自己填的地址与名字一律保留。
+        let custom = type_change_update(
+            "公司网关",
+            "https://llm.example.com/v1",
+            None,
+            ProviderType::OpenAI,
+            ProviderType::Infistar,
+        );
+        assert_eq!(None, custom.name);
+        assert_eq!(ApiBaseAction::Keep, custom.api_base);
+    }
+
+    /// 老客户在详情页把类型切成 Infistar 时，没改过的名称要跟着变。
+    #[test]
+    fn name_follows_type_until_user_edits_it() {
+        assert_eq!(
+            Some("Infistar"),
+            name_action_on_type_change("", ProviderType::Infistar)
+        );
+        assert_eq!(
+            Some("Infistar"),
+            name_action_on_type_change("OpenAI", ProviderType::Infistar)
+        );
+        assert_eq!(
+            None,
+            name_action_on_type_change("公司网关", ProviderType::Infistar),
+            "用户自己起的名字不能被类型切换覆盖"
+        );
+    }
+
+    /// 合作方预设：名称、Base URL 与「获取 API Key」链接都要带出来。
+    #[gpui::test]
+    fn sponsor_preset_fills_name_base_url_and_key_link(cx: &mut TestAppContext) {
+        cx.update(|cx| gpui_component::init(cx));
+
+        let (detail, cx) = cx.add_window_view(|window, cx| {
+            ProviderDetail::for_sponsor_preset(
+                &crate::settings::sponsor_presets::INFISTAR,
+                window,
+                cx,
+            )
+        });
+
+        let (name, base, key_url) = detail.update_in(cx, |form, _window, cx| {
+            (
+                form.name_input.read(cx).value().to_string(),
+                form.api_base_input.read(cx).value().to_string(),
+                crate::settings::sponsor_presets::api_key_url(form.selected_type(cx)),
+            )
+        });
+        assert_eq!("https://infistar.cc/v1", base, "Base URL 应预填到输入框");
+        assert!(!name.is_empty(), "预填名称不能为空");
+        assert_eq!(
+            Some(crate::settings::sponsor_presets::INFISTAR.api_key_url),
+            key_url,
+            "领 Key 链接要带进详情"
+        );
+        assert!(
+            cx.debug_bounds("provider-get-api-key").is_some(),
+            "「获取 API Key」链接要渲染出来"
+        );
+    }
+
+    /// 还没拉列表时先摆合作方的常用模型：没有 Key 的用户也能一眼看到能选什么。
+    #[gpui::test]
+    fn sponsor_preset_offers_suggested_models_before_loading(cx: &mut TestAppContext) {
+        cx.update(|cx| gpui_component::init(cx));
+
+        let (detail, cx) = cx.add_window_view(|window, cx| {
+            ProviderDetail::for_sponsor_preset(
+                &crate::settings::sponsor_presets::INFISTAR,
+                window,
+                cx,
+            )
+        });
+
+        // 模型区在第三段，默认测试窗口装不下，先拉高再断言。
+        cx.simulate_resize(gpui::size(gpui::px(900.0), gpui::px(1600.0)));
+
+        let suggested = crate::settings::sponsor_presets::suggested_models(ProviderType::Infistar);
+        assert!(!suggested.is_empty());
+        for model in suggested {
+            // `debug_bounds` 只接受 `&'static str`：测试里泄漏这点字符串无妨。
+            let selector: &'static str =
+                Box::leak(format!("suggested-model-{model}").into_boxed_str());
+            assert!(
+                cx.debug_bounds(selector).is_some(),
+                "候选模型 {model} 应该先渲染出来"
+            );
+        }
+
+        // 候选 chip 走的就是 set_model_checked：点选即加入已选、不伪造完整列表。
+        detail.update_in(cx, |form, _window, cx| {
+            form.set_model_checked(suggested[0], true, cx);
+            assert!(
+                form.selected_models
+                    .iter()
+                    .any(|model| model == suggested[0]),
+                "点候选模型应把它加入已选列表"
+            );
+            assert!(form.available_models.is_empty(), "兜底不伪造完整模型列表");
+            assert_eq!(
+                suggested[0], form.default_model,
+                "第一个候选点选后成为默认模型"
+            );
+        });
     }
 }

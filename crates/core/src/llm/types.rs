@@ -28,6 +28,9 @@ pub enum ProviderType {
     /// OpenCode Go 订阅：OpenAI 兼容端点，要求稳定的 `x-opencode-session` 请求头。
     OpenCodeGo,
     AzureOpenAI,
+    /// Infistar 无限星河：OpenAI 兼容聚合网关，一个 key 覆盖 OpenAI / Anthropic /
+    /// Google 系模型。
+    Infistar,
     OpenAICompatible,
 }
 
@@ -51,6 +54,7 @@ impl ProviderType {
             ProviderType::Xinference => "xinference",
             ProviderType::OpenCodeGo => "opencode_go",
             ProviderType::AzureOpenAI => "azure_openai",
+            ProviderType::Infistar => "infistar",
             ProviderType::OpenAICompatible => "openai_compatible",
         }
     }
@@ -74,6 +78,7 @@ impl ProviderType {
             "xinference" => Some(ProviderType::Xinference),
             "opencode_go" => Some(ProviderType::OpenCodeGo),
             "azure_openai" => Some(ProviderType::AzureOpenAI),
+            "infistar" => Some(ProviderType::Infistar),
             "openai_compatible" => Some(ProviderType::OpenAICompatible),
             _ => None,
         }
@@ -98,6 +103,7 @@ impl ProviderType {
             ProviderType::Xinference => "Xinference",
             ProviderType::OpenCodeGo => "OpenCode Go",
             ProviderType::AzureOpenAI => "Azure OpenAI",
+            ProviderType::Infistar => "Infistar",
             ProviderType::OpenAICompatible => "OpenAI Compatible",
         }
     }
@@ -121,6 +127,7 @@ impl ProviderType {
             ProviderType::Xinference,
             ProviderType::OpenCodeGo,
             ProviderType::AzureOpenAI,
+            ProviderType::Infistar,
             ProviderType::OpenAICompatible,
         ]
     }
@@ -352,6 +359,7 @@ mod tests {
             (ProviderType::Xiaomi, "xiaomi"),
             (ProviderType::Xinference, "xinference"),
             (ProviderType::OpenCodeGo, "opencode_go"),
+            (ProviderType::Infistar, "infistar"),
         ];
 
         for (provider_type, storage_id) in cases {
@@ -381,6 +389,7 @@ mod tests {
             ProviderType::Xiaomi,
             ProviderType::Xinference,
             ProviderType::OpenCodeGo,
+            ProviderType::Infistar,
         ] {
             assert!(
                 all.contains(&provider_type),

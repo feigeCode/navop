@@ -630,6 +630,43 @@ impl ComposerWorktreeState {
     }
 }
 
+/// 输入框里还没有任何模型可选时，宿主注入的一条引导项。
+///
+/// 典型用法：还没配置任何供应商时，把「接入 Infistar，新用户领 5 元额度」这类
+/// 合作方入口摆在原本的「选择模型」位置，点击直接打开对外链接，省掉
+/// 「先点设置、再找供应商、再回来看」的来回。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerModelGuide {
+    /// 稳定的调试/测试标识。
+    pub id: SharedString,
+    /// chip 上的文案。
+    pub label: SharedString,
+    /// 悬停提示；`None` 时不给 tooltip。
+    pub tooltip: Option<SharedString>,
+    /// 点击后打开的外部链接。
+    pub url: SharedString,
+}
+
+impl ComposerModelGuide {
+    pub fn new(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        url: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            tooltip: None,
+            url: url.into(),
+        }
+    }
+
+    pub fn with_tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+}
+
 /// 注入给输入框的整体上下文(只读展示)。
 ///
 /// 由上层构造并通过 [`AgentInput::set_context`](super::AgentInput::set_context) 注入。
@@ -661,6 +698,8 @@ pub struct AgentComposerContext {
     pub agent_options: Vec<ComposerAgentOption>,
     /// 当前模型(底部高亮 chip);`None` 时显示「选择模型」。
     pub model: Option<ComposerModel>,
+    /// 还没有任何模型可选时，宿主注入的引导项(如合作方领额度入口)。
+    pub model_guide: Option<ComposerModelGuide>,
     /// 工具执行模式当前文案(如 `自动`)。
     pub execution_mode_label: SharedString,
     /// 当前模型的思考级别文案；`None` 时输入框不显示该 chip（如 ACP 后端）。

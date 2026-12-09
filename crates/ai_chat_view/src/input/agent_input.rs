@@ -1179,6 +1179,35 @@ impl AgentInput {
     fn render_model_menu(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = self.local_theme(cx);
         if self.model_options.is_empty() {
+            if let Some(guide) = self.context.model_guide.clone() {
+                let url = guide.url.clone();
+                let selector_id = SharedString::from(format!("agent-model-guide-{}", guide.id));
+                return div()
+                    .id("agent-model-control")
+                    .debug_selector(|| "agent-input-model-control".to_string())
+                    .flex_shrink(1.0)
+                    .max_w(sp(MODEL_TRIGGER_MAX_WIDTH))
+                    .h(sp(CHIP_HEIGHT))
+                    .overflow_hidden()
+                    .child(
+                        ghost_chip(
+                            Button::new(selector_id.clone())
+                                .debug_selector(move || selector_id.to_string())
+                                .small()
+                                .icon(IconName::AILine)
+                                .label(guide.label.clone())
+                                .when_some(guide.tooltip.clone(), |this, tooltip| {
+                                    this.tooltip(tooltip.to_string())
+                                })
+                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                            &theme,
+                            cx,
+                        )
+                        .flex_shrink(1.0)
+                        .max_w(sp(MODEL_TRIGGER_MAX_WIDTH)),
+                    )
+                    .into_any_element();
+            }
             return div()
                 .id("agent-model-control")
                 .debug_selector(|| "agent-input-model-control".to_string())
@@ -2823,6 +2852,26 @@ mod tests {
             root
         }
 
+        /// 还没有模型可选，但宿主注入了一条引导项（如合作方领额度入口）。
+        fn with_empty_models_and_guide(window: &mut Window, cx: &mut Context<Self>) -> Self {
+            let root = Self::with_width(px(NARROW_USABLE_WIDTH), window, cx);
+            root.input.update(cx, |input, cx| {
+                input.set_menu_options(Vec::new(), Vec::new(), cx);
+                input.set_context(
+                    AgentComposerContext {
+                        model_guide: Some(crate::input::ComposerModelGuide::new(
+                            "infistar",
+                            "Infistar · 领 5 元额度",
+                            "https://example.invalid/register",
+                        )),
+                        ..AgentComposerContext::default()
+                    },
+                    cx,
+                );
+            });
+            root
+        }
+
         fn with_width(width: Pixels, window: &mut Window, cx: &mut Context<Self>) -> Self {
             let input = cx.new(|cx| {
                 AgentInput::with_mentions(Vec::new(), "描述目标，输入 @ 引用资源…", window, cx)
@@ -3042,6 +3091,25 @@ mod tests {
         assert!(
             opened.get(),
             "clicking the empty model chip opens provider settings"
+        );
+    }
+
+    /// 宿主注入的引导项要顶掉默认的「选择供应商」chip：用户先看到的应该是能领
+    /// 额度的入口，而不是让他自己去设置页找一遍。
+    #[gpui::test]
+    fn host_model_guide_replaces_the_default_provider_entry(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::init(cx);
+        });
+        let (_, cx) = cx.add_window_view(AgentInputLayoutRoot::with_empty_models_and_guide);
+        let cx: &mut VisualTestContext = cx;
+
+        cx.debug_bounds("agent-model-guide-infistar")
+            .expect("host guide must render where the model chip goes");
+        assert!(
+            cx.debug_bounds("agent-model-provider-settings").is_none(),
+            "the default provider entry must give way to the host guide"
         );
     }
 

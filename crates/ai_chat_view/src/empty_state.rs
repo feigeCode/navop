@@ -10,7 +10,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, App, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_component::{Icon, Sizable, h_flex, v_flex};
@@ -28,6 +28,24 @@ const ICON_SIZE: f32 = 20.0;
 
 /// 解释文案的宽度上限：一句话横跨整个面板很难读。
 const HINT_MAX_WIDTH: f32 = 360.0;
+
+/// 推广位卡片的宽度上限：它是「顺手的入口」，不是页面主体。
+const PROMO_MAX_WIDTH: f32 = 420.0;
+
+/// 宿主注入的推广位（例如合作方接入入口）。
+///
+/// 文案由宿主给全：`ai_chat_view` 是通用 UI 层，不认识任何具体厂商。这里只负责
+/// 在起手态里画一张可点的轻卡片，点击由宿主的 URL 决定。
+#[derive(Clone, Debug)]
+pub struct EmptyStatePromo {
+    /// 稳定的定位 id，用于调试选择器与测试。
+    pub id: SharedString,
+    pub title: SharedString,
+    pub description: SharedString,
+    pub action_label: SharedString,
+    /// 点击后交给系统浏览器打开的地址。
+    pub url: SharedString,
+}
 
 /// 起手话条数。
 pub(crate) const STARTER_COUNT: usize = 3;
@@ -93,6 +111,7 @@ pub fn render_empty_state(
     layout: MessageListLayout,
     compact: bool,
     flavor: StarterFlavor,
+    promo: Option<&EmptyStatePromo>,
     on_starter: Rc<dyn Fn(usize, &mut Window, &mut App)>,
 ) -> AnyElement {
     let mut body = v_flex()
@@ -137,6 +156,10 @@ pub fn render_empty_state(
                         })
                     })),
             );
+        // 推广位只放在全宽面板：窄栏里连起手话都塞不下，再塞一张卡片只会更挤。
+        if let Some(promo) = promo {
+            body = body.child(promo_card(theme, promo));
+        }
     }
 
     message_column(layout)
@@ -177,6 +200,65 @@ fn starter_chip(
         })
         .on_click(move |_, window, cx| on_click(window, cx))
         .child(starter_prompt(flavor, index))
+        .into_any_element()
+}
+
+/// 推广位卡片：标题、说明、行动文案各一行，整张卡片可点。
+///
+/// 不做成按钮：它和起手话一样是「顺手的入口」，压在起手话下面当第三行提示更轻。
+fn promo_card(theme: &AgentChatTheme, promo: &EmptyStatePromo) -> AnyElement {
+    let url = promo.url.to_string();
+    let debug_id = format!("ai-chat-empty-promo-{}", promo.id);
+    let debug_id_for_selector = debug_id.clone();
+    v_flex()
+        .id(SharedString::from(debug_id))
+        .debug_selector(move || debug_id_for_selector)
+        .max_w(sp(PROMO_MAX_WIDTH))
+        .gap_1()
+        .px(sp(14.0))
+        .py(sp(10.0))
+        .rounded(sp(10.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.raised)
+        .cursor_pointer()
+        .hover(|style| {
+            style
+                .bg(theme.panel_hover)
+                .border_color(theme.border_strong)
+        })
+        .on_click(move |_, _window, cx| cx.open_url(&url))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .child(promo.title.clone()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(promo.description.clone()),
+        )
+        // 行动文案按链接色 + 图标呈现：只用浅色小字时，和上面的说明容易读成一行。
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.link)
+                        .child(promo.action_label.clone()),
+                )
+                .child(
+                    Icon::new(IconName::ExternalLink)
+                        .text_color(theme.link)
+                        .with_size(px(12.0)),
+                ),
+        )
         .into_any_element()
 }
 
@@ -249,6 +331,7 @@ mod tests {
     struct EmptyStateRoot {
         compact: bool,
         flavor: StarterFlavor,
+        promo: Option<EmptyStatePromo>,
         clicked: Rc<RefCell<Vec<usize>>>,
     }
 
@@ -261,6 +344,7 @@ mod tests {
                 MessageListLayout::Centered,
                 self.compact,
                 self.flavor,
+                self.promo.as_ref(),
                 Rc::new(move |index, _window, _cx| clicked.borrow_mut().push(index)),
             )
         }
@@ -271,6 +355,15 @@ mod tests {
         compact: bool,
         flavor: StarterFlavor,
     ) -> (Rc<RefCell<Vec<usize>>>, &mut VisualTestContext) {
+        mount_with_promo(cx, compact, flavor, None)
+    }
+
+    fn mount_with_promo(
+        cx: &mut TestAppContext,
+        compact: bool,
+        flavor: StarterFlavor,
+        promo: Option<EmptyStatePromo>,
+    ) -> (Rc<RefCell<Vec<usize>>>, &mut VisualTestContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
             crate::init(cx);
@@ -280,9 +373,20 @@ mod tests {
         let (_, cx) = cx.add_window_view(move |_window, _cx| EmptyStateRoot {
             compact,
             flavor,
+            promo: promo.clone(),
             clicked: clicked_for_root,
         });
         (clicked, cx)
+    }
+
+    fn test_promo() -> EmptyStatePromo {
+        EmptyStatePromo {
+            id: "infistar".into(),
+            title: "Connect Infistar".into(),
+            description: "New users get credit".into(),
+            action_label: "Get the credit".into(),
+            url: "https://example.com/register".into(),
+        }
     }
 
     #[gpui::test]
@@ -315,5 +419,31 @@ mod tests {
             "一条窄栏塞不下一排胶囊"
         );
         assert!(cx.debug_bounds("ai-chat-empty-starter-0").is_none());
+    }
+
+    /// 宿主给了推广位，全宽面板就要画出来；没给就一点也不出现。
+    #[gpui::test]
+    fn host_promo_shows_only_where_there_is_room(cx: &mut TestAppContext) {
+        let (_, cx) = mount_with_promo(cx, false, StarterFlavor::Builtin, Some(test_promo()));
+        assert!(
+            cx.debug_bounds("ai-chat-empty-promo-infistar").is_some(),
+            "全宽面板要给宿主推广位留位置"
+        );
+
+        let (_, cx) = mount(cx, false, StarterFlavor::Builtin);
+        assert!(
+            cx.debug_bounds("ai-chat-empty-promo-infistar").is_none(),
+            "宿主没注入时不该凭空冒出卡片"
+        );
+    }
+
+    /// 窄栏连起手话都放不下，推广位同样不占地方。
+    #[gpui::test]
+    fn narrow_panels_skip_host_promo(cx: &mut TestAppContext) {
+        let (_, cx) = mount_with_promo(cx, true, StarterFlavor::Builtin, Some(test_promo()));
+        assert!(
+            cx.debug_bounds("ai-chat-empty-promo-infistar").is_none(),
+            "一条窄栏放不下推广卡片"
+        );
     }
 }

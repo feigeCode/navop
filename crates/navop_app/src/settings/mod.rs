@@ -20,6 +20,7 @@ pub mod notes_shortcuts;
 pub mod provider_badge;
 pub mod provider_detail;
 pub mod remote_file_editor_settings;
+pub mod sponsor_presets;
 pub mod tool_exposure_settings;
 pub mod update_channel;
 pub mod update_mirror;
