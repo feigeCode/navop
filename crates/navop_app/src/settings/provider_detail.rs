@@ -498,8 +498,6 @@ pub struct ProviderDetail {
     last_applied_preset: Option<String>,
     /// 下拉框上一次生效的类型：判断 api_base 里是不是「上一家的默认地址」。
     current_type: ProviderType,
-    /// 合作方预设带来的名称初值；只影响新建时的默认名，不落库。
-    hint: PresetHint,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -795,7 +793,6 @@ impl ProviderDetail {
             validation_error: None,
             last_applied_preset,
             current_type: selected_type,
-            hint,
             _subscriptions: vec![subscription, model_filter_subscription],
         }
     }
