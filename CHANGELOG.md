@@ -4,6 +4,34 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 
 <!-- NAVOP_RELEASES -->
 
+## [v0.28.0] - 2026-12-09
+
+#### 更新内容
+
+- 设置 → 模型服务新增合作方接入区：Infistar 卡片一键填入默认 Base URL，旁边直接给「获取 API Key」链接和常用模型候选（Claude / GPT / Gemini / DeepSeek 等），新用户可领人民币 5 元体验额度。
+- AI 工作台空态与对话输入框的模型选择器接入同一入口：未配置 Key 时显示「Infistar · 领 5 元额度」，点击直接打开注册领额度页，不再只是提示去配置供应商。
+- 模型区在还没拉到模型列表时先展示一组常用模型，勾选即可直接使用；已有配置的提供商把类型切到「Infistar」时，同样会看到领 Key 入口与模型候选。
+- 相关文案同步简体中文 / 繁体中文 / English 三语。
+
+#### 修复与优化
+
+- Infistar 独立为提供商类型：默认 Base URL、领 Key 链接与模型候选都按类型推导，不再混进 OpenAI 自定义配置。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.28.0) 下载桌面端安装包。
+
+#### What's New
+
+- Settings → Model providers gains a partner onboarding area: the Infistar card fills the default base URL in one click and sits next to a "Get API key" link plus suggested models (Claude / GPT / Gemini / DeepSeek and more); new users can claim 5 CNY of trial credit.
+- The AI workbench empty state and the chat composer's model picker share the same entry: without a key they show "Infistar · 5 CNY credit" and open the signup page directly instead of only asking you to configure a provider.
+- The models section lists a few suggested models before a model list is available, so you can tick one and start right away; switching an existing provider's type to Infistar surfaces the same key link and suggestions.
+- Copy is available in Simplified Chinese, Traditional Chinese and English.
+
+#### Fixes and Improvements
+
+- Infistar is now its own provider type: the base URL, key link and suggested models are derived from the type instead of being mixed into an OpenAI custom configuration.
+
+**Full Changelog**: https://github.com/feigeCode/navop/compare/v0.27.0...v0.28.0
+
 ## [v0.27.0] - 2026-12-08
 
 #### 更新内容
