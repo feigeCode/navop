@@ -526,6 +526,26 @@ Home:
     en: "Open from Home"
     zh-CN: "从主页打开"
     zh-HK: "從主頁開啟"
+  workbench_sponsor_title:
+    en: "Connect Infistar · 5 CNY credit for new users"
+    zh-CN: "接入 Infistar，新用户可领人民币 5 元体验额度"
+    zh-HK: "接入 Infistar，新用戶可領人民幣 5 元體驗額度"
+  workbench_sponsor_chip:
+    en: "Infistar · 5 CNY credit"
+    zh-CN: "Infistar · 领 5 元额度"
+    zh-HK: "Infistar · 領 5 元額度"
+  workbench_sponsor_chip_tooltip:
+    en: "Open the Infistar sign-up page to claim the credit"
+    zh-CN: "打开 Infistar 注册页领取体验额度"
+    zh-HK: "開啟 Infistar 註冊頁領取體驗額度"
+  workbench_sponsor_description:
+    en: "One OpenAI-compatible key, models ready to pick."
+    zh-CN: "OpenAI 兼容接口，填一个 Key 就能选模型开聊。"
+    zh-HK: "OpenAI 相容介面，填一個 Key 就能選模型開聊。"
+  workbench_sponsor_action:
+    en: "Get the credit"
+    zh-CN: "去领额度"
+    zh-HK: "去領額度"
   worktree_create_failed:
     en: "Could not create the Git worktree, message not sent: %{error}"
     zh-CN: "Git worktree 创建失败，消息未发送：%{error}"
@@ -6584,6 +6604,34 @@ LlmProviders:
     en: Custom
     zh-CN: 自定义
     zh-HK: 自訂
+  gallery_group_recommended:
+    en: Recommended
+    zh-CN: 推荐接入
+    zh-HK: 推薦接入
+  infistar_name:
+    en: Infistar
+    zh-CN: Infistar 无限星河
+    zh-HK: Infistar 無限星河
+  infistar_promo:
+    en: New users get 5 CNY trial credit
+    zh-CN: 新用户可领人民币 5 元体验额度
+    zh-HK: 新用戶可領人民幣 5 元體驗額度
+  get_api_key:
+    en: Get API key
+    zh-CN: 获取 API Key
+    zh-HK: 取得 API Key
+  suggested_models_title:
+    en: Common picks (check with Load models for the full list)
+    zh-CN: 常用模型（完整可用列表请点「加载模型」）
+    zh-HK: 常用模型（完整可用清單請按「載入模型」）
+  suggested_models_hint:
+    en: No key needed to pick a default — verify against the loaded list.
+    zh-CN: 还没填 Key 也可以先选，最终以「加载模型」的结果为准。
+    zh-HK: 未填 Key 也可先選，最終以「載入模型」的結果為準。
+  sponsor_models_help:
+    en: Paste the key, then choose Load models — everything the key can use shows up here.
+    zh-CN: 填好 Key 后点「加载模型」，这个 Key 能用的模型会全部列出来。
+    zh-HK: 填好 Key 後按「載入模型」，這個 Key 可用的模型會全部列出。
   detail_new_title:
     en: New Provider
     zh-CN: 新建提供商

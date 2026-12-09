@@ -27,14 +27,21 @@ use rust_i18n::t;
 
 use super::provider_badge::{provider_badge, provider_status_dot};
 use super::provider_detail::{ProviderDetail, ProviderDetailEvent};
+use super::sponsor_presets::SPONSOR_PRESETS;
 
-/// 空态画廊的分组：热门海外 / 国内 / 本地与自托管 / 自定义。
+/// 空态画廊的分组：自定义（OpenAI 兼容）/ 热门海外 / 国内 / 本地与自托管。
+///
+/// 「自定义」排最前：接第三方网关或自建中转的用户基本都走这一类，不该藏在最后一行。
 struct PresetGroup {
     title: &'static str,
     types: &'static [ProviderType],
 }
 
 const PRESET_GROUPS: &[PresetGroup] = &[
+    PresetGroup {
+        title: "LlmProviders.gallery_group_custom",
+        types: &[ProviderType::OpenAICompatible],
+    },
     PresetGroup {
         title: "LlmProviders.gallery_group_global",
         types: &[
@@ -67,11 +74,10 @@ const PRESET_GROUPS: &[PresetGroup] = &[
             ProviderType::OpenCodeGo,
         ],
     },
-    PresetGroup {
-        title: "LlmProviders.gallery_group_custom",
-        types: &[ProviderType::OpenAICompatible],
-    },
 ];
+
+/// 画廊内容的最大宽度：整页滚动后内容不再被裁，太宽会散，太窄又挤。
+const GALLERY_MAX_WIDTH: f32 = 1180.0;
 
 /// 列表搜索：名称、供应商类型、任一模型命中即可（大小写不敏感）。
 pub fn provider_matches_query(provider: &ProviderConfig, query: &str) -> bool {
@@ -228,6 +234,15 @@ impl LlmProvidersView {
         cx: &mut Context<Self>,
     ) {
         let detail = cx.new(|cx| ProviderDetail::for_preset(provider_type, window, cx));
+        self.attach_detail(detail, window, cx);
+    }
+
+    /// 从合作方卡片新建：除预设类型外还带出名称与领 Key 链接。
+    fn add_sponsor_preset(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preset) = SPONSOR_PRESETS.get(index) else {
+            return;
+        };
+        let detail = cx.new(|cx| ProviderDetail::for_sponsor_preset(preset, window, cx));
         self.attach_detail(detail, window, cx);
     }
 
@@ -537,7 +552,67 @@ impl LlmProvidersView {
     }
 
     fn render_gallery(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let mut groups = v_flex().gap_5();
+        let mut groups = v_flex().gap_6();
+        // 合作方预设单独成组、排在最前：它们已经有独立类型，但协议分组里的
+        // 190px 卡片只放得下名字，优惠信息与领额度入口会一起消失。
+        if !SPONSOR_PRESETS.is_empty() {
+            let mut sponsor_cards = v_flex().gap_2();
+            for (index, preset) in SPONSOR_PRESETS.iter().enumerate() {
+                // 用通栏单行，而不是和普通预设一样的 190px 卡片：两行文字会把
+                // 卡片撑高，和下面成排的协议卡片对不齐。
+                sponsor_cards = sponsor_cards.child(
+                    h_flex()
+                        .id(SharedString::from(format!("gallery-sponsor-{}", preset.id)))
+                        .w_full()
+                        .gap_3()
+                        .items_center()
+                        .p_4()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(cx.theme().muted))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.add_sponsor_preset(index, window, cx);
+                        }))
+                        .child(provider_badge(preset.provider_type, 34.))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_sm()
+                                .child(t!(preset.name_key).to_string()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t!(preset.promo_key).to_string()),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("›"),
+                        ),
+                );
+            }
+            groups = groups.child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t!("LlmProviders.gallery_group_recommended").to_string()),
+                    )
+                    .child(sponsor_cards),
+            );
+        }
         for group in PRESET_GROUPS {
             let mut cards = h_flex().gap_2().flex_wrap();
             for provider_type in group.types {
@@ -548,10 +623,10 @@ impl LlmProvidersView {
                             "gallery-{}",
                             provider_type.as_str()
                         )))
-                        .gap_2()
+                        .gap_3()
                         .items_center()
-                        .w(px(190.))
-                        .p_3()
+                        .w(px(240.))
+                        .p_4()
                         .rounded_lg()
                         .border_1()
                         .border_color(cx.theme().border)
@@ -560,12 +635,12 @@ impl LlmProvidersView {
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.add_preset(provider_type, window, cx);
                         }))
-                        .child(provider_badge(provider_type, 30.))
+                        .child(provider_badge(provider_type, 34.))
                         .child(
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_sm()
+                                .text_base()
                                 .child(provider_type.display_name()),
                         ),
                 );
@@ -585,15 +660,14 @@ impl LlmProvidersView {
         }
 
         v_flex()
-            .flex_1()
-            .h_full()
-            .gap_4()
+            .w_full()
+            .gap_5()
             .child(
                 v_flex()
                     .gap_1()
                     .child(
                         div()
-                            .text_lg()
+                            .text_xl()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(t!("LlmProviders.gallery_title").to_string()),
                     )
@@ -660,10 +734,15 @@ impl Render for LlmProvidersView {
         }
 
         if self.providers.is_empty() && self.detail.is_none() {
-            return v_flex()
-                .size_full()
-                .h(px(560.))
-                .child(self.render_gallery(cx));
+            // 画廊不自己开滚动容器：设置页本身按整页滚动，内层再套一层
+            // `absolute` + 固定高度会把内容裁掉且外层量不到真实高度，就滚不动了。
+            let gallery = self.render_gallery(cx);
+            return v_flex().w_full().p_6().pb_8().child(
+                div()
+                    .w_full()
+                    .max_w(px(GALLERY_MAX_WIDTH))
+                    .child(gallery),
+            );
         }
 
         let list = self.render_list(cx);
@@ -681,17 +760,30 @@ impl Render for LlmProvidersView {
 
 #[cfg(test)]
 mod tests {
-    use super::{PRESET_GROUPS, provider_matches_query};
+    use super::{PRESET_GROUPS, SPONSOR_PRESETS, provider_matches_query};
     use one_core::llm::types::{ProviderConfig, ProviderType};
 
+    /// 「自定义」排在协议分组最前：接第三方网关的用户不该先滑三行才找到。
+    #[test]
+    fn custom_group_comes_first() {
+        assert_eq!(
+            PRESET_GROUPS.first().map(|group| group.title),
+            Some("LlmProviders.gallery_group_custom")
+        );
+    }
+
+    /// 画廊里的每个类型都只有一张卡片：协议分组 + 顶部合作方预设，别重复。
     #[test]
     fn gallery_covers_every_provider_type_exactly_once() {
         let mut listed: Vec<ProviderType> = PRESET_GROUPS
             .iter()
             .flat_map(|group| group.types.iter().copied())
+            .chain(SPONSOR_PRESETS.iter().map(|preset| preset.provider_type))
             .collect();
+        let listed_count = listed.len();
         listed.sort_by_key(|provider_type| provider_type.as_str());
         listed.dedup();
+        assert_eq!(listed.len(), listed_count, "画廊里同一类型出现了多张卡片");
 
         let mut all = ProviderType::all();
         all.sort_by_key(|provider_type| provider_type.as_str());

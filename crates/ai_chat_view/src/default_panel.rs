@@ -147,6 +147,10 @@ pub struct DefaultAgentChatPanel {
     sidebar_frame_placement: SidebarPlacement,
     tab_closeable: bool,
     workspace_root: Option<std::path::PathBuf>,
+    /// 宿主注入的起手态推广位。与 `workbench_toggles` 同理：内层视图是异步建的，
+    /// 注入可能早于视图存在，所以先暂存、建视图时统一应用。
+    empty_state_promo: Option<crate::empty_state::EmptyStatePromo>,
+    empty_model_guide: Option<crate::input::ComposerModelGuide>,
     /// 工作台外壳注入的侧栏开关。内层视图是异步构建的，注入可能早于视图
     /// 存在——这里暂存，视图建好（含 provider 事件触发的重建）时统一应用。
     workbench_toggles: Option<crate::agent_view::WorkbenchSidebarToggles>,
@@ -316,6 +320,8 @@ impl DefaultAgentChatPanel {
             sidebar_frame_placement: SidebarPlacement::Right,
             tab_closeable: false,
             workspace_root: None,
+            empty_state_promo: None,
+            empty_model_guide: None,
             workbench_toggles: None,
             composer_context_source: None,
             restorable_turns: std::collections::HashMap::new(),
@@ -340,6 +346,21 @@ impl DefaultAgentChatPanel {
 
     pub fn with_workspace_root(mut self, root: std::path::PathBuf) -> Self {
         self.workspace_root = Some(root);
+        self
+    }
+
+    /// 注入起手态推广位（工作台空态里的合作方入口）。
+    ///
+    /// 与 `with_tab_closeable` 一样是构造期注入：内层视图还在异步构建，这次注入会在
+    /// 建视图那一帧被应用。
+    pub fn with_empty_state_promo(mut self, promo: crate::empty_state::EmptyStatePromo) -> Self {
+        self.empty_state_promo = Some(promo);
+        self
+    }
+
+    /// 输入框还没有模型可选时，摆一条宿主给的引导项（点开外部链接）。
+    pub fn with_empty_model_guide(mut self, guide: crate::input::ComposerModelGuide) -> Self {
+        self.empty_model_guide = Some(guide);
         self
     }
 
@@ -946,6 +967,12 @@ impl DefaultAgentChatPanel {
                             );
                             if let Some(root) = panel.workspace_root.clone() {
                                 config = config.with_workspace_root(root);
+                            }
+                            if let Some(promo) = panel.empty_state_promo.clone() {
+                                config = config.with_empty_state_promo(promo);
+                            }
+                            if let Some(guide) = panel.empty_model_guide.clone() {
+                                config = config.with_empty_model_guide(guide);
                             }
                             let view = AgentChatView::view_with_config(config, window, cx);
                             let view_subscription =

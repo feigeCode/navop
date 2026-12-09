@@ -138,6 +138,7 @@ pub use code_block::{
 };
 pub use connection_selector::{ConnectionSelector, ConnectionSelectorEvent};
 pub use default_panel::{DefaultAgentChatPanel, DefaultAgentChatPanelEvent};
+pub use empty_state::EmptyStatePromo;
 pub use expansion_state::ExpansionState;
 pub use find_shortcut::{
     AI_CHAT_COMPOSER_CONTEXT, AI_CHAT_FINDBAR_CONTEXT, AI_CHAT_SEARCH_CONTEXT, CloseTranscriptFind,
@@ -147,7 +148,8 @@ pub use find_shortcut::{
 };
 pub use input::{
     AgentComposerContext, AgentInput, AgentInputEvent, ComposerAgentOption, ComposerBranchOption,
-    ComposerMenuOption, ComposerModel, ComposerModelOption, ComposerPlanItem, ComposerScope,
+    ComposerMenuOption, ComposerModel, ComposerModelGuide, ComposerModelOption, ComposerPlanItem,
+    ComposerScope,
     ComposerTarget, ComposerWorkspaceInfo, ComposerWorkspaceOption, ComposerWorktreeState,
     ImageAttachment, MentionCompletionProvider, MentionItem, SlashCommandItem,
 };

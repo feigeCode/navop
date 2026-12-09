@@ -40,6 +40,8 @@ const HUNYUAN_BASE_URL: &str = "https://api.hunyuan.cloud.tencent.com/v1";
 const XIAOMI_BASE_URL: &str = "https://api.xiaomimimo.com/v1";
 const XINFERENCE_BASE_URL: &str = "http://127.0.0.1:9997/v1";
 const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
+/// Infistar 无限星河国内站；国际站为 https://infistar.ai/v1，可由用户改 api_base 切换。
+const INFISTAR_BASE_URL: &str = "https://infistar.cc/v1";
 /// Idle timeout: aborts a request only after this long without any bytes, so
 /// long streaming responses (thinking/CoT, tool loops) are not cut off.
 pub const LLM_CLIENT_TIMEOUT_SECS: u64 = 120;
@@ -245,6 +247,15 @@ fn client_from_config(config: &ProviderConfig, options: ClientOptions<'_>) -> Re
             &extra_headers,
             options,
         ),
+        // Infistar 是 OpenAI 兼容聚合网关，协议与通用兼容端点一致；用类型自己的
+        // service 名，便于请求头与用量来源区分。
+        ProviderType::Infistar => openai_compatible_client(
+            required_api_key(config, "Infistar")?,
+            provider_base_url(config, INFISTAR_BASE_URL),
+            "infistar",
+            &extra_headers,
+            options,
+        ),
         ProviderType::AzureOpenAI => azure_openai_client(config, options),
         // 通用 OpenAI 兼容端点既可能是云端服务，也可能是 LM Studio / llama.cpp /
         // magpie 这类本机网关；后者不校验鉴权，留空 API Key 是合法配置。真正需要
@@ -430,6 +441,7 @@ pub fn default_api_base(provider_type: ProviderType) -> Option<&'static str> {
         ProviderType::Xiaomi => Some(XIAOMI_BASE_URL),
         ProviderType::Xinference => Some(XINFERENCE_BASE_URL),
         ProviderType::OpenCodeGo => Some(OPENCODE_GO_BASE_URL),
+        ProviderType::Infistar => Some(INFISTAR_BASE_URL),
         ProviderType::AzureOpenAI | ProviderType::OpenAICompatible => None,
     }
 }
