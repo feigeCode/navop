@@ -11,11 +11,16 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 - 设置 → 模型服务新增合作方接入区：Infistar 卡片一键填入默认 Base URL，旁边直接给「获取 API Key」链接和常用模型候选（Claude / GPT / Gemini / DeepSeek 等），新用户可领人民币 5 元体验额度。
 - AI 工作台空态与对话输入框的模型选择器接入同一入口：未配置 Key 时显示「Infistar · 领 5 元额度」，点击直接打开注册领额度页，不再只是提示去配置供应商。
 - 模型区在还没拉到模型列表时先展示一组常用模型，勾选即可直接使用；已有配置的提供商把类型切到「Infistar」时，同样会看到领 Key 入口与模型候选。
+- 运行 SQL 文件窗口新增只读的目标行（连接 / 数据库 / 模式），执行日志首行记录目标数据库；从模式节点右键运行时按节点元数据落到对应库，不再静默退回连接默认库。
 - 相关文案同步简体中文 / 繁体中文 / English 三语。
 
 #### 修复与优化
 
 - Infistar 独立为提供商类型：默认 Base URL、领 Key 链接与模型候选都按类型推导，不再混进 OpenAI 自定义配置。
+- 修复在模式节点（如 `public`）上右键运行 SQL 文件时语句落到连接默认库：目标库与模式改为按节点元数据推导，与「转储 SQL 文件」入口保持一致。
+- 修复终端命令已经退出、只因对端不发 Eof/Close 就报 15s/30s 超时：收到退出码后进入 1.5s 收尾窗口及时返回；后台命令支持不设截止时间，新增 `sshPoll` / `sshRead` / `sshCancel` 增量读取与取消，长跑命令（如 `docker logs -f`）可用。
+- 修复 Public MCP 增量读取窗口按字节切分导致半个汉字变乱码：改为按 UTF-8 字符边界切分。
+- 修复同栏页签拖动不能排序、终端页签被优先合并成分屏：同栏拖动恢复排序，内容区投放仍走分屏。
 
 国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.28.0) 下载桌面端安装包。
 
@@ -24,11 +29,16 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 - Settings → Model providers gains a partner onboarding area: the Infistar card fills the default base URL in one click and sits next to a "Get API key" link plus suggested models (Claude / GPT / Gemini / DeepSeek and more); new users can claim 5 CNY of trial credit.
 - The AI workbench empty state and the chat composer's model picker share the same entry: without a key they show "Infistar · 5 CNY credit" and open the signup page directly instead of only asking you to configure a provider.
 - The models section lists a few suggested models before a model list is available, so you can tick one and start right away; switching an existing provider's type to Infistar surfaces the same key link and suggestions.
+- The Run SQL File window now shows a read-only target row (connection / database / schema) and logs the target database as the first line; running from a schema node uses that node's metadata and no longer falls back to the connection default database.
 - Copy is available in Simplified Chinese, Traditional Chinese and English.
 
 #### Fixes and Improvements
 
 - Infistar is now its own provider type: the base URL, key link and suggested models are derived from the type instead of being mixed into an OpenAI custom configuration.
+- Fixed Run SQL File from a schema node (e.g. `public`) executing against the connection default database: the target database and schema are now derived from node metadata, matching the SQL dump entry point.
+- Fixed terminal commands reporting a 15s/30s timeout although they had already exited because the peer never sends Eof/Close: a 1.5s drain window after the exit status returns promptly. Background commands can now run without a deadline, and `sshPoll` / `sshRead` / `sshCancel` add incremental reads plus cancellation for long-running commands such as `docker logs -f`.
+- Fixed garbled half characters in Public MCP incremental read windows by splitting on UTF-8 character boundaries.
+- Fixed same-column tab drag reordering, which previously merged terminal tabs into a split instead; reordering is restored while content-area drops still create splits.
 
 **Full Changelog**: https://github.com/feigeCode/navop/compare/v0.27.0...v0.28.0
 
