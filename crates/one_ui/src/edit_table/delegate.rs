@@ -1,4 +1,7 @@
-use std::{collections::HashSet, ops::Range};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 
 use crate::edit_table::filter_panel::{FilterValue, FilterValueKey};
 use crate::edit_table::{Column, ColumnSort, EditTableState, loading::Loading};
@@ -486,6 +489,20 @@ pub trait EditTableDelegate: Sized + 'static {
         window: &mut Window,
         cx: &mut Context<EditTableState<Self>>,
     ) {
+    }
+
+    /// 筛选面板关闭（点「确认」或点面板外部收起）后调用，`filters` 是这次
+    /// 最终生效的列筛选快照（列索引 → 选中值）。
+    ///
+    /// 实时勾选走 [`Self::on_column_filter_changed`]，只适合当前页的本地过滤；
+    /// 需要把筛选下推到整表 SQL 的委托在这里发起一次提交，
+    /// 避免每勾一个值就查一次库。
+    fn on_column_filter_committed(
+        &mut self,
+        filters: &HashMap<usize, HashSet<FilterValueKey>>,
+        cx: &mut Context<EditTableState<Self>>,
+    ) {
+        let _ = (filters, cx);
     }
 
     /// 是否支持多选
