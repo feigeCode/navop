@@ -217,7 +217,6 @@ impl CompletedStaging {
 
     #[cfg(windows)]
     fn replace_final(&self, final_path: &Path) -> Result<(), Option<PathBuf>> {
-        use std::io::ErrorKind;
         if !final_path.exists() {
             return std::fs::rename(&self.staging_path, final_path).map_err(|_| None);
         }
@@ -229,7 +228,7 @@ impl CompletedStaging {
                 std::fs::remove_file(&backup_path).ok();
                 Ok(())
             }
-            Err(error) => match std::fs::rename(&backup_path, final_path) {
+            Err(_) => match std::fs::rename(&backup_path, final_path) {
                 Ok(()) => Err(None),
                 Err(_) => Err(Some(backup_path)),
             },
