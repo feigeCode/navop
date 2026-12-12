@@ -1558,7 +1558,9 @@ fn table_designer_statement_safety(
             matches!(diff.status, DiffStatus::Removed | DiffStatus::Modified)
                 && diff.target.as_ref().is_some_and(is_primary_index)
         });
-    let rebuilds_sqlite_table = destructive && is_sqlite_family(target_db_type);
+    // SQLite 补删外键也要重建整表：即使不删列也不能按普通 ALTER 处理。
+    let rebuilds_sqlite_table = is_sqlite_family(target_db_type)
+        && (destructive || !table_diff.foreign_key_diffs.is_empty());
     let modified_indexes = table_diff
         .index_diffs
         .iter()
@@ -2181,7 +2183,25 @@ fn build_schema_sync_plan_with_dialect(
         ));
     }
 
+    // SQLite 不支持 `ALTER TABLE ... DROP CONSTRAINT`，删表本身又受已启用外键约束：
+    // 被删表仍被保留表引用时，既不能删外键，也不能安全删表，只能跳过并提示人工重建。
+    let sqlite_inbound_foreign_keys_unsupported = is_sqlite_family(target_db_type);
+    if sqlite_inbound_foreign_keys_unsupported {
+        for edge in &dependency_plan.inbound_edges_to_dropped {
+            warnings.push(format!(
+                "Skipped dropping table `{}`: SQLite cannot remove foreign key `{}` on `{}` without rebuilding it; rebuild `{}` without the foreign key first.",
+                edge.ref_table, edge.constraint, edge.table, edge.table
+            ));
+        }
+        if !dependency_plan.inbound_edges_to_dropped.is_empty() {
+            unsupported = true;
+        }
+    }
+
     for edge in &dependency_plan.inbound_edges_to_dropped {
+        if sqlite_inbound_foreign_keys_unsupported {
+            continue;
+        }
         // 引用方自己不删时，必须先移除它指向被删表的外键，否则 DROP TABLE 会失败；
         // 引用方也要删时无需单独处理（两表一起消失），循环依赖已在 warning 里说明。
         let table_ref = dialect.format_table_reference(target_database, target_schema, &edge.table);
@@ -2362,6 +2382,15 @@ fn build_schema_sync_plan_with_dialect(
                 }
             }
             DiffStatus::Removed => {
+                // SQLite 无法先删入向外键，被引用表的删除只能交给人工重建。
+                if sqlite_inbound_foreign_keys_unsupported
+                    && dependency_plan
+                        .inbound_edges_to_dropped
+                        .iter()
+                        .any(|edge| same_identifier(&edge.ref_table, &table_diff.name))
+                {
+                    continue;
+                }
                 // 删除表 - P0 安全保护：默认不选中
                 let stmt_id = uuid::Uuid::new_v4().to_string();
                 let mut sql = dialect.drop_table_for_schema_sync(
@@ -6661,7 +6690,8 @@ mod tests {
             }],
             ..Default::default()
         };
-        let plugin = crate::sqlite::SqlitePlugin::new();
+        // SQLite 无法先删入向外键，改用 PostgreSQL 验证「先删外键、再删表」的排序契约。
+        let plugin = crate::postgresql::PostgresPlugin::new();
 
         let plan = build_schema_sync_plan_with_plugin(&result, "main", None, &plugin);
 
@@ -6699,6 +6729,66 @@ mod tests {
             drop.warnings
         );
         assert!(!plan.sql_text.contains("CASCADE"));
+    }
+
+    /// 回归（§9.4）：SQLite 不支持 `ALTER TABLE ... DROP CONSTRAINT`，且启用外键后
+    /// 无法删除被保留表引用的表；此时必须整体跳过并提示人工重建，而不是生成执行
+    /// 必失败的 SQL。
+    #[test]
+    fn sqlite_schema_sync_plan_skips_dropping_table_with_inbound_foreign_keys() {
+        use super::super::SchemaForeignKeyEdge;
+
+        let result = SchemaCompareResult {
+            table_diffs: vec![super::super::TableDiff {
+                name: "orders".to_string(),
+                status: DiffStatus::Removed,
+                source: None,
+                target: Some(TableSchema {
+                    name: "orders".to_string(),
+                    columns: vec![schema_column("id", "INTEGER")],
+                    ..Default::default()
+                }),
+                column_diffs: vec![],
+                index_diffs: vec![],
+                foreign_key_diffs: vec![],
+                comment_changed: false,
+                object_type: Default::default(),
+                changes: vec![],
+                table_options_changed: false,
+            }],
+            removed_count: 1,
+            target_foreign_key_edges: vec![SchemaForeignKeyEdge {
+                table: "order_items".to_string(),
+                constraint: "fk_order_items_order".to_string(),
+                ref_table: "orders".to_string(),
+            }],
+            ..Default::default()
+        };
+        let plugin = crate::sqlite::SqlitePlugin::new();
+
+        let plan = build_schema_sync_plan_with_plugin(&result, "main", None, &plugin);
+
+        assert!(
+            plan.unsupported,
+            "跳过的变更必须标记 unsupported：{plan:#?}"
+        );
+        assert!(
+            !plan.sql_text.contains("DROP CONSTRAINT"),
+            "SQLite 不能生成 DROP CONSTRAINT：{}",
+            plan.sql_text
+        );
+        assert!(
+            !plan.sql_text.contains("DROP TABLE"),
+            "被引用的表不能直接删除：{}",
+            plan.sql_text
+        );
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|warning| warning.contains("rebuild `order_items`")),
+            "必须提示人工重建引用方表：{:?}",
+            plan.warnings
+        );
     }
 
     /// 回归（§9.3）：循环依赖无法排序时保持稳定顺序并写入 warning，不得用
@@ -7032,6 +7122,10 @@ mod tests {
                 .contains("CONSTRAINT \"fk_order_items_order\" FOREIGN KEY"),
             "外键应随表重建一起落地：{}",
             plan.sql_text
+        );
+        assert!(
+            plan.requires_rebuild,
+            "SQLite 补外键也是整表重建，必须标记 requires_rebuild：{plan:#?}"
         );
     }
 

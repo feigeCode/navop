@@ -1498,6 +1498,92 @@ async fn cleanup_export_session(
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
+/// 导入会话守卫：与导出不同，导入改过的表可能留下未回滚的状态，所以
+/// 「不能确认干净」时关闭连接而不是归还连接池。
+struct ImportSessionGuard {
+    connection_manager: ConnectionManager,
+    session_id: String,
+    cancel_watcher: Option<tokio::task::JoinHandle<()>>,
+    live: bool,
+}
+
+impl ImportSessionGuard {
+    fn new(
+        connection_manager: ConnectionManager,
+        session_id: String,
+        cancel_watcher: Option<tokio::task::JoinHandle<()>>,
+    ) -> Self {
+        Self {
+            connection_manager,
+            session_id,
+            cancel_watcher,
+            live: true,
+        }
+    }
+
+    /// 正常结束：`target_dirty` 时关闭会话，否则归还连接池。
+    async fn finish(mut self, target_dirty: bool) -> anyhow::Result<()> {
+        self.live = false;
+        cleanup_import_session(
+            &self.connection_manager,
+            &self.session_id,
+            self.cancel_watcher.take(),
+            target_dirty,
+        )
+        .await
+    }
+}
+
+impl Drop for ImportSessionGuard {
+    fn drop(&mut self) {
+        if !self.live {
+            return;
+        }
+        let Some(handle) =
+            Tokio::try_handle().or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            warn!(
+                "tokio runtime is gone; abandoning import session {}",
+                self.session_id
+            );
+            return;
+        };
+        let connection_manager = self.connection_manager.clone();
+        let session_id = self.session_id.clone();
+        let cancel_watcher = self.cancel_watcher.take();
+        handle.spawn(async move {
+            // future 被 drop 时导入走到哪一步未知，只能按脏状态处理。
+            if let Err(error) =
+                cleanup_import_session(&connection_manager, &session_id, cancel_watcher, true).await
+            {
+                error!("import session cleanup after drop failed: {error:#}");
+            }
+        });
+    }
+}
+
+/// 停止取消 watcher 并处置导入会话：脏状态关闭连接，干净状态归还连接池。
+async fn cleanup_import_session(
+    connection_manager: &ConnectionManager,
+    session_id: &str,
+    cancel_watcher: Option<tokio::task::JoinHandle<()>>,
+    target_dirty: bool,
+) -> anyhow::Result<()> {
+    if let Some(cancel_watcher) = cancel_watcher {
+        cancel_watcher.abort();
+    }
+    if target_dirty {
+        return connection_manager
+            .close_session(session_id)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"));
+    }
+    connection_manager
+        .release_session(&session_id.to_string())
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
 struct StreamingExecutionRequest {
     state: GlobalDbState,
     config: DbConnectionConfig,
@@ -4337,9 +4423,17 @@ impl GlobalDbState {
             .await?;
 
         // 取消令牌触发时请求驱动中断当前语句，而不是等语句自然结束。
+        // 守卫保证会话一定会被处置：正常结束时按结果归还或关闭，导入 future
+        // 被 drop（UI 关闭、任务被取消）时关闭连接，避免未 abort 的导入会话
+        // 被后续任务复用。
         let cancel_watcher = request.config.cancellation.clone().map(|token| {
             Self::spawn_cancel_watcher(&self.connection_manager, session_id.clone(), token)
         });
+        let import_session = ImportSessionGuard::new(
+            self.connection_manager.clone(),
+            session_id.clone(),
+            cancel_watcher,
+        );
         let mut result = {
             let mut guard = self
                 .connection_manager
@@ -4359,12 +4453,15 @@ impl GlobalDbState {
                 .await
                 .map_err(|error| anyhow::anyhow!("{}", error))
         };
-        if let Some(cancel_watcher) = cancel_watcher {
-            cancel_watcher.abort();
-        }
 
-        // 归还会话属于清理步骤：失败只记录告警，不得覆盖导入的主结果。
-        if let Err(cleanup_error) = self.connection_manager.release_session(&session_id).await {
+        // 目标表可能未回滚（或导入结果本身失败，无法确认会话干净）时关闭会话，
+        // 不把不确定状态的连接放回池里。
+        let target_dirty = match &result {
+            Ok(import) => import.cleanup.target_may_need_recovery,
+            Err(_) => true,
+        };
+        // 处置会话属于清理步骤：失败只记录告警，不得覆盖导入的主结果。
+        if let Err(cleanup_error) = import_session.finish(target_dirty).await {
             match &mut result {
                 Ok(result) => {
                     result
@@ -6562,6 +6659,101 @@ mod tests {
         assert!(
             manager.find_session(session_id).await.is_some(),
             "an export session returns to the pool instead of being closed"
+        );
+    }
+
+    /// 导入会话干净时与导出一样归还连接池，避免无谓重连。
+    #[tokio::test]
+    async fn finished_import_session_guard_releases_clean_session() {
+        let manager = ConnectionManager::new();
+        let config = test_config("import-guard-clean");
+        let session_id = "import-guard-clean:session:1";
+        insert_test_session(
+            &manager,
+            &config,
+            session_id,
+            MockConnection::new(config.clone(), true),
+        )
+        .await;
+
+        let session = manager
+            .find_session(session_id)
+            .await
+            .expect("the import session is pooled");
+        let import_session = ImportSessionGuard::new(manager.clone(), session_id.to_string(), None);
+        import_session.finish(false).await.unwrap();
+
+        assert!(
+            !session.in_use(),
+            "finish must settle the session claim synchronously"
+        );
+        assert!(
+            manager.find_session(session_id).await.is_some(),
+            "a clean import session returns to the pool"
+        );
+    }
+
+    /// abort 失败等不确定状态：finish 必须关闭会话，而不是放回池里被复用。
+    #[tokio::test]
+    async fn finished_import_session_guard_closes_dirty_session() {
+        let manager = ConnectionManager::new();
+        let config = test_config("import-guard-dirty");
+        let session_id = "import-guard-dirty:session:1";
+        insert_test_session(
+            &manager,
+            &config,
+            session_id,
+            MockConnection::new(config.clone(), true),
+        )
+        .await;
+
+        let import_session = ImportSessionGuard::new(manager.clone(), session_id.to_string(), None);
+        import_session.finish(true).await.unwrap();
+
+        assert!(
+            manager.find_session(session_id).await.is_none(),
+            "a dirty import session must be closed, not pooled"
+        );
+    }
+
+    /// 导入 future 被 drop（取消/关闭窗口）：守卫必须关闭会话并中止 watcher。
+    #[tokio::test]
+    async fn dropped_import_session_guard_closes_session_and_stops_watcher() {
+        let manager = ConnectionManager::new();
+        let config = test_config("import-guard-drop");
+        let session_id = "import-guard-drop:session:1";
+        insert_test_session(
+            &manager,
+            &config,
+            session_id,
+            MockConnection::new(config.clone(), true),
+        )
+        .await;
+        let connection_guard = manager.get_session_connection(session_id).await.unwrap();
+
+        let watcher_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let watcher_flag = watcher_running.clone();
+        let watcher = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            watcher_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        let import_session =
+            ImportSessionGuard::new(manager.clone(), session_id.to_string(), Some(watcher));
+        drop(import_session);
+        drop(connection_guard);
+
+        // Drop 只提交清理任务；等它跑完。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while manager.find_session(session_id).await.is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "dropped import guard did not close the session"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            watcher_running.load(std::sync::atomic::Ordering::SeqCst),
+            "the cancel watcher must be aborted, not run to completion"
         );
     }
 

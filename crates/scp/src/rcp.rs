@@ -631,9 +631,11 @@ pub(crate) async fn download_file_on_channel<C: SshChannel + ?Sized>(
 
     set_local_mode(&staged_local, mode);
     stream.finish(cancelled).await?;
-    publish_local(&staged_local, local_path).await?;
+    let published = publish_local(&staged_local, local_path).await;
+    // 发布失败时错误文案承诺「完整内容保留在暂存路径」，守卫必须先解除，
+    // 否则 Drop 会把这份唯一的恢复副本删掉。
     staged_guard.forget();
-    Ok(())
+    published
 }
 
 /// `STAGED_NAME_ATTEMPTS` 次内创建成功即返回 `(文件句柄, 暂存路径)`。
@@ -1326,6 +1328,47 @@ mod tests {
             0,
             "失败时必须清理暂存文件"
         );
+    }
+
+    /// 回归：发布（rename）失败时，错误文案承诺「完整内容保留在暂存路径」，
+    /// 暂存副本不得被 Drop 守卫删除。
+    #[tokio::test]
+    async fn download_keeps_staged_copy_when_local_publish_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("out.txt");
+        // 目标是目录：同目录 rename 文件到它上面必然失败。
+        std::fs::create_dir(&local).unwrap();
+
+        let mut channel = FakeChannel::new(vec![
+            ChannelEvent::Data(b"C0644 5 a.txt\n".to_vec()),
+            ChannelEvent::Data(b"hello".to_vec()),
+            ChannelEvent::Data(vec![0]),
+            ChannelEvent::Close,
+        ]);
+        let progress = silent_progress();
+        let cancelled = AtomicBool::new(false);
+        let error = download_file_on_channel(
+            &mut channel,
+            ScpCommands { force_legacy: true },
+            "/srv/a.txt",
+            local.to_str().unwrap(),
+            &progress,
+            &cancelled,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            error.to_string().contains("完整内容保留在"),
+            "unexpected error: {error}"
+        );
+        let staged: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().is_file())
+            .collect();
+        assert_eq!(staged.len(), 1, "发布失败必须保留唯一的暂存副本");
+        assert_eq!(std::fs::read(staged[0].path()).unwrap(), b"hello");
     }
 
     #[test]

@@ -773,16 +773,35 @@ impl crate::FtpClient {
             return Err(anyhow!("Local path is not a directory: {local_path}"));
         }
 
-        // 冲突策略：Replace 时先删除远端已有目录。整目录替换是用户显式确认过的，
-        // 其下所有文件的覆盖都视为已确认；Merge 策略则逐文件遵守确认。
+        // 冲突策略：Replace 时先上传到暂存目录再整体换位，失败可恢复旧目录；
+        // Merge 策略直接写入目标目录，逐文件遵守覆盖确认。
         if conflict_policy == DirectoryConflictPolicy::Replace
             && self.path_exists(remote_path).await?
         {
-            self.delete_tree(remote_path, cancelled, |_| {}).await?;
-            self.overwrite_confirmed = true;
+            return self
+                .replace_dir(local_path, remote_path, cancelled, progress)
+                .await;
         }
 
         ensure_dir(&mut self.stream, remote_path).await?;
+        let uploaded = self
+            .upload_tree_into(local_path, remote_path, cancelled, &progress)
+            .await;
+        if uploaded.is_ok() && conflict_policy == DirectoryConflictPolicy::Replace {
+            // 整目录替换是用户显式确认过的，其下所有文件的覆盖都视为已确认。
+            self.overwrite_confirmed = true;
+        }
+        uploaded
+    }
+
+    /// 把本地目录内容上传到已存在的远端目录（不删除目标目录本身）。
+    async fn upload_tree_into(
+        &mut self,
+        local_path: &str,
+        remote_path: &str,
+        cancelled: &AtomicBool,
+        progress: &(impl Fn(TransferProgress) + Send + Sync),
+    ) -> Result<()> {
         let mut pending = vec![(local_path.to_string(), remote_path.to_string())];
         while let Some((current_local, current_remote)) = pending.pop() {
             ensure_not_cancelled(cancelled)?;
@@ -816,6 +835,99 @@ impl crate::FtpClient {
             }
         }
         Ok(())
+    }
+
+    /// 目录替换：先上传到暂存目录，再把旧目录挪到备份位、暂存目录换到目标位；
+    /// 发布失败时尽力恢复旧目录，绝不「先删目标再上传」。
+    async fn replace_dir(
+        &mut self,
+        local_path: &str,
+        remote_path: &str,
+        cancelled: &AtomicBool,
+        progress: impl Fn(TransferProgress) + Send + Sync,
+    ) -> Result<()> {
+        let staging = temp_path(remote_path);
+        let backup = temp_path(remote_path);
+        // 上次中断可能留下暂存目录：直接丢弃，避免旧内容混进新目录。
+        if self.path_exists(&staging).await? {
+            self.delete_tree(&staging, &AtomicBool::new(false), |_| {})
+                .await?;
+        }
+
+        ensure_dir(&mut self.stream, &staging).await?;
+        if let Err(error) = self
+            .upload_tree_into(local_path, &staging, cancelled, &progress)
+            .await
+        {
+            // 目标目录尚未改动：清掉暂存目录后原样返回错误。
+            self.cleanup_remote_tree(&staging).await;
+            return Err(error);
+        }
+
+        // 旧目录 → 备份位。失败时旧目录仍在原位，暂存目录可安全删除。
+        if let Err(error) = self.rename_remote(remote_path, &backup).await {
+            self.cleanup_remote_tree(&staging).await;
+            return Err(RemoteReplaceError::publish_failed(
+                format!("Failed to move existing directory aside: {error}"),
+                Some(staging),
+            )
+            .into());
+        }
+        // 暂存目录 → 目标位。失败时尝试把旧目录换回去。
+        if let Err(error) = self.rename_remote(&staging, remote_path).await {
+            let restored = self.rename_remote(&backup, remote_path).await.is_ok();
+            return Err(if restored {
+                RemoteReplaceError::publish_failed(
+                    format!("Failed to publish staged directory: {error}; original restored"),
+                    Some(staging),
+                )
+            } else {
+                RemoteReplaceError::recovery_failure(
+                    format!("Failed to publish staged directory: {error}"),
+                    backup,
+                    staging,
+                )
+            }
+            .into());
+        }
+        // 新目录已生效，备份目录只是残留：删除失败不影响结果。
+        if let Err(error) = self
+            .delete_tree(&backup, &AtomicBool::new(false), |_| {})
+            .await
+        {
+            tracing::warn!(
+                path = backup,
+                %error,
+                "failed to remove replaced directory backup"
+            );
+        }
+        self.overwrite_confirmed = true;
+        Ok(())
+    }
+
+    /// 带超时的远端 rename；RNFR 可能已发出时连接置毒，避免复用到失步连接。
+    async fn rename_remote(&mut self, from: &str, to: &str) -> Result<()> {
+        match tokio::time::timeout(COMMAND_TIMEOUT, self.stream.rename(from, to)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(anyhow!("Failed to rename {from} -> {to}: {error}")),
+            Err(_) => {
+                self.poison();
+                Err(anyhow!("Timed out renaming {from} -> {to}"))
+            }
+        }
+    }
+
+    /// 尽力删除残留目录：失败只记警告，不掩盖调用方正在返回的错误。
+    async fn cleanup_remote_tree(&mut self, path: &str) {
+        if self.ensure_usable().is_err() {
+            return;
+        }
+        let result = self
+            .delete_tree(path, &AtomicBool::new(false), |_| {})
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(path, %error, "failed to remove staged remote directory");
+        }
     }
 
     /// 递归下载目录（带冲突策略）。
@@ -1107,6 +1219,7 @@ mod tests {
         RemoteReplaceError, deletion_order, ftp_status_code, split_remote_parent,
         validate_relative_path,
     };
+    use crate::DirectoryConflictPolicy;
     use crate::FtpClient;
     use sftp::{FileEntry, RemoteFileClient, TransferCancelled};
     use std::path::PathBuf;
@@ -1834,6 +1947,420 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "cancel must wake the completion wait promptly, took {elapsed:?}"
+        );
+    }
+
+    /// 目录替换测试用的假服务端清单：只实现上传目录替换会触发的命令子集。
+    #[derive(Default)]
+    struct DirServerInventory {
+        dirs: std::collections::HashSet<String>,
+        files: std::collections::HashMap<String, usize>,
+        /// 拒绝一次「暂存目录 → 目标目录」的 RNTO，模拟发布失败。
+        reject_staged_publish: bool,
+        rejected_publish_once: bool,
+        publish_target: String,
+    }
+
+    fn normalize_remote(path: &str) -> String {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn remote_parent(path: &str) -> String {
+        let path = normalize_remote(path);
+        match path.rfind('/') {
+            Some(0) | None => "/".to_string(),
+            Some(index) => path[..index].to_string(),
+        }
+    }
+
+    fn remote_listing(
+        path: &str,
+        dirs: &std::collections::HashSet<String>,
+        files: &std::collections::HashMap<String, usize>,
+    ) -> String {
+        let path = normalize_remote(path);
+        let mut body = String::new();
+        for dir in dirs {
+            let normalized = normalize_remote(dir);
+            if normalized != "/" && normalized != path && remote_parent(&normalized) == path {
+                let name = normalized.rsplit('/').next().unwrap_or(&normalized);
+                body.push_str(&format!(
+                    "drwxr-xr-x 1 owner group 0 Jan 01 2025 {name}\r\n"
+                ));
+            }
+        }
+        for (file, size) in files {
+            let normalized = normalize_remote(file);
+            if remote_parent(&normalized) == path {
+                let name = normalized.rsplit('/').next().unwrap_or(&normalized);
+                body.push_str(&format!(
+                    "-rw-r--r-- 1 owner group {size} Jan 01 2025 {name}\r\n"
+                ));
+            }
+        }
+        body
+    }
+
+    fn rename_inventory_entry(inventory: &mut DirServerInventory, from: &str, to: &str) {
+        let from = normalize_remote(from);
+        let to = normalize_remote(to);
+        if inventory.dirs.remove(&from) {
+            inventory.dirs.insert(to.clone());
+            let prefix = format!("{from}/");
+            let moved_dirs: Vec<String> = inventory
+                .dirs
+                .iter()
+                .filter_map(|dir| dir.strip_prefix(&prefix).map(|rest| format!("{to}/{rest}")))
+                .collect();
+            inventory.dirs.retain(|dir| !dir.starts_with(&prefix));
+            inventory.dirs.extend(moved_dirs);
+            let moved_files: Vec<(String, usize)> = inventory
+                .files
+                .iter()
+                .filter_map(|(file, size)| {
+                    file.strip_prefix(&prefix)
+                        .map(|rest| (format!("{to}/{rest}"), *size))
+                })
+                .collect();
+            inventory.files.retain(|file, _| !file.starts_with(&prefix));
+            inventory.files.extend(moved_files);
+            return;
+        }
+        if let Some(size) = inventory.files.remove(&from) {
+            inventory.files.insert(to, size);
+        }
+    }
+
+    /// 目录替换专用假服务端：维护 `DirServerInventory` 中的最小目录/文件清单。
+    async fn spawn_fake_ftp_dir_server(
+        recorded: Arc<Mutex<Vec<String>>>,
+        inventory: Arc<Mutex<DirServerInventory>>,
+    ) -> std::net::SocketAddr {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let data_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let data_port = data_listener.local_addr().unwrap().port();
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = tokio::io::split(stream);
+            let mut lines = tokio::io::BufReader::new(reader);
+            writer
+                .write_all(b"220 fake ftp dir server ready\r\n")
+                .await
+                .unwrap();
+            let mut cwd = "/home".to_string();
+            let mut pending_from: Option<String> = None;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if tokio::io::AsyncBufReadExt::read_line(&mut lines, &mut line)
+                    .await
+                    .unwrap_or(0)
+                    == 0
+                {
+                    break;
+                }
+                let command = line.trim_end().to_string();
+                recorded.lock().unwrap().push(command.clone());
+                if command.starts_with("USER") {
+                    writer.write_all(b"331 need password\r\n").await.unwrap();
+                } else if command.starts_with("PASS") {
+                    writer.write_all(b"230 logged in\r\n").await.unwrap();
+                } else if command.starts_with("OPTS UTF8 ON") {
+                    writer.write_all(b"200 UTF8 enabled\r\n").await.unwrap();
+                } else if command.starts_with("TYPE") {
+                    writer.write_all(b"200 type set\r\n").await.unwrap();
+                } else if command.starts_with("PWD") {
+                    let reply = format!("257 \"{cwd}\" is current directory\r\n");
+                    writer.write_all(reply.as_bytes()).await.unwrap();
+                } else if command.starts_with("CWD ") {
+                    let target = normalize_remote(command.trim_start_matches("CWD ").trim());
+                    let exists = inventory.lock().unwrap().dirs.contains(&target);
+                    if exists {
+                        cwd = target;
+                        writer.write_all(b"250 changed\r\n").await.unwrap();
+                    } else {
+                        writer
+                            .write_all(b"550 no such directory\r\n")
+                            .await
+                            .unwrap();
+                    }
+                } else if command.starts_with("CDUP") {
+                    cwd = remote_parent(&cwd);
+                    writer.write_all(b"250 ok\r\n").await.unwrap();
+                } else if command.starts_with("SIZE ") {
+                    let target = normalize_remote(command.trim_start_matches("SIZE ").trim());
+                    let size = inventory.lock().unwrap().files.get(&target).copied();
+                    match size {
+                        Some(size) => {
+                            let reply = format!("213 {size}\r\n");
+                            writer.write_all(reply.as_bytes()).await.unwrap();
+                        }
+                        None => writer.write_all(b"550 SIZE not allowed\r\n").await.unwrap(),
+                    }
+                } else if command.starts_with("MKD ") {
+                    let target = normalize_remote(command.trim_start_matches("MKD ").trim());
+                    inventory.lock().unwrap().dirs.insert(target.clone());
+                    let reply = format!("257 \"{target}\" created\r\n");
+                    writer.write_all(reply.as_bytes()).await.unwrap();
+                } else if command.starts_with("RMD ") {
+                    let target = normalize_remote(command.trim_start_matches("RMD ").trim());
+                    inventory.lock().unwrap().dirs.remove(&target);
+                    writer.write_all(b"250 removed\r\n").await.unwrap();
+                } else if command.starts_with("DELE ") {
+                    let target = normalize_remote(command.trim_start_matches("DELE ").trim());
+                    inventory.lock().unwrap().files.remove(&target);
+                    writer.write_all(b"250 deleted\r\n").await.unwrap();
+                } else if command.starts_with("PASV") {
+                    let (p1, p2) = (data_port / 256, data_port % 256);
+                    let reply = format!("227 Entering Passive Mode (127,0,0,1,{p1},{p2})\r\n");
+                    writer.write_all(reply.as_bytes()).await.unwrap();
+                } else if command.starts_with("STOR ") {
+                    let target = normalize_remote(command.trim_start_matches("STOR ").trim());
+                    writer
+                        .write_all(b"150 opening data connection\r\n")
+                        .await
+                        .unwrap();
+                    let (mut data, _) = data_listener.accept().await.unwrap();
+                    let mut sink = Vec::new();
+                    let _ = data.read_to_end(&mut sink).await;
+                    drop(data);
+                    inventory.lock().unwrap().files.insert(target, sink.len());
+                    writer.write_all(b"226 done\r\n").await.unwrap();
+                } else if command.starts_with("RNFR ") {
+                    pending_from =
+                        Some(normalize_remote(command.trim_start_matches("RNFR ").trim()));
+                    writer.write_all(b"350 ready for RNTO\r\n").await.unwrap();
+                } else if command.starts_with("RNTO ") {
+                    let to = normalize_remote(command.trim_start_matches("RNTO ").trim());
+                    let from = pending_from.take().unwrap_or_else(|| "/".to_string());
+                    let reject = {
+                        let mut inventory = inventory.lock().unwrap();
+                        let reject = inventory.reject_staged_publish
+                            && !inventory.rejected_publish_once
+                            && from != inventory.publish_target
+                            && to == inventory.publish_target;
+                        if reject {
+                            inventory.rejected_publish_once = true;
+                        } else {
+                            rename_inventory_entry(&mut inventory, &from, &to);
+                        }
+                        drop(inventory);
+                        reject
+                    };
+                    if reject {
+                        writer
+                            .write_all(b"550 cannot rename staged directory\r\n")
+                            .await
+                            .unwrap();
+                    } else {
+                        writer.write_all(b"250 ok\r\n").await.unwrap();
+                    }
+                } else if command.starts_with("LIST") {
+                    let target = command
+                        .strip_prefix("LIST ")
+                        .map(str::trim)
+                        .filter(|arg| !arg.is_empty())
+                        .map(normalize_remote)
+                        .unwrap_or_else(|| cwd.clone());
+                    let listing = {
+                        let inventory = inventory.lock().unwrap();
+                        remote_listing(&target, &inventory.dirs, &inventory.files)
+                    };
+                    writer
+                        .write_all(b"150 opening data connection\r\n")
+                        .await
+                        .unwrap();
+                    let (mut data, _) = data_listener.accept().await.unwrap();
+                    data.write_all(listing.as_bytes()).await.unwrap();
+                    drop(data);
+                    writer.write_all(b"226 done\r\n").await.unwrap();
+                } else if command.starts_with("QUIT") {
+                    writer.write_all(b"221 bye\r\n").await.unwrap();
+                    break;
+                } else {
+                    writer.write_all(b"502 not implemented\r\n").await.unwrap();
+                }
+            }
+        });
+        addr
+    }
+
+    fn seed_dir_inventory() -> Arc<Mutex<DirServerInventory>> {
+        let inventory = Arc::new(Mutex::new(DirServerInventory::default()));
+        {
+            let mut seeded = inventory.lock().unwrap();
+            for dir in ["/", "/home", "/remote"] {
+                seeded.dirs.insert(dir.to_string());
+            }
+            seeded.files.insert("/remote/old.txt".to_string(), 4);
+        }
+        inventory
+    }
+
+    fn write_local_tree(dir: &std::path::Path, files: &[(&str, &str)]) {
+        for (name, content) in files {
+            std::fs::write(dir.join(name), content).unwrap();
+        }
+    }
+
+    /// 回归：目录 Replace 必须先把旧目录移到备份位、再把暂存目录发布到目标位，
+    /// 过程中不得直接删除目标目录或其中的文件（原先实现是「先删目标再上传」）。
+    #[tokio::test]
+    async fn upload_dir_replace_publishes_staged_tree_without_deleting_target_first() {
+        use std::sync::atomic::AtomicBool;
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let inventory = seed_dir_inventory();
+        let addr = spawn_fake_ftp_dir_server(recorded.clone(), inventory.clone()).await;
+        let mut client = connect_to_fake_server(addr.port()).await;
+        let local = unique_temp_dir("replace-publish").await;
+        write_local_tree(&local, &[("a.txt", "alpha"), ("b.txt", "beta")]);
+
+        let result = client
+            .upload_dir(
+                local.to_str().unwrap(),
+                "/remote",
+                DirectoryConflictPolicy::Replace,
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .await;
+        let _ = tokio::fs::remove_dir_all(&local).await;
+        result.expect("directory replace should succeed");
+
+        let commands = recorded_commands(&recorded);
+        assert!(
+            commands
+                .iter()
+                .all(|command| !command.starts_with("DELE /remote/") && command != "RMD /remote"),
+            "replace must never delete the live target before publishing: {commands:?}"
+        );
+        let backup_index = commands
+            .iter()
+            .position(|command| command == "RNFR /remote")
+            .expect("existing directory must be moved aside before publishing");
+        let publish_index = commands
+            .iter()
+            .position(|command| {
+                let path = command.trim_start_matches("RNFR ");
+                command.starts_with("RNFR /remote.navop-tmp-")
+                    && !path.trim_start_matches('/').contains('/')
+            })
+            .expect("staged directory must be published through RNFR");
+        assert!(
+            backup_index < publish_index,
+            "publish must happen after the old directory is moved aside: {commands:?}"
+        );
+
+        let inventory = inventory.lock().unwrap();
+        assert!(inventory.files.contains_key("/remote/a.txt"));
+        assert!(inventory.files.contains_key("/remote/b.txt"));
+        assert!(
+            !inventory.files.contains_key("/remote/old.txt"),
+            "replaced tree must not keep the old contents"
+        );
+    }
+
+    /// 回归：发布步骤失败时必须把旧目录换回原位，并报告可恢复的错误。
+    #[tokio::test]
+    async fn upload_dir_replace_restores_original_directory_when_publish_fails() {
+        use std::sync::atomic::AtomicBool;
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let inventory = seed_dir_inventory();
+        {
+            let mut seeded = inventory.lock().unwrap();
+            seeded.reject_staged_publish = true;
+            seeded.publish_target = "/remote".to_string();
+        }
+        let addr = spawn_fake_ftp_dir_server(recorded.clone(), inventory.clone()).await;
+        let mut client = connect_to_fake_server(addr.port()).await;
+        let local = unique_temp_dir("replace-restore").await;
+        write_local_tree(&local, &[("a.txt", "alpha")]);
+
+        let error = client
+            .upload_dir(
+                local.to_str().unwrap(),
+                "/remote",
+                DirectoryConflictPolicy::Replace,
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .await;
+        let _ = tokio::fs::remove_dir_all(&local).await;
+        let error = error.expect_err("publish failure must surface as an error");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("original restored"),
+            "publish failure should report the restored original, got: {message}"
+        );
+        let structured = error
+            .downcast_ref::<RemoteReplaceError>()
+            .expect("publish failure must be a RemoteReplaceError");
+        assert!(structured.staged_path().is_some());
+
+        let commands = recorded_commands(&recorded);
+        let publish_index = commands
+            .iter()
+            .position(|command| {
+                let path = command.trim_start_matches("RNFR ");
+                command.starts_with("RNFR /remote.navop-tmp-")
+                    && !path.trim_start_matches('/').contains('/')
+            })
+            .expect("staged directory publish attempt must be recorded");
+        let restore_attempts = commands[publish_index..]
+            .iter()
+            .filter(|command| *command == "RNTO /remote")
+            .count();
+        assert!(
+            restore_attempts >= 2,
+            "rollback must rename the backup directory back to the target: {commands:?}"
+        );
+
+        let inventory = inventory.lock().unwrap();
+        assert!(inventory.dirs.contains("/remote"));
+        assert!(inventory.files.contains_key("/remote/old.txt"));
+    }
+
+    /// 回归：上传阶段被取消时目标目录保持原样，只清理暂存目录。
+    #[tokio::test]
+    async fn upload_dir_replace_keeps_target_when_staged_upload_is_cancelled() {
+        use std::sync::atomic::AtomicBool;
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let inventory = seed_dir_inventory();
+        let addr = spawn_fake_ftp_dir_server(recorded.clone(), inventory.clone()).await;
+        let mut client = connect_to_fake_server(addr.port()).await;
+        let local = unique_temp_dir("replace-cancelled").await;
+        write_local_tree(&local, &[("a.txt", "alpha")]);
+
+        let error = client
+            .upload_dir(
+                local.to_str().unwrap(),
+                "/remote",
+                DirectoryConflictPolicy::Replace,
+                &AtomicBool::new(true),
+                |_| {},
+            )
+            .await;
+        let _ = tokio::fs::remove_dir_all(&local).await;
+        let error = error.expect_err("cancelled staged upload must fail");
+        assert!(error.is::<TransferCancelled>(), "unexpected error: {error}");
+
+        let inventory = inventory.lock().unwrap();
+        assert!(inventory.dirs.contains("/remote"));
+        assert!(inventory.files.contains_key("/remote/old.txt"));
+        let commands = recorded_commands(&recorded);
+        assert!(
+            commands.iter().all(|command| command != "RNFR /remote"),
+            "cancelled upload must not touch the live target: {commands:?}"
         );
     }
 }

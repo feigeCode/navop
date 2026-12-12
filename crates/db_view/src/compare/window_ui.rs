@@ -650,10 +650,44 @@ fn execute_sync_sql_now<T: 'static>(
         };
         let summary = runtime.consume_progress(&mut rx, cx).await;
         let _ = cx.update(|cx| {
+            let executed_any = summary.success_count > 0;
             runtime.finish(&is_executing, summary, cx);
+            if executed_any {
+                // 结构同步一旦真正执行，旧计划就不再代表目标库的当前结构：
+                // 立即失效并要求重新比较，避免用户对着过期计划继续执行。
+                invalidate_executed_sync_plan(
+                    &current_plan,
+                    &runtime.status,
+                    &runtime.execution_log,
+                    &runtime.execution_log_scroll,
+                    cx,
+                );
+            }
         });
     })
     .detach();
+}
+
+/// 执行过 DDL 之后旧计划已过期：清空当前计划并提示重新比较。
+fn invalidate_executed_sync_plan(
+    current_plan: &Entity<Option<SyncPlan>>,
+    status: &Entity<String>,
+    execution_log: &Entity<Vec<SyncSqlExecutionLogEntry>>,
+    execution_log_scroll: &ScrollHandle,
+    cx: &mut App,
+) {
+    let message = t!("Compare.sync_sql_executed_recompare").to_string();
+    current_plan.update(cx, |plan, cx| {
+        *plan = None;
+        cx.notify();
+    });
+    set_sync_sql_execution_status_app(status, message.clone(), cx);
+    append_sync_sql_execution_log_app(
+        execution_log,
+        execution_log_scroll,
+        SyncSqlExecutionLogEntry::info(message),
+        cx,
+    );
 }
 
 fn sync_execution_plan_matches(current_plan: Option<&SyncPlan>, snapshot_plan_id: &str) -> bool {
@@ -1312,7 +1346,7 @@ mod tests {
                 Some(compare_target()),
                 root.current_plan.clone(),
                 non_destructive_ddl_snapshot("plan-1"),
-                CompareSyncExecutionOptions::schema_ddl(false),
+                CompareSyncExecutionOptions::schema_ddl(false, true),
                 root.status.clone(),
                 root.is_executing.clone(),
                 root.execution_log.clone(),

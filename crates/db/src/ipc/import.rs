@@ -98,7 +98,24 @@ async fn import_rows_via_driver(
     // 上面的事务性检查已经拒绝（atomicity 永远是 Unsupported），到这里说明调用方
     // 明确放弃了原子性，会话外清表是可接受的降级。
     let import_id = begin_import(connection, config, table, &parsed).await?;
-    let truncated = truncate_inside_import(plugin, connection, config, table, &import_id).await?;
+    // 会话已经开启：清表失败也必须 abort，否则驱动侧导入会话和它持有的锁会
+    // 留到连接归还之后，被后续任务复用。
+    let truncated =
+        match truncate_inside_import(plugin, connection, config, table, &import_id).await {
+            Ok(truncated) => truncated,
+            Err(error) => {
+                let cleanup = abort_after_failure(connection, &import_id, "truncate failed").await;
+                let summary = cleanup_summary(&cleanup);
+                return Err(anyhow!(
+                    "Truncate failed (import_id={import_id}): {error}{}",
+                    if summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" cleanup: {summary};")
+                    }
+                ));
+            }
+        };
     let import_outcome = send_import_chunks(connection, &import_id, &parsed.rows, config).await;
     let cancelled = is_cancelled(config.cancellation.as_ref());
     match import_outcome {

@@ -94,101 +94,122 @@ pub(super) async fn export_table_data_in_pages(
         .map(|connection| connection as &dyn DbConnection)
         .unwrap_or(connection);
 
-    loop {
-        if config
-            .cancellation
-            .as_ref()
-            .is_some_and(|token| token.is_cancelled())
-        {
-            return Err(anyhow::anyhow!(EXPORT_CANCELLED_MESSAGE));
-        }
-        let Some(page_limit) = next_export_page_limit(remaining, rows_per_statement) else {
-            break;
-        };
-        let keyset_filter = if keyset_active {
-            keyset_literals
+    // 分页循环整体包在 async 块里，保证成功、失败、取消三种出口都会结束快照事务。
+    let export_result: Result<u64> = async {
+        loop {
+            if config
+                .cancellation
                 .as_ref()
-                .map(|literals| keyset_filter_sql(&primary_keys, literals))
-        } else {
-            None
-        };
-        let page_offset = if keyset_active { 0 } else { offset };
-        let paginated_query = export_page_select_sql(
-            plugin,
-            page_connection,
-            ExportPageSelect {
-                config,
-                table,
-                page_limit,
-                offset: page_offset,
-                order_clause: &order_clause,
-                column_meta: column_meta.as_deref(),
-                keyset_filter: keyset_filter.as_deref(),
-            },
-        )
-        .await?;
-        let mut query_result = query_export_page(page_connection, &paginated_query).await?;
-        if plugin.name() == DatabaseType::MySQL {
-            if schema_columns.is_none() {
-                schema_columns = Some(
-                    plugin
-                        .list_columns(
-                            page_connection,
-                            &config.database,
-                            config.schema.clone(),
-                            table,
-                        )
-                        .await?,
-                );
+                .is_some_and(|token| token.is_cancelled())
+            {
+                return Err(anyhow::anyhow!(EXPORT_CANCELLED_MESSAGE));
             }
-            normalize_query_result_binary_semantics(
-                &mut query_result,
-                &DatabaseType::MySQL,
-                schema_columns.as_deref().unwrap_or_default(),
-            )?;
-        }
-        sync_typed_batch_from_legacy(&mut query_result)?;
-        let rows_count = query_result.rows.len() as u64;
-        let data_output = sql_dump_page(
-            plugin,
-            &table_ident,
-            table,
-            &query_result,
-            &mut wrote_header,
-            rows_per_statement,
-        )?;
-
-        append_or_send_export_page(
-            output,
-            is_streaming,
-            send_progress,
-            table,
-            rows_count,
-            data_output,
-        );
-
-        total_rows += rows_count;
-        if rows_count < page_limit as u64 {
-            break;
-        }
-        if !primary_keys.is_empty() {
-            match export_keyset_literals(plugin, &query_result, &primary_keys) {
-                Ok(literals) => {
-                    keyset_literals = Some(literals);
-                    keyset_active = true;
+            let Some(page_limit) = next_export_page_limit(remaining, rows_per_statement) else {
+                break;
+            };
+            let keyset_filter = if keyset_active {
+                keyset_literals
+                    .as_ref()
+                    .map(|literals| keyset_filter_sql(&primary_keys, literals))
+            } else {
+                None
+            };
+            let page_offset = if keyset_active { 0 } else { offset };
+            let paginated_query = export_page_select_sql(
+                plugin,
+                page_connection,
+                ExportPageSelect {
+                    config,
+                    table,
+                    page_limit,
+                    offset: page_offset,
+                    order_clause: &order_clause,
+                    column_meta: column_meta.as_deref(),
+                    keyset_filter: keyset_filter.as_deref(),
+                },
+            )
+            .await?;
+            let mut query_result = query_export_page(page_connection, &paginated_query).await?;
+            if plugin.name() == DatabaseType::MySQL {
+                if schema_columns.is_none() {
+                    schema_columns = Some(
+                        plugin
+                            .list_columns(
+                                page_connection,
+                                &config.database,
+                                config.schema.clone(),
+                                table,
+                            )
+                            .await?,
+                    );
                 }
-                // 拿不到主键字面量就退回 OFFSET 分页，本页已导出的行不会重复。
-                Err(_) => keyset_active = false,
+                normalize_query_result_binary_semantics(
+                    &mut query_result,
+                    &DatabaseType::MySQL,
+                    schema_columns.as_deref().unwrap_or_default(),
+                )?;
             }
-        }
-        offset += page_limit;
-        remaining = remaining.map(|limit| limit.saturating_sub(page_limit));
-    }
+            sync_typed_batch_from_legacy(&mut query_result)?;
+            let rows_count = query_result.rows.len() as u64;
+            let data_output = sql_dump_page(
+                plugin,
+                &table_ident,
+                table,
+                &query_result,
+                &mut wrote_header,
+                rows_per_statement,
+            )?;
 
-    if let Some(snapshot) = snapshot {
-        let _ = snapshot.query("COMMIT").await;
+            append_or_send_export_page(
+                output,
+                is_streaming,
+                send_progress,
+                table,
+                rows_count,
+                data_output,
+            );
+
+            total_rows += rows_count;
+            if rows_count < page_limit as u64 {
+                break;
+            }
+            if !primary_keys.is_empty() {
+                match export_keyset_literals(plugin, &query_result, &primary_keys) {
+                    Ok(literals) => {
+                        keyset_literals = Some(literals);
+                        keyset_active = true;
+                    }
+                    // 拿不到主键字面量就退回 OFFSET 分页，本页已导出的行不会重复。
+                    Err(_) => keyset_active = false,
+                }
+            }
+            offset += page_limit;
+            remaining = remaining.map(|limit| limit.saturating_sub(page_limit));
+        }
+        Ok(total_rows)
     }
-    Ok(total_rows)
+    .await;
+    finish_export_snapshot(snapshot.as_deref(), &export_result).await;
+    export_result
+}
+
+/// 显式结束快照事务：成功 COMMIT、失败/取消 ROLLBACK，避免把未结束的只读事务
+/// 留给连接池；结束失败只记警告，不掩盖原始导出错误。
+async fn finish_export_snapshot(
+    snapshot: Option<&(dyn DbConnection + Send + Sync)>,
+    result: &Result<u64>,
+) {
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    let statement = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+    if let Err(error) = snapshot.query(statement).await {
+        tracing::warn!(
+            ?error,
+            statement,
+            "failed to finish export snapshot transaction"
+        );
+    }
 }
 
 /// keyset 游标条件：单列用 `pk > literal`，复合主键用行构造器比较。

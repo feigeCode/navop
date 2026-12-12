@@ -4461,6 +4461,10 @@ Compare:
     en: The sync plan has changed. Review the latest compare results and confirm the SQL again.
     zh-CN: 同步计划已发生变化，请检查最新比较结果并重新确认执行内容
     zh-HK: 同步計劃已發生變化，請檢查最新比較結果並重新確認執行內容
+  sync_sql_executed_recompare:
+    en: Sync SQL was executed, so the old plan is expired. Run compare again to confirm the target no longer differs.
+    zh-CN: 同步 SQL 已执行，旧计划已过期。请重新比较以确认目标结构已无差异
+    zh-HK: 同步 SQL 已執行，舊計劃已過期。請重新比較以確認目標結構已無差異
   sync_sql_executing:
     en: Executing sync SQL...
     zh-CN: 正在执行同步 SQL…

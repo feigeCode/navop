@@ -1617,7 +1617,7 @@ mod tests {
             connection_id,
             "onetcli_compare_dst",
             selected_default_sql(&plan),
-            CompareSyncExecutionOptions::schema_ddl(false),
+            CompareSyncExecutionOptions::schema_ddl(false, plan.may_complete_partially()),
             cx,
         )
         .await?;

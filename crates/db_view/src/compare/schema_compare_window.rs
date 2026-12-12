@@ -777,7 +777,10 @@ impl SchemaCompareWindow {
     }
 
     fn sync_execution_options(&self, cx: &Context<Self>) -> CompareSyncExecutionOptions {
-        CompareSyncExecutionOptions::schema_ddl(*self.continue_on_error.read(cx))
+        // 计划层已经判断目标驱动能否事务回滚 DDL：PostgreSQL 可以，其他驱动不行。
+        // 执行选项必须和计划一致，否则 UI 不会提示部分完成风险，而实际 DDL 已经部分提交。
+        let non_transactional = self.sync_execution_snapshot(cx).non_transactional;
+        CompareSyncExecutionOptions::schema_ddl(*self.continue_on_error.read(cx), non_transactional)
     }
 
     fn sync_sql_blocked(&self, cx: &Context<Self>) -> bool {
