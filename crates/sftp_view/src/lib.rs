@@ -9247,11 +9247,13 @@ mod tests {
         });
 
         wait_until(cx, |_| provider.is_cancelled(transfer_id));
+        // 取消请求到达 provider 后，传输仍以成功结束（模拟取消晚于实际上传完成）：
+        // 按「成功结果优先」语义落成 Completed，不能被取消标志回写成 Cancelled。
         provider.complete(transfer_id, Ok(()));
         wait_until(cx, |cx| {
             matches!(
                 mirror_snapshot(cx, &view, transfer_id),
-                (TransferTaskState::Cancelled, _)
+                (TransferTaskState::Completed, _)
             )
         });
     }
