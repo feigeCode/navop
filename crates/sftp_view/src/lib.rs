@@ -78,8 +78,8 @@ use remote_image_preview::{
 use rust_i18n::t;
 use sftp::{DirectoryConflictPolicy, ServerCopyItem, ServerCopyRequest, copy_between_servers};
 use sftp::{
-    RemoteFileClient, RusshSftpClient, SftpClient, SharedRemoteFileClient, TransferCancelled,
-    TransferProgress,
+    OverwriteDenied, RemoteFileClient, RusshSftpClient, SftpClient, SharedRemoteFileClient,
+    TransferCancelled, TransferProgress,
 };
 use sftp_transfer::{
     SftpArchiveDownloadRequest, SftpArchiveEntry, SftpConnectionIdentity, SftpDeleteRemoteRequest,
@@ -239,6 +239,16 @@ enum TransferClientSource {
 }
 
 impl TransferClientSource {
+    /// 该来源的覆盖能力：FTP 的 RNTO 语义没有原子保证，SFTP/SCP 都是暂存 + rename。
+    fn transfer_capabilities(&self) -> sftp::TransferCapabilities {
+        match self {
+            TransferClientSource::Ssh(_) | TransferClientSource::Scp(_) => {
+                sftp::TransferCapabilities::ATOMIC
+            }
+            TransferClientSource::Ftp(_) => sftp::TransferCapabilities::UNRELIABLE,
+        }
+    }
+
     fn connect(
         &self,
     ) -> impl std::future::Future<Output = anyhow::Result<Box<dyn RemoteFileClient>>> + Send {
@@ -403,6 +413,8 @@ struct PendingTransfer {
 struct PendingUploadDecision {
     transfer: PendingTransfer,
     directory_conflict_policy: DirectoryConflictPolicy,
+    /// 用户已在冲突提示里显式确认覆盖已有目标。
+    overwrite_confirmed: bool,
 }
 
 #[derive(Clone)]
@@ -410,6 +422,8 @@ struct UploadConflictSession {
     connection_generation: u64,
     resolver: Rc<RefCell<UploadConflictResolver<PendingUploadDecision>>>,
     existing_names: Rc<RefCell<HashSet<String>>>,
+    /// 当前传输连接能否原子替换目标；`false` 时文件覆盖也走二次确认。
+    atomic_replace: bool,
 }
 
 #[derive(Clone)]
@@ -491,6 +505,11 @@ impl TransferClientPool {
             retired: AtomicBool::new(false),
             state: Mutex::new(TransferClientPoolState::default()),
         }
+    }
+
+    /// 当前传输连接能否原子替换目标。
+    fn transfer_capabilities(&self) -> sftp::TransferCapabilities {
+        self.source.transfer_capabilities()
     }
 
     fn retire(&self) {
@@ -1241,6 +1260,7 @@ fn upload_directory_conflict_policy(
 fn prepare_global_upload(
     transfer: &PendingTransfer,
     selected_policy: DirectoryConflictPolicy,
+    overwrite_confirmed: bool,
     context: &SftpUploadContext,
 ) -> PreparedGlobalUpload {
     let directory_conflict_policy = upload_directory_conflict_policy(transfer, selected_policy);
@@ -1256,6 +1276,7 @@ fn prepare_global_upload(
         remote_path: transfer.remote_path.clone(),
         is_dir: transfer.is_dir,
         directory_conflict_policy,
+        overwrite_confirmed,
         display_name: transfer.name.clone(),
         title: format!("{title_prefix} · {}", transfer.name).into(),
         task_group: Some(context.task_group.clone()),
@@ -1634,6 +1655,10 @@ fn upload_conflict_prompt_labels(position: (usize, usize)) -> FileConflictPrompt
             .into(),
         overwrite_confirm: t!("Conflict.overwrite_confirm").to_string().into(),
         cancel: t!("Common.cancel").to_string().into(),
+        non_atomic_overwrite_title: t!("Conflict.non_atomic_overwrite_title").to_string().into(),
+        non_atomic_overwrite_warning: t!("Conflict.non_atomic_overwrite_warning")
+            .to_string()
+            .into(),
     }
 }
 
@@ -1677,6 +1702,8 @@ fn resolve_upload_conflict(
             if decision.transfer.is_dir {
                 decision.directory_conflict_policy = DirectoryConflictPolicy::Replace;
             }
+            // 覆盖是用户显式确认过的（不能原子替换的后端还会二次确认）。
+            decision.overwrite_confirmed = true;
             Some(decision)
         }
     }
@@ -2475,6 +2502,13 @@ impl SftpView {
         }
         self.remote_loading = false;
         self.connect(cx);
+    }
+
+    /// 当前连接的覆盖是否可原子完成；尚未建连时按可原子处理（此时也不会有冲突提示）。
+    fn upload_atomic_replace(&self) -> bool {
+        self.transfer_client_pool
+            .transfer_capabilities()
+            .can_replace_atomically()
     }
 
     fn replace_transfer_client_pool(&mut self, cx: &mut Context<Self>) {
@@ -4185,6 +4219,7 @@ impl SftpView {
             .map(|transfer| PendingUploadDecision {
                 transfer,
                 directory_conflict_policy: DirectoryConflictPolicy::Merge,
+                overwrite_confirmed: false,
             })
             .collect();
         let resolver = UploadConflictResolver::new(decisions, |item| item.transfer.has_conflict);
@@ -4196,6 +4231,7 @@ impl SftpView {
                 connection_generation: self.connection_generation.current(),
                 resolver: Rc::new(RefCell::new(resolver)),
                 existing_names: Rc::new(RefCell::new(existing_names)),
+                atomic_replace: self.upload_atomic_replace(),
             },
             window,
             cx,
@@ -4231,6 +4267,7 @@ impl SftpView {
             FileConflictPromptSpec {
                 name: current.transfer.name.clone().into(),
                 is_directory: current.transfer.is_dir,
+                atomic_replace: session.atomic_replace,
                 preferred,
                 show_apply_all: position.1 > 1,
                 apply_all: apply_all.clone(),
@@ -4798,7 +4835,7 @@ impl SftpView {
                         refresh_operation = Some(task.operation.clone());
                     } else {
                         task.state = TransferTaskState::Failed;
-                        task.error = Some(error.to_string());
+                        task.error = Some(Self::transfer_failure_message(&error));
                     }
                 }
             }
@@ -4841,6 +4878,17 @@ impl SftpView {
         error.downcast_ref::<TransferCancelled>().is_some()
     }
 
+    /// 传输失败在任务列表里展示的说明。后端拒绝未确认的覆盖时用本地化提示，
+    /// 让用户知道原文件未受影响、可以改名或选择覆盖后重试。
+    fn transfer_failure_message(error: &anyhow::Error) -> String {
+        match error.downcast_ref::<OverwriteDenied>() {
+            Some(denied) => {
+                t!("Transfer.overwrite_refused", target = denied.target.clone()).to_string()
+            }
+            None => error.to_string(),
+        }
+    }
+
     fn execute_uploads(&mut self, transfers: Vec<PendingTransfer>, cx: &mut Context<Self>) {
         self.execute_uploads_with_directory_policy(transfers, DirectoryConflictPolicy::Merge, cx);
     }
@@ -4851,18 +4899,30 @@ impl SftpView {
         cx: &mut Context<Self>,
     ) {
         for decision in decisions {
-            self.execute_uploads_with_directory_policy(
+            self.execute_uploads_with_policy(
                 vec![decision.transfer],
                 decision.directory_conflict_policy,
+                decision.overwrite_confirmed,
                 cx,
             );
         }
     }
 
+    /// 未经冲突确认的上传入口（拖拽、粘贴等）：没有覆盖确认。
     fn execute_uploads_with_directory_policy(
         &mut self,
         transfers: Vec<PendingTransfer>,
         conflict_policy: DirectoryConflictPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        self.execute_uploads_with_policy(transfers, conflict_policy, false, cx);
+    }
+
+    fn execute_uploads_with_policy(
+        &mut self,
+        transfers: Vec<PendingTransfer>,
+        conflict_policy: DirectoryConflictPolicy,
+        overwrite_confirmed: bool,
         cx: &mut Context<Self>,
     ) {
         if matches!(self.transfer_queue.admission, TransferAdmission::Frozen) {
@@ -4875,7 +4935,12 @@ impl SftpView {
             task_group: self.background_task_group(),
         };
         for transfer in transfers {
-            let prepared = prepare_global_upload(&transfer, conflict_policy, &upload_context);
+            let prepared = prepare_global_upload(
+                &transfer,
+                conflict_policy,
+                overwrite_confirmed,
+                &upload_context,
+            );
             let reservation = self
                 .upload_executor
                 .update(cx, |executor, _| executor.reserve(prepared.request));
@@ -8412,6 +8477,7 @@ mod tests {
         tab_connection_status, transfer_error_summary, transfer_task_state_from_global,
         upload_directory_conflict_policy,
     };
+    use crate::FtpConnectConfig;
     use anyhow::{Result, anyhow};
     use async_trait::async_trait;
     use gpui::{AppContext, Entity, TestAppContext, WindowHandle};
@@ -9572,7 +9638,8 @@ mod tests {
             archive_entries: None,
         };
 
-        let prepared = prepare_global_upload(&transfer, DirectoryConflictPolicy::Replace, &context);
+        let prepared =
+            prepare_global_upload(&transfer, DirectoryConflictPolicy::Replace, false, &context);
 
         assert_eq!(context.connection, prepared.request.connection);
         assert_eq!(transfer.local_path, prepared.request.local_path);
@@ -9916,6 +9983,42 @@ mod tests {
         );
     }
 
+    /// 回归：覆盖能力来自传输连接的协议来源——FTP 不保证原子替换，SSH 系（SFTP/SCP）
+    /// 是暂存 + rename。该判断只读来源枚举，不建立连接。
+    #[test]
+    fn transfer_source_capabilities_follow_the_protocol() {
+        let ssh = TransferClientSource::Ssh(transfer_pool_config());
+        let scp = TransferClientSource::Scp(transfer_pool_config());
+        let ftp = TransferClientSource::Ftp(FtpConnectConfig {
+            host: "should-not-dial.invalid".to_string(),
+            port: 21,
+            username: "tester".to_string(),
+            password: String::new(),
+            passive_mode: true,
+            use_tls: false,
+            connect_timeout: Some(1),
+        });
+
+        for atomic in [&ssh, &scp] {
+            assert!(
+                atomic.transfer_capabilities().can_replace_atomically(),
+                "SFTP/SCP 覆盖必须声明为可原子替换"
+            );
+            assert_eq!(
+                sftp::OverwritePolicy::for_capabilities(atomic.transfer_capabilities()),
+                sftp::OverwritePolicy::Allow
+            );
+        }
+        assert!(
+            !ftp.transfer_capabilities().can_replace_atomically(),
+            "FTP 覆盖不能声明为可原子替换"
+        );
+        assert_eq!(
+            sftp::OverwritePolicy::for_capabilities(ftp.transfer_capabilities()),
+            sftp::OverwritePolicy::Refuse
+        );
+    }
+
     #[test]
     fn upload_keep_both_renames_only_the_current_conflict() {
         let transfer = PendingTransfer {
@@ -9930,6 +10033,7 @@ mod tests {
             PendingUploadDecision {
                 transfer,
                 directory_conflict_policy: DirectoryConflictPolicy::Merge,
+                overwrite_confirmed: false,
             },
             FileConflictChoice::KeepBoth,
             &mut HashSet::from(["report.txt".to_string()]),
@@ -9953,6 +10057,7 @@ mod tests {
                 archive_entries: None,
             },
             directory_conflict_policy: DirectoryConflictPolicy::Merge,
+            overwrite_confirmed: false,
         };
         let session = UploadConflictSession {
             connection_generation: 1,
@@ -9961,6 +10066,7 @@ mod tests {
                 |_| true,
             ))),
             existing_names: Rc::new(RefCell::new(HashSet::new())),
+            atomic_replace: true,
         };
 
         assert!(
@@ -9977,6 +10083,42 @@ mod tests {
             resolved[1].directory_conflict_policy,
             DirectoryConflictPolicy::Merge
         );
+    }
+
+    /// 回归：只有用户显式选择「覆盖」才携带覆盖确认；跳过、保留两者、合并都不得
+    /// 让后端把后续上传当成已确认的覆盖。
+    #[test]
+    fn only_explicit_overwrite_marks_the_upload_as_confirmed() {
+        let file = || PendingUploadDecision {
+            transfer: PendingTransfer {
+                name: "report.txt".to_string(),
+                local_path: PathBuf::from("/local/report.txt"),
+                remote_path: "/remote/report.txt".to_string(),
+                is_dir: false,
+                has_conflict: true,
+                archive_entries: None,
+            },
+            directory_conflict_policy: DirectoryConflictPolicy::Merge,
+            overwrite_confirmed: false,
+        };
+        let decide = |choice: FileConflictChoice| {
+            let session = UploadConflictSession {
+                connection_generation: 1,
+                resolver: Rc::new(RefCell::new(UploadConflictResolver::new(
+                    vec![file()],
+                    |_| true,
+                ))),
+                existing_names: Rc::new(RefCell::new(HashSet::new())),
+                atomic_replace: false,
+            };
+            let resolved = resolve_upload_conflicts(&session, (choice, false));
+            assert_eq!(resolved.len(), 1, "{choice:?} keeps the upload");
+            resolved[0].overwrite_confirmed
+        };
+
+        assert!(decide(FileConflictChoice::Overwrite));
+        assert!(!decide(FileConflictChoice::KeepBoth));
+        assert!(!decide(FileConflictChoice::Merge));
     }
 
     #[test]

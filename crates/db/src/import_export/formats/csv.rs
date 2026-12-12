@@ -4,7 +4,9 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 
 use super::cells::{RenderCell, ResultCells};
-use super::import_execution::{ImportStatement, execute_import_statements};
+use super::import_execution::{
+    ImportStatement, execute_import_statements, import_without_rows, preflight_truncate,
+};
 use super::{
     format_import_table_reference, format_import_text_value, load_import_columns,
     sync_typed_batch_from_legacy,
@@ -214,12 +216,14 @@ impl FormatHandler for CsvFormatHandler {
         let records =
             Self::parse_csv_data_with_null_string(data, delimiter, qualifier, Some(&null_string));
         if records.is_empty() {
-            return Ok(ImportResult {
-                success: true,
-                rows_imported: 0,
-                errors,
-                elapsed_ms: start.elapsed().as_millis(),
-            });
+            return import_without_rows(
+                plugin,
+                connection,
+                config,
+                &table_ref,
+                start.elapsed().as_millis(),
+            )
+            .await;
         }
 
         let columns: Vec<String>;
@@ -248,8 +252,9 @@ impl FormatHandler for CsvFormatHandler {
         }
         let table_columns = load_import_columns(plugin, connection, config, table).await?;
 
+        let truncated = preflight_truncate(plugin, config, records.len() > data_start_record)?;
         let mut statements = Vec::new();
-        if config.truncate_before_import {
+        if truncated {
             statements.push(ImportStatement::truncate(format!(
                 "TRUNCATE TABLE {table_ref}"
             )));
@@ -298,17 +303,23 @@ impl FormatHandler for CsvFormatHandler {
                 rows_imported: 0,
                 errors,
                 elapsed_ms: start.elapsed().as_millis(),
+                atomicity: plugin.import_atomicity(),
+                ..Default::default()
             });
         }
-        let (total_rows, execution_errors) =
-            execute_import_statements(plugin, connection, config, statements).await;
-        errors.extend(execution_errors);
+        let execution = execute_import_statements(plugin, connection, config, statements).await;
+        errors.extend(execution.errors);
 
         Ok(ImportResult {
-            success: errors.is_empty(),
-            rows_imported: total_rows,
+            success: !execution.cancelled && errors.is_empty(),
+            rows_imported: execution.rows_imported,
+            failed_rows: execution.failed_rows,
             errors,
             elapsed_ms: start.elapsed().as_millis(),
+            atomicity: plugin.import_atomicity(),
+            truncated_before_import: execution.truncated,
+            cancelled: execution.cancelled,
+            ..Default::default()
         })
     }
 
@@ -342,22 +353,38 @@ impl FormatHandler for CsvFormatHandler {
         let record_terminator = csv_config.record_terminator;
         let null_string = csv_config.null_string;
 
-        let send_progress = |event: ExportProgressEvent| {
-            if let Some(tx) = &progress_tx {
-                let _ = tx.send(event);
-            }
-        };
+        // 接收端关闭（UI 写文件失败、视图关闭）时发送会失败：此时继续查询后面的表
+        // 只会占用连接做无用功。按「导出已中止」处理并如实报告，而不是返回成功。
+        let mut progress_tx = progress_tx;
+        let send_progress =
+            |event: ExportProgressEvent, progress_tx: &mut Option<ExportProgressSender>| -> bool {
+                match progress_tx {
+                    Some(tx) => tx.send(event).is_ok(),
+                    None => true,
+                }
+            };
+        let receiver_closed =
+            |start: Instant| aborted_export_result(start, "export receiver closed");
 
         for (index, table) in config.tables.iter().enumerate() {
-            send_progress(ExportProgressEvent::TableStart {
-                table: table.clone(),
-                table_index: index,
-                total_tables,
-            });
-
-            send_progress(ExportProgressEvent::FetchingData {
-                table: table.clone(),
-            });
+            if export_is_cancelled(config) {
+                return Ok(cancelled_export_result(start));
+            }
+            if !send_progress(
+                ExportProgressEvent::TableStart {
+                    table: table.clone(),
+                    table_index: index,
+                    total_tables,
+                },
+                &mut progress_tx,
+            ) || !send_progress(
+                ExportProgressEvent::FetchingData {
+                    table: table.clone(),
+                },
+                &mut progress_tx,
+            ) {
+                return Ok(receiver_closed(start));
+            }
 
             let table_ref =
                 plugin.format_table_reference(&config.database, config.schema.as_deref(), table);
@@ -395,10 +422,14 @@ impl FormatHandler for CsvFormatHandler {
                 .map(|query| query.sql.as_str())
                 .unwrap_or(base_sql.as_str());
 
-            let result = connection
-                .query(select_sql)
-                .await
-                .map_err(|e| anyhow!("Query failed: {}", e))?;
+            let result = match tokio::select! {
+                biased;
+                _ = wait_for_export_cancel(config) => None,
+                result = connection.query(select_sql) => Some(result),
+            } {
+                Some(result) => result.map_err(|e| anyhow!("Query failed: {}", e))?,
+                None => return Ok(cancelled_export_result(start)),
+            };
 
             if let SqlResult::Query(mut query_result) = result {
                 if let Some(paginated_query) = &paginated_query {
@@ -425,12 +456,17 @@ impl FormatHandler for CsvFormatHandler {
                     &null_string,
                 )?;
 
+                if !send_progress(
+                    ExportProgressEvent::DataExported {
+                        table: table.clone(),
+                        rows: rows_count,
+                        data: table_output.clone(),
+                    },
+                    &mut progress_tx,
+                ) {
+                    return Ok(receiver_closed(start));
+                }
                 total_rows += rows_count;
-                send_progress(ExportProgressEvent::DataExported {
-                    table: table.clone(),
-                    rows: rows_count,
-                    data: table_output.clone(),
-                });
 
                 if !is_streaming {
                     if index > 0 {
@@ -440,16 +476,26 @@ impl FormatHandler for CsvFormatHandler {
                 }
             }
 
-            send_progress(ExportProgressEvent::TableFinished {
-                table: table.clone(),
-            });
+            if !send_progress(
+                ExportProgressEvent::TableFinished {
+                    table: table.clone(),
+                },
+                &mut progress_tx,
+            ) {
+                return Ok(receiver_closed(start));
+            }
         }
 
         let elapsed_ms = start.elapsed().as_millis();
-        send_progress(ExportProgressEvent::Finished {
-            total_rows,
-            elapsed_ms,
-        });
+        if !send_progress(
+            ExportProgressEvent::Finished {
+                total_rows,
+                elapsed_ms,
+            },
+            &mut progress_tx,
+        ) {
+            return Ok(receiver_closed(start));
+        }
 
         Ok(ExportResult {
             success: true,
@@ -457,7 +503,46 @@ impl FormatHandler for CsvFormatHandler {
             output,
             rows_exported: total_rows,
             elapsed_ms,
+            ..Default::default()
         })
+    }
+}
+
+/// 导出请求被取消时完成；没有取消令牌时永远挂起，`select!` 等价于直接等待查询。
+pub(super) async fn wait_for_export_cancel(config: &ExportConfig) {
+    match config.cancellation.as_ref() {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// 接收端在导出完成前关闭：导出没有成功送达，不能报告成功。
+pub(super) fn aborted_export_result(start: Instant, reason: &str) -> ExportResult {
+    ExportResult {
+        success: false,
+        errors: vec![reason.to_string()],
+        output: String::new(),
+        rows_exported: 0,
+        elapsed_ms: start.elapsed().as_millis(),
+        ..Default::default()
+    }
+}
+
+/// 只在不驱动查询 Future 的位置做同步检查。
+pub(super) fn export_is_cancelled(config: &ExportConfig) -> bool {
+    config
+        .cancellation
+        .as_ref()
+        .is_some_and(|token| token.is_cancelled())
+}
+
+pub(super) fn cancelled_export_result(start: Instant) -> ExportResult {
+    ExportResult {
+        success: false,
+        cancelled: true,
+        errors: vec![crate::executor::CANCELLED_MESSAGE.to_string()],
+        elapsed_ms: start.elapsed().as_millis(),
+        ..Default::default()
     }
 }
 
@@ -465,6 +550,306 @@ impl FormatHandler for CsvFormatHandler {
 mod tests {
     use super::{CsvFormatHandler, escape_delimited_field, render_delimited_query_result};
     use crate::executor::{BinaryCell, QueryColumnMeta, QueryResult};
+    use crate::import_export::{ExportConfig, ExportProgressEvent, FormatHandler};
+    use async_trait::async_trait;
+    use one_core::storage::DbConnectionConfig;
+
+    /// 查询永远不返回的连接：用来证明取消不会被查询卡住。
+    struct NeverCompletingConnection {
+        config: one_core::storage::DbConnectionConfig,
+        started: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl crate::connection::DbConnection for NeverCompletingConnection {
+        fn config(&self) -> &one_core::storage::DbConnectionConfig {
+            &self.config
+        }
+
+        fn set_config_database(&mut self, _database: Option<String>) {}
+
+        async fn connect(&mut self) -> std::result::Result<(), crate::connection::DbError> {
+            Ok(())
+        }
+
+        async fn disconnect(&mut self) -> std::result::Result<(), crate::connection::DbError> {
+            Ok(())
+        }
+
+        async fn execute(
+            &self,
+            _plugin: &dyn crate::DatabasePlugin,
+            _script: &str,
+            _options: crate::executor::ExecOptions,
+        ) -> std::result::Result<Vec<crate::executor::SqlResult>, crate::connection::DbError>
+        {
+            Ok(Vec::new())
+        }
+
+        async fn query(
+            &self,
+            _query: &str,
+        ) -> std::result::Result<crate::executor::SqlResult, crate::connection::DbError> {
+            self.started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending().await
+        }
+
+        async fn current_database(
+            &self,
+        ) -> std::result::Result<Option<String>, crate::connection::DbError> {
+            Ok(Some("app".to_string()))
+        }
+
+        async fn switch_database(
+            &self,
+            _database: &str,
+        ) -> std::result::Result<(), crate::connection::DbError> {
+            Ok(())
+        }
+
+        async fn execute_streaming(
+            &self,
+            _plugin: &dyn crate::DatabasePlugin,
+            _source: crate::executor::SqlSource,
+            _options: crate::executor::ExecOptions,
+            _sender: tokio::sync::mpsc::Sender<crate::connection::StreamingProgress>,
+        ) -> std::result::Result<(), crate::connection::DbError> {
+            Ok(())
+        }
+    }
+
+    fn export_config(cancellation: Option<tokio_util::sync::CancellationToken>) -> ExportConfig {
+        ExportConfig {
+            database: "app".to_string(),
+            tables: vec!["users".to_string(), "orders".to_string()],
+            cancellation,
+            ..ExportConfig::default()
+        }
+    }
+
+    async fn assert_cancel_is_not_blocked_by_a_query(
+        handler: &dyn FormatHandler,
+        cancel_after_start: bool,
+    ) {
+        let token = tokio_util::sync::CancellationToken::new();
+        if !cancel_after_start {
+            token.cancel();
+        }
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connection = NeverCompletingConnection {
+            config: test_connection_config(),
+            started: started.clone(),
+        };
+        let config = export_config(Some(token.clone()));
+        let plugin = crate::mysql::MySqlPlugin::default();
+        let export = handler.export(&plugin, &connection, &config);
+
+        let result = if cancel_after_start {
+            tokio::pin!(export);
+            // 先让查询开始，再取消：模拟用户在导出进行中点击取消。
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                _ = &mut export => panic!("查询永不返回，导出不应当自行结束"),
+            }
+            assert!(started.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+            token.cancel();
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut export)
+                .await
+                .expect("取消后导出必须立即返回，不能被未完成的查询卡住")
+        } else {
+            tokio::time::timeout(std::time::Duration::from_secs(1), export)
+                .await
+                .expect("已取消的导出必须立即返回")
+        };
+
+        let result = result.expect("取消是正常返回路径，不是 Err");
+        assert!(result.cancelled, "结果必须标记为已取消: {result:?}");
+        assert!(!result.success, "被取消的导出不能报告成功");
+        assert_eq!(
+            result.errors,
+            vec![crate::executor::CANCELLED_MESSAGE.to_string()]
+        );
+    }
+
+    /// 每次查询立即返回一行数据的连接：接收端关闭后，后续的表不应再被查询。
+    struct SingleRowConnection {
+        config: one_core::storage::DbConnectionConfig,
+        queries: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl crate::connection::DbConnection for SingleRowConnection {
+        fn config(&self) -> &one_core::storage::DbConnectionConfig {
+            &self.config
+        }
+
+        fn set_config_database(&mut self, _database: Option<String>) {}
+
+        async fn connect(&mut self) -> std::result::Result<(), crate::connection::DbError> {
+            Ok(())
+        }
+
+        async fn disconnect(&mut self) -> std::result::Result<(), crate::connection::DbError> {
+            Ok(())
+        }
+
+        async fn execute(
+            &self,
+            _plugin: &dyn crate::DatabasePlugin,
+            _script: &str,
+            _options: crate::executor::ExecOptions,
+        ) -> std::result::Result<Vec<crate::executor::SqlResult>, crate::connection::DbError>
+        {
+            Ok(Vec::new())
+        }
+
+        async fn query(
+            &self,
+            _query: &str,
+        ) -> std::result::Result<crate::executor::SqlResult, crate::connection::DbError> {
+            // 每次查询让出一次，让接收端有机会在两次查询之间处理进度事件并关闭。
+            tokio::task::yield_now().await;
+            self.queries
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::executor::SqlResult::Query(QueryResult {
+                columns: vec!["id".to_string()],
+                column_meta: vec![QueryColumnMeta::new("id", "INT")],
+                rows: vec![vec![Some("1".to_string())]],
+                ..QueryResult::default()
+            }))
+        }
+
+        async fn current_database(
+            &self,
+        ) -> std::result::Result<Option<String>, crate::connection::DbError> {
+            Ok(Some("app".to_string()))
+        }
+
+        async fn switch_database(
+            &self,
+            _database: &str,
+        ) -> std::result::Result<(), crate::connection::DbError> {
+            Ok(())
+        }
+
+        async fn execute_streaming(
+            &self,
+            _plugin: &dyn crate::DatabasePlugin,
+            _source: crate::executor::SqlSource,
+            _options: crate::executor::ExecOptions,
+            _sender: tokio::sync::mpsc::Sender<crate::connection::StreamingProgress>,
+        ) -> std::result::Result<(), crate::connection::DbError> {
+            Ok(())
+        }
+    }
+
+    fn test_connection_config() -> DbConnectionConfig {
+        DbConnectionConfig {
+            id: "test".to_string(),
+            database_type: one_core::storage::DatabaseType::MySQL,
+            name: "mysql".to_string(),
+            host: "localhost".to_string(),
+            port: 3306,
+            username: "root".to_string(),
+            password: String::new(),
+            database: Some("app".to_string()),
+            credential_reference: None,
+            service_name: None,
+            sid: None,
+            workspace_id: None,
+            proxy: None,
+            extra_params: Default::default(),
+        }
+    }
+
+    /// 接收端在第一张表之后关闭（模拟 UI 写文件失败）：导出必须停止，
+    /// 不再查询第二张表，并且报告失败而不是成功。
+    async fn assert_closed_receiver_stops_the_export(handler: &dyn FormatHandler) {
+        let queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connection = SingleRowConnection {
+            config: test_connection_config(),
+            queries: queries.clone(),
+        };
+        let config = export_config(None);
+        let plugin = crate::mysql::MySqlPlugin::default();
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let export = handler.export_with_progress(&plugin, &connection, &config, Some(progress_tx));
+        tokio::pin!(export);
+
+        // 收到第一个进度事件就关闭接收端（模拟 UI 在写第一块数据前就失败）。
+        // 导出 future 只在被轮询时推进：关闭之后由测试继续驱动它。
+        let result = loop {
+            let event = tokio::select! {
+                biased;
+                event = progress_rx.recv() => event,
+                result = &mut export => {
+                    panic!("导出在接收端关闭前就结束了: {result:?}")
+                }
+            }
+            .expect("发送端在导出结束前就关闭了通道");
+            if matches!(event, ExportProgressEvent::TableStart { .. }) {
+                progress_rx.close();
+                let result = tokio::time::timeout(std::time::Duration::from_secs(2), &mut export)
+                    .await
+                    .expect("接收端关闭后导出必须立即结束")
+                    .expect("接收端关闭是正常返回路径，不是 Err");
+                break result;
+            }
+        };
+        // 关闭之后不再有新的进度事件：第一张表的数据和结束汇总都没有送达。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut delivered_after_close = Vec::new();
+        while let Ok(Some(event)) = tokio::time::timeout_at(deadline, progress_rx.recv()).await {
+            delivered_after_close.push(event);
+        }
+        assert!(
+            delivered_after_close
+                .iter()
+                .all(|event| matches!(event, ExportProgressEvent::FetchingData { .. })),
+            "关闭后只能读到关闭前已入队的事件，不能再有数据或完成事件: {delivered_after_close:?}"
+        );
+
+        assert_eq!(
+            queries.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "接收端关闭后不应再查询第二张表"
+        );
+        assert!(!result.success, "接收端关闭的导出不能报告成功: {result:?}");
+        assert_eq!(result.errors, vec!["export receiver closed".to_string()]);
+        assert_eq!(result.rows_exported, 0);
+    }
+
+    #[tokio::test]
+    async fn csv_export_stops_and_fails_when_the_receiver_closes() {
+        assert_closed_receiver_stops_the_export(&CsvFormatHandler).await;
+    }
+
+    #[tokio::test]
+    async fn txt_export_stops_and_fails_when_the_receiver_closes() {
+        assert_closed_receiver_stops_the_export(&super::super::txt::TxtFormatHandler).await;
+    }
+
+    #[tokio::test]
+    async fn json_export_stops_and_fails_when_the_receiver_closes() {
+        assert_closed_receiver_stops_the_export(&super::super::json::JsonFormatHandler).await;
+    }
+
+    #[tokio::test]
+    async fn csv_export_stops_before_the_first_table_when_already_cancelled() {
+        assert_cancel_is_not_blocked_by_a_query(&CsvFormatHandler, false).await;
+    }
+
+    #[tokio::test]
+    async fn csv_export_stops_a_running_query_on_cancel() {
+        assert_cancel_is_not_blocked_by_a_query(&CsvFormatHandler, true).await;
+    }
+
+    #[tokio::test]
+    async fn txt_export_stops_a_running_query_on_cancel() {
+        assert_cancel_is_not_blocked_by_a_query(&super::super::txt::TxtFormatHandler, true).await;
+    }
 
     #[test]
     fn test_parse_csv_data_supports_multiline_quoted_field() {

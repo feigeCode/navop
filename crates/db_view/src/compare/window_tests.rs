@@ -134,6 +134,9 @@ fn sync_plan_with_warnings(warnings: Vec<String>) -> SyncPlan {
         },
         warnings,
         sql_text: String::new(),
+        non_transactional: false,
+        requires_rebuild: false,
+        unsupported: false,
     }
 }
 
@@ -701,6 +704,9 @@ fn selected_sync_sql_text_skips_unselected_destructive_statements() {
         },
         warnings: vec![],
         sql_text: "INSERT INTO users (id) VALUES (1);\nDELETE FROM users WHERE id = 2;".to_string(),
+        non_transactional: false,
+        requires_rebuild: false,
+        unsupported: false,
     };
 
     let selected_ids = crate::compare::sync_statement_picker::default_selected_statement_ids(&plan);
@@ -730,6 +736,9 @@ fn sync_execution_snapshot_uses_selected_statements_in_plan_order() {
         },
         warnings: vec![],
         sql_text: String::new(),
+        non_transactional: false,
+        requires_rebuild: false,
+        unsupported: false,
     };
     let mut selected_ids = HashSet::from([
         "insert-1".to_string(),
@@ -781,6 +790,9 @@ fn sync_execution_snapshot_destructive_semantics_use_structured_flags() {
         },
         warnings: vec![],
         sql_text: String::new(),
+        non_transactional: false,
+        requires_rebuild: false,
+        unsupported: false,
     };
 
     let text_only =

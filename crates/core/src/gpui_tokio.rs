@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::sync::OnceLock;
 
 use gpui::{App, AppContext, Global, ReadGlobal, Task};
 use util::defer;
@@ -17,11 +18,14 @@ pub fn init(cx: &mut App) {
         .build()
         .expect("Failed to initialize Tokio");
 
+    let handle = runtime.handle().clone();
     cx.set_global(GlobalTokio::new(RuntimeHolder::Owned(runtime)));
+    let _ = RUNTIME_HANDLE.set(handle);
 }
 
 /// Initializes the Tokio wrapper using a Tokio runtime handle.
 pub fn init_from_handle(cx: &mut App, handle: tokio::runtime::Handle) {
+    let _ = RUNTIME_HANDLE.set(handle.clone());
     cx.set_global(GlobalTokio::new(RuntimeHolder::Shared(handle)));
 }
 
@@ -52,6 +56,9 @@ impl GlobalTokio {
 }
 
 pub struct Tokio {}
+
+/// 供拿不到 `&App` 的收尾逻辑（例如 `Drop`）克隆运行时句柄用。
+static RUNTIME_HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 
 impl Tokio {
     /// Spawns the given future on Tokio's thread pool, and returns it via a GPUI task
@@ -100,5 +107,17 @@ impl Tokio {
 
     pub fn handle(cx: &App) -> tokio::runtime::Handle {
         GlobalTokio::global(cx).runtime.handle().clone()
+    }
+
+    /// 直接登记运行时句柄（供没有 `App` 的测试/嵌入场景使用）。
+    pub fn register_handle(handle: tokio::runtime::Handle) {
+        let _ = RUNTIME_HANDLE.set(handle);
+    }
+
+    /// 在没有 `App` 的地方（例如 `Drop`）取运行时句柄。
+    ///
+    /// 应用正在退出、全局已被卸载时返回 `None`，调用方放弃这类清理。
+    pub fn try_handle() -> Option<tokio::runtime::Handle> {
+        RUNTIME_HANDLE.get().cloned()
     }
 }

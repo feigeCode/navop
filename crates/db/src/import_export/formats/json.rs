@@ -5,6 +5,9 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::cells::{RenderCell, ResultCells};
+use super::csv::{
+    aborted_export_result, cancelled_export_result, export_is_cancelled, wait_for_export_cancel,
+};
 use super::sync_typed_batch_from_legacy;
 use crate::DatabasePlugin;
 use crate::connection::DbConnection;
@@ -127,22 +130,38 @@ impl FormatHandler for JsonFormatHandler {
         let mut json_stream_started = false;
         let mut wrote_json_row = false;
 
-        let send_progress = |event: ExportProgressEvent| {
-            if let Some(tx) = &progress_tx {
-                let _ = tx.send(event);
-            }
-        };
+        // 接收端关闭（UI 写文件失败、视图关闭）时发送会失败：此时继续查询后面的表
+        // 只会占用连接做无用功。按「导出已中止」处理并如实报告，而不是返回成功。
+        let mut progress_tx = progress_tx;
+        let send_progress =
+            |event: ExportProgressEvent, progress_tx: &mut Option<ExportProgressSender>| -> bool {
+                match progress_tx {
+                    Some(tx) => tx.send(event).is_ok(),
+                    None => true,
+                }
+            };
+        let receiver_closed =
+            |start: Instant| aborted_export_result(start, "export receiver closed");
 
         for (index, table) in config.tables.iter().enumerate() {
-            send_progress(ExportProgressEvent::TableStart {
-                table: table.clone(),
-                table_index: index,
-                total_tables,
-            });
-
-            send_progress(ExportProgressEvent::FetchingData {
-                table: table.clone(),
-            });
+            if export_is_cancelled(config) {
+                return Ok(cancelled_export_result(start));
+            }
+            if !send_progress(
+                ExportProgressEvent::TableStart {
+                    table: table.clone(),
+                    table_index: index,
+                    total_tables,
+                },
+                &mut progress_tx,
+            ) || !send_progress(
+                ExportProgressEvent::FetchingData {
+                    table: table.clone(),
+                },
+                &mut progress_tx,
+            ) {
+                return Ok(receiver_closed(start));
+            }
 
             let table_ref =
                 plugin.format_table_reference(&config.database, config.schema.as_deref(), table);
@@ -180,10 +199,14 @@ impl FormatHandler for JsonFormatHandler {
                 .map(|query| query.sql.as_str())
                 .unwrap_or(base_sql.as_str());
 
-            let result = connection
-                .query(select_sql)
-                .await
-                .map_err(|e| anyhow!("Query failed: {}", e))?;
+            let result = match tokio::select! {
+                biased;
+                _ = wait_for_export_cancel(config) => None,
+                result = connection.query(select_sql) => Some(result),
+            } {
+                Some(result) => result.map_err(|e| anyhow!("Query failed: {}", e))?,
+                None => return Ok(cancelled_export_result(start)),
+            };
 
             if let SqlResult::Query(mut query_result) = result {
                 if let Some(paginated_query) = &paginated_query {
@@ -215,20 +238,30 @@ impl FormatHandler for JsonFormatHandler {
                     String::new()
                 };
 
-                send_progress(ExportProgressEvent::DataExported {
-                    table: table.clone(),
-                    rows: rows_count,
-                    data: table_output,
-                });
+                if !send_progress(
+                    ExportProgressEvent::DataExported {
+                        table: table.clone(),
+                        rows: rows_count,
+                        data: table_output,
+                    },
+                    &mut progress_tx,
+                ) {
+                    return Ok(receiver_closed(start));
+                }
 
                 if !is_streaming {
                     all_data.extend(table_data);
                 }
             }
 
-            send_progress(ExportProgressEvent::TableFinished {
-                table: table.clone(),
-            });
+            if !send_progress(
+                ExportProgressEvent::TableFinished {
+                    table: table.clone(),
+                },
+                &mut progress_tx,
+            ) {
+                return Ok(receiver_closed(start));
+            }
         }
 
         let output = if !is_streaming {
@@ -238,10 +271,15 @@ impl FormatHandler for JsonFormatHandler {
         };
 
         let elapsed_ms = start.elapsed().as_millis();
-        send_progress(ExportProgressEvent::Finished {
-            total_rows,
-            elapsed_ms,
-        });
+        if !send_progress(
+            ExportProgressEvent::Finished {
+                total_rows,
+                elapsed_ms,
+            },
+            &mut progress_tx,
+        ) {
+            return Ok(receiver_closed(start));
+        }
 
         Ok(ExportResult {
             success: true,
@@ -249,6 +287,7 @@ impl FormatHandler for JsonFormatHandler {
             output,
             rows_exported: total_rows,
             elapsed_ms,
+            ..Default::default()
         })
     }
 }

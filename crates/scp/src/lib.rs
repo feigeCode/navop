@@ -197,6 +197,16 @@ impl ScpClient {
         cancelled: &Arc<AtomicBool>,
         progress: &ProgressCallback,
     ) -> Result<()> {
+        let manager = self.manager.clone();
+        let open_publish_channel = move || {
+            let manager = manager.clone();
+            let cancelled = cancelled.clone();
+            Box::pin(async move {
+                exec::open_channel(&manager, &cancelled)
+                    .await
+                    .map(|channel| Box::new(channel) as rcp::PublishChannel)
+            }) as rcp::OpenPublishChannelFuture
+        };
         let mut channel = exec::open_channel(&self.manager, cancelled).await?;
         let result = rcp::upload_file_on_channel(
             &mut channel,
@@ -206,6 +216,7 @@ impl ScpClient {
             remote_name,
             progress,
             cancelled,
+            &open_publish_channel,
         )
         .await;
         exec::close_quietly(&mut channel).await;

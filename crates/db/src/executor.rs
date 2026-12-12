@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 /// SQL 脚本来源
 #[derive(Clone, Debug)]
@@ -46,6 +47,10 @@ pub struct ExecOptions {
     /// 只对“语句从未发到服务端”的错误生效，所以不会重复执行已生效的写入。
     /// 显式事务必须保持 `false`：新连接没有事务上下文，静默重试会把语句挪到事务外。
     pub reconnect_on_lost_connection: bool,
+    /// 外部取消令牌：触发后执行在语句边界尽快停止，已开始的语句按驱动能力中断。
+    ///
+    /// 默认 `None`（不可取消），保持既有调用方行为不变。
+    pub cancellation: Option<CancellationToken>,
 }
 
 impl Default for ExecOptions {
@@ -56,7 +61,31 @@ impl Default for ExecOptions {
             max_rows: Some(1000),
             streaming: false,
             reconnect_on_lost_connection: false,
+            cancellation: None,
         }
+    }
+}
+
+/// 执行层在语句边界检测到取消时写入 [`SqlResult::Error`] 的统一消息。
+///
+/// 导入 / 导出 / 查询调用方都用它区分「用户取消」与真实失败：取消不显示为错误，
+/// 也不会触发自动重试。
+pub const CANCELLED_MESSAGE: &str = "Execution cancelled";
+
+impl ExecOptions {
+    /// 是否已被请求取消。
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+    }
+
+    /// 语句边界检测到取消时写入的结果：调用方应把它 push 进结果并 `break`。
+    pub fn cancelled_result(&self, sql: &str) -> SqlResult {
+        SqlResult::Error(SqlErrorInfo {
+            sql: sql.to_string(),
+            message: CANCELLED_MESSAGE.to_string(),
+        })
     }
 }
 

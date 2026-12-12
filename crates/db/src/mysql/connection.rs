@@ -14,7 +14,7 @@ use tracing::{debug, error, info, warn};
 /// TCP keepalive 空闲间隔（毫秒）：与 SSH 侧 keepalive 默认 30s 对齐。
 const TCP_KEEPALIVE_MS: u32 = 30_000;
 
-use crate::connection::{DbConnection, DbError, StreamingProgress};
+use crate::connection::{CancelHandle, DbConnection, DbError, StreamingProgress};
 use crate::executor::{
     ExecOptions, ExecResult, QueryColumnMeta, QueryResult, SqlErrorInfo, SqlResult, SqlSource,
 };
@@ -34,6 +34,9 @@ pub struct MysqlDbConnection {
     config: DbConnectionConfig,
     conn: Arc<Mutex<Option<Conn>>>,
     tunnel: Option<TunnelGuard>,
+    /// 当前会话 id（`Conn::id()`），供 `KILL QUERY` 中断正在执行的语句。
+    /// 主连接被长语句占用时无法再查询它，因此在 `connect` 时记录。
+    connection_id: Arc<Mutex<Option<u32>>>,
 }
 
 impl MysqlDbConnection {
@@ -43,6 +46,7 @@ impl MysqlDbConnection {
 
     pub fn new(config: DbConnectionConfig) -> Self {
         Self {
+            connection_id: Arc::new(Mutex::new(None)),
             config,
             conn: Arc::new(Mutex::new(None)),
             tunnel: None,
@@ -107,6 +111,34 @@ impl MysqlDbConnection {
                 Self::LEGACY_MYSQL_CHARSET
             }
         })
+    }
+
+    fn get_connect_timeout_secs(config: &DbConnectionConfig) -> u64 {
+        config.get_param_as::<u64>("connect_timeout").unwrap_or(30)
+    }
+
+    /// 构造到 `host:port` 的连接选项；`connect` 与取消用的辅助连接共用。
+    fn connect_opts(config: &DbConnectionConfig, host: &str, port: u16) -> OptsBuilder {
+        let mut opts_builder = OptsBuilder::default()
+            .ip_or_hostname(host)
+            .tcp_port(port)
+            .user(Some(&config.username))
+            .pass(Some(&config.password))
+            // 禁用 prefer_socket：远程数据库管理工具始终走 TCP,
+            // 同时避免驱动在握手后查询 `@@socket`,从而兼容 StarRocks/Doris
+            // 等不支持该系统变量的 MySQL 协议兼容引擎(GitHub issue #36)。
+            .prefer_socket(false)
+            // TCP keepalive：空闲期让中间设备/NAT 看到 probe，尽早暴露被丢弃的死连接，
+            // 避免长时间挂机后第一次查询才挂在已死 socket 上。
+            .tcp_keepalive(Some(TCP_KEEPALIVE_MS));
+
+        if let Some(ref db) = config.database {
+            opts_builder = opts_builder.db_name(Some(db));
+        }
+        if let Some(ssl_opts) = Self::build_ssl_opts(config) {
+            opts_builder = opts_builder.ssl_opts(ssl_opts);
+        }
+        opts_builder
     }
 
     fn build_init_commands(
@@ -306,6 +338,68 @@ impl MysqlDbConnection {
             }
         }
     }
+    /// 用一条辅助连接执行 `KILL QUERY <id>`，中断主连接上正在执行的语句。
+    ///
+    /// 主连接此时被该语句占用，不能用它自己发 `KILL`；辅助连接复用同一组
+    /// 连接选项（含 TLS / 隧道本地地址），用完即丢弃。`KILL QUERY` 只终止
+    /// 当前语句，会话本身保持可用。
+    async fn cancel_running_query(
+        connection_id: Option<u32>,
+        config: &DbConnectionConfig,
+    ) -> Result<(), DbError> {
+        const CANCEL_CONNECT_TIMEOUT_SECS: u64 = 10;
+        let Some(connection_id) = connection_id else {
+            return Err(DbError::NotConnected);
+        };
+        let target = resolve_connection_target(config).await?;
+        let opts = Opts::from(Self::connect_opts(config, &target.host, target.port));
+        let mut kill_conn = match timeout(
+            Duration::from_secs(CANCEL_CONNECT_TIMEOUT_SECS),
+            Conn::new(opts),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(error)) => {
+                drop(target.tunnel);
+                return Err(DbError::connection_with_source(
+                    "failed to open a helper connection to cancel the running statement",
+                    error,
+                ));
+            }
+            Err(_) => {
+                drop(target.tunnel);
+                return Err(DbError::connection(
+                    "timed out opening a helper connection to cancel the running statement",
+                ));
+            }
+        };
+        let result = kill_conn
+            .query_drop(format!("KILL QUERY {connection_id}"))
+            .await;
+        // 辅助连接的关闭与 drop 只是清理，不覆盖取消本身的结果。
+        let _ = kill_conn.disconnect().await;
+        result.map_err(|error| {
+            DbError::query(format!(
+                "KILL QUERY {connection_id} failed: {}",
+                Self::enrich_connect_error_message(config, &error.to_string())
+            ))
+        })
+    }
+}
+
+/// 脱离连接锁的取消句柄：共享会话 id 与连接配置，用辅助连接执行 `KILL QUERY`。
+struct MysqlCancelHandle {
+    connection_id: Arc<Mutex<Option<u32>>>,
+    config: DbConnectionConfig,
+}
+
+#[async_trait]
+impl CancelHandle for MysqlCancelHandle {
+    async fn cancel_current_operation(&self) -> Result<(), DbError> {
+        let connection_id = *self.connection_id.lock().await;
+        MysqlDbConnection::cancel_running_query(connection_id, &self.config).await
+    }
 }
 
 #[async_trait]
@@ -324,31 +418,10 @@ impl DbConnection for MysqlDbConnection {
         let target = resolve_connection_target(config).await?;
         self.tunnel = target.tunnel;
 
-        let mut opts_builder = OptsBuilder::default()
-            .ip_or_hostname(&target.host)
-            .tcp_port(target.port)
-            .user(Some(&config.username))
-            .pass(Some(&config.password))
-            // 禁用 prefer_socket：远程数据库管理工具始终走 TCP,
-            // 同时避免驱动在握手后查询 `@@socket`,从而兼容 StarRocks/Doris
-            // 等不支持该系统变量的 MySQL 协议兼容引擎(GitHub issue #36)。
-            .prefer_socket(false)
-            // TCP keepalive：空闲期让中间设备/NAT 看到 probe，尽早暴露被丢弃的死连接，
-            // 避免长时间挂机后第一次查询才挂在已死 socket 上。
-            .tcp_keepalive(Some(TCP_KEEPALIVE_MS));
-
-        if let Some(ref db) = config.database {
-            opts_builder = opts_builder.db_name(Some(db));
-            debug!("[MySQL] Using database: {}", db);
-        }
-
-        if let Some(ssl_opts) = Self::build_ssl_opts(config) {
-            opts_builder = opts_builder.ssl_opts(ssl_opts);
-            debug!("[MySQL] SSL/TLS enabled");
-        }
+        let opts_builder = Self::connect_opts(config, &target.host, target.port);
 
         // 获取连接超时，默认 30 秒
-        let connect_timeout_secs = config.get_param_as::<u64>("connect_timeout").unwrap_or(30);
+        let connect_timeout_secs = Self::get_connect_timeout_secs(config);
 
         debug!(
             "[MySQL] Establishing connection with timeout {}s...",
@@ -406,12 +479,14 @@ impl DbConnection for MysqlDbConnection {
                 }
             }
         }
+        let connection_id = conn.id();
         {
             let mut guard = self.conn.lock().await;
             *guard = Some(conn);
         }
+        *self.connection_id.lock().await = Some(connection_id);
 
-        info!("[MySQL] Connected successfully");
+        info!("[MySQL] Connected successfully (connection id {connection_id})");
         Ok(())
     }
 
@@ -422,6 +497,7 @@ impl DbConnection for MysqlDbConnection {
             guard.take()
         };
 
+        *self.connection_id.lock().await = None;
         if let Some(conn) = conn_opt {
             conn.disconnect().await.map_err(|e| {
                 error!("[MySQL] Disconnect failed: {}", e);
@@ -474,6 +550,10 @@ impl DbConnection for MysqlDbConnection {
                 let sql = sql.trim();
                 if sql.is_empty() {
                     continue;
+                }
+                if options.is_cancelled() {
+                    results.push(options.cancelled_result(sql));
+                    break;
                 }
 
                 let sql_to_execute = plugin.apply_query_max_rows(sql, options.max_rows);
@@ -561,6 +641,10 @@ impl DbConnection for MysqlDbConnection {
                 if sql.is_empty() {
                     continue;
                 }
+                if options.is_cancelled() {
+                    results.push(options.cancelled_result(sql));
+                    break;
+                }
 
                 debug!(
                     "[MySQL] Executing statement {}/{}",
@@ -592,6 +676,19 @@ impl DbConnection for MysqlDbConnection {
             results.len()
         );
         Ok(results)
+    }
+
+    /// 请求驱动取消当前语句：共享会话 id 仍可用时用辅助连接 `KILL QUERY`。
+    async fn cancel_current_operation(&self) -> Result<(), DbError> {
+        let connection_id = *self.connection_id.lock().await;
+        Self::cancel_running_query(connection_id, &self.config).await
+    }
+
+    fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle + Send + Sync>> {
+        Some(Arc::new(MysqlCancelHandle {
+            connection_id: Arc::clone(&self.connection_id),
+            config: self.config.clone(),
+        }))
     }
 
     /// 驱动级 `COM_PING`：不走查询通道、不进 general log，是 MySQL 探活的

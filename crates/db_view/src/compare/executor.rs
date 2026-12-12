@@ -297,6 +297,7 @@ mod tests {
     use one_core::storage::{DatabaseType, DbConnectionConfig};
     use serde_json::json;
     use std::collections::HashMap;
+    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn data_compare_error_event_reports_table_and_message() {
@@ -1039,6 +1040,8 @@ mod tests {
             added_count: 0,
             removed_count: 0,
             modified_count: 0,
+            skipped_foreign_tables: Vec::new(),
+            target_foreign_key_edges: Vec::new(),
         };
 
         let plan = generate_schema_sync_plan_for_target(
@@ -1566,6 +1569,7 @@ mod tests {
                 ignore_table_options: false,
                 compare_column_order: false,
                 type_mapping_overrides: db::compare::TypeMappingOverrides::default(),
+                cancellation: CancellationToken::new(),
             },
             db_state.clone(),
             tx,
@@ -1595,12 +1599,14 @@ mod tests {
     ) -> anyhow::Result<()> {
         let schema = execute_real_schema_compare(db_state, connection_id, cx).await?;
         assert_schema_fixture_diff(&schema);
-        let plan = generate_schema_sync_plan_for_target(
+        let plan = generate_schema_sync_plan_for_target_with_source_namespace(
             &schema,
             db_state,
             connection_id,
             connection_id,
             "onetcli_compare_dst",
+            None,
+            Some("onetcli_compare_src"),
             None,
             false,
             db::compare::TypeMappingOverrides::default(),
@@ -1690,6 +1696,7 @@ mod tests {
                 key_columns: vec![],
                 case_sensitive_identifiers: false,
                 limits: DataCompareLimits::default(),
+                cancellation: CancellationToken::new(),
             },
             db_state.clone(),
             tx,
@@ -1718,6 +1725,7 @@ mod tests {
                     max_rows: None,
                     streaming: false,
                     reconnect_on_lost_connection: false,
+                    cancellation: None,
                 }),
             )
             .await
@@ -1824,7 +1832,12 @@ mod tests {
             .table_results
             .iter()
             .find(|table_result| table_result.target_table == table)
-            .unwrap_or_else(|| panic!("{table} data diff should exist"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{table} data diff should exist; failures: {:?}",
+                    result.table_failures
+                )
+            })
     }
 
     fn assert_data_delete_is_destructive_and_not_selected(plan: &SyncPlan) {

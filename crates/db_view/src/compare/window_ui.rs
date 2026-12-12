@@ -460,7 +460,7 @@ pub(super) fn start_sync_sql_execution<T: 'static>(
         return;
     }
 
-    if snapshot.is_destructive() {
+    if snapshot.requires_confirmation() {
         if !ensure_sync_execution_plan_current(
             &current_plan,
             &snapshot,
@@ -512,6 +512,14 @@ fn open_destructive_sync_sql_dialog<T: 'static>(
     cx: &mut Context<T>,
 ) {
     let view = cx.entity().clone();
+    let show_irreversible = snapshot.is_destructive();
+    // 仅「可能部分完成」时（不破坏数据）：标题与说明都聚焦不可回滚，而不是数据丢失。
+    let partial_only = !show_irreversible;
+    let title_key = if partial_only {
+        "Compare.sync_sql_partial_confirm_title"
+    } else {
+        "Compare.destructive_sql_confirm_title"
+    };
     window.open_dialog(cx, move |dialog, _window, _cx| {
         let target = target.clone();
         let current_plan = current_plan.clone();
@@ -524,7 +532,7 @@ fn open_destructive_sync_sql_dialog<T: 'static>(
         let view = view.clone();
 
         dialog
-            .title(t!("Compare.destructive_sql_confirm_title").to_string())
+            .title(t!(title_key).to_string())
             .confirm()
             .overlay(false)
             .button_props(
@@ -535,9 +543,16 @@ fn open_destructive_sync_sql_dialog<T: 'static>(
             .child(
                 v_flex()
                     .gap_2()
-                    .child(t!("Compare.destructive_sql_confirm_message").to_string())
+                    .when(!partial_only, |this| {
+                        this.child(t!("Compare.destructive_sql_confirm_message").to_string())
+                    })
+                    .when(partial_only, |this| {
+                        this.child(t!("Compare.sync_sql_may_complete_partially").to_string())
+                    })
                     .child(t!("Compare.destructive_sql_confirm_desc").to_string())
-                    .child(t!("Common.irreversible").to_string()),
+                    .when(show_irreversible, |this| {
+                        this.child(t!("Common.irreversible").to_string())
+                    }),
             )
             .on_ok(move |_, _, cx| {
                 let target = target.clone();
@@ -1103,9 +1118,11 @@ fn sync_sql_execution_log_row(
 mod tests {
     use db::compare::{SyncPlan, SyncPlanSummary, SyncStatement, SyncStatementKind};
     use gpui::{
-        AppContext, Context, Entity, IntoElement, Render, ScrollHandle, TestAppContext, Window, div,
+        AppContext, Context, Entity, IntoElement, Render, ScrollHandle, TestAppContext,
+        VisualTestContext, Window, WindowOptions, div,
     };
     use gpui_component::{
+        Root, WindowExt,
         input::InputState,
         select::{SearchableVec, SelectState},
     };
@@ -1197,6 +1214,7 @@ mod tests {
                     plan_id: "plan-1".to_string(),
                     statements: Vec::new(),
                     sql: "SELECT 1;".to_string(),
+                    non_transactional: false,
                 },
                 CompareSyncExecutionOptions::default(),
                 root.status.clone(),
@@ -1256,6 +1274,69 @@ mod tests {
         });
 
         assert_stale_plan_rejected(&root, cx);
+    }
+
+    /// 回归（§9.7）：非事务 DDL 即使不破坏数据，也必须先弹确认，说明可能部分完成。
+    #[gpui::test]
+    fn non_transactional_sync_sql_opens_confirmation_before_execution(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(gpui_component::theme::Theme::default());
+        });
+        // 对话框挂在窗口的 Root 上，因此和真实窗口一样用 Root 包住测试视图。
+        let (root, window) = cx.update(|cx| {
+            let mut root_slot = None;
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let current_plan = cx.new(|_| Some(sync_plan("plan-1")));
+                    let status = cx.new(|_| "compare complete".to_string());
+                    let is_executing = cx.new(|_| false);
+                    let execution_log = cx.new(|_| Vec::new());
+                    let root = cx.new(|_| SyncSqlExecutionTestRoot {
+                        current_plan,
+                        status,
+                        is_executing,
+                        execution_log,
+                        execution_log_scroll: ScrollHandle::new(),
+                    });
+                    root_slot = Some(root.clone());
+                    cx.new(|cx| Root::new(root, window, cx))
+                })
+                .expect("open sync sql confirmation window");
+            (root_slot.expect("test root view"), window)
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        root.update_in(&mut cx, |root, window, cx| {
+            start_sync_sql_execution(
+                Some(compare_target()),
+                root.current_plan.clone(),
+                non_destructive_ddl_snapshot("plan-1"),
+                CompareSyncExecutionOptions::schema_ddl(false),
+                root.status.clone(),
+                root.is_executing.clone(),
+                root.execution_log.clone(),
+                root.execution_log_scroll.clone(),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            assert!(
+                window.has_active_dialog(cx),
+                "非事务 DDL 执行前必须弹出确认对话框"
+            );
+        });
+        let (is_executing, logs) = root.read_with(&cx, |root, cx| {
+            (
+                *root.is_executing.read(cx),
+                root.execution_log.read(cx).len(),
+            )
+        });
+        assert!(!is_executing, "确认前不得开始执行");
+        assert_eq!(logs, 0, "确认前不得写入执行日志");
     }
 
     #[gpui::test]
@@ -1369,10 +1450,41 @@ mod tests {
             },
             warnings: Vec::new(),
             sql_text: String::new(),
+            non_transactional: false,
+            requires_rebuild: false,
+            unsupported: false,
         }
     }
 
     fn sync_snapshot(plan_id: &str, destructive: bool) -> SyncExecutionSnapshot {
+        sync_snapshot_with_options(plan_id, destructive, false)
+    }
+
+    /// 模拟结构同步：目标库无法事务回滚 DDL，语句本身不破坏数据（仅建表/改表）。
+    fn non_destructive_ddl_snapshot(plan_id: &str) -> SyncExecutionSnapshot {
+        SyncExecutionSnapshot {
+            plan_id: plan_id.to_string(),
+            non_transactional: true,
+            statements: vec![SyncStatement {
+                id: "statement-1".to_string(),
+                sql: "ALTER TABLE users ADD COLUMN note TEXT;".to_string(),
+                kind: SyncStatementKind::AlterTable,
+                object_name: Some("users".to_string()),
+                row_key: None,
+                destructive: false,
+                transactional_safe: true,
+                selected_by_default: true,
+                warnings: Vec::new(),
+            }],
+            sql: "ALTER TABLE users ADD COLUMN note TEXT;".to_string(),
+        }
+    }
+
+    fn sync_snapshot_with_options(
+        plan_id: &str,
+        destructive: bool,
+        non_transactional: bool,
+    ) -> SyncExecutionSnapshot {
         let sql = if destructive {
             "DELETE FROM users;"
         } else {
@@ -1380,6 +1492,7 @@ mod tests {
         };
         SyncExecutionSnapshot {
             plan_id: plan_id.to_string(),
+            non_transactional,
             statements: vec![SyncStatement {
                 id: "statement-1".to_string(),
                 sql: sql.to_string(),
@@ -1393,6 +1506,28 @@ mod tests {
             }],
             sql: sql.to_string(),
         }
+    }
+
+    #[test]
+    fn sync_snapshot_requires_confirmation_for_partial_completion() {
+        let plain = sync_snapshot_with_options("plan-1", false, false);
+        assert!(!plain.requires_confirmation());
+        assert!(!plain.may_complete_partially());
+
+        let destructive = sync_snapshot_with_options("plan-1", true, false);
+        assert!(destructive.requires_confirmation());
+        assert!(!destructive.may_complete_partially());
+
+        let non_destructive_ddl = non_destructive_ddl_snapshot("plan-1");
+        assert!(non_destructive_ddl.requires_confirmation());
+        assert!(non_destructive_ddl.may_complete_partially());
+        assert!(!non_destructive_ddl.is_destructive());
+
+        // 空快照没有任何可执行语句，不应弹确认。
+        let mut empty = non_destructive_ddl_snapshot("plan-1");
+        empty.statements.clear();
+        empty.sql.clear();
+        assert!(!empty.requires_confirmation());
     }
 
     fn compare_target() -> CompareTargetScope {

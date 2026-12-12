@@ -62,6 +62,7 @@ impl CompareSyncExecutionOptions {
             max_rows: None,
             streaming: true,
             reconnect_on_lost_connection: false,
+            cancellation: None,
         }
     }
 }

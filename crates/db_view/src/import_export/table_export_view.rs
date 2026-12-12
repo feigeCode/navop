@@ -1,17 +1,18 @@
-use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
+use chrono::Local;
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     ParentElement, PathPromptOptions, Render, Styled, Task, Window, div, prelude::FluentBuilder,
     px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, IndexPath, Sizable, VirtualListScrollHandle,
+    ActiveTheme, Disableable, IndexPath, Sizable, VirtualListScrollHandle, WindowExt,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
+    dialog::DialogFooter,
     h_flex,
     input::{Input, InputState},
     list::{List, ListDelegate, ListItem, ListState},
@@ -21,11 +22,16 @@ use gpui_component::{
 };
 use one_assets::IconName;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use db::{
     ColumnInfo, CsvExportConfig, DataFormat, ExportConfig, ExportProgressEvent, GlobalDbState,
 };
 use one_core::storage::get_download_dir;
+
+use super::export_publish::{
+    ExportTarget, StagingWriter, build_export_filename, remove_staging_file,
+};
 use rust_i18n::t;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,7 +326,14 @@ pub struct DataExportView {
 
     is_running: Entity<bool>,
     is_finished: Entity<bool>,
+    /// 用户已点击取消、任务尚未收尾：按钮显示「取消中…」并禁用，避免重复触发。
+    is_cancelling: Entity<bool>,
+    /// 当前导出任务与取消令牌；关窗或点击取消时先触发令牌再丢弃任务。
+    export_task: Option<Task<()>>,
+    cancellation: Option<CancellationToken>,
     start_time: Option<Instant>,
+    /// 用户已在「目标文件已存在」确认框中选择覆盖；仅对下一次导出生效。
+    allow_overwrite: bool,
 
     focus_handle: FocusHandle,
 }
@@ -401,10 +414,22 @@ impl DataExportView {
 
             is_running: cx.new(|_| false),
             is_finished: cx.new(|_| false),
+            is_cancelling: cx.new(|_| false),
+            export_task: None,
+            cancellation: None,
             start_time: None,
+            allow_overwrite: false,
 
             focus_handle: cx.focus_handle(),
         }
+    }
+
+    /// 弹窗被直接关闭时取消仍在运行的导出，避免任务在后台脱离界面继续执行。
+    pub(crate) fn cancel_export_on_release(&mut self) {
+        if let Some(cancellation) = self.cancellation.take() {
+            cancellation.cancel();
+        }
+        self.export_task = None;
     }
 
     pub fn update_column_list(&mut self, columns: Vec<ColumnInfo>, cx: &mut Context<Self>) {
@@ -483,6 +508,82 @@ impl DataExportView {
         .detach();
     }
 
+    /// 最终文件已存在时先确认覆盖，避免静默覆盖用户文件。
+    fn confirm_start_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.allow_overwrite || *self.is_running.read(cx) {
+            self.start_export(window, cx);
+            return;
+        }
+        let Some(final_path) = self.resolve_final_path(cx) else {
+            self.start_export(window, cx);
+            return;
+        };
+        if !final_path.exists() {
+            self.start_export(window, cx);
+            return;
+        }
+
+        let view = cx.entity();
+        let path_display = final_path.display().to_string();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let confirm_view = view.clone();
+            let footer = DialogFooter::new().children(vec![
+                Button::new("cancel-overwrite-export")
+                    .label(t!("Common.cancel").to_string())
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                    })
+                    .into_any_element(),
+                Button::new("confirm-overwrite-export")
+                    .label(t!("ImportExport.overwrite_file_confirm").to_string())
+                    .danger()
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        confirm_view.update(cx, |this, cx| {
+                            this.allow_overwrite = true;
+                            this.start_export(window, cx);
+                        });
+                    })
+                    .into_any_element(),
+            ]);
+            dialog
+                .title(t!("ImportExport.overwrite_file_title").to_string())
+                .overlay_closable(false)
+                .close_button(false)
+                .footer(footer)
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            t!("ImportExport.overwrite_file_message", path = path_display)
+                                .to_string(),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(t!("ImportExport.overwrite_file_desc").to_string()),
+                        ),
+                )
+        });
+    }
+
+    fn resolve_final_path(&self, cx: &App) -> Option<std::path::PathBuf> {
+        let output_directory = self.output_path.read(cx).value().trim().to_string();
+        if output_directory.is_empty() {
+            return None;
+        }
+        let database = self.database.clone();
+        let table = self.table.clone();
+        let datetime_str = Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+        let filename = build_export_filename(
+            &database,
+            &table,
+            &datetime_str,
+            self.format.read(cx).extension(),
+        );
+        Some(std::path::Path::new(&output_directory).join(filename))
+    }
+
     fn start_export(&mut self, _window: &mut Window, cx: &mut App) {
         if *self.is_running.read(cx) {
             return;
@@ -510,6 +611,12 @@ impl DataExportView {
             *f = false;
             cx.notify();
         });
+        self.is_cancelling.update(cx, |c, cx| {
+            *c = false;
+            cx.notify();
+        });
+        let cancellation = CancellationToken::new();
+        self.cancellation = Some(cancellation.clone());
 
         self.start_time = Some(Instant::now());
 
@@ -564,20 +671,36 @@ impl DataExportView {
         let progress = self.progress.clone();
         let is_running = self.is_running.clone();
         let is_finished = self.is_finished.clone();
+        let is_cancelling = self.is_cancelling.clone();
         let start_time = self.start_time;
 
         let now = chrono::Local::now();
         let datetime_str = now.format("%Y-%m-%d_%H-%M-%S").to_string();
-        let filename = format!(
-            "{}_{}_{}.{}",
-            database,
-            table,
-            datetime_str,
-            format.extension()
-        );
-        let full_path = output_path.join(&filename);
+        let filename = build_export_filename(&database, &table, &datetime_str, format.extension());
+        let allow_overwrite = self.allow_overwrite;
+        self.allow_overwrite = false;
+        let target = match ExportTarget::new(&output_path, &filename, allow_overwrite) {
+            Ok(target) => target,
+            Err(message) => {
+                self.is_running.update(cx, |r, cx| {
+                    *r = false;
+                    cx.notify();
+                });
+                self.logs.update(cx, |l, cx| {
+                    l.push(LogEntry {
+                        table: String::new(),
+                        message,
+                    });
+                    cx.notify();
+                });
+                self.scroll_handle.scroll_to_bottom();
+                return;
+            }
+        };
+        let full_path = target.final_path.clone();
+        let staging_path = target.staging_path.clone();
 
-        cx.spawn(async move |cx| {
+        let export_task = cx.spawn(async move |cx| {
             Self::add_log(
                 &cx,
                 &logs,
@@ -586,7 +709,7 @@ impl DataExportView {
                 t!("ImportExport.export_table_log", table = table).to_string(),
             );
 
-            let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<ExportProgressEvent>();
+            let (progress_tx, progress_rx) = mpsc::unbounded_channel::<ExportProgressEvent>();
 
             let export_config = ExportConfig {
                 format: format.to_data_format(),
@@ -603,6 +726,7 @@ impl DataExportView {
                 rows_per_statement: db::DEFAULT_ROWS_PER_INSERT_STATEMENT,
                 drop_tables: false,
                 csv_config,
+                cancellation: Some(cancellation),
             };
 
             let global_state_clone = global_state.clone();
@@ -617,10 +741,12 @@ impl DataExportView {
                 },
             );
 
-            let file_path_for_write = full_path.clone();
-            let mut file_created = false;
+            let mut writer: Option<StagingWriter> = None;
+            let mut write_failed = false;
+            // 写失败时用来关闭接收端，反向通知导出任务停止。
+            let mut write_failed_rx = progress_rx;
 
-            while let Some(event) = progress_rx.recv().await {
+            while let Some(event) = write_failed_rx.recv().await {
                 let event_clone = event.clone();
                 let logs_clone = logs.clone();
                 let scroll_handle_clone = scroll_handle.clone();
@@ -633,17 +759,24 @@ impl DataExportView {
                 match &event_clone {
                     ExportProgressEvent::HeaderExported { data }
                     | ExportProgressEvent::DataExported { data, .. } => {
-                        if !data.is_empty() {
-                            let write_result = if !file_created {
-                                file_created = true;
-                                std::fs::write(&file_path_for_write, data)
-                            } else {
-                                std::fs::OpenOptions::new()
-                                    .append(true)
-                                    .open(&file_path_for_write)
-                                    .and_then(|mut f| f.write_all(data.as_bytes()))
+                        if !data.is_empty() && !write_failed {
+                            let write_result = match writer.as_mut() {
+                                Some(writer) => writer.write_all(data.as_bytes()),
+                                None => {
+                                    StagingWriter::create(&staging_path).and_then(|mut created| {
+                                        let result = created.write_all(data.as_bytes());
+                                        if result.is_ok() {
+                                            writer = Some(created);
+                                        }
+                                        result
+                                    })
+                                }
                             };
                             if let Err(e) = write_result {
+                                write_failed = true;
+                                // 接收端写失败后停止接收：发送端在后续发送时发现
+                                // 通道关闭，立即中止查询，不再导出后面的表。
+                                write_failed_rx.close();
                                 let logs_for_error = logs_clone.clone();
                                 let scroll_for_error = scroll_handle_clone.clone();
                                 let error_count_for_error = error_count_clone.clone();
@@ -791,25 +924,110 @@ impl DataExportView {
             }
 
             let result = export_handle.await;
-
-            // 流式导出在收尾时才知道是否完整；失败时给已写入的文件补一条标记。
-            let incomplete_errors = match &result {
-                Ok(result) if !result.success => {
-                    if file_created {
-                        let marker = format!(
-                            "\n-- EXPORT INCOMPLETE: {} error(s); this dump is not complete\n",
-                            result.errors.len()
-                        );
-                        let _ = std::fs::OpenOptions::new()
-                            .append(true)
-                            .open(&file_path_for_write)
-                            .and_then(|mut f| f.write_all(marker.as_bytes()));
+            let mut result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    // 主任务失败：丢弃暂存文件，最终路径保持原样。
+                    if let Some(writer) = writer.take() {
+                        let staging_path = writer.staging_path().to_path_buf();
+                        drop(writer);
+                        Self::discard_warning(&staging_path);
+                    } else {
+                        Self::discard_warning(&staging_path);
                     }
-                    result.errors.len() as u32
+                    let _ = cx.update(|cx| {
+                        is_running.update(cx, |r, cx| {
+                            *r = false;
+                            cx.notify();
+                        });
+                        is_finished.update(cx, |f, cx| {
+                            *f = true;
+                            cx.notify();
+                        });
+                        is_cancelling.update(cx, |c, cx| {
+                            *c = false;
+                            cx.notify();
+                        });
+                        logs.update(cx, |l, cx| {
+                            l.push(LogEntry {
+                                table: "".to_string(),
+                                message: t!("ImportExport.export_failed", error = error)
+                                    .to_string(),
+                            });
+                            cx.notify();
+                        });
+                        error_count.update(cx, |e, cx| {
+                            *e += 1;
+                            cx.notify();
+                        });
+                        scroll_handle.scroll_to_bottom();
+                    });
+                    return;
                 }
-                _ => 0,
             };
+            // 写文件失败后接收端已关闭，导出任务随后以失败结束。即使它报告成功
+            // （例如失败发生在最后一个事件之后），文件也不完整，必须按失败处理。
+            if write_failed && result.success {
+                result.success = false;
+                result
+                    .errors
+                    .push(t!("ImportExport.write_file_failed_short").to_string());
+            }
 
+            // 发布临界区（不可取消）：flush + sync_all → rename。任何一步失败都不发布。
+            let mut publish_error: Option<String> = None;
+            if result.success && !write_failed {
+                match writer.take() {
+                    Some(writer) => match writer.finish() {
+                        Ok(completed) => match completed.publish(&full_path) {
+                            Ok(published) => {
+                                result.published = true;
+                                result.output_path = published.path().display().to_string();
+                                result.temporary_path = staging_path.display().to_string();
+                            }
+                            Err(error) => {
+                                // 说明里已包含旧文件的备份路径（如有）和暂存文件位置。
+                                publish_error = Some(error.message());
+                                result
+                                    .cleanup
+                                    .temp_paths
+                                    .push(staging_path.display().to_string());
+                            }
+                        },
+                        Err(error) => {
+                            publish_error = Some(format!("flush staging file failed: {error}"));
+                            let _ = remove_staging_file(&staging_path);
+                        }
+                    },
+                    None => {
+                        // 没有任何数据块（例如空表导出也没有 header）时不发布空文件。
+                        result.published = false;
+                        result.output_path = String::new();
+                    }
+                }
+            } else {
+                // 不完整 / 写入失败：丢弃暂存文件，不留下半成品。
+                if let Some(writer) = writer.take() {
+                    drop(writer);
+                }
+                if let Err(error) = remove_staging_file(&staging_path) {
+                    result.cleanup.warning(format!(
+                        "remove staging file {} failed: {error}",
+                        staging_path.display()
+                    ));
+                }
+            }
+
+            let incomplete_errors = if result.success {
+                0
+            } else {
+                result.errors.len() as u32
+            };
+            let published = result.published;
+            let output_path = result.output_path.clone();
+            let cleanup_warnings = result.cleanup.warnings.clone();
+
+            let cancelled = result.cancelled;
             let _ = cx.update(|cx| {
                 is_running.update(cx, |r, cx| {
                     *r = false;
@@ -819,60 +1037,111 @@ impl DataExportView {
                     *f = true;
                     cx.notify();
                 });
+                is_cancelling.update(cx, |c, cx| {
+                    *c = false;
+                    cx.notify();
+                });
 
-                match result {
-                    Ok(result) => {
-                        if result.success {
-                            if file_created {
-                                logs.update(cx, |l, cx| {
-                                    l.push(LogEntry {
-                                        table: "".to_string(),
-                                        message: t!(
-                                            "ImportExport.file_saved",
-                                            path = full_path.display()
-                                        )
-                                        .to_string(),
-                                    });
-                                    cx.notify();
-                                });
-                            }
-                        } else {
-                            logs.update(cx, |l, cx| {
-                                l.push(LogEntry {
-                                    table: "".to_string(),
-                                    message: t!(
-                                        "ImportExport.export_incomplete_summary",
-                                        errors = result.errors.len()
-                                    )
-                                    .to_string(),
-                                });
-                                cx.notify();
-                            });
-                            error_count.update(cx, |e, cx| {
-                                *e += incomplete_errors;
-                                cx.notify();
-                            });
-                        }
-                    }
-                    Err(e) => {
+                if cancelled {
+                    logs.update(cx, |l, cx| {
+                        l.push(LogEntry {
+                            table: "".to_string(),
+                            message: t!(
+                                "ImportExport.export_cancelled",
+                                path = full_path.display()
+                            )
+                            .to_string(),
+                        });
+                        cx.notify();
+                    });
+                } else if result.success {
+                    if published {
                         logs.update(cx, |l, cx| {
                             l.push(LogEntry {
                                 table: "".to_string(),
-                                message: t!("ImportExport.export_failed", error = e).to_string(),
+                                message: t!("ImportExport.file_saved", path = output_path)
+                                    .to_string(),
                             });
                             cx.notify();
                         });
-                        error_count.update(cx, |e, cx| {
-                            *e += 1;
+                    } else {
+                        logs.update(cx, |l, cx| {
+                            l.push(LogEntry {
+                                table: "".to_string(),
+                                message: t!(
+                                    "ImportExport.export_no_output",
+                                    path = full_path.display()
+                                )
+                                .to_string(),
+                            });
                             cx.notify();
                         });
                     }
+                } else {
+                    logs.update(cx, |l, cx| {
+                        l.push(LogEntry {
+                            table: "".to_string(),
+                            message: t!(
+                                "ImportExport.export_incomplete_summary",
+                                errors = result.errors.len()
+                            )
+                            .to_string(),
+                        });
+                        cx.notify();
+                    });
+                    error_count.update(cx, |e, cx| {
+                        *e += incomplete_errors;
+                        cx.notify();
+                    });
+                }
+                if let Some(message) = publish_error {
+                    logs.update(cx, |l, cx| {
+                        l.push(LogEntry {
+                            table: "".to_string(),
+                            message: t!("ImportExport.export_failed", error = message).to_string(),
+                        });
+                        cx.notify();
+                    });
+                    error_count.update(cx, |e, cx| {
+                        *e += 1;
+                        cx.notify();
+                    });
+                }
+                for warning in cleanup_warnings {
+                    logs.update(cx, |l, cx| {
+                        l.push(LogEntry {
+                            table: "".to_string(),
+                            message: warning.clone(),
+                        });
+                        cx.notify();
+                    });
                 }
 
                 scroll_handle.scroll_to_bottom();
             });
-        })
-        .detach();
+        });
+        self.export_task = Some(export_task);
+    }
+
+    /// 请求取消当前导出：触发令牌（驱动在语句边界或立刻中断，暂存文件会被丢弃）并丢弃任务句柄。
+    fn cancel_export(&mut self, cx: &mut Context<Self>) {
+        if !*self.is_running.read(cx) || *self.is_cancelling.read(cx) {
+            return;
+        }
+        self.is_cancelling.update(cx, |c, cx| {
+            *c = true;
+            cx.notify();
+        });
+        self.cancel_export_on_release();
+    }
+
+    fn discard_warning(staging_path: &std::path::Path) {
+        if let Err(error) = remove_staging_file(staging_path) {
+            tracing::warn!(
+                "failed to remove export staging file {}: {error}",
+                staging_path.display()
+            );
+        }
     }
 }
 
@@ -907,7 +1176,11 @@ impl Clone for DataExportView {
             progress: self.progress.clone(),
             is_running: self.is_running.clone(),
             is_finished: self.is_finished.clone(),
+            is_cancelling: self.is_cancelling.clone(),
+            export_task: None,
+            cancellation: self.cancellation.clone(),
             start_time: self.start_time,
+            allow_overwrite: self.allow_overwrite,
             focus_handle: self.focus_handle.clone(),
         }
     }
@@ -916,6 +1189,7 @@ impl Clone for DataExportView {
 impl Render for DataExportView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_running = *self.is_running.read(cx);
+        let is_cancelling = *self.is_cancelling.read(cx);
         let is_finished = *self.is_finished.read(cx);
         let current_format = *self.format.read(cx);
         let progress_value = *self.progress.read(cx);
@@ -1344,13 +1618,16 @@ impl Render for DataExportView {
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .justify_end()
-                    .child(
-                        Button::new("cancel")
-                            .child(t!("Common.cancel").to_string())
-                            .on_click(|_, window, cx| {
-                                let _ = one_core::window_close::close_window_for_reuse(window, cx);
-                            })
-                    )
+                    .when(!is_running, |this| {
+                        this.child(
+                            Button::new("cancel")
+                                .child(t!("Common.cancel").to_string())
+                                .on_click(|_, window, cx| {
+                                    let _ =
+                                        one_core::window_close::close_window_for_reuse(window, cx);
+                                }),
+                        )
+                    })
                     .when(current_step == ExportStep::Execute && !is_running, |this| {
                         this.child(
                             Button::new("prev")
@@ -1379,17 +1656,24 @@ impl Render for DataExportView {
                                 .primary()
                                 .child(t!("ImportExport.start_export").to_string())
                                 .on_click(window.listener_for(&cx.entity(), |view, _, window, cx| {
-                                    view.start_export(window, cx);
+                                    view.confirm_start_export(window, cx);
                                 }))
                         )
                     })
                     .when(is_running, |this| {
                         this.child(
-                            Button::new("running")
-                                .loading(true)
-                                .child(t!("ImportExport.exporting").to_string())
+                            Button::new("cancel-export")
+                                .loading(is_cancelling)
+                                .disabled(is_cancelling)
+                                .child(if is_cancelling {
+                                    t!("ImportExport.export_cancelling").to_string()
+                                } else {
+                                    t!("Common.cancel").to_string()
+                                })
+                                .on_click(cx.listener(|view, _, _, cx| view.cancel_export(cx)))
                         )
                     })
+
                     .when(is_finished, |this| {
                         this.child(
                             Button::new("close")

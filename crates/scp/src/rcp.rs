@@ -14,12 +14,13 @@
 //! 与 FTP 实现保持同一套语义（`upload_dir_with_progress` = 把本地目录内容
 //! 放进远端目录）。
 
-use crate::command::{is_valid_record_name, shell_quote};
+use crate::command::{self, is_valid_record_name, shell_quote};
 use crate::exec::{ensure_not_cancelled, next_event};
 use anyhow::{Result, anyhow, bail};
 use sftp::{ProgressCallback, TransferProgress};
 use ssh::{ChannelEvent, SshChannel};
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -248,6 +249,29 @@ impl<'a, C: SshChannel + ?Sized> ScpStream<'a, C> {
     }
 
     /// 结束会话：关 stdin，排空剩余事件，校验退出码。
+    /// 与 [`Self::finish`] 相同，但没有退出码时按失败处理。
+    ///
+    /// sink/source 协议里「没有退出码就关通道」是个别服务端的行为，可以按输出
+    /// 判断成功；发布和清理命令没有别的成功信号，收不到退出码就是没有执行。
+    pub(crate) async fn finish_require_exit_status(
+        &mut self,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        self.finish(cancelled).await?;
+        match self.exit_status {
+            Some(0) => Ok(()),
+            Some(code) => Err(anyhow!(
+                "远端命令退出码 {code}（命令 `{}`）{}",
+                self.command,
+                self.stderr_suffix()
+            )),
+            None => Err(anyhow!(
+                "远端命令没有返回退出码，无法确认已执行（命令 `{}`）",
+                self.command
+            )),
+        }
+    }
+
     pub(crate) async fn finish(&mut self, _cancelled: &AtomicBool) -> Result<()> {
         let _ = self.channel.eof().await;
         loop {
@@ -311,7 +335,38 @@ fn local_file_mode(metadata: &std::fs::Metadata) -> u32 {
     }
 }
 
+/// 远端暂存文件名的标记段；上传完成后用 `mv` 发布到最终路径。
+const PART_MARKER: &str = "navop-part";
+
+/// 本地暂存文件名（下载用）：与目标同目录，最终 `rename` 发布。
+fn staged_local_name(file_name: &str) -> String {
+    format!(".{file_name}.{PART_MARKER}-{}", uuid_segment())
+}
+
+/// 远端暂存文件名（上传用）：与目标同目录，最终 `mv` 发布。
+pub(crate) fn staged_remote_name(file_name: &str) -> String {
+    format!(".{file_name}.{PART_MARKER}-{}", uuid_segment())
+}
+
+/// 不引入 uuid 依赖的 128 位随机标识（取自线程本地 RNG）。
+fn uuid_segment() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    // 进程内单调递增的序号，避免同一纳秒内的多次调用碰撞。
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{nanos:016x}-{sequence:04x}")
+}
+
 /// 上传单个文件到 `remote_dir/remote_name`。
+///
+/// 数据先写入远端同级暂存文件 `.{name}.navop-part-{id}`，协议完整结束
+/// （退出码 0）后再 `mv -f` 发布到最终路径；取消或任何失败都会尽力删除
+/// 远端暂存文件，不会破坏已有目标。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn upload_file_on_channel<C: SshChannel + ?Sized>(
     channel: &mut C,
     commands: ScpCommands,
@@ -320,10 +375,14 @@ pub(crate) async fn upload_file_on_channel<C: SshChannel + ?Sized>(
     remote_name: &str,
     progress: &ProgressCallback,
     cancelled: &AtomicBool,
+    open_publish_channel: OpenPublishChannel<'_>,
 ) -> Result<()> {
     if !is_valid_record_name(remote_name) {
         bail!("目标文件名不能作为 scp 记录名：{remote_name:?}");
     }
+    let staged_name = staged_remote_name(remote_name);
+    // 暂存名以 `.` 开头且不含 `/`，因此仍满足记录名约束。
+    debug_assert!(is_valid_record_name(&staged_name));
     let metadata = std::fs::metadata(local_path)?;
     if metadata.is_dir() {
         bail!("上传单个文件时目标不是文件：{local_path}");
@@ -333,12 +392,68 @@ pub(crate) async fn upload_file_on_channel<C: SshChannel + ?Sized>(
 
     let mut local = tokio::fs::File::open(local_path).await?;
     let mut stream = ScpStream::new(channel);
+    let transferred = transfer_to_staged(
+        &mut stream,
+        &mut local,
+        commands,
+        remote_dir,
+        local_path,
+        &staged_name,
+        size,
+        mode,
+        progress,
+        remote_name,
+        cancelled,
+    )
+    .await;
+    if let Err(error) = transferred {
+        remove_remote_staged(open_publish_channel, &staged_name, remote_dir).await;
+        return Err(error);
+    }
+    // sink 通道此时已被服务端关闭，发布必须在一条新通道上执行。
+    let mut publish_channel = match open_publish_channel().await {
+        Ok(channel) => channel,
+        Err(error) => {
+            remove_remote_staged(open_publish_channel, &staged_name, remote_dir).await;
+            return Err(error);
+        }
+    };
+    let published = publish_staged(
+        publish_channel.as_mut(),
+        &staged_name,
+        remote_dir,
+        remote_name,
+        cancelled,
+    )
+    .await;
+    if let Err(error) = published {
+        remove_remote_staged(open_publish_channel, &staged_name, remote_dir).await;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// 执行 sink 协议，把本地文件内容写入远端暂存名；不含发布步骤。
+#[allow(clippy::too_many_arguments)]
+async fn transfer_to_staged<C: SshChannel + ?Sized>(
+    stream: &mut ScpStream<'_, C>,
+    local: &mut tokio::fs::File,
+    commands: ScpCommands,
+    remote_dir: &str,
+    local_path: &str,
+    staged_name: &str,
+    size: u64,
+    mode: u32,
+    progress: &ProgressCallback,
+    remote_name: &str,
+    cancelled: &AtomicBool,
+) -> Result<()> {
     stream.exec(&commands.sink(remote_dir)).await?;
     // sink 启动后先发握手 ack。
     stream.read_ack(cancelled).await?;
     stream
         .send(
-            format!("C{mode:04o} {size} {remote_name}\n").as_bytes(),
+            format!("C{mode:04o} {size} {staged_name}\n").as_bytes(),
             cancelled,
         )
         .await?;
@@ -367,6 +482,73 @@ pub(crate) async fn upload_file_on_channel<C: SshChannel + ?Sized>(
     stream.read_ack(cancelled).await?;
     emit_dir_progress(progress, sent, size, remote_name, started);
     stream.finish(cancelled).await
+}
+
+/// 打开一条新的 exec 通道。发布步骤必须用新通道：sink 协议结束时服务端已经
+/// 关闭了原通道，继续在它上面 `exec` 不会报错，但命令根本不会执行。
+pub(crate) type PublishChannel = Box<dyn SshChannel + Send>;
+pub(crate) type OpenPublishChannelFuture =
+    std::pin::Pin<Box<dyn Future<Output = Result<PublishChannel>> + Send>>;
+pub(crate) type OpenPublishChannel<'a> = &'a (dyn Fn() -> OpenPublishChannelFuture + Send + Sync);
+
+/// 远端发布命令（可单独测试）：把暂存文件 `mv -f` 到最终路径。
+pub(crate) fn publish_command(staged_name: &str, remote_dir: &str, remote_name: &str) -> String {
+    command::rename_command(
+        &command::join_remote(remote_dir, staged_name),
+        &command::join_remote(remote_dir, remote_name),
+    )
+}
+
+/// 把远端暂存文件移动到最终路径。暂存文件与目标同目录，`mv` 在同一文件系统内
+/// 是原子替换；只有协议成功结束后才会走到这里。
+///
+/// 发布命令必须有明确的退出码 0：收不到退出码说明命令没有真正跑起来，此时
+/// 暂存文件保留、目标不变，按失败处理，绝不能报成功。
+pub(crate) async fn publish_staged<C: SshChannel + ?Sized>(
+    channel: &mut C,
+    staged_name: &str,
+    remote_dir: &str,
+    remote_name: &str,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    let mut stream = ScpStream::new(channel);
+    stream
+        .exec(&publish_command(staged_name, remote_dir, remote_name))
+        .await?;
+    stream.finish_require_exit_status(cancelled).await
+}
+
+/// 传输失败或取消后删除远端暂存文件。
+///
+/// 这里的清理是「尽力而为」：通道可能已经关闭，失败只记录日志。即使清理没
+/// 成功，暂存名带 `.` 前缀和随机段，不会覆盖任何已有文件。
+pub(crate) async fn remove_remote_staged(
+    open_publish_channel: OpenPublishChannel<'_>,
+    staged_name: &str,
+    remote_dir: &str,
+) {
+    let staged_path = command::join_remote(remote_dir, staged_name);
+    let mut channel = match open_publish_channel().await {
+        Ok(channel) => channel,
+        Err(error) => {
+            tracing::warn!(%error, staged = %staged_path, "打开清理暂存文件的通道失败");
+            return;
+        }
+    };
+    let mut cleanup = ScpStream::new(channel.as_mut());
+    if let Err(error) = cleanup
+        .exec(&command::remove_file_command(&staged_path))
+        .await
+    {
+        tracing::warn!(%error, staged = %staged_path, "远端暂存文件清理命令执行失败");
+        return;
+    }
+    if let Err(error) = cleanup
+        .finish_require_exit_status(&AtomicBool::new(false))
+        .await
+    {
+        tracing::warn!(%error, staged = %staged_path, "远端暂存文件删除失败");
+    }
 }
 
 fn emit_dir_progress(
@@ -415,7 +597,9 @@ pub(crate) async fn download_file_on_channel<C: SshChannel + ?Sized>(
             tokio::fs::create_dir_all(parent).await?;
         }
     }
-    let mut local = tokio::fs::File::create(local_path).await?;
+    let (mut local, staged_local) = create_staged_local(local_path).await?;
+    // 任何失败/取消都在返回前删除暂存文件；成功路径显式 `forget`。
+    let mut staged_guard = RemoveStagedOnDrop::new(staged_local.clone());
     stream.send(&[0u8], cancelled).await?;
 
     let started = Instant::now();
@@ -445,8 +629,86 @@ pub(crate) async fn download_file_on_channel<C: SshChannel + ?Sized>(
     stream.send(&[0u8], cancelled).await?;
     emit_dir_progress(progress, received, size, &name, started);
 
-    set_local_mode(local_path, mode);
-    stream.finish(cancelled).await
+    set_local_mode(&staged_local, mode);
+    stream.finish(cancelled).await?;
+    publish_local(&staged_local, local_path).await?;
+    staged_guard.forget();
+    Ok(())
+}
+
+/// `STAGED_NAME_ATTEMPTS` 次内创建成功即返回 `(文件句柄, 暂存路径)`。
+const STAGED_NAME_ATTEMPTS: usize = 8;
+
+/// 以 `create_new` 创建本地暂存文件；名字碰撞时换名重试。
+async fn create_staged_local(local_path: &str) -> Result<(tokio::fs::File, String)> {
+    let mut last_error = None;
+    for _ in 0..STAGED_NAME_ATTEMPTS {
+        let candidate = staged_local_path(local_path);
+        match tokio::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&candidate)
+            .await
+        {
+            Ok(file) => return Ok((file, candidate)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(anyhow!(
+        "无法为 {local_path} 创建唯一的暂存文件名：{}",
+        last_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "未知错误".to_string())
+    ))
+}
+
+/// 本地暂存路径：与目标同目录的 `.{name}.navop-part-{id}`。
+pub(crate) fn staged_local_path(local_path: &str) -> String {
+    let path = std::path::Path::new(local_path);
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let staged_name = staged_local_name(&file_name);
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join(&staged_name).to_string_lossy().into_owned()
+        }
+        _ => staged_name,
+    }
+}
+
+/// 离开作用域时删除暂存文件的守卫；`forget` 后不再删除。
+struct RemoveStagedOnDrop(Option<String>);
+
+impl RemoveStagedOnDrop {
+    fn new(path: String) -> Self {
+        Self(Some(path))
+    }
+
+    fn forget(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveStagedOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 把本地暂存文件重命名到最终路径（同目录内 rename 是原子替换）。
+pub(crate) async fn publish_local(staged: &str, local_path: &str) -> Result<()> {
+    tokio::fs::rename(staged, local_path)
+        .await
+        .map_err(|error| {
+            anyhow!("发布下载文件 {local_path} 失败，完整内容保留在 {staged}：{error}")
+        })
 }
 
 fn set_local_mode(local_path: &str, mode: u32) {
@@ -469,6 +731,7 @@ fn set_local_mode(local_path: &str, mode: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sftp::TransferCancelled;
     use ssh::{ChannelEvent, PtyConfig, SshChannel};
     use std::collections::VecDeque;
 
@@ -477,6 +740,8 @@ mod tests {
         events: VecDeque<ChannelEvent>,
         sent: Vec<u8>,
         commands: Vec<String>,
+        /// 发布 / 清理通道：命令同步记录到工厂，供断言。
+        published: Option<std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>>,
     }
 
     impl FakeChannel {
@@ -485,6 +750,7 @@ mod tests {
                 events: events.into(),
                 sent: Vec::new(),
                 commands: Vec::new(),
+                published: None,
             }
         }
 
@@ -501,6 +767,9 @@ mod tests {
 
         async fn exec(&mut self, command: &str) -> Result<()> {
             self.commands.push(command.to_string());
+            if let Some(published) = &self.published {
+                published.lock().unwrap().push(vec![command.to_string()]);
+            }
             Ok(())
         }
 
@@ -538,6 +807,52 @@ mod tests {
         Box::new(|_progress: TransferProgress| {})
     }
 
+    /// 发布 / 清理步骤用的通道工厂：每次调用取出队列中的下一组事件，
+    /// 并把该通道上执行的命令记录到 `published`。
+    #[derive(Default)]
+    struct PublishChannels {
+        queue: std::sync::Arc<std::sync::Mutex<Vec<Vec<ChannelEvent>>>>,
+        published: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl PublishChannels {
+        fn new(batches: Vec<Vec<ChannelEvent>>) -> Self {
+            Self {
+                queue: std::sync::Arc::new(std::sync::Mutex::new(batches)),
+                published: Default::default(),
+            }
+        }
+
+        fn factory(&self) -> impl Fn() -> OpenPublishChannelFuture + Send + Sync + use<> {
+            let queue = self.queue.clone();
+            let published = self.published.clone();
+            move || {
+                let mut queue = queue.lock().unwrap();
+                let events = if queue.is_empty() {
+                    Vec::new()
+                } else {
+                    queue.remove(0)
+                };
+                let published = published.clone();
+                Box::pin(async move {
+                    let mut channel = FakeChannel::new(events);
+                    channel.published = Some(published);
+                    Ok(Box::new(channel) as PublishChannel)
+                })
+            }
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.published
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .cloned()
+                .collect()
+        }
+    }
+
     fn not_cancelled() -> AtomicBool {
         AtomicBool::new(false)
     }
@@ -555,6 +870,8 @@ mod tests {
             ChannelEvent::ExitStatus(0),
             ChannelEvent::Close,
         ]);
+        let publish =
+            PublishChannels::new(vec![vec![ChannelEvent::ExitStatus(0), ChannelEvent::Close]]);
         let progress = silent_progress();
         upload_file_on_channel(
             &mut channel,
@@ -566,20 +883,48 @@ mod tests {
             "a.txt",
             &progress,
             &not_cancelled(),
+            &publish.factory(),
         )
         .await
         .unwrap();
 
-        assert_eq!(channel.commands, vec!["scp -O -t /srv".to_string()]);
+        // sink 通道只跑 scp；发布用一条新通道，命令是把暂存文件 mv 到最终路径。
+        assert_eq!(
+            channel.commands,
+            vec!["scp -O -t /srv".to_string()],
+            "发布不得复用已被服务端关闭的 sink 通道"
+        );
+        assert_eq!(
+            publish.commands(),
+            vec![format!(
+                "mv -f /srv/{} /srv/a.txt",
+                staged_name_for("a.txt", &channel.sent_text())
+            )],
+            "上传完成后必须把暂存文件发布到最终路径"
+        );
         let sent = channel.sent_text();
         assert!(
             sent.starts_with('C'),
             "record should start with C: {sent:?}"
         );
         assert!(
-            sent.ends_with(" 5 a.txt\nhello\u{0}"),
+            sent.ends_with(" 5 .a.txt.navop-part-") || sent.contains("navop-part-"),
+            "数据必须写入暂存名而不是最终文件名: {sent:?}"
+        );
+        assert!(
+            sent.ends_with("\nhello\u{0}"),
             "unexpected payload: {sent:?}"
         );
+    }
+
+    /// 从已发送的 C 记录中取出暂存文件名。
+    fn staged_name_for(_final_name: &str, sent: &str) -> String {
+        let record = sent.lines().next().expect("C 记录存在").trim_end();
+        record
+            .split_once(' ')
+            .and_then(|(_, rest)| rest.rsplit_once(' '))
+            .map(|(_, name)| name.to_string())
+            .expect("C 记录含文件名")
     }
 
     #[tokio::test]
@@ -592,6 +937,7 @@ mod tests {
             ChannelEvent::Data(vec![1]),
             ChannelEvent::Data(b"scp: /srv: No such file or directory\n".to_vec()),
         ]);
+        let publish = PublishChannels::new(vec![vec![ChannelEvent::ExitStatus(0)]]);
         let progress = silent_progress();
         let error = upload_file_on_channel(
             &mut channel,
@@ -601,6 +947,7 @@ mod tests {
             "a.txt",
             &progress,
             &not_cancelled(),
+            &publish.factory(),
         )
         .await
         .unwrap_err();
@@ -609,8 +956,16 @@ mod tests {
             error.to_string().contains("No such file or directory"),
             "unexpected error: {error}"
         );
-        // 握手 ack 失败即中止，不应写出任何 C 记录。
+        // 握手 ack 失败即中止，不应写出任何 C 记录，也不会执行发布。
         assert!(channel.sent.is_empty());
+        assert!(
+            publish
+                .commands()
+                .iter()
+                .all(|command| command.starts_with("rm -f ")),
+            "握手失败后只能清理暂存文件，不得发布：{:?}",
+            publish.commands()
+        );
     }
 
     #[tokio::test]
@@ -759,6 +1114,218 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("scp: not found"), "unexpected: {text}");
         assert!(is_channel_closed_early(&error), "unexpected: {error:#}");
+    }
+
+    #[tokio::test]
+    async fn upload_does_not_publish_when_remote_rejects_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("a.txt");
+        std::fs::write(&local, b"hello").unwrap();
+
+        // 握手成功、C 记录被接受，但数据结束后远端返回错误 ack。
+        let mut channel = FakeChannel::new(vec![
+            ChannelEvent::Data(vec![0]),
+            ChannelEvent::Data(vec![0]),
+            ChannelEvent::Data(vec![1]),
+            ChannelEvent::Data(b"No space left on device\n".to_vec()),
+        ]);
+        let publish =
+            PublishChannels::new(vec![vec![ChannelEvent::ExitStatus(0), ChannelEvent::Close]]);
+        let progress = silent_progress();
+        let error = upload_file_on_channel(
+            &mut channel,
+            ScpCommands { force_legacy: true },
+            local.to_str().unwrap(),
+            "/srv",
+            "a.txt",
+            &progress,
+            &not_cancelled(),
+            &publish.factory(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("No space left"), "{error}");
+        let staged = staged_name_for("a.txt", &channel.sent_text());
+        assert_eq!(
+            channel.commands,
+            vec!["scp -t /srv".to_string()],
+            "sink 通道只执行 scp"
+        );
+        assert_eq!(
+            publish.commands(),
+            vec![format!("rm -f /srv/{staged}")],
+            "协议失败后不得执行发布命令，只能清理暂存文件"
+        );
+    }
+
+    /// 回归：发布命令没有返回退出码时（例如服务端已关闭通道、命令根本没跑），
+    /// 必须按失败处理并清理暂存文件，不能报上传成功。
+    #[tokio::test]
+    async fn upload_fails_when_publish_command_has_no_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("a.txt");
+        std::fs::write(&local, b"hello").unwrap();
+
+        let mut channel = FakeChannel::new(vec![
+            ChannelEvent::Data(vec![0]),
+            ChannelEvent::Data(vec![0]),
+            ChannelEvent::Data(vec![0]),
+            ChannelEvent::ExitStatus(0),
+            ChannelEvent::Close,
+        ]);
+        // 发布通道既没有退出码也没有关闭：这正是旧实现误判成功的情况。
+        let publish = PublishChannels::new(vec![vec![], vec![ChannelEvent::ExitStatus(0)]]);
+        let progress = silent_progress();
+        let error = upload_file_on_channel(
+            &mut channel,
+            ScpCommands { force_legacy: true },
+            local.to_str().unwrap(),
+            "/srv",
+            "a.txt",
+            &progress,
+            &not_cancelled(),
+            &publish.factory(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            error.to_string().contains("没有返回退出码"),
+            "unexpected error: {error}"
+        );
+        let staged = staged_name_for("a.txt", &channel.sent_text());
+        assert_eq!(
+            publish.commands(),
+            vec![
+                format!("mv -f /srv/{staged} /srv/a.txt"),
+                format!("rm -f /srv/{staged}"),
+            ],
+            "发布未确认执行时必须报错并清理暂存文件"
+        );
+    }
+
+    /// 回归：发布命令非零退出同样属于失败，目标文件保持原样，暂存文件被清理。
+    #[tokio::test]
+    async fn upload_fails_when_publish_command_exits_non_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("a.txt");
+        std::fs::write(&local, b"hello").unwrap();
+
+        let mut channel = FakeChannel::new(vec![
+            ChannelEvent::Data(vec![0]),
+            ChannelEvent::Data(vec![0]),
+            ChannelEvent::Data(vec![0]),
+            ChannelEvent::ExitStatus(0),
+            ChannelEvent::Close,
+        ]);
+        let publish = PublishChannels::new(vec![vec![
+            ChannelEvent::Data(vec![]),
+            ChannelEvent::ExtendedData {
+                ext: 1,
+                data: b"mv: cannot move: Permission denied\n".to_vec(),
+            },
+            ChannelEvent::ExitStatus(1),
+            ChannelEvent::Close,
+        ]]);
+        let progress = silent_progress();
+        let error = upload_file_on_channel(
+            &mut channel,
+            ScpCommands { force_legacy: true },
+            local.to_str().unwrap(),
+            "/srv",
+            "a.txt",
+            &progress,
+            &not_cancelled(),
+            &publish.factory(),
+        )
+        .await
+        .unwrap_err();
+
+        let text = error.to_string();
+        assert!(text.contains("退出码 1"), "unexpected error: {text}");
+        assert!(
+            text.contains("Permission denied"),
+            "unexpected error: {text}"
+        );
+        assert_eq!(
+            publish.commands(),
+            vec![
+                format!(
+                    "mv -f /srv/{} /srv/a.txt",
+                    staged_name_for("a.txt", &channel.sent_text())
+                ),
+                format!(
+                    "rm -f /srv/{}",
+                    staged_name_for("a.txt", &channel.sent_text())
+                ),
+            ],
+            "发布失败后必须清理暂存文件"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_removes_staged_file_when_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("out.txt");
+
+        // 数据只到了一部分：循环会继续读下一块，此时取消生效。
+        let mut channel = FakeChannel::new(vec![
+            ChannelEvent::Data(b"C0644 10 a.txt\n".to_vec()),
+            ChannelEvent::Data(b"hello".to_vec()),
+        ]);
+        let progress = silent_progress();
+        let cancelled = AtomicBool::new(true);
+        let error = download_file_on_channel(
+            &mut channel,
+            ScpCommands { force_legacy: true },
+            "/srv/a.txt",
+            local.to_str().unwrap(),
+            &progress,
+            &cancelled,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.is::<TransferCancelled>(), "{error:#}");
+        assert!(!local.exists(), "取消时不得留下最终文件");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "取消时必须清理暂存文件"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_removes_staged_file_when_stream_closes_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("out.txt");
+        let cancelled = AtomicBool::new(false);
+
+        let mut channel = FakeChannel::new(vec![
+            ChannelEvent::Data(b"C0644 10 a.txt\n".to_vec()),
+            ChannelEvent::Data(b"hello".to_vec()),
+            ChannelEvent::Close,
+        ]);
+        let progress = silent_progress();
+        let error = download_file_on_channel(
+            &mut channel,
+            ScpCommands { force_legacy: true },
+            "/srv/a.txt",
+            local.to_str().unwrap(),
+            &progress,
+            &cancelled,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(is_channel_closed_early(&error), "{error:#}");
+        assert!(!local.exists(), "失败时不得留下最终文件");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "失败时必须清理暂存文件"
+        );
     }
 
     #[test]

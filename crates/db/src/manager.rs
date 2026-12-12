@@ -2,7 +2,7 @@ use crate::cache::CacheContext;
 use crate::cache_manager::{
     GlobalNodeCache, SchemaInvalidationPlan, SchemaInvalidationScope, SqlInvalidationContext,
 };
-use crate::connection::{DbConnection, DbError, StreamingProgress};
+use crate::connection::{CancelHandle, DbConnection, DbError, StreamingProgress};
 use crate::connection_config_resolver::ConnectionConfigResolver;
 #[cfg(feature = "builtin-duckdb")]
 use crate::duckdb::DuckDbPlugin;
@@ -35,6 +35,7 @@ use one_core::storage::{
 };
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 
 type ExternalRegistryReloader = dyn Fn() -> IpcDriverRegistry + Send + Sync;
@@ -314,6 +315,10 @@ struct ConnectionSession {
     /// 粘性会话重连后必须在新连接上重放，否则未限定表名的查询会悄悄退回服务端
     /// 默认 schema —— 与 issue #433 是同一类问题。
     applied_schema: StdMutex<Option<String>>,
+    /// 驱动级「中断当前语句」句柄。执行中的语句持有连接锁，取消路径拿不到
+    /// `&mut DbConnection`；各驱动的取消实现只依赖自身共享状态（PG 的
+    /// `CancelToken`、MySQL 的会话 id），所以与 `connection` 共享同一个 `Arc`。
+    cancel_handle: StdMutex<Option<Arc<dyn CancelHandle + Send + Sync>>>,
 }
 
 /// Mutable per-session bookkeeping kept separate from the connection lock.
@@ -329,6 +334,11 @@ struct SessionState {
     /// statement is never counted twice while the hand-off stays protected against
     /// concurrent reuse.
     reserved: bool,
+    /// 已登记占用、仍在等待连接锁的语句数。
+    ///
+    /// 释放任务与「下一条语句已登记、尚未拿到锁」会交错；此时释放任务不能动
+    /// 占用计数，否则会把下一条语句的占用一起结清。
+    queued_claims: usize,
     last_active: Instant,
 }
 
@@ -403,15 +413,18 @@ impl ConnectionSession {
         close_on_release: bool,
     ) -> Self {
         let identity = DatabaseIdentity::from_config(connection.config());
+        let cancel_handle = connection.cancel_handle();
         let now = Instant::now();
         Self {
             connection: Arc::new(AsyncMutex::new(connection)),
+            cancel_handle: StdMutex::new(cancel_handle),
             close_on_release,
             created_at: now,
             session_id,
             state: StdMutex::new(SessionState {
                 in_flight: 0,
                 reserved: false,
+                queued_claims: 0,
                 last_active: now,
             }),
             identity: StdMutex::new(identity),
@@ -462,8 +475,13 @@ impl ConnectionSession {
     /// 断连重连必须保持会话身份：持有它的页签（粘性查询会话、手动事务、表数据
     /// 会话）都按 session id 取连接，换 id 会连带丢掉它们的状态。
     async fn replace_connection(&self, connection: Box<dyn DbConnection + Send + Sync>) {
+        let cancel_handle = connection.cancel_handle();
         let mut guard = self.lock_connection().await;
         *guard = connection;
+        *self
+            .cancel_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = cancel_handle;
         self.refresh_identity(&**guard);
     }
 
@@ -472,6 +490,22 @@ impl ConnectionSession {
         let mut state = self.state();
         state.reserved = true;
         state.last_active = Instant::now();
+    }
+
+    /// 这条语句已开始等待连接锁。
+    fn enter_queue(&self) {
+        self.state().queued_claims += 1;
+    }
+
+    /// 这条语句拿到连接锁（或等待被取消），不再排队。
+    fn leave_queue(&self) {
+        let mut state = self.state();
+        state.queued_claims = state.queued_claims.saturating_sub(1);
+    }
+
+    /// 是否有语句已登记占用、但还没拿到连接锁。
+    fn has_queued_claims(&self) -> bool {
+        self.state().queued_claims > 0
     }
 
     /// Claim the session for the statement that is taking its connection now.
@@ -521,12 +555,30 @@ impl ConnectionSession {
         Arc::clone(&self.connection).lock_owned().await
     }
 
+    /// 请求驱动中断正在执行的语句，不需要（也拿不到）连接锁。
+    ///
+    /// 会话尚未建立连接或驱动不支持时返回 `Err`；调用方据此回退为「等待语句
+    /// 在语句边界自行停止」或关闭会话。
+    async fn cancel_running_statement(&self) -> Result<(), DbError> {
+        let handle = self
+            .cancel_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(handle) = handle else {
+            return Err(DbError::NotConnected);
+        };
+        handle.cancel_current_operation().await
+    }
+
     /// Try to lock the connection without waiting; `Err(())` when a statement is
     /// holding it (the connection is busy and therefore alive).
     fn try_lock_connection(
         &self,
     ) -> Result<OwnedMutexGuard<Box<dyn DbConnection + Send + Sync>>, ()> {
-        Arc::clone(&self.connection).try_lock_owned().map_err(|_| ())
+        Arc::clone(&self.connection)
+            .try_lock_owned()
+            .map_err(|_| ())
     }
 
     /// Validate that this session can serve `config` before it is reused.
@@ -821,6 +873,8 @@ impl ConnectionManager {
             session.mark_in_use();
             session
         };
+        let mut claim = PendingSessionClaim(Some(Arc::clone(&session)));
+        session.enter_queue();
 
         // The session may have been detached (and its connection closed) while we queued
         // behind a running statement; never hand out a connection the pool lost.
@@ -829,7 +883,9 @@ impl ConnectionManager {
         // no path holds the session table lock while awaiting a connection lock
         // (`try_acquire_session` releases it before validating a candidate).
         let connection = session.lock_connection().await;
+        session.leave_queue();
         if !self.is_pooled(session_id).await {
+            claim.hand_over();
             session.release();
             return Err(DbError::Internal(format!(
                 "session not found: {}",
@@ -837,7 +893,11 @@ impl ConnectionManager {
             )));
         }
 
-        Ok(SessionConnectionGuard { connection })
+        claim.hand_over();
+        Ok(SessionConnectionGuard {
+            connection,
+            session,
+        })
     }
 
     /// Clone the shared handle of one session without holding the pool lock.
@@ -988,15 +1048,61 @@ impl ConnectionManager {
     }
 }
 
+/// The claim `get_session_connection` takes before it awaits the connection lock.
+///
+/// If that await is dropped (task cancelled while queued behind a running statement),
+/// the claim is released here. Once the lock is held the claim is handed over to the
+/// [`SessionConnectionGuard`] instead, and there is no await between the hand-over and
+/// the guard's construction, so the claim can never be lost in between.
+struct PendingSessionClaim(Option<Arc<ConnectionSession>>);
+
+impl PendingSessionClaim {
+    /// The guard takes over the claim; dropping this value no longer releases it.
+    fn hand_over(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PendingSessionClaim {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take() {
+            session.leave_queue();
+            session.release();
+        }
+    }
+}
+
 /// Guard that locks one session's connection for the duration of a statement
+///
+/// Dropping the guard also releases the session claim it took in
+/// [`ConnectionManager::get_session_connection`]. A statement future that is dropped
+/// mid-flight (window closed, task cancelled) therefore cannot leave the session pinned
+/// forever, and the idle cleanup task can recycle it again. The connection lock goes
+/// with the guard, so a rollback/close issued afterwards by the session's owner can
+/// still acquire it.
+///
+/// Drop the guard before calling `release_session`/`close_session`: both need the
+/// connection lock, which this guard holds until it is dropped.
 pub struct SessionConnectionGuard {
     connection: OwnedMutexGuard<Box<dyn DbConnection + Send + Sync>>,
+    session: Arc<ConnectionSession>,
 }
 
 impl SessionConnectionGuard {
     /// Get mutable reference to the connection
     pub fn connection(&mut self) -> Option<&mut (dyn DbConnection + Send + Sync)> {
         Some(&mut **self.connection)
+    }
+
+    /// 这条 guard 对应的会话 id；日志与诊断用。
+    pub fn session_id(&self) -> &str {
+        self.session.session_id.as_str()
+    }
+}
+
+impl Drop for SessionConnectionGuard {
+    fn drop(&mut self) {
+        self.session.release();
     }
 }
 
@@ -1026,6 +1132,22 @@ impl ConnectionManager {
                 session_id
             )));
         };
+
+        // 释放任务可能在「下一条语句已登记、尚未拿到连接锁」之后才拿到锁。此时
+        // 占用属于那条排队中的语句，不能被本次释放结清。
+        //
+        // 检查必须与拿锁在同一次持锁内完成：拿到锁之后再读 `queued_claims`，
+        // 中间没有让出点，排队中的语句要么已经拿到锁（不在队列里），要么还在等锁。
+        let connection = session.lock_connection().await;
+        if session.has_queued_claims() {
+            drop(connection);
+            debug!(
+                "Session {} has a queued statement; its claim stays pending",
+                session_id
+            );
+            return Ok(());
+        }
+        drop(connection);
 
         let should_close = match session.verify_and_sync_database().await {
             Ok(_) => close_idle_file_connection && session.close_on_release,
@@ -1092,8 +1214,7 @@ impl ConnectionManager {
         for session in session_list {
             closes.spawn(async move { session.close().await });
         }
-        while closes.join_next().await.is_some() {
-        }
+        while closes.join_next().await.is_some() {}
     }
 
     /// Close every session Navop holds on one database for a connection config.
@@ -1156,9 +1277,8 @@ impl ConnectionManager {
                     // 被钉住的会话由执行入口的前置探测处理：连接死了就地重连，
                     // 活着就继续用（粘性会话的连接级状态比 lifetime 策略更重要）。
                     // idle 超时已由 `is_expired` 内的 `in_flight == 0` 保护。
-                    let should_remove =
-                        (session.is_expired(idle_timeout) && !session.in_use())
-                            || (session.is_lifetime_expired(max_lifetime) && !session.in_use());
+                    let should_remove = (session.is_expired(idle_timeout) && !session.in_use())
+                        || (session.is_lifetime_expired(max_lifetime) && !session.in_use());
 
                     if should_remove {
                         let session = session_list.remove(i);
@@ -1298,6 +1418,86 @@ pub struct GlobalDbState {
     session_credentials: Arc<DashMap<String, DbSessionCredentials>>,
 }
 
+/// 导出期间借出的会话的 drop-safe 守卫。
+///
+/// 正常结束走 [`Self::finish`]：停止取消 watcher 并归还会话，返回清理错误。
+/// 导出 future 被 drop（UI 关闭、任务被取消）时，`Drop` 把同样的清理作为
+/// 独立任务提交，保证会话不会一直被占用、watcher 不会悬挂到会话归还之后。
+struct ExportSessionGuard {
+    connection_manager: ConnectionManager,
+    session_id: String,
+    cancel_watcher: Option<tokio::task::JoinHandle<()>>,
+    live: bool,
+}
+
+impl ExportSessionGuard {
+    fn new(
+        connection_manager: ConnectionManager,
+        session_id: String,
+        cancel_watcher: Option<tokio::task::JoinHandle<()>>,
+    ) -> Self {
+        Self {
+            connection_manager,
+            session_id,
+            cancel_watcher,
+            live: true,
+        }
+    }
+
+    /// 正常结束：同步执行清理并把错误返回给调用方。
+    async fn finish(mut self) -> anyhow::Result<()> {
+        self.live = false;
+        cleanup_export_session(
+            &self.connection_manager,
+            &self.session_id,
+            self.cancel_watcher.take(),
+        )
+        .await
+    }
+}
+
+impl Drop for ExportSessionGuard {
+    fn drop(&mut self) {
+        if !self.live {
+            return;
+        }
+        let Some(handle) =
+            Tokio::try_handle().or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            warn!(
+                "tokio runtime is gone; abandoning export session {}",
+                self.session_id
+            );
+            return;
+        };
+        let connection_manager = self.connection_manager.clone();
+        let session_id = self.session_id.clone();
+        let cancel_watcher = self.cancel_watcher.take();
+        handle.spawn(async move {
+            if let Err(error) =
+                cleanup_export_session(&connection_manager, &session_id, cancel_watcher).await
+            {
+                error!("export session cleanup after drop failed: {error:#}");
+            }
+        });
+    }
+}
+
+/// 停止取消 watcher 并归还导出会话。
+async fn cleanup_export_session(
+    connection_manager: &ConnectionManager,
+    session_id: &str,
+    cancel_watcher: Option<tokio::task::JoinHandle<()>>,
+) -> anyhow::Result<()> {
+    if let Some(cancel_watcher) = cancel_watcher {
+        cancel_watcher.abort();
+    }
+    connection_manager
+        .release_session(&session_id.to_string())
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
 struct StreamingExecutionRequest {
     state: GlobalDbState,
     config: DbConnectionConfig,
@@ -1319,6 +1519,9 @@ enum StreamingExecutionOutcome {
     Error,
     Cancelled,
 }
+
+/// 请求驱动取消后等待语句自行返回的上限；超时则直接放弃执行 future 并关闭会话。
+const DRIVER_CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 impl StreamingExecutionRequest {
     async fn run(mut self) -> Vec<SchemaInvalidationScope> {
@@ -1380,11 +1583,43 @@ impl StreamingExecutionRequest {
         let mut had_error_progress = false;
         let mut driver_progress_open = true;
 
+        let mut cancel_request_sent = false;
+        let mut driver_cancel_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
         loop {
             tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => {
+                _ = cancellation.cancelled(), if !cancel_request_sent => {
+                    // 先请求驱动中断当前语句（pg_cancel_backend / KILL QUERY）；
+                    // 驱动不支持或请求失败时回退为直接放弃执行 future 并关闭会话。
+                    cancel_request_sent = true;
+                    let session = self.state.connection_manager.find_session(&session_id).await;
+                    let driver_cancelled = match session {
+                        Some(session) => session.cancel_running_statement().await.is_ok(),
+                        None => false,
+                    };
+                    if !driver_cancelled {
+                        outcome = StreamingExecutionOutcome::Cancelled;
+                        break;
+                    }
+                    // 取消请求已发出但语句没有及时返回时，不再无限等待。
+                    driver_cancel_deadline = Some(Box::pin(tokio::time::sleep(DRIVER_CANCEL_GRACE)));
+                }
+                _ = async {
+                    match driver_cancel_deadline.as_mut() {
+                        Some(deadline) => deadline.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
                     outcome = StreamingExecutionOutcome::Cancelled;
+                    break;
+                }
+                result = &mut execution => {
+                    outcome = if result.is_err() || had_error_progress {
+                        StreamingExecutionOutcome::Error
+                    } else {
+                        StreamingExecutionOutcome::Success
+                    };
+                    exec_result = Some(result);
                     break;
                 }
                 progress = driver_rx.recv(), if driver_progress_open => {
@@ -1410,15 +1645,6 @@ impl StreamingExecutionRequest {
                             break;
                         }
                     }
-                }
-                result = &mut execution => {
-                    outcome = if result.is_err() || had_error_progress {
-                        StreamingExecutionOutcome::Error
-                    } else {
-                        StreamingExecutionOutcome::Success
-                    };
-                    exec_result = Some(result);
-                    break;
                 }
             }
         }
@@ -3976,6 +4202,26 @@ impl GlobalDbState {
         })
     }
 
+    /// 令牌触发时请求该会话的驱动中断当前语句。
+    ///
+    /// 导入/导出期间连接被任务独占，取消只能走 [`CancelHandle`]；任务结束后
+    /// 调用方 `abort` 本 watcher，避免它悬挂到会话归还之后。
+    fn spawn_cancel_watcher(
+        connection_manager: &ConnectionManager,
+        session_id: String,
+        cancellation: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let connection_manager = connection_manager.clone();
+        tokio::spawn(async move {
+            cancellation.cancelled().await;
+            if let Some(session) = connection_manager.find_session(&session_id).await {
+                if let Err(error) = session.cancel_running_statement().await {
+                    debug!("Driver-level cancel for session {session_id} failed: {error}");
+                }
+            }
+        })
+    }
+
     async fn export_data_with_progress_on_tokio(
         &self,
         request: ExportProgressRequest,
@@ -4000,7 +4246,18 @@ impl GlobalDbState {
             .create_session(db_config.clone(), &self.db_manager)
             .await?;
 
-        let result = {
+        // 取消令牌触发时请求驱动中断当前语句，而不是等语句自然结束。
+        // 守卫保证 watcher 中止与会话归还一定会发生：正常结束时同步执行，
+        // 导出 future 被 drop（UI 关闭、任务被取消）时作为独立任务提交。
+        let cancel_watcher = request.config.cancellation.clone().map(|token| {
+            Self::spawn_cancel_watcher(&self.connection_manager, session_id.clone(), token)
+        });
+        let export_session = ExportSessionGuard::new(
+            self.connection_manager.clone(),
+            session_id.clone(),
+            cancel_watcher,
+        );
+        let mut result = {
             let mut guard = self
                 .connection_manager
                 .get_session_connection(&session_id)
@@ -4013,11 +4270,20 @@ impl GlobalDbState {
                 .await
                 .map_err(|error| anyhow::anyhow!("{}", error))
         };
-
-        self.connection_manager
-            .release_session(&session_id)
-            .await
-            .map_err(|error| anyhow::anyhow!("{}", error))?;
+        // 归还会话属于清理步骤：失败只记录告警，不得覆盖导出的主结果。
+        if let Err(cleanup_error) = export_session.finish().await {
+            match &mut result {
+                Ok(result) => {
+                    result
+                        .cleanup
+                        .warning(format!("release session failed: {cleanup_error}"));
+                }
+                Err(error) => {
+                    *error =
+                        anyhow::anyhow!("{error} (release session also failed: {cleanup_error})");
+                }
+            }
+        }
 
         result
     }
@@ -4070,7 +4336,11 @@ impl GlobalDbState {
             .create_session(db_config.clone(), &self.db_manager)
             .await?;
 
-        let result = {
+        // 取消令牌触发时请求驱动中断当前语句，而不是等语句自然结束。
+        let cancel_watcher = request.config.cancellation.clone().map(|token| {
+            Self::spawn_cancel_watcher(&self.connection_manager, session_id.clone(), token)
+        });
+        let mut result = {
             let mut guard = self
                 .connection_manager
                 .get_session_connection(&session_id)
@@ -4089,11 +4359,24 @@ impl GlobalDbState {
                 .await
                 .map_err(|error| anyhow::anyhow!("{}", error))
         };
+        if let Some(cancel_watcher) = cancel_watcher {
+            cancel_watcher.abort();
+        }
 
-        self.connection_manager
-            .release_session(&session_id)
-            .await
-            .map_err(|error| anyhow::anyhow!("{}", error))?;
+        // 归还会话属于清理步骤：失败只记录告警，不得覆盖导入的主结果。
+        if let Err(cleanup_error) = self.connection_manager.release_session(&session_id).await {
+            match &mut result {
+                Ok(result) => {
+                    result
+                        .cleanup
+                        .warning(format!("release session failed: {cleanup_error}"));
+                }
+                Err(error) => {
+                    *error =
+                        anyhow::anyhow!("{error} (release session also failed: {cleanup_error})");
+                }
+            }
+        }
 
         result
     }
@@ -4645,6 +4928,7 @@ impl Global for GlobalDbState {}
 
 mod tests {
     use super::*;
+    use crate::compare::SnapshotSessionGuard;
     use crate::connection::DbConnection;
     use crate::executor::{ExecOptions, ExecResult, SqlErrorInfo, SqlSource};
     use crate::ipc::{IpcDriverManifest, IpcDriverRegistry};
@@ -5221,6 +5505,7 @@ mod tests {
                 rows_imported: 0,
                 errors: Vec::new(),
                 elapsed_ms: 0,
+                ..Default::default()
             })
         }
 
@@ -5232,10 +5517,7 @@ mod tests {
         ) -> anyhow::Result<ExportResult> {
             Ok(ExportResult {
                 success: true,
-                errors: Vec::new(),
-                output: String::new(),
-                rows_exported: 0,
-                elapsed_ms: 0,
+                ..Default::default()
             })
         }
     }
@@ -6074,6 +6356,272 @@ mod tests {
                 session_id.to_string(),
                 false,
             )));
+    }
+
+    /// guard 随 future 被 drop（任务取消）时必须自动结清 claim，否则 pinned
+    /// session 永远不会被空闲回收；而 `release_session` 先于 guard drop 时（所有
+    /// 现有调用点的顺序）不能重复结清。
+    #[tokio::test]
+    async fn session_guard_settles_claim_on_drop_and_on_explicit_release() {
+        let manager = ConnectionManager::new();
+        let config = test_config("guard-conn");
+        let session_id = "guard-conn:session:1";
+        insert_test_session(
+            &manager,
+            &config,
+            session_id,
+            MockConnection::new(config.clone(), true),
+        )
+        .await;
+        let session = manager.find_session(session_id).await.unwrap();
+
+        // 取消路径：future 连同 guard 一起被 drop，没有人调用 release_session。
+        {
+            let guard = manager.get_session_connection(session_id).await.unwrap();
+            assert_eq!(1, session.state().in_flight);
+            drop(guard);
+            assert_eq!(
+                0,
+                session.state().in_flight,
+                "dropped guard leaked the session claim"
+            );
+            assert!(!session.in_use());
+        }
+
+        // 常规路径（所有调用点的顺序）：先 drop guard 再 release_session，不得重复结清。
+        {
+            let _guard = manager.get_session_connection(session_id).await.unwrap();
+            assert_eq!(1, session.state().in_flight);
+        }
+        assert_eq!(0, session.state().in_flight);
+        manager.release_session(session_id).await.unwrap();
+        assert_eq!(
+            0,
+            session.state().in_flight,
+            "release underflowed the counter"
+        );
+
+        // 没有存活 guard 的会话仍按通用 claim 释放。
+        session.mark_in_use();
+        manager.release_session(session_id).await.unwrap();
+        assert_eq!(0, session.state().in_flight);
+    }
+
+    /// 排队等待连接锁时被取消：claim 必须由 `PendingSessionClaim` 结清。
+    #[tokio::test]
+    async fn cancelled_lock_wait_releases_session_claim() {
+        let manager = ConnectionManager::new();
+        let config = test_config("guard-wait-conn");
+        let session_id = "guard-wait-conn:session:1";
+        insert_test_session(
+            &manager,
+            &config,
+            session_id,
+            MockConnection::new(config.clone(), true),
+        )
+        .await;
+        let session = manager.find_session(session_id).await.unwrap();
+
+        let holder = manager.get_session_connection(session_id).await.unwrap();
+        let mut waiter = Box::pin(manager.get_session_connection(session_id));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), waiter.as_mut())
+                .await
+                .is_err(),
+            "the waiter must be queued behind the lock holder"
+        );
+        assert_eq!(2, session.state().in_flight);
+
+        drop(waiter);
+        assert_eq!(
+            1,
+            session.state().in_flight,
+            "a cancelled lock wait leaked its claim"
+        );
+        drop(holder);
+        assert_eq!(0, session.state().in_flight);
+    }
+
+    /// 数据比较的快照会话守卫被 drop（UI 取消）后，必须异步回滚并关闭会话，
+    /// 不能把只读事务和 pinned 会话留在池里。
+    #[tokio::test]
+    async fn dropped_snapshot_session_guard_rolls_back_and_closes_session() {
+        let mut state = GlobalDbState::new();
+        let config = test_config("snapshot-conn");
+        state.register_connection(config.clone());
+        let executed = Arc::new(StdMutex::new(Vec::new()));
+        let session_id = "snapshot-conn:session:snap";
+        insert_test_session(
+            &state.connection_manager,
+            &config,
+            session_id,
+            MockConnection::with_executed_sql(config.clone(), executed.clone()),
+        )
+        .await;
+
+        let mut guard = SnapshotSessionGuard::new(state.clone(), session_id.to_string());
+        guard.mark_transaction_begun();
+        drop(guard);
+
+        // Drop 只提交清理任务；等它跑完。
+        let deadline = Duration::from_secs(5);
+        let start = Instant::now();
+        while state
+            .connection_manager
+            .find_session(session_id)
+            .await
+            .is_some()
+        {
+            assert!(
+                start.elapsed() < deadline,
+                "dropped guard did not close the snapshot session"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let executed = executed.lock().unwrap().clone();
+        assert_eq!(
+            executed,
+            vec!["ROLLBACK".to_string()],
+            "the dropped snapshot must be rolled back exactly once"
+        );
+    }
+
+    /// 导出 future 被 drop：守卫必须把会话归还，watcher 必须被中止。
+    #[tokio::test]
+    async fn dropped_export_session_guard_releases_session_and_stops_watcher() {
+        let manager = ConnectionManager::new();
+        let config = test_config("export-guard-drop");
+        let session_id = "export-guard-drop:session:1";
+        insert_test_session(
+            &manager,
+            &config,
+            session_id,
+            MockConnection::new(config.clone(), true),
+        )
+        .await;
+        let session = manager.find_session(session_id).await.unwrap();
+        let connection_guard = manager.get_session_connection(session_id).await.unwrap();
+        assert!(
+            session.in_use(),
+            "the export holds the session while running"
+        );
+
+        let watcher_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let watcher_flag = watcher_running.clone();
+        let watcher = tokio::spawn(async move {
+            // 被中止时 `watcher_flag` 不会被置回 false，所以这里只需要永远等下去。
+            std::future::pending::<()>().await;
+            watcher_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        let export_session =
+            ExportSessionGuard::new(manager.clone(), session_id.to_string(), Some(watcher));
+        drop(export_session);
+        drop(connection_guard);
+
+        // 导出会话（`create_session` 创建，归还后留在池里）释放后仍在池中，
+        // 但占用必须结清，否则空闲回收永远不会回收它。
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.in_use() {
+            assert!(
+                Instant::now() < deadline,
+                "dropped export guard did not release the session claim"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            watcher_running.load(std::sync::atomic::Ordering::SeqCst),
+            "the cancel watcher must be aborted, not run to completion"
+        );
+    }
+
+    /// 守卫正常 `finish` 时同步归还，不触发 drop 清理。
+    #[tokio::test]
+    async fn finished_export_session_guard_releases_session_once() {
+        let manager = ConnectionManager::new();
+        let config = test_config("export-guard-finish");
+        let session_id = "export-guard-finish:session:1";
+        insert_test_session(
+            &manager,
+            &config,
+            session_id,
+            MockConnection::new(config.clone(), true),
+        )
+        .await;
+
+        let session = manager
+            .find_session(session_id)
+            .await
+            .expect("the export session is pooled");
+        let export_session = ExportSessionGuard::new(manager.clone(), session_id.to_string(), None);
+        export_session.finish().await.unwrap();
+
+        assert!(
+            !session.in_use(),
+            "finish must settle the session claim synchronously"
+        );
+        assert!(
+            manager.find_session(session_id).await.is_some(),
+            "an export session returns to the pool instead of being closed"
+        );
+    }
+
+    /// 守卫正常 `finish` 时同步回滚并关闭，且不会再次触发 drop 清理。
+    #[tokio::test]
+    async fn finished_snapshot_session_guard_cleans_up_once() {
+        let mut state = GlobalDbState::new();
+        let config = test_config("snapshot-finish");
+        state.register_connection(config.clone());
+        let executed = Arc::new(StdMutex::new(Vec::new()));
+        let session_id = "snapshot-finish:session:snap";
+        insert_test_session(
+            &state.connection_manager,
+            &config,
+            session_id,
+            MockConnection::with_executed_sql(config.clone(), executed.clone()),
+        )
+        .await;
+
+        let mut guard = SnapshotSessionGuard::new(state.clone(), session_id.to_string());
+        guard.mark_transaction_begun();
+        guard.finish().await.unwrap();
+
+        assert!(
+            state
+                .connection_manager
+                .find_session(session_id)
+                .await
+                .is_none(),
+            "finish must close the session synchronously"
+        );
+        assert_eq!(
+            executed.lock().unwrap().clone(),
+            vec!["ROLLBACK".to_string()]
+        );
+    }
+
+    /// 事务尚未开启时（BEGIN 失败），清理只关闭会话，不发送 ROLLBACK。
+    #[tokio::test]
+    async fn snapshot_session_guard_skips_rollback_before_transaction_begins() {
+        let mut state = GlobalDbState::new();
+        let config = test_config("snapshot-begin-fail");
+        state.register_connection(config.clone());
+        let executed = Arc::new(StdMutex::new(Vec::new()));
+        let session_id = "snapshot-begin-fail:session:snap";
+        insert_test_session(
+            &state.connection_manager,
+            &config,
+            session_id,
+            MockConnection::with_executed_sql(config.clone(), executed.clone()),
+        )
+        .await;
+
+        let guard = SnapshotSessionGuard::new(state.clone(), session_id.to_string());
+        guard.finish().await.unwrap();
+
+        assert!(
+            executed.lock().unwrap().is_empty(),
+            "no ROLLBACK may be sent when BEGIN never succeeded"
+        );
     }
 
     /// 一个 session 正在执行时，另一个 session 仍必须能拿到自己的连接。
@@ -7302,11 +7850,7 @@ mod tests {
             created_configs.lock().unwrap().len(),
             "死连接应就地重连一次（首次建连 + 重连）"
         );
-        assert_eq!(
-            1,
-            results.len(),
-            "重放后应返回新连接上的执行结果"
-        );
+        assert_eq!(1, results.len(), "重放后应返回新连接上的执行结果");
         assert!(!results[0].is_error(), "重放应在新活连接上成功");
     }
 
@@ -7328,13 +7872,14 @@ mod tests {
         let session_id = format!("{}:session:1", config.id);
         {
             let mut sessions = state.connection_manager.sessions.write().await;
-            sessions.entry(config.id.clone()).or_default().push(Arc::new(
-                ConnectionSession::new(
+            sessions
+                .entry(config.id.clone())
+                .or_default()
+                .push(Arc::new(ConnectionSession::new(
                     Box::new(MockConnection::new(config.clone(), false)),
                     session_id.clone(),
                     false,
-                ),
-            ));
+                )));
         }
         assert_eq!(
             SessionLiveness::Dead,
@@ -7348,13 +7893,14 @@ mod tests {
         let live_session_id = format!("{}:session:1", config_live.id);
         {
             let mut sessions = state.connection_manager.sessions.write().await;
-            sessions.entry(config_live.id.clone()).or_default().push(Arc::new(
-                ConnectionSession::new(
+            sessions
+                .entry(config_live.id.clone())
+                .or_default()
+                .push(Arc::new(ConnectionSession::new(
                     Box::new(MockConnection::new(config_live.clone(), true)),
                     live_session_id.clone(),
                     false,
-                ),
-            ));
+                )));
         }
         assert_eq!(
             SessionLiveness::Alive,
@@ -7373,20 +7919,21 @@ mod tests {
         let config = test_config("reconnect-bare-closed");
         state.register_connection(config.clone());
         let created_configs = Arc::new(StdMutex::new(Vec::new()));
-        state.db_manager.postgresql = Arc::new(SlowOpenPlugin::recording_postgres(
-            Arc::clone(&created_configs),
-        ));
+        state.db_manager.postgresql = Arc::new(SlowOpenPlugin::recording_postgres(Arc::clone(
+            &created_configs,
+        )));
         // 手插 unhealthy 死连接（ping 会失败）：断连的真实形态。
         let session_id = format!("{}:session:1", config.id);
         {
             let mut sessions = state.connection_manager.sessions.write().await;
-            sessions.entry(config.id.clone()).or_default().push(Arc::new(
-                ConnectionSession::new(
+            sessions
+                .entry(config.id.clone())
+                .or_default()
+                .push(Arc::new(ConnectionSession::new(
                     Box::new(MockConnection::new(config.clone(), false)),
                     session_id.clone(),
                     false,
-                ),
-            ));
+                )));
         }
 
         let results = state
@@ -7420,19 +7967,20 @@ mod tests {
         let config = test_config("reconnect-flag-off");
         state.register_connection(config.clone());
         let created_configs = Arc::new(StdMutex::new(Vec::new()));
-        state.db_manager.postgresql = Arc::new(SlowOpenPlugin::recording_postgres(
-            Arc::clone(&created_configs),
-        ));
+        state.db_manager.postgresql = Arc::new(SlowOpenPlugin::recording_postgres(Arc::clone(
+            &created_configs,
+        )));
         let session_id = format!("{}:session:1", config.id);
         {
             let mut sessions = state.connection_manager.sessions.write().await;
-            sessions.entry(config.id.clone()).or_default().push(Arc::new(
-                ConnectionSession::new(
+            sessions
+                .entry(config.id.clone())
+                .or_default()
+                .push(Arc::new(ConnectionSession::new(
                     Box::new(MockConnection::new(config.clone(), false)),
                     session_id.clone(),
                     false,
-                ),
-            ));
+                )));
         }
 
         let results = state

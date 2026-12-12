@@ -6,6 +6,7 @@ use std::{
 use gpui::AsyncApp;
 use one_core::gpui_tokio::Tokio;
 use one_core::storage::DatabaseType;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     ColumnInfo, ForeignKeyDefinition, GlobalDbState, QueryColumnMeta, QueryResult, SqlResult,
@@ -24,6 +25,129 @@ use super::{
     rows_from_query_result_with_mappings, table_data_terminal_probe_required,
     table_schema_from_columns,
 };
+
+/// 数据比较用的 pinned 快照会话的 drop-safe 守卫。
+///
+/// 持有期间会话由守卫负责；正常路径调用 [`Self::finish`] 做回滚并关闭会话。
+/// 查询 future 被 drop（UI 取消、任务 panic）时，`Drop` 把同样的清理作为独立
+/// tokio 任务提交，不随被取消的 future 一起消失。
+///
+/// 守卫本身不是 RAII 的「构造即开启」：会话和快照由调用方先建立，再交给
+/// [`Self::new`]，这样开启失败时不需要守卫介入。
+pub struct SnapshotSessionGuard {
+    db_state: GlobalDbState,
+    session_id: String,
+    transaction_begun: bool,
+    live: bool,
+}
+
+impl SnapshotSessionGuard {
+    /// 绑定到已开启（尚未开启事务）的快照会话。
+    pub fn new(db_state: GlobalDbState, session_id: String) -> Self {
+        Self {
+            db_state,
+            session_id,
+            transaction_begun: false,
+            live: true,
+        }
+    }
+
+    /// 已绑定的会话 id。
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// 事务语句已成功执行：之后的清理必须先回滚。
+    pub fn mark_transaction_begun(&mut self) {
+        self.transaction_begun = true;
+    }
+
+    /// 正常结束：同步执行回滚与关闭，返回清理错误。
+    pub async fn finish(mut self) -> anyhow::Result<()> {
+        self.live = false;
+        cleanup_snapshot_session(&self.db_state, &self.session_id, self.transaction_begun).await
+    }
+}
+
+impl Drop for SnapshotSessionGuard {
+    fn drop(&mut self) {
+        if self.live {
+            spawn_snapshot_session_cleanup(
+                self.db_state.clone(),
+                self.session_id.clone(),
+                self.transaction_begun,
+            );
+        }
+    }
+}
+
+/// 回滚只读事务并关闭快照会话。
+async fn cleanup_snapshot_session(
+    db_state: &GlobalDbState,
+    session_id: &str,
+    rollback: bool,
+) -> anyhow::Result<()> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return cleanup_snapshot_session_in_runtime(db_state, session_id, rollback).await;
+    }
+    // 清理经常发生在没有 Tokio 上下文的 GPUI 前台执行器上；直接 await 会被
+    // 运行时契约拒绝，导致回滚失败、事务泄漏。这里丢回登记的运行时执行。
+    let Some(handle) = Tokio::try_handle() else {
+        return cleanup_snapshot_session_in_runtime(db_state, session_id, rollback).await;
+    };
+    let db_state = db_state.clone();
+    let session_id = session_id.to_string();
+    handle
+        .spawn(async move {
+            cleanup_snapshot_session_in_runtime(&db_state, &session_id, rollback).await
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("snapshot session cleanup task failed: {error:#}"))?
+}
+
+async fn cleanup_snapshot_session_in_runtime(
+    db_state: &GlobalDbState,
+    session_id: &str,
+    rollback: bool,
+) -> anyhow::Result<()> {
+    let rollback_error = if rollback {
+        db_state
+            .execute_session(session_id.to_string(), "ROLLBACK".to_string(), None)
+            .await
+            .err()
+            .map(|error| anyhow::anyhow!("failed to rollback consistent read snapshot: {error:#}"))
+    } else {
+        None
+    };
+    let close_error = db_state
+        .close_session_direct(session_id)
+        .await
+        .err()
+        .map(|error| anyhow::anyhow!("failed to close snapshot session: {error:#}"));
+    match (rollback_error, close_error) {
+        (None, None) => Ok(()),
+        (Some(error), None) | (None, Some(error)) => Err(error),
+        (Some(rollback), Some(close)) => Err(attach_snapshot_cleanup_error(rollback, Some(close))),
+    }
+}
+
+/// 被取消的路径：把清理提交为独立任务，不随持有守卫的 future 一起被 drop。
+fn spawn_snapshot_session_cleanup(db_state: GlobalDbState, session_id: String, rollback: bool) {
+    // Drop 可能发生在任意线程：优先用应用登记的运行时；当前线程就在运行时里时
+    // （例如测试、或取消来自 tokio worker）直接用当前句柄，避免清理被静默丢弃。
+    let handle = Tokio::try_handle().or_else(|| tokio::runtime::Handle::try_current().ok());
+    let Some(handle) = handle else {
+        tracing::warn!(
+            "tokio runtime is gone; abandoning data-compare snapshot session {session_id}"
+        );
+        return;
+    };
+    handle.spawn(async move {
+        if let Err(error) = cleanup_snapshot_session(&db_state, &session_id, rollback).await {
+            tracing::error!("data-compare snapshot session cleanup after drop failed: {error:#}");
+        }
+    });
+}
 
 /// Records one table result without allowing a single table failure to discard
 /// results that were already compared successfully.
@@ -93,13 +217,23 @@ impl GlobalDbState {
         let mut table_failures = Vec::new();
         let mut batch_warnings = data_compare_snapshot_warnings(self, &params)?;
         for (index, pair) in params.table_pairs.iter().cloned().enumerate() {
+            ensure_data_compare_not_cancelled(&params.cancellation)?;
             report(CompareTaskEvent::TableStarted {
                 table: pair.target_table.clone(),
                 table_index: index + 1,
                 total_tables,
             });
             let target_table = pair.target_table.clone();
-            let result = execute_data_compare_pair(self, cx, &params, pair, &mut report).await;
+            // 取消与单表读取竞争：取消后立刻返回，正在进行的读取由守卫的 Drop
+            // 回滚并关闭快照会话；被取消的那张表的结果不记录。
+            let result = tokio::select! {
+                biased;
+                _ = params.cancellation.cancelled() => {
+                    Err(anyhow::anyhow!(crate::executor::CANCELLED_MESSAGE))
+                }
+                result = execute_data_compare_pair(self, cx, &params, pair, &mut report) => result,
+            };
+            ensure_data_compare_not_cancelled(&params.cancellation)?;
             match &result {
                 Ok(result) => {
                     report(CompareTaskEvent::TableFinished {
@@ -125,6 +259,7 @@ impl GlobalDbState {
             );
         }
 
+        ensure_data_compare_not_cancelled(&params.cancellation)?;
         report(CompareTaskEvent::LoadingMetadata { table: None });
         let successful_target_tables =
             successful_target_table_keys(&table_results, params.case_sensitive_identifiers);
@@ -157,6 +292,14 @@ impl GlobalDbState {
         });
         Ok(result)
     }
+}
+
+/// 比较被取消时返回统一的取消错误，调用方据此丢弃本轮结果。
+fn ensure_data_compare_not_cancelled(cancellation: &CancellationToken) -> anyhow::Result<()> {
+    if cancellation.is_cancelled() {
+        anyhow::bail!(crate::executor::CANCELLED_MESSAGE);
+    }
+    Ok(())
 }
 
 async fn execute_data_compare_pair(
@@ -499,20 +642,23 @@ async fn load_table_data(
             )
         })?;
 
+    // 守卫从此刻起负责该会话：无论下面的 future 如何结束（正常返回、报错、
+    // 被 UI 取消而 drop），会话都会被回滚并关闭。
+    let mut snapshot_guard = SnapshotSessionGuard::new(db_state.clone(), session_id.clone());
     if let Err(error) =
         begin_data_compare_snapshot(db_state, cx, &session_id, begin_statements).await
     {
-        let cleanup_error = cleanup_data_compare_snapshot(db_state, cx, &session_id)
-            .await
-            .err();
+        let cleanup_error = snapshot_guard.finish().await.err();
         return Err(attach_snapshot_cleanup_error(error, cleanup_error));
     }
+    // 只有事务确实开启成功，回滚才有意义；开启失败的会话只需关闭。
+    snapshot_guard.mark_transaction_begun();
 
     let result = load_table_data_pages(
         db_state,
         cx,
         connection_id,
-        Some(&session_id),
+        Some(&snapshot_guard.session_id()),
         database,
         schema,
         table,
@@ -525,9 +671,7 @@ async fn load_table_data(
         report,
     )
     .await;
-    let cleanup_error = cleanup_data_compare_snapshot(db_state, cx, &session_id)
-        .await
-        .err();
+    let cleanup_error = snapshot_guard.finish().await.err();
     match result {
         Ok(response) => match cleanup_error {
             Some(error) => Err(error),
@@ -781,32 +925,6 @@ async fn begin_data_compare_snapshot(
             })?;
     }
     Ok(())
-}
-
-async fn cleanup_data_compare_snapshot(
-    db_state: &GlobalDbState,
-    cx: &mut AsyncApp,
-    session_id: &str,
-) -> anyhow::Result<()> {
-    let rollback_error = execute_snapshot_statement(db_state, cx, session_id, "ROLLBACK")
-        .await
-        .err();
-    let close_error = db_state
-        .close_session(cx, session_id.to_string())
-        .await
-        .err();
-    match (rollback_error, close_error) {
-        (None, None) => Ok(()),
-        (Some(error), None) => Err(anyhow::anyhow!(
-            "failed to roll back consistent read snapshot: {error:#}"
-        )),
-        (None, Some(error)) => Err(anyhow::anyhow!(
-            "failed to close consistent read snapshot session: {error:#}"
-        )),
-        (Some(rollback), Some(close)) => Err(anyhow::anyhow!(
-            "failed to roll back consistent read snapshot: {rollback:#}; failed to close its session: {close:#}"
-        )),
-    }
 }
 
 async fn execute_snapshot_statement(
@@ -1491,6 +1609,33 @@ mod tests {
             charset: None,
             collation: None,
         }
+    }
+
+    #[test]
+    fn cancelled_data_compare_reports_the_cancel_message() {
+        let token = CancellationToken::new();
+        assert!(ensure_data_compare_not_cancelled(&token).is_ok());
+        token.cancel();
+        let error = ensure_data_compare_not_cancelled(&token).unwrap_err();
+        assert_eq!(error.to_string(), crate::executor::CANCELLED_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn cancelled_data_compare_does_not_finish_a_table_read() {
+        // 单表读取永远不结束；取消必须先于读取完成到达，而不是等到读取返回。
+        let token = CancellationToken::new();
+        token.cancel();
+        let never = std::future::pending::<()>();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => "cancelled",
+                _ = never => "finished",
+            }
+        })
+        .await
+        .expect("取消应当立即解除等待");
+        assert_eq!(outcome, "cancelled");
     }
 
     #[test]

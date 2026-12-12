@@ -17,6 +17,9 @@ const SQL_EXPORT_PAGE_SIZE: usize = 1000;
 /// 就先落一条语句，避免一批数据在内存里无限膨胀。
 const MAX_INSERT_STATEMENT_BYTES: usize = 4 * 1024 * 1024;
 
+/// 导出在分页边界被取消时返回的错误消息；调用方据此停止后续表而不是当作失败。
+pub(super) const EXPORT_CANCELLED_MESSAGE: &str = "Execution cancelled";
+
 pub(super) async fn export_table_data_in_pages(
     plugin: &dyn DatabasePlugin,
     connection: &dyn DbConnection,
@@ -92,6 +95,13 @@ pub(super) async fn export_table_data_in_pages(
         .unwrap_or(connection);
 
     loop {
+        if config
+            .cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            return Err(anyhow::anyhow!(EXPORT_CANCELLED_MESSAGE));
+        }
         let Some(page_limit) = next_export_page_limit(remaining, rows_per_statement) else {
             break;
         };

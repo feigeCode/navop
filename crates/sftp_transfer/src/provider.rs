@@ -91,6 +91,10 @@ impl SftpTransferProvider for RusshSftpTransferProvider {
             "starting remote file upload"
         );
 
+        // 覆盖确认必须在传输开始前交给后端；FTP 等不能原子替换的后端据此决定
+        // 是否允许覆盖已存在的目标。能原子替换的后端忽略该标记。
+        client.set_overwrite_confirmed(execution.overwrite_confirmed);
+
         if execution.is_dir {
             client
                 .upload_dir_with_progress(

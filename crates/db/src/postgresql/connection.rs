@@ -18,8 +18,10 @@ use tokio_postgres::{Client, Config, NoTls, Row, Statement, config::SslMode};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{debug, error, info, warn};
 
-use crate::connection::{DbConnection, DbError, StreamingProgress};
-use crate::executor::{ExecOptions, ExecResult, QueryResult, SqlErrorInfo, SqlResult, SqlSource};
+use crate::connection::{CancelHandle, DbConnection, DbError, StreamingProgress};
+use crate::executor::{
+    CANCELLED_MESSAGE, ExecOptions, ExecResult, QueryResult, SqlErrorInfo, SqlResult, SqlSource,
+};
 use crate::rustls_provider::ensure_rustls_crypto_provider;
 use crate::ssh_tunnel::resolve_connection_target;
 use crate::{DatabasePlugin, format_message, truncate_str};
@@ -420,7 +422,44 @@ impl ServerCertVerifier for PostgresServerCertVerifier {
 pub struct PostgresDbConnection {
     config: DbConnectionConfig,
     client: Arc<Mutex<Option<Client>>>,
+    /// 当前会话的取消状态（取消令牌 + TLS 配置快照）；`cancel_current_operation`
+    /// 用它让服务端中断正在执行的语句，而不必断开整条会话，也不需要连接锁。
+    cancel: Arc<PostgresCancelState>,
     tunnel: Option<TunnelGuard>,
+}
+
+/// `cancel_current_operation` 所需的全部共享状态。
+///
+/// 执行中的语句持有连接的独占借用；取消路径只拿得到这里的一份 `Arc`。
+#[derive(Default)]
+struct PostgresCancelState {
+    cancel_token: Mutex<Option<tokio_postgres::CancelToken>>,
+    /// 建立取消连接所需的 TLS 配置快照；`connect` 时写入。
+    config: Mutex<Option<(SslMode, Option<MakeRustlsConnect>)>>,
+}
+
+impl PostgresCancelState {
+    /// 让服务端中断当前语句；取消请求走独立连接，必须与主连接使用相同的 TLS 模式。
+    async fn cancel(&self) -> Result<(), DbError> {
+        let token = self.cancel_token.lock().await.clone();
+        let Some(token) = token else {
+            return Err(DbError::NotConnected);
+        };
+        let Some((ssl_mode, tls_connector)) = self.config.lock().await.clone() else {
+            return Err(DbError::NotConnected);
+        };
+        match (ssl_mode, tls_connector) {
+            (SslMode::Disable, _) => token.cancel_query(NoTls).await.map_err(|error| {
+                DbError::query(PostgresDbConnection::postgres_error_message(&error))
+            }),
+            (_, Some(tls_connector)) => token.cancel_query(tls_connector).await.map_err(|error| {
+                DbError::query(PostgresDbConnection::postgres_error_message(&error))
+            }),
+            (_, None) => Err(DbError::Internal(
+                "TLS config for cancelling the running statement is unavailable".to_string(),
+            )),
+        }
+    }
 }
 
 impl PostgresDbConnection {
@@ -435,6 +474,7 @@ impl PostgresDbConnection {
         Self {
             config,
             client: Arc::new(Mutex::new(None)),
+            cancel: Arc::new(PostgresCancelState::default()),
             tunnel: None,
         }
     }
@@ -655,6 +695,22 @@ impl PostgresDbConnection {
         }
     }
 
+    /// 取消信号触发时，在语句边界插入一条取消结果并停止执行后续语句。
+    fn cancelled_before_statement(sql: &str) -> SqlResult {
+        debug!("[PostgreSQL] Execution cancelled before statement: {}", sql);
+        SqlResult::Error(SqlErrorInfo {
+            sql: sql.to_string(),
+            message: CANCELLED_MESSAGE.to_string(),
+        })
+    }
+
+    fn is_cancelled(options: &ExecOptions) -> bool {
+        options
+            .cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+    }
+
     fn build_exec_result(sql: String, rows_affected: u64, elapsed_ms: u128) -> SqlResult {
         let message = format_message(&sql, rows_affected);
         SqlResult::Exec(ExecResult {
@@ -800,6 +856,36 @@ impl PostgresDbConnection {
         formatted
     }
 
+    /// 把解析器的全部语句收集为字符串。
+    ///
+    /// 解析失败不能被静默丢弃：漏掉一条 `INSERT` 会让导入在「完整性未知」的
+    /// 状态下继续提交，调用方会把少写的表当成成功。
+    fn collect_parsed_statements<I>(parser: I) -> Result<Vec<String>, DbError>
+    where
+        I: Iterator<Item = std::io::Result<String>>,
+    {
+        let mut statements = Vec::new();
+        for item in parser {
+            let statement = item.map_err(|error| {
+                DbError::query(format!(
+                    "Failed to parse SQL script: {}",
+                    Self::parser_error_message(&error)
+                ))
+            })?;
+            let statement = statement.trim();
+            if !statement.is_empty() {
+                statements.push(statement.to_string());
+            }
+        }
+        Ok(statements)
+    }
+
+    /// 解析器错误里可能只是 `unclosed quoted string` 一类消息；保持原文，去掉
+    /// 多余空白后写进错误结果。
+    fn parser_error_message(error: &std::io::Error) -> String {
+        error.to_string().trim().to_string()
+    }
+
     fn postgres_error_message(error: &tokio_postgres::Error) -> String {
         let Some(db_error) = error.as_db_error() else {
             return error.to_string();
@@ -941,6 +1027,18 @@ impl PostgresDbConnection {
         );
         sleep(CONNECT_RETRY_DELAY).await;
         Self::connect_with_tls(&retry_config, tls_connector).await
+    }
+}
+
+/// 脱离连接锁的取消句柄：只持有共享取消状态，不借用 [`PostgresDbConnection`]。
+struct PostgresCancelHandle {
+    cancel: Arc<PostgresCancelState>,
+}
+
+#[async_trait]
+impl CancelHandle for PostgresCancelHandle {
+    async fn cancel_current_operation(&self) -> Result<(), DbError> {
+        self.cancel.cancel().await
     }
 }
 
@@ -1109,10 +1207,21 @@ impl DbConnection for PostgresDbConnection {
             }
         };
 
+        let cancel_token = client.cancel_token();
         {
             let mut guard = self.client.lock().await;
             *guard = Some(client);
         }
+        {
+            let mut state = self.cancel.cancel_token.lock().await;
+            *state = Some(cancel_token);
+        }
+        let tls_connector = if Self::ssl_mode(&self.config) == SslMode::Disable {
+            None
+        } else {
+            Some(Self::build_tls_connector(&self.config)?)
+        };
+        *self.cancel.config.lock().await = Some((Self::ssl_mode(&self.config), tls_connector));
 
         info!(
             "[PostgreSQL] Connected successfully in {}ms (ssl_mode={:?})",
@@ -1126,6 +1235,8 @@ impl DbConnection for PostgresDbConnection {
         debug!("[PostgreSQL] Disconnecting...");
         let mut guard = self.client.lock().await;
         *guard = None;
+        *self.cancel.cancel_token.lock().await = None;
+        *self.cancel.config.lock().await = None;
         self.tunnel = None;
         info!("[PostgreSQL] Disconnected");
         Ok(())
@@ -1147,11 +1258,7 @@ impl DbConnection for PostgresDbConnection {
         let parser = plugin
             .create_parser(SqlSource::Script(script.to_string()))
             .map_err(|e| DbError::query(format!("Failed to create parser: {}", e)))?;
-        let statements: Vec<String> = parser
-            .filter_map(|r| r.ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let statements = Self::collect_parsed_statements(parser)?;
         debug!("[PostgreSQL] Split into {} statement(s)", statements.len());
         let mut results = Vec::new();
 
@@ -1169,6 +1276,10 @@ impl DbConnection for PostgresDbConnection {
                 let sql = sql.trim();
                 if sql.is_empty() {
                     continue;
+                }
+                if Self::is_cancelled(&options) {
+                    results.push(Self::cancelled_before_statement(sql).with_original_sql(sql));
+                    break;
                 }
 
                 let sql_to_execute = plugin.apply_query_max_rows(sql, options.max_rows);
@@ -1298,6 +1409,10 @@ impl DbConnection for PostgresDbConnection {
                 let sql = sql.trim();
                 if sql.is_empty() {
                     continue;
+                }
+                if Self::is_cancelled(&options) {
+                    results.push(Self::cancelled_before_statement(sql).with_original_sql(sql));
+                    break;
                 }
 
                 let sql_preview = if sql.len() > 200 {
@@ -1472,6 +1587,16 @@ impl DbConnection for PostgresDbConnection {
             results.len()
         );
         Ok(results)
+    }
+
+    async fn cancel_current_operation(&self) -> Result<(), DbError> {
+        self.cancel.cancel().await
+    }
+
+    fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle + Send + Sync>> {
+        Some(Arc::new(PostgresCancelHandle {
+            cancel: Arc::clone(&self.cancel),
+        }))
     }
 
     /// tokio-postgres 的请求通道已关 = 连接任务已退出，语句必然尚未发出。
@@ -1906,12 +2031,7 @@ impl DbConnection for PostgresDbConnection {
                 }
             }
         } else {
-            let statements: Vec<String> = parser
-                .filter_map(|r| r.ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-
+            let statements = Self::collect_parsed_statements(parser)?;
             let total = statements.len();
             debug!("[PostgreSQL] Streaming {} statement(s)", total);
 

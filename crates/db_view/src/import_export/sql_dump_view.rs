@@ -1,6 +1,6 @@
 use gpui::{
     App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, ParentElement, Render, Styled, Window, div, prelude::FluentBuilder, px,
+    IntoElement, ParentElement, Render, Styled, Task, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{
     ActiveTheme, Disableable, VirtualListScrollHandle,
@@ -25,6 +25,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 /// 「每条语句的数据行数」输入框宽度。
 const ROWS_PER_STATEMENT_INPUT_WIDTH: f32 = 120.0;
@@ -60,6 +61,11 @@ pub struct SqlDumpView {
 
     is_running: Entity<bool>,
     is_finished: Entity<bool>,
+    /// 用户已点击取消、任务尚未收尾：按钮显示「取消中…」并禁用，避免重复触发。
+    is_cancelling: Entity<bool>,
+    /// 当前转储任务与取消令牌；关窗或点击取消时先触发令牌再丢弃任务。
+    dump_task: Option<Task<()>>,
+    cancellation: Option<CancellationToken>,
     start_time: Option<Instant>,
 
     focus_handle: FocusHandle,
@@ -88,35 +94,47 @@ impl SqlDumpView {
         } else {
             1
         };
-        cx.new(|cx| Self {
-            connection_id: params.connection_id,
-            server_info: params.server_info,
-            database: params.database,
-            schema: params.schema,
-            table: params.table,
-            output_path: params.output_path,
-            mode: params.mode,
-            supports_multi_row_values,
-            rows_per_statement: cx.new(|cx| {
-                InputState::new(window, cx).default_value(rows_per_statement.to_string())
-            }),
-            drop_tables: false,
+        let view = cx.new(|cx| {
+            let view = Self {
+                connection_id: params.connection_id,
+                server_info: params.server_info,
+                database: params.database,
+                schema: params.schema,
+                table: params.table,
+                output_path: params.output_path,
+                mode: params.mode,
+                supports_multi_row_values,
+                rows_per_statement: cx.new(|cx| {
+                    InputState::new(window, cx).default_value(rows_per_statement.to_string())
+                }),
+                drop_tables: false,
 
-            logs: cx.new(|_| Vec::new()),
-            scroll_handle: VirtualListScrollHandle::new(),
+                logs: cx.new(|_| Vec::new()),
+                scroll_handle: VirtualListScrollHandle::new(),
 
-            processed_records: cx.new(|_| 0),
-            error_count: cx.new(|_| 0),
-            transferred_records: cx.new(|_| 0),
-            elapsed_time: cx.new(|_| "0.00s".to_string()),
-            progress: cx.new(|_| 0.0),
+                processed_records: cx.new(|_| 0),
+                error_count: cx.new(|_| 0),
+                transferred_records: cx.new(|_| 0),
+                elapsed_time: cx.new(|_| "0.00s".to_string()),
+                progress: cx.new(|_| 0.0),
 
-            is_running: cx.new(|_| false),
-            is_finished: cx.new(|_| false),
-            start_time: None,
+                is_running: cx.new(|_| false),
+                is_finished: cx.new(|_| false),
+                is_cancelling: cx.new(|_| false),
+                dump_task: None,
+                cancellation: None,
+                start_time: None,
 
-            focus_handle: cx.focus_handle(),
-        })
+                focus_handle: cx.focus_handle(),
+            };
+            // 弹窗被直接关闭时取消仍在运行的转储，避免任务在后台脱离界面继续执行。
+            cx.on_release(|view: &mut Self, _cx: &mut App| {
+                view.cancel_dump_on_release();
+            })
+            .detach();
+            view
+        });
+        view
     }
 
     /// 解析「每条语句的数据行数」：空白或非法输入回落到默认值，其余规整到
@@ -211,6 +229,12 @@ impl SqlDumpView {
             *f = false;
             cx.notify();
         });
+        self.is_cancelling.update(cx, |c, cx| {
+            *c = false;
+            cx.notify();
+        });
+        let cancellation = CancellationToken::new();
+        self.cancellation = Some(cancellation.clone());
 
         self.start_time = Some(Instant::now());
 
@@ -231,6 +255,7 @@ impl SqlDumpView {
         let progress = self.progress.clone();
         let is_running = self.is_running.clone();
         let is_finished = self.is_finished.clone();
+        let is_cancelling = self.is_cancelling.clone();
         let start_time = self.start_time;
 
         let now = chrono::Local::now();
@@ -243,7 +268,7 @@ impl SqlDumpView {
         );
         let full_path = output_path.join(&filename);
 
-        cx.spawn(async move |mut cx| {
+        let dump_task = cx.spawn(async move |mut cx| {
             let tables = if let Some(table) = single_table {
                 Self::add_log(
                     &cx,
@@ -345,6 +370,7 @@ impl SqlDumpView {
                 rows_per_statement,
                 drop_tables,
                 csv_config: None,
+                cancellation: Some(cancellation),
             };
 
             let global_state_clone = global_state.clone();
@@ -548,6 +574,7 @@ impl SqlDumpView {
                 _ => 0,
             };
 
+            let cancelled = matches!(&result, Ok(result) if result.cancelled);
             let _ = cx.update(|cx| {
                 is_running.update(cx, |r, cx| {
                     *r = false;
@@ -557,10 +584,29 @@ impl SqlDumpView {
                     *f = true;
                     cx.notify();
                 });
+                is_cancelling.update(cx, |c, cx| {
+                    *c = false;
+                    cx.notify();
+                });
+
+                if cancelled {
+                    logs.update(cx, |l, cx| {
+                        l.push(LogEntry {
+                            table: "".to_string(),
+                            message: format!(
+                                "Export cancelled; the file at {} is not a complete dump.",
+                                full_path.display()
+                            ),
+                        });
+                        cx.notify();
+                    });
+                }
 
                 match result {
                     Ok(result) => {
-                        if result.success {
+                        if cancelled {
+                            // 已由上面的取消日志说明文件状态，不再按「不完整」重复计数。
+                        } else if result.success {
                             if file_created {
                                 logs.update(cx, |l, cx| {
                                     l.push(LogEntry {
@@ -604,8 +650,28 @@ impl SqlDumpView {
 
                 scroll_handle.scroll_to_bottom();
             });
-        })
-        .detach();
+        });
+        self.dump_task = Some(dump_task);
+    }
+
+    /// 请求取消当前转储：触发令牌（驱动在语句边界或立刻中断）并丢弃任务句柄。
+    fn cancel_dump(&mut self, cx: &mut Context<Self>) {
+        if !*self.is_running.read(cx) || *self.is_cancelling.read(cx) {
+            return;
+        }
+        self.is_cancelling.update(cx, |c, cx| {
+            *c = true;
+            cx.notify();
+        });
+        self.cancel_dump_on_release();
+    }
+
+    /// 仅触发取消令牌：视图被释放时调用，此时无需再更新界面状态。
+    fn cancel_dump_on_release(&mut self) {
+        if let Some(cancellation) = self.cancellation.take() {
+            cancellation.cancel();
+        }
+        self.dump_task = None;
     }
 }
 
@@ -637,6 +703,9 @@ impl Clone for SqlDumpView {
             progress: self.progress.clone(),
             is_running: self.is_running.clone(),
             is_finished: self.is_finished.clone(),
+            is_cancelling: self.is_cancelling.clone(),
+            dump_task: None,
+            cancellation: self.cancellation.clone(),
             start_time: self.start_time,
             focus_handle: self.focus_handle.clone(),
         }
@@ -646,6 +715,7 @@ impl Clone for SqlDumpView {
 impl Render for SqlDumpView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_running = *self.is_running.read(cx);
+        let is_cancelling = *self.is_cancelling.read(cx);
         let is_finished = *self.is_finished.read(cx);
         let progress_value = *self.progress.read(cx);
         let processed = *self.processed_records.read(cx);
@@ -881,9 +951,15 @@ impl Render for SqlDumpView {
                     })
                     .when(is_running, |this| {
                         this.child(
-                            Button::new("running")
-                                .loading(true)
-                                .child(t!("SqlDump.exporting").to_string()),
+                            Button::new("cancel-dump")
+                                .loading(is_cancelling)
+                                .disabled(is_cancelling)
+                                .child(if is_cancelling {
+                                    t!("SqlDump.cancelling").to_string()
+                                } else {
+                                    t!("SqlDump.cancel").to_string()
+                                })
+                                .on_click(cx.listener(|view, _, _, cx| view.cancel_dump(cx))),
                         )
                     })
                     .when(is_finished, |this| {
