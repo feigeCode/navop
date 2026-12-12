@@ -35,6 +35,7 @@ use crate::search_shortcut::{
 use crate::sidebar::execution_history::ExecutionContext;
 use crate::sidebar::execution_history_panel::ExecutionHistoryPanel;
 use crate::sql_editor::SqlEditor;
+use crate::table_data::column_filter_where::combine_where_clauses;
 use crate::table_data::copy_format::{CopyFormat, CopyFormatContext, CopyFormatter, TableMetadata};
 use crate::table_data::filter_editor::{FilterEditorEvent, TableFilterEditor, TableSchema};
 use crate::table_data::record_json_editor::RecordJsonEditor;
@@ -1550,6 +1551,11 @@ pub struct DataGrid {
     execution_history: Option<Entity<ExecutionHistoryPanel>>,
     /// 侧边栏大文本编辑器是否已为当前表格打开
     is_large_text_editor_sidebar_open: bool,
+    /// 列头筛选编译出的整表 WHERE 片段（`None` 表示没有列筛选）。
+    ///
+    /// 列筛选不能只筛当前页：命中行在别的分页时，首页会一片空白（issue #305）。
+    /// 这里保存筛选条件，加载任意一页时都拼进 SQL，交给服务端在整表范围过滤。
+    column_filter_where: Option<String>,
     /// Invalidates stale asynchronous data and metadata callbacks.
     data_generation: Arc<AtomicU64>,
     /// 纵向「列：值」视图的滚动句柄
@@ -1629,6 +1635,7 @@ impl DataGrid {
             column_locate_open: false,
             execution_history,
             is_large_text_editor_sidebar_open: false,
+            column_filter_where: None,
             data_generation: Arc::new(AtomicU64::new(0)),
             vertical_scroll_handle: UniformListScrollHandle::default(),
             vertical_horizontal_scroll_handle: ScrollHandle::default(),
@@ -2344,6 +2351,37 @@ impl DataGrid {
 
     // ========== 数据加载 ==========
 
+    /// 设置列头筛选对应的整表 WHERE 片段，并回到第 1 页重新查询。
+    ///
+    /// 调用点都在表格实体的 `update` 闭包里（筛选面板提交），这里不能
+    /// 同步再更新同一个表格实体，所以把重载推迟到下一帧。
+    pub(crate) fn set_column_filter_where(
+        &mut self,
+        where_clause: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.column_filter_where == where_clause {
+            // 只是开关了一下面板、条件没变，不重查。
+            return;
+        }
+        self.column_filter_where = where_clause;
+        let entity = cx.entity();
+        cx.defer(move |cx: &mut App| {
+            // 网格可能已经随 tab 关闭而释放，此时更新会返回错误而不是 panic。
+            let _ = entity.update(cx, |grid, cx| grid.reload_with_column_filter(cx));
+        });
+    }
+
+    fn reload_with_column_filter(&mut self, cx: &mut Context<Self>) {
+        // SQL 已经按列筛选过滤了整表，本地这层再筛一次只会把自定义值
+        // （不在当前页枚举里的值）筛空，两者只能留一个：以服务端为准。
+        self.table.update(cx, |state, cx| {
+            state.delegate_mut().clear_all_filters();
+            cx.notify();
+        });
+        self.load_data_with_clauses(1, cx);
+    }
+
     fn load_data_with_clauses(&self, page: usize, cx: &mut App) {
         let expected_generation = self.data_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let data_generation = self.data_generation.clone();
@@ -2354,7 +2392,13 @@ impl DataGrid {
         let schema_name = self.config.schema_name.clone();
         let table = self.table.clone();
         let table_data_info = self.table_data_info.clone();
-        let where_clause = self.filter_editor.read(cx).get_where_clause(cx);
+        // 用户手输的 WHERE 与列头筛选都作用于整表：两段各自加括号再拼起来，
+        // 用户输入里含 `OR` 时不会把列筛选一起短路掉。
+        let where_clause = combine_where_clauses(
+            &self.filter_editor.read(cx).get_where_clause(cx),
+            self.column_filter_where.as_deref(),
+        )
+        .unwrap_or_default();
         let order_by_clause = self.filter_editor.read(cx).get_order_by_clause(cx);
         let filter_editor = self.filter_editor.clone();
         let page_size = self.table_data_info.read(cx).page_size;
@@ -5278,6 +5322,7 @@ impl Clone for DataGrid {
             column_locate_open: self.column_locate_open,
             execution_history: self.execution_history.clone(),
             is_large_text_editor_sidebar_open: self.is_large_text_editor_sidebar_open,
+            column_filter_where: self.column_filter_where.clone(),
             data_generation: self.data_generation.clone(),
             vertical_scroll_handle: self.vertical_scroll_handle.clone(),
             // 句柄与已量到的宽度跟着走：clone 出来的副本指向同一张表，

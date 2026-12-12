@@ -3275,6 +3275,12 @@ impl Terminal {
                 if !this.is_current_connection_generation(generation) {
                     return;
                 }
+                // 服务端主动断开后也要释放当前租约并淘汰共享 transport 槽位。
+                // 否则按 Enter 重连可能再次拿到已失效的 manager（issue #704）。
+                this.take_ssh_session_manager(cx);
+                if let Some(config) = this.ssh_base_config.clone() {
+                    this.retire_shared_session_slot(&config, cx);
+                }
                 this.connection_state = ConnectionState::Disconnected { error };
                 this.backend = None;
                 this.set_connection_active(false, cx);

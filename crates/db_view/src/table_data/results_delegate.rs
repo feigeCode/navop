@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::column_filter_where::build_column_filter_where_clause;
 use super::copy_format::{CopyFormat, CopyFormatContext, CopyFormatter, TableMetadata};
 use super::data_grid::{DataGrid, LargeTextCellTarget, display_col_of_grid_column};
 use db::{
@@ -3382,6 +3383,44 @@ impl EditTableDelegate for EditorTableDelegate {
     ) {
         if let Some(original_ix) = self.original_column_index(col_ix) {
             self.clear_column_filter(original_ix);
+        }
+    }
+
+    fn on_column_filter_committed(
+        &mut self,
+        filters: &HashMap<usize, HashSet<FilterValueKey>>,
+        cx: &mut Context<EditTableState<Self>>,
+    ) {
+        // SqlResult 等没有数据网格的表格保持纯本地筛选。
+        let Some(data_grid) = self.data_grid.clone() else {
+            return;
+        };
+
+        // 面板记录的列索引是显示层索引，编译 SQL 必须换回原始列索引。
+        let original_filters: HashMap<usize, HashSet<FilterValueKey>> = filters
+            .iter()
+            .filter_map(|(col_ix, values)| {
+                self.original_column_index(*col_ix)
+                    .map(|original_ix| (original_ix, values.clone()))
+            })
+            .collect();
+        let where_clause = cx
+            .global::<GlobalDbState>()
+            .get_plugin(&self.database_type)
+            .ok()
+            .and_then(|plugin| {
+                build_column_filter_where_clause(
+                    plugin.as_ref(),
+                    &self.columns,
+                    &self.column_meta,
+                    &original_filters,
+                )
+            });
+
+        if let Err(error) = data_grid.update(cx, |grid, cx| {
+            grid.set_column_filter_where(where_clause, cx);
+        }) {
+            tracing::error!("Failed to apply column filter: {}", error);
         }
     }
 

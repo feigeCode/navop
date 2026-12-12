@@ -11,6 +11,9 @@ mod state;
 pub mod tsv;
 
 #[cfg(test)]
+mod filter_commit_tests;
+
+#[cfg(test)]
 mod header_height_tests;
 
 use std::collections::HashSet;

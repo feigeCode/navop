@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::{Range, RangeInclusive},
     rc::Rc,
     time::Duration,
@@ -1063,6 +1063,15 @@ where
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 从一列切到另一列时，旧面板的实时勾选要先提交（下推到 SQL），
+        // 否则旧列筛选只留在本地过滤里，一换页就看不到命中行。
+        if self
+            .active_filter_col
+            .is_some_and(|open_ix| open_ix != col_ix)
+        {
+            self.close_filter_panel(cx);
+        }
+
         let filter_values = self.delegate.get_column_filter_values(col_ix, cx);
         let current_filter = self.filter_state.get_filter(col_ix);
         let values = filter_values
@@ -1095,9 +1104,33 @@ where
     }
 
     pub fn close_filter_panel(&mut self, cx: &mut Context<Self>) {
+        // 关闭面板才算一次筛选「提交」：实时勾选只更新本地过滤，
+        // 把 SQL 查询留到面板收起时做一次，用户连续勾选不会每点一下都查库。
+        let had_open_panel = self.active_filter_col.is_some();
         self.active_filter_col = None;
         self.filter_list = None;
+        if had_open_panel {
+            let filters = self.committed_column_filters();
+            self.delegate.on_column_filter_committed(&filters, cx);
+        }
         cx.notify();
+    }
+
+    /// 当前筛选面板里最终生效的列筛选（列索引 → 选中值）。
+    ///
+    /// 只收集 `is_active` 的列：勾满一列时 `FilterState` 视为未筛选，
+    /// 这里也不能把它编译成 SQL 条件，否则语义和列头的筛选图标对不上。
+    fn committed_column_filters(&self) -> HashMap<usize, HashSet<FilterValueKey>> {
+        self.filter_state
+            .active_filter_columns()
+            .into_iter()
+            .filter_map(|col_ix| {
+                self.filter_state
+                    .get_filter(col_ix)
+                    .filter(|filter| filter.is_active && !filter.selected_values.is_empty())
+                    .map(|filter| (col_ix, filter.selected_values.clone()))
+            })
+            .collect()
     }
 
     pub fn toggle_filter_value_realtime(
