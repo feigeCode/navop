@@ -129,10 +129,11 @@ fn running_download_cancel_sets_cooperative_atomic_flag(cx: &mut TestAppContext)
         SftpTransferState::Cancelling
     );
 
+    // 取消只是请求：驱动在取消生效前成功完成时，终态必须报告成功而不是 Cancelled。
     provider.complete(transfer, Ok(()));
     wait_until(cx, |cx| {
         executor.read_with(cx, |executor, _| {
-            executor.snapshot(transfer).unwrap().state == SftpTransferState::Cancelled
+            executor.snapshot(transfer).unwrap().state == SftpTransferState::Succeeded
         })
     });
 }

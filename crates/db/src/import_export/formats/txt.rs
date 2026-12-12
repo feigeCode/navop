@@ -3,8 +3,13 @@ use std::time::Instant;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 
-use super::csv::render_delimited_query_result;
-use super::import_execution::{ImportStatement, execute_import_statements};
+use super::csv::{
+    aborted_export_result, cancelled_export_result, export_is_cancelled,
+    render_delimited_query_result, wait_for_export_cancel,
+};
+use super::import_execution::{
+    ImportStatement, execute_import_statements, import_without_rows, preflight_truncate,
+};
 use super::{
     CsvFormatHandler, format_import_table_reference, format_import_text_value, load_import_columns,
     sync_typed_batch_from_legacy,
@@ -60,12 +65,14 @@ impl FormatHandler for TxtFormatHandler {
             Some(&txt_config.null_string),
         );
         if records.is_empty() {
-            return Ok(ImportResult {
-                success: true,
-                rows_imported: 0,
-                errors,
-                elapsed_ms: start.elapsed().as_millis(),
-            });
+            return import_without_rows(
+                plugin,
+                connection,
+                config,
+                &table_ref,
+                start.elapsed().as_millis(),
+            )
+            .await;
         }
 
         let (columns, data_start_record) = if txt_config.has_header {
@@ -92,8 +99,9 @@ impl FormatHandler for TxtFormatHandler {
         }
         let table_columns = load_import_columns(plugin, connection, config, table).await?;
 
+        let truncated = preflight_truncate(plugin, config, records.len() > data_start_record)?;
         let mut statements = Vec::new();
-        if config.truncate_before_import {
+        if truncated {
             statements.push(ImportStatement::truncate(format!(
                 "TRUNCATE TABLE {table_ref}"
             )));
@@ -142,17 +150,23 @@ impl FormatHandler for TxtFormatHandler {
                 rows_imported: 0,
                 errors,
                 elapsed_ms: start.elapsed().as_millis(),
+                atomicity: plugin.import_atomicity(),
+                ..Default::default()
             });
         }
-        let (total_rows, execution_errors) =
-            execute_import_statements(plugin, connection, config, statements).await;
-        errors.extend(execution_errors);
+        let execution = execute_import_statements(plugin, connection, config, statements).await;
+        errors.extend(execution.errors);
 
         Ok(ImportResult {
-            success: errors.is_empty(),
-            rows_imported: total_rows,
+            success: !execution.cancelled && errors.is_empty(),
+            rows_imported: execution.rows_imported,
+            failed_rows: execution.failed_rows,
             errors,
             elapsed_ms: start.elapsed().as_millis(),
+            atomicity: plugin.import_atomicity(),
+            truncated_before_import: execution.truncated,
+            cancelled: execution.cancelled,
+            ..Default::default()
         })
     }
 
@@ -196,22 +210,38 @@ impl FormatHandler for TxtFormatHandler {
         let record_terminator = csv_config.record_terminator;
         let null_string = csv_config.null_string;
 
-        let send_progress = |event: ExportProgressEvent| {
-            if let Some(tx) = &progress_tx {
-                let _ = tx.send(event);
-            }
-        };
+        // 接收端关闭（UI 写文件失败、视图关闭）时发送会失败：此时继续查询后面的表
+        // 只会占用连接做无用功。按「导出已中止」处理并如实报告，而不是返回成功。
+        let mut progress_tx = progress_tx;
+        let send_progress =
+            |event: ExportProgressEvent, progress_tx: &mut Option<ExportProgressSender>| -> bool {
+                match progress_tx {
+                    Some(tx) => tx.send(event).is_ok(),
+                    None => true,
+                }
+            };
+        let receiver_closed =
+            |start: Instant| aborted_export_result(start, "export receiver closed");
 
         for (index, table) in config.tables.iter().enumerate() {
-            send_progress(ExportProgressEvent::TableStart {
-                table: table.clone(),
-                table_index: index,
-                total_tables,
-            });
-
-            send_progress(ExportProgressEvent::FetchingData {
-                table: table.clone(),
-            });
+            if export_is_cancelled(config) {
+                return Ok(cancelled_export_result(start));
+            }
+            if !send_progress(
+                ExportProgressEvent::TableStart {
+                    table: table.clone(),
+                    table_index: index,
+                    total_tables,
+                },
+                &mut progress_tx,
+            ) || !send_progress(
+                ExportProgressEvent::FetchingData {
+                    table: table.clone(),
+                },
+                &mut progress_tx,
+            ) {
+                return Ok(receiver_closed(start));
+            }
 
             let table_ref =
                 plugin.format_table_reference(&config.database, config.schema.as_deref(), table);
@@ -249,10 +279,14 @@ impl FormatHandler for TxtFormatHandler {
                 .map(|query| query.sql.as_str())
                 .unwrap_or(base_sql.as_str());
 
-            let result = connection
-                .query(select_sql)
-                .await
-                .map_err(|e| anyhow!("Query failed: {}", e))?;
+            let result = match tokio::select! {
+                biased;
+                _ = wait_for_export_cancel(config) => None,
+                result = connection.query(select_sql) => Some(result),
+            } {
+                Some(result) => result.map_err(|e| anyhow!("Query failed: {}", e))?,
+                None => return Ok(cancelled_export_result(start)),
+            };
 
             if let SqlResult::Query(mut query_result) = result {
                 if let Some(paginated_query) = &paginated_query {
@@ -279,28 +313,43 @@ impl FormatHandler for TxtFormatHandler {
                     &null_string,
                 )?;
 
+                if !send_progress(
+                    ExportProgressEvent::DataExported {
+                        table: table.clone(),
+                        rows: rows_count,
+                        data: table_output.clone(),
+                    },
+                    &mut progress_tx,
+                ) {
+                    return Ok(receiver_closed(start));
+                }
                 total_rows += rows_count;
-                send_progress(ExportProgressEvent::DataExported {
-                    table: table.clone(),
-                    rows: rows_count,
-                    data: table_output.clone(),
-                });
 
                 if !is_streaming {
                     output.push_str(&table_output);
                 }
             }
 
-            send_progress(ExportProgressEvent::TableFinished {
-                table: table.clone(),
-            });
+            if !send_progress(
+                ExportProgressEvent::TableFinished {
+                    table: table.clone(),
+                },
+                &mut progress_tx,
+            ) {
+                return Ok(receiver_closed(start));
+            }
         }
 
         let elapsed_ms = start.elapsed().as_millis();
-        send_progress(ExportProgressEvent::Finished {
-            total_rows,
-            elapsed_ms,
-        });
+        if !send_progress(
+            ExportProgressEvent::Finished {
+                total_rows,
+                elapsed_ms,
+            },
+            &mut progress_tx,
+        ) {
+            return Ok(receiver_closed(start));
+        }
 
         Ok(ExportResult {
             success: true,
@@ -308,6 +357,7 @@ impl FormatHandler for TxtFormatHandler {
             output,
             rows_exported: total_rows,
             elapsed_ms,
+            ..Default::default()
         })
     }
 }

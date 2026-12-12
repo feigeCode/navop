@@ -11,8 +11,8 @@ use rust_i18n::t;
 use crate::connection::{DbConnection, DbError};
 use crate::executor::SqlResult;
 use crate::import_export::{
-    ExportConfig, ExportProgressSender, ExportResult, ImportConfig, ImportProgressSender,
-    ImportResult,
+    ExportConfig, ExportProgressSender, ExportResult, ImportAtomicity, ImportConfig,
+    ImportProgressSender, ImportResult,
 };
 use crate::manifest_helpers::{
     DatabaseActionDescriptorExt, action, action_with_scope, field, option,
@@ -2508,6 +2508,10 @@ impl PostgresPlugin {
 
 #[async_trait]
 impl DatabasePlugin for PostgresPlugin {
+    fn import_atomicity(&self) -> ImportAtomicity {
+        ImportAtomicity::Atomic
+    }
+
     fn name(&self) -> DatabaseType {
         DatabaseType::PostgreSQL
     }

@@ -6,6 +6,10 @@ use crate::types::{ColumnInfo, TableCellValue};
 mod cells;
 pub mod csv;
 mod import_execution;
+
+pub(crate) use import_execution::{
+    CANCELLED_MESSAGE, execute_truncate, is_cancelled, preflight_truncate,
+};
 pub mod json;
 mod json_import;
 pub mod sql;

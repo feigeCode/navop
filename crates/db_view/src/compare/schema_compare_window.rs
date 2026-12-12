@@ -61,6 +61,7 @@ use crate::db_object_selector::{
     policy_for_connection,
 };
 use db::compare::{SchemaCompareResult, SyncPlan};
+use tokio_util::sync::CancellationToken;
 
 /// 结构比较弹出窗口
 pub struct SchemaCompareWindow {
@@ -116,6 +117,8 @@ pub struct SchemaCompareWindow {
     is_executing: Entity<bool>,
     compare_task: Option<Task<()>>,
     compare_generation: u64,
+    /// 当前比较轮次的取消令牌；取消时先置位，再丢弃任务句柄。
+    compare_cancellation: Option<CancellationToken>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -255,6 +258,7 @@ impl SchemaCompareWindow {
                 is_executing: cx.new(|_| false),
                 compare_task: None,
                 compare_generation: 0,
+                compare_cancellation: None,
                 focus_handle: cx.focus_handle(),
                 _subscriptions: Vec::new(),
             };
@@ -378,6 +382,7 @@ impl SchemaCompareWindow {
         self.compare_generation = self.compare_generation.wrapping_add(1);
         let compare_generation = self.compare_generation;
         let compare_target = CompareTargetScope::from_schema_params(&params);
+        self.compare_cancellation = Some(params.cancellation.clone());
         clear_sync_sql_execution_log(&self.execution_log, &self.execution_log_scroll, cx);
         self.clear_compare_preview(window, cx);
         register_connection_for_compare(&params.source_connection_id, cx);
@@ -592,7 +597,10 @@ impl SchemaCompareWindow {
     }
 
     fn cancel_compare(&mut self, cx: &mut Context<Self>) {
-        // 先使本轮进度/完成回调失效，再丢弃句柄取消执行器 future。
+        // 先置位取消令牌让编排层尽快停下，再使本轮进度/完成回调失效，最后丢弃句柄。
+        if let Some(token) = self.compare_cancellation.take() {
+            token.cancel();
+        }
         self.compare_generation = self.compare_generation.wrapping_add(1);
         self.compare_task = None;
         self.is_running.update(cx, |running, cx| {
@@ -724,6 +732,7 @@ impl SchemaCompareWindow {
                 plan_id: String::new(),
                 statements: Vec::new(),
                 sql: String::new(),
+                non_transactional: false,
             },
             |plan| selected_sync_execution_snapshot(plan, selected_ids),
         )
@@ -768,7 +777,10 @@ impl SchemaCompareWindow {
     }
 
     fn sync_execution_options(&self, cx: &Context<Self>) -> CompareSyncExecutionOptions {
-        CompareSyncExecutionOptions::schema_ddl(*self.continue_on_error.read(cx))
+        // 计划层已经判断目标驱动能否事务回滚 DDL：PostgreSQL 可以，其他驱动不行。
+        // 执行选项必须和计划一致，否则 UI 不会提示部分完成风险，而实际 DDL 已经部分提交。
+        let non_transactional = self.sync_execution_snapshot(cx).non_transactional;
+        CompareSyncExecutionOptions::schema_ddl(*self.continue_on_error.read(cx), non_transactional)
     }
 
     fn sync_sql_blocked(&self, cx: &Context<Self>) -> bool {

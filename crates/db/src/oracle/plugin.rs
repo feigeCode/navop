@@ -12,8 +12,8 @@ use crate::QueryResult;
 use crate::connection::{DbConnection, DbError};
 use crate::executor::SqlResult;
 use crate::import_export::{
-    ExportConfig, ExportProgressSender, ExportResult, ImportConfig, ImportProgressSender,
-    ImportResult,
+    ExportConfig, ExportProgressSender, ExportResult, ImportAtomicity, ImportConfig,
+    ImportProgressSender, ImportResult,
 };
 use crate::manifest_helpers::{
     DatabaseActionDescriptorExt, action, action_with_scope, field, option,
@@ -1097,6 +1097,10 @@ fn oracle_action_manifest() -> DatabaseActionManifest {
 
 #[async_trait::async_trait]
 impl DatabasePlugin for OraclePlugin {
+    fn import_atomicity(&self) -> ImportAtomicity {
+        ImportAtomicity::Partial
+    }
+
     fn name(&self) -> DatabaseType {
         DatabaseType::Oracle
     }
@@ -2824,6 +2828,25 @@ ORDER BY username;"#
                 "DROP TABLE {} CASCADE CONSTRAINTS",
                 self.quote_identifier(table)
             )
+        }
+    }
+
+    /// 结构同步不得隐式级联删除约束：依赖的外键由计划先行删除，
+    /// 仍有引用时应让语句失败而不是静默级联。
+    fn drop_table_for_schema_sync(
+        &self,
+        _database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> String {
+        if let Some(schema) = schema {
+            format!(
+                "DROP TABLE {}.{}",
+                self.quote_identifier(schema),
+                self.quote_identifier(table)
+            )
+        } else {
+            format!("DROP TABLE {}", self.quote_identifier(table))
         }
     }
 

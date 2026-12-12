@@ -48,9 +48,11 @@ impl Default for CompareSyncExecutionOptions {
 }
 
 impl CompareSyncExecutionOptions {
-    pub fn schema_ddl(continue_on_error: bool) -> Self {
+    /// 结构同步执行选项：`non_transactional` 由计划层决定（目前只有 PostgreSQL
+    /// 的 DDL 能可靠回滚），执行时必须沿用同一判断，避免计划和实际事务不一致。
+    pub fn schema_ddl(continue_on_error: bool, non_transactional: bool) -> Self {
         Self {
-            use_transaction: false,
+            use_transaction: !non_transactional,
             continue_on_error,
         }
     }
@@ -62,6 +64,7 @@ impl CompareSyncExecutionOptions {
             max_rows: None,
             streaming: true,
             reconnect_on_lost_connection: false,
+            cancellation: None,
         }
     }
 }
@@ -131,12 +134,19 @@ mod tests {
     }
 
     #[test]
-    fn schema_sync_execution_options_are_non_transactional() {
-        let options = CompareSyncExecutionOptions::schema_ddl(false).to_exec_options();
+    fn schema_sync_execution_follows_plan_transactionality() {
+        let non_transactional =
+            CompareSyncExecutionOptions::schema_ddl(false, true).to_exec_options();
+        assert!(non_transactional.stop_on_error);
+        assert!(!non_transactional.transactional);
 
-        assert!(options.stop_on_error);
-        assert!(!options.transactional);
-        assert_eq!(None, options.max_rows);
-        assert!(options.streaming);
+        let transactional = CompareSyncExecutionOptions::schema_ddl(false, false).to_exec_options();
+        assert!(transactional.stop_on_error);
+        assert!(transactional.transactional);
+
+        let rows = transactional.max_rows;
+        assert_eq!(None, rows);
+        assert!(transactional.streaming);
+        assert!(non_transactional.streaming);
     }
 }

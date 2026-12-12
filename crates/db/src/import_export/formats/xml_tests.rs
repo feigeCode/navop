@@ -258,6 +258,8 @@ async fn xml_import_builds_one_transactional_script_with_lossless_values() {
         table: Some("users".to_string()),
         truncate_before_import: true,
         use_transaction: true,
+        // MySQL 只能提供 Partial 原子性；此用例验证既有的单脚本行为。
+        allow_partial_commit: true,
         ..ImportConfig::default()
     };
     let xml = r#"<?xml version="1.0" encoding="UTF-8"?>

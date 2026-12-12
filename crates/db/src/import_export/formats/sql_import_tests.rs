@@ -134,6 +134,8 @@ async fn sql_import_executes_truncate_and_statements_as_one_transactional_script
         table: Some("users".to_string()),
         truncate_before_import: true,
         use_transaction: true,
+        // MySQL 只能提供 Partial 原子性；此用例验证既有的单脚本行为。
+        allow_partial_commit: true,
         ..ImportConfig::default()
     };
 

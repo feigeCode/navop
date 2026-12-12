@@ -199,6 +199,9 @@ pub struct SftpUploadRequest {
     pub remote_path: String,
     pub is_dir: bool,
     pub directory_conflict_policy: DirectoryConflictPolicy,
+    /// 用户已在冲突提示里显式确认覆盖已有目标。不能原子替换的后端（FTP）
+    /// 只在确认后才允许覆盖已存在的目标。
+    pub overwrite_confirmed: bool,
     pub display_name: String,
     pub title: SharedString,
     pub task_group: Option<SharedString>,
@@ -213,6 +216,8 @@ pub struct SftpUploadExecution {
     pub remote_path: String,
     pub is_dir: bool,
     pub directory_conflict_policy: DirectoryConflictPolicy,
+    /// 见 [`SftpUploadRequest::overwrite_confirmed`]。
+    pub overwrite_confirmed: bool,
     pub cancelled: Arc<AtomicBool>,
 }
 

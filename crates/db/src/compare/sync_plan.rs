@@ -1,9 +1,9 @@
 use super::{
-    CellValue, ColumnSchema, DataCompareBatchResult, DataCompareBatchWarningKind,
-    DataCompareResult, DataCompareTableDependency, DatabaseFamily, DiffStatus, RowData,
-    SchemaCompareResult, SchemaObjectType, SchemaTypeMappingContext, TableSchema,
-    TypeCompatibility, binary_cell_bytes, column_types_equivalent, database_family,
-    map_column_type_with_overrides,
+    CellValue, ColumnSchema, CompareSchemaSide, DataCompareBatchResult,
+    DataCompareBatchWarningKind, DataCompareResult, DataCompareTableDependency, DatabaseFamily,
+    DiffStatus, RowData, SchemaCompareResult, SchemaForeignKeyEdge, SchemaObjectType,
+    SchemaTypeMappingContext, TableSchema, TypeCompatibility, binary_cell_bytes,
+    column_types_equivalent, database_family, map_column_type_with_overrides,
 };
 use crate::plugin::DatabasePlugin;
 use crate::types::{ColumnDefinition, ForeignKeyDefinition, IndexDefinition, TableDesign};
@@ -80,6 +80,30 @@ pub struct SyncPlan {
     pub warnings: Vec<String>,
     /// 完整 SQL 文本（所有语句拼接）
     pub sql_text: String,
+    /// 目标驱动不能可靠回滚 DDL：失败后可能部分完成，执行前必须提示用户。
+    #[serde(default)]
+    pub non_transactional: bool,
+    /// 计划中包含需要重建表才能完成的变更（例如 SQLite 表重建）。
+    #[serde(default)]
+    pub requires_rebuild: bool,
+    /// 存在无法生成可执行 SQL 的变更；这些变更已被跳过并记录在 `warnings`。
+    #[serde(default)]
+    pub unsupported: bool,
+}
+
+impl SyncPlan {
+    /// 结构同步计划是否会在失败时留下部分完成的 DDL。
+    pub fn may_complete_partially(&self) -> bool {
+        self.non_transactional && !self.statements.is_empty()
+    }
+}
+
+/// 目标数据库能否用事务保证结构同步 DDL 的原子性。
+///
+/// 目前只有 PostgreSQL 支持事务性 DDL。MySQL/SQLite/SQL Server/Oracle/ClickHouse
+/// 的 DDL 会隐式提交或根本不支持回滚，因此失败后可能部分完成。
+pub fn schema_sync_is_transactional(database_type: &DatabaseType) -> bool {
+    database_family(database_type) == DatabaseFamily::PostgreSql
 }
 
 #[derive(Debug, Clone, Default)]
@@ -93,6 +117,13 @@ trait SyncSqlDialect {
     fn quote_identifier(&self, identifier: &str) -> String;
     fn format_table_reference(&self, database: &str, schema: Option<&str>, table: &str) -> String;
     fn drop_table(&self, database: &str, schema: Option<&str>, table: &str) -> String;
+    /// 结构同步专用删表语句：不得隐式级联删除约束（依赖由计划先行处理）。
+    fn drop_table_for_schema_sync(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> String;
     fn build_column_def(&self, column: &ColumnDefinition) -> String;
     fn build_create_table_sql(&self, design: &TableDesign) -> String;
 
@@ -112,7 +143,7 @@ trait SyncSqlDialect {
         let unqualified_prefix =
             format!("CREATE TABLE {}", self.quote_identifier(&design.table_name));
         let qualified_prefix = format!("CREATE TABLE {table_reference}");
-        match sql.strip_prefix(&unqualified_prefix) {
+        let sql = match sql.strip_prefix(&unqualified_prefix) {
             Some(suffix) => format!("{qualified_prefix}{suffix}"),
             None => {
                 debug_assert!(
@@ -121,7 +152,25 @@ trait SyncSqlDialect {
                 );
                 sql
             }
-        }
+        };
+        // 部分插件（如 SQL Server）把二级索引直接拼在建表语句里，`ON [table]`
+        // 用的是不带限定的表名。只替换首个 CREATE TABLE 前缀会让这些索引落到
+        // 默认 schema，所以这里把索引目标一并对齐到同一个表引用。
+        self.qualify_inline_index_targets(&sql, design, table_reference)
+    }
+
+    /// 把建表语句内联的 `CREATE ... INDEX ... ON <table>` 对齐到目标表引用。
+    ///
+    /// 默认按 `ON <quoted table>` 精确替换；没有任何内联索引时原样返回。
+    fn qualify_inline_index_targets(
+        &self,
+        create_table_sql: &str,
+        design: &TableDesign,
+        table_reference: &str,
+    ) -> String {
+        let unqualified_target = format!(" ON {}", self.quote_identifier(&design.table_name));
+        let qualified_target = format!(" ON {table_reference}");
+        create_table_sql.replace(&unqualified_target, &qualified_target)
     }
 
     fn build_alter_table_sql(&self, original: &TableDesign, new: &TableDesign) -> Option<String>;
@@ -147,6 +196,15 @@ where
 
     fn drop_table(&self, database: &str, schema: Option<&str>, table: &str) -> String {
         DatabasePlugin::drop_table(self, database, schema, table)
+    }
+
+    fn drop_table_for_schema_sync(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> String {
+        DatabasePlugin::drop_table_for_schema_sync(self, database, schema, table)
     }
 
     fn build_column_def(&self, column: &ColumnDefinition) -> String {
@@ -187,6 +245,15 @@ impl SyncSqlDialect for PluginSyncSqlDialect<'_> {
         self.0.drop_table(database, schema, table)
     }
 
+    fn drop_table_for_schema_sync(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> String {
+        self.0.drop_table_for_schema_sync(database, schema, table)
+    }
+
     fn build_column_def(&self, column: &ColumnDefinition) -> String {
         self.0.build_column_def(column)
     }
@@ -225,6 +292,15 @@ impl SyncSqlDialect for RawSyncSqlDialect {
             "DROP TABLE IF EXISTS {}",
             self.format_table_reference("", schema, table)
         )
+    }
+
+    fn drop_table_for_schema_sync(
+        &self,
+        _database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> String {
+        self.drop_table("", schema, table)
     }
 
     fn build_column_def(&self, column: &ColumnDefinition) -> String {
@@ -396,6 +472,9 @@ fn build_data_sync_batch_plan_with_plans(
         summary,
         warnings,
         sql_text,
+        non_transactional: false,
+        requires_rebuild: false,
+        unsupported: false,
     }
 }
 
@@ -431,6 +510,9 @@ fn blocked_data_sync_batch_plan(result: &DataCompareBatchResult) -> SyncPlan {
         summary: empty_sync_plan_summary(),
         warnings,
         sql_text: String::new(),
+        non_transactional: false,
+        requires_rebuild: false,
+        unsupported: false,
     }
 }
 
@@ -798,6 +880,9 @@ fn build_data_sync_plan_with_dialect(
         summary,
         warnings,
         sql_text,
+        non_transactional: false,
+        requires_rebuild: false,
+        unsupported: false,
     }
 }
 
@@ -1081,7 +1166,7 @@ fn sync_database_kind(database_type: &DatabaseType) -> SyncDatabaseKind {
     database_family(database_type)
 }
 
-fn is_mysql_family(database_type: &DatabaseType) -> bool {
+pub(crate) fn is_mysql_family(database_type: &DatabaseType) -> bool {
     matches!(sync_database_kind(database_type), SyncDatabaseKind::MySql)
 }
 
@@ -1116,6 +1201,38 @@ fn is_sqlite_family(database_type: &DatabaseType) -> bool {
 
 fn sync_supports_foreign_keys(target_db_type: &DatabaseType) -> bool {
     !is_clickhouse_family(target_db_type)
+}
+
+/// 目标库是否把外键写在 CREATE TABLE 内（且不支持 `ALTER TABLE ADD CONSTRAINT`）。
+///
+/// SQLite 只能在建表时声明外键，之后再补外键需要重建整张表；因此结构同步对
+/// 这类库直接把外键放进建表语句，而不是生成无法执行的 ADD CONSTRAINT。
+fn sync_creates_foreign_keys_inline(target_db_type: &DatabaseType) -> bool {
+    is_sqlite_family(target_db_type)
+}
+
+/// 把外键引用的 schema 从源命名空间改写到目标命名空间。
+///
+/// 与 `generate_add_foreign_key_sql` 中对延迟外键的处理保持一致：引用落在
+/// 源库/源 schema 上的外键跟随同步到目标 schema，其它引用原样保留。
+fn remap_design_foreign_key_schemas(
+    design: &mut TableDesign,
+    source_database: Option<&str>,
+    source_schema: Option<&str>,
+    target_schema: Option<&str>,
+) {
+    for foreign_key in &mut design.foreign_keys {
+        if let Some(mapped) = map_foreign_key_reference_schema(
+            foreign_key.ref_schema.as_deref(),
+            source_database,
+            source_schema,
+            target_schema,
+        ) {
+            foreign_key.ref_schema = Some(mapped.to_string());
+        } else {
+            foreign_key.ref_schema = None;
+        }
+    }
 }
 
 fn generate_drop_foreign_key_sql(
@@ -1281,28 +1398,65 @@ fn raw_column_definition_changed(
 struct TableDesignerSyncOutcome {
     statement: Option<SyncStatement>,
     warnings: Vec<String>,
+    /// 语句存在且需要重建表。
+    rebuilds_table: bool,
+    /// 列类型映射失败，未能生成 ALTER 语句。
+    unsupported: bool,
+}
+
+/// 把设计表里「指向源命名空间」的外键重写为目标命名空间。
+///
+/// table designer 的 ALTER 生成只认识原始 `ref_schema`，跨库同步时会把源库名
+/// 带进 `REFERENCES`。这里在交给 designer 之前改写，避免生成非法外键。
+fn remap_design_foreign_key_references(
+    design: &mut TableDesign,
+    source_database: Option<&str>,
+    source_schema: Option<&str>,
+    target_database: &str,
+    target_schema: Option<&str>,
+    target_db_type: &DatabaseType,
+) {
+    for foreign_key in &mut design.foreign_keys {
+        let Some(ref_schema) = foreign_key.ref_schema.as_deref() else {
+            continue;
+        };
+        let is_source_namespace = source_database
+            .is_some_and(|source| ref_schema.eq_ignore_ascii_case(source))
+            || source_schema.is_some_and(|source| ref_schema.eq_ignore_ascii_case(source));
+        if !is_source_namespace {
+            continue;
+        }
+        foreign_key.ref_schema = match target_schema {
+            Some(schema) => Some(schema.to_string()),
+            None if is_mysql_family(target_db_type) => Some(target_database.to_string()),
+            None => None,
+        };
+    }
 }
 
 fn table_designer_sync_statement(
     table_diff: &super::TableDiff,
     target_database: &str,
+    target_schema: Option<&str>,
+    source_database: Option<&str>,
+    source_schema: Option<&str>,
     source_db_type: &DatabaseType,
     target_db_type: &DatabaseType,
     dialect: &dyn SyncSqlDialect,
     compare_column_order: bool,
     overrides: Option<&super::TypeMappingOverrides>,
 ) -> TableDesignerSyncOutcome {
+    let empty_outcome = TableDesignerSyncOutcome {
+        statement: None,
+        warnings: vec![],
+        rebuilds_table: false,
+        unsupported: false,
+    };
     let Some(source) = table_diff.source.as_ref() else {
-        return TableDesignerSyncOutcome {
-            statement: None,
-            warnings: vec![],
-        };
+        return empty_outcome;
     };
     let Some(target) = table_diff.target.as_ref() else {
-        return TableDesignerSyncOutcome {
-            statement: None,
-            warnings: vec![],
-        };
+        return empty_outcome;
     };
     let original = table_schema_to_design(target_database, target);
     let mapped = match mapped_table_schema_to_design(
@@ -1318,6 +1472,8 @@ fn table_designer_sync_statement(
             return TableDesignerSyncOutcome {
                 statement: None,
                 warnings,
+                rebuilds_table: false,
+                unsupported: true,
             };
         }
     };
@@ -1325,23 +1481,27 @@ fn table_designer_sync_statement(
     if !compare_column_order {
         new.columns = compare_sync_columns_ignoring_order(new.columns, target);
     }
+    remap_design_foreign_key_references(
+        &mut new,
+        source_database,
+        source_schema,
+        target_database,
+        target_schema,
+        target_db_type,
+    );
     let Some(sql) = dialect.build_alter_table_sql(&original, &new) else {
-        return TableDesignerSyncOutcome {
-            statement: None,
-            warnings: vec![],
-        };
+        return empty_outcome;
     };
     if !has_executable_sync_sql(&sql) {
-        return TableDesignerSyncOutcome {
-            statement: None,
-            warnings: vec![],
-        };
-    }
+        return empty_outcome;
+    };
     let safety =
         table_designer_statement_safety(table_diff, source_db_type, target_db_type, overrides);
     let mut statement_warnings = safety.warnings;
     statement_warnings.extend(mapped.warnings);
     TableDesignerSyncOutcome {
+        rebuilds_table: safety.rebuilds_table,
+        unsupported: false,
         statement: Some(SyncStatement {
             id: uuid::Uuid::new_v4().to_string(),
             sql,
@@ -1365,6 +1525,8 @@ fn has_executable_sync_sql(sql: &str) -> bool {
 struct SyncStatementSafety {
     destructive: bool,
     selected_by_default: bool,
+    /// 需要通过重建整表完成（SQLite 无法 ADD/DROP COLUMN 约束等变更）。
+    rebuilds_table: bool,
     warnings: Vec<String>,
 }
 
@@ -1396,7 +1558,9 @@ fn table_designer_statement_safety(
             matches!(diff.status, DiffStatus::Removed | DiffStatus::Modified)
                 && diff.target.as_ref().is_some_and(is_primary_index)
         });
-    let rebuilds_sqlite_table = destructive && is_sqlite_family(target_db_type);
+    // SQLite 补删外键也要重建整表：即使不删列也不能按普通 ALTER 处理。
+    let rebuilds_sqlite_table = is_sqlite_family(target_db_type)
+        && (destructive || !table_diff.foreign_key_diffs.is_empty());
     let modified_indexes = table_diff
         .index_diffs
         .iter()
@@ -1415,6 +1579,7 @@ fn table_designer_statement_safety(
     SyncStatementSafety {
         destructive,
         selected_by_default,
+        rebuilds_table: rebuilds_sqlite_table,
         warnings,
     }
 }
@@ -1980,10 +2145,17 @@ fn build_schema_sync_plan_with_dialect(
         Some(&options.type_mapping_overrides)
     };
     let mut foreign_key_drops = Vec::new();
+    // 指向「即将被删除的表」的入向外键：必须先于所有 DROP TABLE 执行。
+    let mut inbound_foreign_key_drops = Vec::new();
     let mut statements = Vec::new();
     let mut deferred_foreign_key_adds = Vec::new();
     let mut warnings = Vec::new();
     let plan_id = uuid::Uuid::new_v4().to_string();
+    let mut requires_rebuild = false;
+    let mut unsupported = false;
+
+    let mut dependency_plan = plan_drop_dependencies(result);
+    warnings.append(&mut dependency_plan.warnings);
 
     if !result.routine_diffs.is_empty() {
         warnings.push(format!(
@@ -1996,6 +2168,62 @@ fn build_schema_sync_plan_with_dialect(
             "Skipped {} trigger changes: trigger synchronization is not implemented.",
             result.trigger_diffs.len()
         ));
+    }
+    // 外部表在结构比较入口就被排除，不会出现在 table_diffs 里；这里显式告知，
+    // 避免用户以为「没有差异」等于「外部表已同步」。
+    for skipped in &result.skipped_foreign_tables {
+        warnings.push(format!(
+            "Skipped foreign table `{}` ({}): {}",
+            skipped.table,
+            match skipped.side {
+                CompareSchemaSide::Source => "source",
+                CompareSchemaSide::Target => "target",
+            },
+            skipped.reason
+        ));
+    }
+
+    // SQLite 不支持 `ALTER TABLE ... DROP CONSTRAINT`，删表本身又受已启用外键约束：
+    // 被删表仍被保留表引用时，既不能删外键，也不能安全删表，只能跳过并提示人工重建。
+    let sqlite_inbound_foreign_keys_unsupported = is_sqlite_family(target_db_type);
+    if sqlite_inbound_foreign_keys_unsupported {
+        for edge in &dependency_plan.inbound_edges_to_dropped {
+            warnings.push(format!(
+                "Skipped dropping table `{}`: SQLite cannot remove foreign key `{}` on `{}` without rebuilding it; rebuild `{}` without the foreign key first.",
+                edge.ref_table, edge.constraint, edge.table, edge.table
+            ));
+        }
+        if !dependency_plan.inbound_edges_to_dropped.is_empty() {
+            unsupported = true;
+        }
+    }
+
+    for edge in &dependency_plan.inbound_edges_to_dropped {
+        if sqlite_inbound_foreign_keys_unsupported {
+            continue;
+        }
+        // 引用方自己不删时，必须先移除它指向被删表的外键，否则 DROP TABLE 会失败；
+        // 引用方也要删时无需单独处理（两表一起消失），循环依赖已在 warning 里说明。
+        let table_ref = dialect.format_table_reference(target_database, target_schema, &edge.table);
+        inbound_foreign_key_drops.push(SyncStatement {
+            id: uuid::Uuid::new_v4().to_string(),
+            sql: generate_drop_foreign_key_sql(
+                target_db_type,
+                &table_ref,
+                &edge.constraint,
+                dialect,
+            ),
+            kind: SyncStatementKind::AlterTable,
+            object_name: Some(edge.constraint.clone()),
+            row_key: None,
+            destructive: false,
+            transactional_safe: true,
+            selected_by_default: true,
+            warnings: vec![format!(
+                "此操作先移除指向即将删除的表 `{}` 的外键",
+                edge.ref_table
+            )],
+        });
     }
 
     for table_diff in &result.table_diffs {
@@ -2021,12 +2249,22 @@ fn build_schema_sync_plan_with_dialect(
                     ) {
                         Ok(mapped) => mapped,
                         Err(mapping_warnings) => {
+                            unsupported = true;
                             warnings.extend(mapping_warnings);
                             continue;
                         }
                     };
                     let mut design = mapped.design;
-                    design.foreign_keys.clear();
+                    if sync_creates_foreign_keys_inline(target_db_type) {
+                        remap_design_foreign_key_schemas(
+                            &mut design,
+                            source_database,
+                            source_schema,
+                            target_schema,
+                        );
+                    } else {
+                        design.foreign_keys.clear();
+                    }
                     let selected_by_default = mapped.selected_by_default;
                     let mapping_warnings = mapped.warnings;
                     let table_ref = compare_table_reference(
@@ -2111,7 +2349,9 @@ fn build_schema_sync_plan_with_dialect(
                         }
                     }
 
-                    if sync_supports_foreign_keys(target_db_type) {
+                    if sync_supports_foreign_keys(target_db_type)
+                        && !sync_creates_foreign_keys_inline(target_db_type)
+                    {
                         let table_ref = dialect.format_table_reference(
                             target_database,
                             target_schema,
@@ -2142,11 +2382,33 @@ fn build_schema_sync_plan_with_dialect(
                 }
             }
             DiffStatus::Removed => {
+                // SQLite 无法先删入向外键，被引用表的删除只能交给人工重建。
+                if sqlite_inbound_foreign_keys_unsupported
+                    && dependency_plan
+                        .inbound_edges_to_dropped
+                        .iter()
+                        .any(|edge| same_identifier(&edge.ref_table, &table_diff.name))
+                {
+                    continue;
+                }
                 // 删除表 - P0 安全保护：默认不选中
                 let stmt_id = uuid::Uuid::new_v4().to_string();
-                let mut sql = dialect.drop_table(target_database, target_schema, &table_diff.name);
+                let mut sql = dialect.drop_table_for_schema_sync(
+                    target_database,
+                    target_schema,
+                    &table_diff.name,
+                );
                 if !sql.trim_end().ends_with(';') {
                     sql.push(';');
+                }
+                let mut drop_warnings = vec!["此操作将删除表及其所有数据".to_string()];
+                if let Some(dependents) = dependency_plan.dependents_of(&table_diff.name) {
+                    if !dependents.is_empty() {
+                        drop_warnings.push(format!(
+                            "此表被以下外键引用，计划会先删除这些外键：{}",
+                            dependents.join(", ")
+                        ));
+                    }
                 }
                 statements.push(SyncStatement {
                     id: stmt_id,
@@ -2157,7 +2419,7 @@ fn build_schema_sync_plan_with_dialect(
                     destructive: true,
                     transactional_safe: false,
                     selected_by_default: false,
-                    warnings: vec!["此操作将删除表及其所有数据".to_string()],
+                    warnings: drop_warnings,
                 });
             }
             DiffStatus::Modified => {
@@ -2170,6 +2432,9 @@ fn build_schema_sync_plan_with_dialect(
                 let table_designer_outcome = table_designer_sync_statement(
                     table_diff,
                     target_database,
+                    target_schema,
+                    source_database,
+                    source_schema,
                     source_db_type,
                     target_db_type,
                     dialect,
@@ -2177,10 +2442,15 @@ fn build_schema_sync_plan_with_dialect(
                     overrides,
                 );
                 warnings.extend(table_designer_outcome.warnings);
+                requires_rebuild |= table_designer_outcome.rebuilds_table;
+                unsupported |= table_designer_outcome.unsupported;
                 let table_designer_statement = table_designer_outcome.statement;
                 let table_designer_handles_table = table_designer_statement.is_some();
 
-                if !table_designer_handles_table && sync_supports_foreign_keys(target_db_type) {
+                if !table_designer_handles_table
+                    && sync_supports_foreign_keys(target_db_type)
+                    && !sync_creates_foreign_keys_inline(target_db_type)
+                {
                     for fk_diff in &table_diff.foreign_key_diffs {
                         if matches!(fk_diff.status, DiffStatus::Removed | DiffStatus::Modified) {
                             let fk_name = fk_diff
@@ -2618,7 +2888,10 @@ fn build_schema_sync_plan_with_dialect(
                     }
                 }
 
-                if !table_designer_handles_table && sync_supports_foreign_keys(target_db_type) {
+                if !table_designer_handles_table
+                    && sync_supports_foreign_keys(target_db_type)
+                    && !sync_creates_foreign_keys_inline(target_db_type)
+                {
                     for fk_diff in &table_diff.foreign_key_diffs {
                         if matches!(fk_diff.status, DiffStatus::Added | DiffStatus::Modified) {
                             if let Some(foreign_key) = &fk_diff.source {
@@ -2656,13 +2929,17 @@ fn build_schema_sync_plan_with_dialect(
         }
     }
 
-    if !foreign_key_drops.is_empty() {
-        let mut ordered_statements = foreign_key_drops;
+    // §9.3 依赖顺序：先删依赖对象（入向外键 → 其它外键），再删表/建表/改表，
+    // 最后补建外键。不使用 CASCADE 解决顺序问题。
+    if !foreign_key_drops.is_empty() || !inbound_foreign_key_drops.is_empty() {
+        let mut ordered_statements = inbound_foreign_key_drops;
+        ordered_statements.extend(foreign_key_drops);
         ordered_statements.extend(statements);
         statements = ordered_statements;
     }
     statements.extend(deferred_foreign_key_adds);
 
+    let has_statements = !statements.is_empty();
     let ddl_count = statements.len();
     let sql_text = statements
         .iter()
@@ -2683,6 +2960,9 @@ fn build_schema_sync_plan_with_dialect(
         },
         warnings,
         sql_text,
+        non_transactional: !schema_sync_is_transactional(target_db_type) && has_statements,
+        requires_rebuild,
+        unsupported,
     }
 }
 
@@ -2705,6 +2985,9 @@ pub(super) fn blocked_schema_sync_plan(result: &SchemaCompareResult) -> SyncPlan
         summary: empty_sync_plan_summary(),
         warnings,
         sql_text: String::new(),
+        non_transactional: false,
+        requires_rebuild: false,
+        unsupported: false,
     }
 }
 
@@ -2713,6 +2996,133 @@ pub fn schema_compare_table_failure_warning(failure: &super::SchemaCompareTableF
         "{:?} table `{}` failed to compare and was excluded: {}",
         failure.side, failure.table, failure.error
     )
+}
+
+/// 一条需要先于删表移除的入向外键。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InboundForeignKeyEdge {
+    table: String,
+    constraint: String,
+    ref_table: String,
+}
+
+/// 删表依赖分析结果。
+#[derive(Debug, Default)]
+struct DropDependencyPlan {
+    /// 引用方不会被删除、但指向被删表的外键，需要先 DROP。
+    inbound_edges_to_dropped: Vec<InboundForeignKeyEdge>,
+    /// 被删表 → 引用它的对象（用于删表语句上的依赖说明）。
+    dependents: Vec<(String, Vec<String>)>,
+    warnings: Vec<String>,
+}
+
+impl DropDependencyPlan {
+    fn dependents_of(&self, table: &str) -> Option<&[String]> {
+        self.dependents
+            .iter()
+            .find(|(owner, _)| owner.trim().eq_ignore_ascii_case(table.trim()))
+            .map(|(_, dependents)| dependents.as_slice())
+    }
+}
+
+fn same_identifier(left: &str, right: &str) -> bool {
+    left.trim().eq_ignore_ascii_case(right.trim())
+}
+
+/// 基于目标端外键关系图分析删表依赖。
+///
+/// - 引用方不删 → 先删它的外键（`inbound_edges_to_dropped`）
+/// - 引用方也要删 → 只记录依赖关系用于说明；形成循环则写入 warning
+///
+/// 这里绝不生成 `CASCADE`：无法安全排序的情况必须让用户看到。
+fn plan_drop_dependencies(result: &SchemaCompareResult) -> DropDependencyPlan {
+    let dropped: Vec<&str> = result
+        .table_diffs
+        .iter()
+        .filter(|table_diff| {
+            table_diff.status == DiffStatus::Removed && !table_diff_involves_view(table_diff)
+        })
+        .map(|table_diff| table_diff.name.as_str())
+        .collect();
+    if dropped.is_empty() || result.target_foreign_key_edges.is_empty() {
+        return DropDependencyPlan::default();
+    }
+
+    let is_dropped = |name: &str| {
+        dropped
+            .iter()
+            .any(|candidate| same_identifier(candidate, name))
+    };
+    // 边按 (table, constraint, ref_table) 排序后进入计划，保证输出稳定。
+    let mut edges: Vec<&SchemaForeignKeyEdge> = result
+        .target_foreign_key_edges
+        .iter()
+        .filter(|edge| is_dropped(&edge.ref_table))
+        .collect();
+    edges.sort_by(|left, right| {
+        (&left.table, &left.constraint, &left.ref_table).cmp(&(
+            &right.table,
+            &right.constraint,
+            &right.ref_table,
+        ))
+    });
+
+    let mut plan = DropDependencyPlan {
+        dependents: dropped
+            .iter()
+            .map(|table| (table.to_string(), Vec::new()))
+            .collect(),
+        ..Default::default()
+    };
+    for edge in &edges {
+        let referencing_table_dropped = is_dropped(&edge.table);
+        if !referencing_table_dropped {
+            plan.inbound_edges_to_dropped.push(InboundForeignKeyEdge {
+                table: edge.table.clone(),
+                constraint: edge.constraint.clone(),
+                ref_table: edge.ref_table.clone(),
+            });
+        }
+        let dependent = format!("`{}`.`{}`", edge.table, edge.constraint);
+        if let Some((_, dependents)) = plan
+            .dependents
+            .iter_mut()
+            .find(|(owner, _)| same_identifier(owner, &edge.ref_table))
+        {
+            if !dependents.contains(&dependent) {
+                dependents.push(dependent);
+            }
+        }
+    }
+
+    // 循环依赖：被删表之间互相引用。删除顺序无法满足约束，必须明确告知；
+    // 两表都删时外键随表消失，所以只需说明而不补语句。
+    let mut cycles: Vec<(String, String)> = Vec::new();
+    for edge in &edges {
+        let mutual = edges.iter().any(|reverse| {
+            same_identifier(&reverse.table, &edge.ref_table)
+                && same_identifier(&reverse.ref_table, &edge.table)
+                && reverse.constraint != edge.constraint
+        });
+        if !mutual || !(is_dropped(&edge.table) && is_dropped(&edge.ref_table)) {
+            continue;
+        }
+        let pair = if edge.table <= edge.ref_table {
+            (edge.table.clone(), edge.ref_table.clone())
+        } else {
+            (edge.ref_table.clone(), edge.table.clone())
+        };
+        if !cycles.contains(&pair) {
+            cycles.push(pair);
+        }
+    }
+    for (left, right) in cycles {
+        plan.warnings.push(format!(
+            "circular foreign key dependency between `{left}` and `{right}`: both tables are dropped together, so their foreign keys disappear with them and no ordering can satisfy the constraints; CASCADE is not added automatically."
+        ));
+    }
+
+    plan
 }
 
 fn table_diff_involves_view(table_diff: &super::TableDiff) -> bool {
@@ -4076,6 +4486,8 @@ mod tests {
             added_count: 0,
             removed_count: 1,
             modified_count: 1,
+            skipped_foreign_tables: Vec::new(),
+            target_foreign_key_edges: Vec::new(),
         };
 
         let plan = postgres_schema_plan(&result);
@@ -4133,6 +4545,7 @@ mod tests {
             routine_diffs: vec![],
             trigger_diffs: vec![],
             table_failures: vec![],
+            skipped_foreign_tables: Vec::new(),
             table_diffs: vec![TableDiff {
                 name: "users".to_string(),
                 status: DiffStatus::Added,
@@ -4149,6 +4562,7 @@ mod tests {
             added_count: 1,
             removed_count: 0,
             modified_count: 0,
+            target_foreign_key_edges: Vec::new(),
         };
 
         let plan = postgres_schema_plan(&result);
@@ -4223,6 +4637,8 @@ mod tests {
             added_count: 0,
             removed_count: 0,
             modified_count: 1,
+            skipped_foreign_tables: Vec::new(),
+            target_foreign_key_edges: Vec::new(),
         };
 
         let plan = postgres_schema_plan(&result);
@@ -4274,6 +4690,7 @@ mod tests {
             routine_diffs: vec![],
             trigger_diffs: vec![],
             table_failures: vec![],
+            skipped_foreign_tables: Vec::new(),
             table_diffs: vec![TableDiff {
                 name: "users".to_string(),
                 status: DiffStatus::Added,
@@ -4290,6 +4707,7 @@ mod tests {
             added_count: 1,
             removed_count: 0,
             modified_count: 0,
+            target_foreign_key_edges: Vec::new(),
         };
 
         let plugin = crate::postgresql::PostgresPlugin::new();
@@ -4338,6 +4756,8 @@ mod tests {
             added_count: 1,
             removed_count: 0,
             modified_count: 0,
+            skipped_foreign_tables: Vec::new(),
+            target_foreign_key_edges: Vec::new(),
         };
         let plugin = crate::mssql::MsSqlPlugin::new();
 
@@ -4426,6 +4846,7 @@ mod tests {
             routine_diffs: vec![],
             trigger_diffs: vec![],
             table_failures: vec![],
+            skipped_foreign_tables: Vec::new(),
             table_diffs: vec![TableDiff {
                 name: "users".to_string(),
                 status: DiffStatus::Modified,
@@ -4452,6 +4873,7 @@ mod tests {
             added_count: 0,
             removed_count: 0,
             modified_count: 1,
+            target_foreign_key_edges: Vec::new(),
         };
 
         let plan = postgres_schema_plan(&result);
@@ -4483,6 +4905,7 @@ mod tests {
             routine_diffs: vec![],
             trigger_diffs: vec![],
             table_failures: vec![],
+            skipped_foreign_tables: Vec::new(),
             table_diffs: vec![TableDiff {
                 name: "users".to_string(),
                 status: DiffStatus::Modified,
@@ -4509,6 +4932,7 @@ mod tests {
             added_count: 0,
             removed_count: 0,
             modified_count: 1,
+            target_foreign_key_edges: Vec::new(),
         };
         let plugin = crate::mysql::MySqlPlugin::new();
 
@@ -4569,6 +4993,8 @@ mod tests {
             added_count: 0,
             removed_count: 0,
             modified_count: 1,
+            skipped_foreign_tables: Vec::new(),
+            target_foreign_key_edges: Vec::new(),
         };
         let plugin = crate::mysql::MySqlPlugin::new();
         let plan = build_schema_sync_plan_with_plugin(&result, "app", Some("public"), &plugin);
@@ -4618,6 +5044,8 @@ mod tests {
             added_count: 1,
             removed_count: 0,
             modified_count: 0,
+            skipped_foreign_tables: Vec::new(),
+            target_foreign_key_edges: Vec::new(),
         };
         let plugin = crate::mysql::MySqlPlugin::new();
         let plan = build_schema_sync_plan_with_plugin_options_for_source_namespace(
@@ -4661,6 +5089,7 @@ mod tests {
             routine_diffs: vec![],
             trigger_diffs: vec![],
             table_failures: vec![],
+            skipped_foreign_tables: Vec::new(),
             table_diffs: vec![TableDiff {
                 name: "users".to_string(),
                 status: DiffStatus::Modified,
@@ -4691,6 +5120,7 @@ mod tests {
             added_count: 0,
             removed_count: 0,
             modified_count: 1,
+            target_foreign_key_edges: Vec::new(),
         };
         let plugin = crate::mysql::MySqlPlugin::new();
 
@@ -4733,6 +5163,7 @@ mod tests {
             routine_diffs: vec![],
             trigger_diffs: vec![],
             table_failures: vec![],
+            skipped_foreign_tables: Vec::new(),
             table_diffs: vec![TableDiff {
                 name: "users".to_string(),
                 status: DiffStatus::Modified,
@@ -4763,6 +5194,7 @@ mod tests {
             added_count: 0,
             removed_count: 0,
             modified_count: 1,
+            target_foreign_key_edges: Vec::new(),
         };
         let plugin = crate::mysql::MySqlPlugin::new();
 
@@ -4785,6 +5217,119 @@ mod tests {
                 .iter()
                 .all(|statement| !statement.selected_by_default)
         );
+    }
+
+    #[test]
+    fn test_mysql_schema_sync_plan_remaps_designer_foreign_key_to_target_database() {
+        use super::super::{
+            ColumnDiff, ColumnSchema, DiffStatus, ForeignKeyDiff, ForeignKeySchema,
+            SchemaCompareResult, TableDiff, TableSchema,
+        };
+
+        let source_fk = ForeignKeySchema {
+            name: "fk_users_department".to_string(),
+            columns: vec!["department_id".to_string()],
+            ref_table: "departments".to_string(),
+            ref_schema: Some("navop_src".to_string()),
+            ref_columns: vec!["id".to_string()],
+            on_delete: Some("NO ACTION".to_string()),
+            on_update: Some("NO ACTION".to_string()),
+        };
+        let column = |name: &str, data_type: &str, nullable: bool| ColumnSchema {
+            name: name.to_string(),
+            data_type: data_type.to_string(),
+            nullable,
+            default_value: None,
+            comment: None,
+            ..Default::default()
+        };
+        let source = TableSchema {
+            name: "users".to_string(),
+            columns: vec![
+                column("id", "int", false),
+                column("name", "varchar(100)", false),
+                column("email", "varchar(160)", true),
+                column("department_id", "int", false),
+            ],
+            foreign_keys: vec![source_fk.clone()],
+            ..Default::default()
+        };
+        let target = TableSchema {
+            name: "users".to_string(),
+            columns: vec![
+                column("id", "int", false),
+                column("name", "varchar(100)", false),
+                column("department_id", "int", false),
+            ],
+            ..Default::default()
+        };
+        let result = SchemaCompareResult {
+            routine_diffs: vec![],
+            trigger_diffs: vec![],
+            table_failures: vec![],
+            table_diffs: vec![TableDiff {
+                name: "users".to_string(),
+                status: DiffStatus::Modified,
+                source: Some(source),
+                target: Some(target),
+                column_diffs: vec![ColumnDiff {
+                    name: "email".to_string(),
+                    status: DiffStatus::Added,
+                    source: Some(column("email", "varchar(160)", true)),
+                    target: None,
+                    changes: vec![],
+                }],
+                index_diffs: vec![],
+                foreign_key_diffs: vec![ForeignKeyDiff {
+                    name: source_fk.name.clone(),
+                    status: DiffStatus::Added,
+                    changes: vec![],
+                    source: Some(source_fk),
+                    target: None,
+                }],
+                comment_changed: false,
+                object_type: Default::default(),
+                changes: vec![],
+                table_options_changed: false,
+            }],
+            added_count: 0,
+            removed_count: 0,
+            modified_count: 1,
+            skipped_foreign_tables: Vec::new(),
+            target_foreign_key_edges: Vec::new(),
+        };
+        let plugin = crate::mysql::MySqlPlugin::new();
+        let plan = build_schema_sync_plan_with_plugin_options_for_source_namespace(
+            &result,
+            "navop_dst",
+            None,
+            Some("navop_src"),
+            None,
+            &DatabaseType::MySQL,
+            &plugin,
+            SchemaSyncPlanOptions::default(),
+        );
+
+        assert!(
+            plan.statements.iter().any(|statement| statement
+                .sql
+                .contains("REFERENCES `navop_dst`.`departments`")),
+            "designer ALTER must remap the source-qualified foreign key: {:?}",
+            plan.statements
+                .iter()
+                .map(|s| s.sql.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            plan.statements
+                .iter()
+                .all(|statement| !statement.sql.contains("`navop_src`")),
+            "no sync statement may keep the source database prefix"
+        );
+        assert!(plan.statements.iter().any(|statement| {
+            matches!(statement.kind, SyncStatementKind::AlterTable)
+                && statement.sql.contains("ADD COLUMN `email`")
+        }));
     }
 
     #[test]
@@ -4866,6 +5411,8 @@ mod tests {
             added_count: 0,
             removed_count: 0,
             modified_count: 1,
+            skipped_foreign_tables: Vec::new(),
+            target_foreign_key_edges: Vec::new(),
         };
         let plugin = crate::mysql::MySqlPlugin::new();
 
@@ -4914,6 +5461,7 @@ mod tests {
             routine_diffs: vec![],
             trigger_diffs: vec![],
             table_failures: vec![],
+            skipped_foreign_tables: Vec::new(),
             table_diffs: vec![TableDiff {
                 name: "users".to_string(),
                 status: DiffStatus::Modified,
@@ -4930,6 +5478,7 @@ mod tests {
             added_count: 0,
             removed_count: 0,
             modified_count: 1,
+            target_foreign_key_edges: Vec::new(),
         };
         let plugin = crate::mysql::MySqlPlugin::new();
 
@@ -4980,6 +5529,7 @@ mod tests {
             routine_diffs: vec![],
             trigger_diffs: vec![],
             table_failures: vec![],
+            skipped_foreign_tables: Vec::new(),
             table_diffs: vec![TableDiff {
                 name: "users".to_string(),
                 status: DiffStatus::Modified,
@@ -4996,6 +5546,7 @@ mod tests {
             added_count: 0,
             removed_count: 0,
             modified_count: 1,
+            target_foreign_key_edges: Vec::new(),
         };
         let plugin = crate::mysql::MySqlPlugin::new();
 
@@ -5063,6 +5614,7 @@ mod tests {
             routine_diffs: vec![],
             trigger_diffs: vec![],
             table_failures: vec![],
+            skipped_foreign_tables: Vec::new(),
             table_diffs: vec![TableDiff {
                 name: "users".to_string(),
                 status: DiffStatus::Modified,
@@ -5079,6 +5631,7 @@ mod tests {
             added_count: 0,
             removed_count: 0,
             modified_count: 1,
+            target_foreign_key_edges: Vec::new(),
         };
         let plugin = crate::mysql::MySqlPlugin::new();
 
@@ -5228,6 +5781,8 @@ mod tests {
             added_count: 0,
             removed_count: 0,
             modified_count: 1,
+            skipped_foreign_tables: Vec::new(),
+            target_foreign_key_edges: Vec::new(),
         };
         let plugin = crate::sqlite::SqlitePlugin::new();
 
@@ -5326,6 +5881,8 @@ mod tests {
             added_count: 0,
             removed_count: 0,
             modified_count: 1,
+            skipped_foreign_tables: Vec::new(),
+            target_foreign_key_edges: Vec::new(),
         };
         let plugin = crate::sqlite::SqlitePlugin::new();
 
@@ -5384,6 +5941,7 @@ mod tests {
             routine_diffs: vec![],
             trigger_diffs: vec![],
             table_failures: vec![],
+            skipped_foreign_tables: Vec::new(),
             table_diffs: vec![TableDiff {
                 name: "order_items".to_string(),
                 status: DiffStatus::Modified,
@@ -5431,6 +5989,7 @@ mod tests {
             added_count: 0,
             removed_count: 0,
             modified_count: 1,
+            target_foreign_key_edges: Vec::new(),
         };
         let plugin = crate::mysql::MySqlPlugin::new();
 
@@ -5476,6 +6035,7 @@ mod tests {
             routine_diffs: vec![],
             trigger_diffs: vec![],
             table_failures: vec![],
+            skipped_foreign_tables: Vec::new(),
             table_diffs: vec![
                 TableDiff {
                     name: "orders".to_string(),
@@ -5521,6 +6081,7 @@ mod tests {
             added_count: 0,
             removed_count: 1,
             modified_count: 1,
+            target_foreign_key_edges: Vec::new(),
         };
         let plugin = crate::mysql::MySqlPlugin::new();
 
@@ -5713,6 +6274,862 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_schema_sync_plan_keeps_foreign_keys_inline_for_added_table() {
+        use super::super::{ForeignKeySchema, TableSchema};
+
+        let mut source = TableSchema {
+            name: "order_items".to_string(),
+            columns: vec![
+                schema_column("id", "INTEGER"),
+                schema_column("order_id", "INTEGER"),
+            ],
+            indexes: vec![],
+            foreign_keys: vec![ForeignKeySchema {
+                name: "fk_order_items_order".to_string(),
+                columns: vec!["order_id".to_string()],
+                ref_table: "orders".to_string(),
+                ref_schema: None,
+                ref_columns: vec!["id".to_string()],
+                on_delete: Some("CASCADE".to_string()),
+                on_update: None,
+            }],
+            comment: None,
+            ..Default::default()
+        };
+        source.indexes = vec![super::super::IndexSchema {
+            name: "PRIMARY".to_string(),
+            columns: vec!["id".to_string()],
+            unique: true,
+        }];
+        let result = SchemaCompareResult {
+            table_diffs: vec![super::super::TableDiff {
+                name: source.name.clone(),
+                status: DiffStatus::Added,
+                source: Some(source),
+                target: None,
+                column_diffs: vec![],
+                index_diffs: vec![],
+                foreign_key_diffs: vec![],
+                comment_changed: false,
+                object_type: Default::default(),
+                changes: vec![],
+                table_options_changed: false,
+            }],
+            added_count: 1,
+            ..Default::default()
+        };
+        let plugin = crate::sqlite::SqlitePlugin::new();
+
+        let plan = build_schema_sync_plan_with_plugin(&result, "main", None, &plugin);
+
+        assert_eq!(plan.statements.len(), 1, "{plan:#?}");
+        let statement = &plan.statements[0];
+        assert!(matches!(statement.kind, SyncStatementKind::CreateTable));
+        assert!(
+            statement
+                .sql
+                .contains("CONSTRAINT \"fk_order_items_order\" FOREIGN KEY"),
+            "{}",
+            statement.sql
+        );
+        assert!(statement.sql.contains("REFERENCES \"orders\""));
+        assert!(statement.sql.contains("ON DELETE CASCADE"));
+        assert!(
+            !plan.sql_text.contains("ADD CONSTRAINT"),
+            "SQLite 不支持 ALTER TABLE ADD CONSTRAINT：{}",
+            plan.sql_text
+        );
+        assert!(statement.selected_by_default);
+    }
+
+    #[test]
+    fn sqlite_schema_sync_plan_remaps_foreign_key_schema_to_target() {
+        use super::super::{ForeignKeySchema, TableSchema};
+
+        let source = TableSchema {
+            name: "order_items".to_string(),
+            columns: vec![schema_column("order_id", "INTEGER")],
+            indexes: vec![],
+            foreign_keys: vec![
+                ForeignKeySchema {
+                    name: "fk_same_schema".to_string(),
+                    columns: vec!["order_id".to_string()],
+                    ref_table: "orders".to_string(),
+                    // 引用落在源 schema 上：同步后应改指向目标 schema。
+                    ref_schema: Some("source_app".to_string()),
+                    ref_columns: vec!["id".to_string()],
+                    on_delete: None,
+                    on_update: None,
+                },
+                ForeignKeySchema {
+                    name: "fk_other_schema".to_string(),
+                    columns: vec!["user_id".to_string()],
+                    ref_table: "users".to_string(),
+                    // 引用指向第三方 schema：原样保留。
+                    ref_schema: Some("shared".to_string()),
+                    ref_columns: vec!["id".to_string()],
+                    on_delete: None,
+                    on_update: None,
+                },
+            ],
+            comment: None,
+            ..Default::default()
+        };
+        let result = SchemaCompareResult {
+            table_diffs: vec![super::super::TableDiff {
+                name: source.name.clone(),
+                status: DiffStatus::Added,
+                source: Some(source),
+                target: None,
+                column_diffs: vec![],
+                index_diffs: vec![],
+                foreign_key_diffs: vec![],
+                comment_changed: false,
+                object_type: Default::default(),
+                changes: vec![],
+                table_options_changed: false,
+            }],
+            added_count: 1,
+            ..Default::default()
+        };
+        let plugin = crate::sqlite::SqlitePlugin::new();
+
+        let plan = build_schema_sync_plan_with_plugin_options_for_source_namespace(
+            &result,
+            "main",
+            Some("target_app"),
+            Some("main"),
+            Some("source_app"),
+            &DatabaseType::SQLite,
+            &plugin,
+            SchemaSyncPlanOptions::default(),
+        );
+
+        let sql = &plan.statements[0].sql;
+        assert!(
+            sql.contains("REFERENCES \"target_app\".\"orders\""),
+            "{}",
+            sql
+        );
+        assert!(sql.contains("REFERENCES \"shared\".\"users\""), "{}", sql);
+        assert!(!sql.contains("source_app"), "{}", sql);
+    }
+
+    fn removed_table_result(table: &str) -> SchemaCompareResult {
+        SchemaCompareResult {
+            table_diffs: vec![super::super::TableDiff {
+                name: table.to_string(),
+                status: DiffStatus::Removed,
+                source: None,
+                target: Some(TableSchema {
+                    name: table.to_string(),
+                    columns: vec![schema_column("id", "INTEGER")],
+                    ..Default::default()
+                }),
+                column_diffs: vec![],
+                index_diffs: vec![],
+                foreign_key_diffs: vec![],
+                comment_changed: false,
+                object_type: Default::default(),
+                changes: vec![],
+                table_options_changed: false,
+            }],
+            removed_count: 1,
+            ..Default::default()
+        }
+    }
+
+    /// 回归（§9.7）：只有 PostgreSQL 的 DDL 可事务回滚；其它目标库的计划必须
+    /// 标记为非事务，执行前提示「失败后可能部分完成」。
+    #[test]
+    fn schema_sync_plan_marks_non_transactional_targets() {
+        let result = removed_table_result("orders");
+
+        let mysql_plan = build_schema_sync_plan_with_plugin(
+            &result,
+            "",
+            None,
+            &crate::mysql::MySqlPlugin::new(),
+        );
+        assert!(mysql_plan.non_transactional, "{:#?}", mysql_plan);
+        assert!(mysql_plan.may_complete_partially());
+
+        let postgres_plan = build_schema_sync_plan_with_plugin(
+            &result,
+            "",
+            Some("public"),
+            &crate::postgresql::PostgresPlugin::new(),
+        );
+        assert!(!postgres_plan.non_transactional, "{:#?}", postgres_plan);
+        assert!(!postgres_plan.may_complete_partially());
+
+        let empty_plan = build_schema_sync_plan_with_plugin(
+            &SchemaCompareResult::default(),
+            "",
+            None,
+            &crate::mysql::MySqlPlugin::new(),
+        );
+        assert!(!empty_plan.non_transactional && !empty_plan.may_complete_partially());
+    }
+
+    /// 回归（§9.7）：SQLite 的破坏性结构变更通过重建表完成，计划必须显式标记，
+    /// 执行前提示先备份。
+    #[test]
+    fn schema_sync_plan_flags_sqlite_table_rebuild() {
+        use super::super::{ColumnDiff, TableDiff, TableSchema};
+
+        let source = TableSchema {
+            name: "users".to_string(),
+            columns: vec![
+                schema_column("id", "INTEGER"),
+                schema_column("name", "TEXT"),
+            ],
+            ..Default::default()
+        };
+        let mut target_columns = source.columns.clone();
+        target_columns.push(schema_column("legacy", "TEXT"));
+        let target = TableSchema {
+            name: "users".to_string(),
+            columns: target_columns,
+            ..Default::default()
+        };
+        let result = SchemaCompareResult {
+            table_diffs: vec![TableDiff {
+                name: "users".to_string(),
+                status: DiffStatus::Modified,
+                source: Some(source),
+                target: Some(target.clone()),
+                column_diffs: vec![ColumnDiff {
+                    name: "legacy".to_string(),
+                    status: DiffStatus::Removed,
+                    source: None,
+                    target: target.columns.last().cloned(),
+                    changes: vec![],
+                }],
+                index_diffs: vec![],
+                foreign_key_diffs: vec![],
+                comment_changed: false,
+                object_type: Default::default(),
+                changes: vec![],
+                table_options_changed: false,
+            }],
+            modified_count: 1,
+            ..Default::default()
+        };
+
+        let plan = build_schema_sync_plan_with_plugin(
+            &result,
+            "main",
+            None,
+            &crate::sqlite::SqlitePlugin::new(),
+        );
+
+        assert!(!plan.statements.is_empty(), "{:#?}", plan);
+        assert!(plan.requires_rebuild, "{:#?}", plan);
+        assert!(plan.non_transactional, "{:#?}", plan);
+    }
+
+    /// 回归（§9.7）：类型映射失败时变更被跳过，计划必须标记为存在不支持的变更，
+    /// 不能让用户以为同步是完整的。
+    #[test]
+    fn schema_sync_plan_flags_unsupported_mapping() {
+        let result = added_table_result("events", vec![schema_column("payload", "Array(Int32)")]);
+        let plugin = crate::postgresql::PostgresPlugin::new();
+
+        let plan = build_schema_sync_plan_with_plugin_for_source(
+            &result,
+            "",
+            Some("public"),
+            &DatabaseType::ClickHouse,
+            &plugin,
+        );
+
+        assert!(plan.unsupported, "{:#?}", plan);
+        assert!(plan.statements.is_empty());
+    }
+
+    /// 回归（§9.7）：已有表的列类型映射失败同样属于不支持的变更。
+    #[test]
+    fn schema_sync_plan_flags_unsupported_mapping_for_modified_table() {
+        use super::super::{ColumnDiff, TableDiff, TableSchema};
+
+        let source = TableSchema {
+            name: "events".to_string(),
+            columns: vec![
+                schema_column("id", "Int32"),
+                schema_column("payload", "Array(Int32)"),
+            ],
+            ..Default::default()
+        };
+        let target = TableSchema {
+            name: "events".to_string(),
+            columns: vec![
+                schema_column("id", "INTEGER"),
+                schema_column("payload", "TEXT"),
+            ],
+            ..Default::default()
+        };
+        let result = SchemaCompareResult {
+            table_diffs: vec![TableDiff {
+                name: "events".to_string(),
+                status: DiffStatus::Modified,
+                source: Some(source),
+                target: Some(target.clone()),
+                column_diffs: vec![ColumnDiff {
+                    name: "payload".to_string(),
+                    status: DiffStatus::Modified,
+                    source: Some(schema_column("payload", "Array(Int32)")),
+                    target: target.columns.last().cloned(),
+                    changes: vec![],
+                }],
+                index_diffs: vec![],
+                foreign_key_diffs: vec![],
+                comment_changed: false,
+                object_type: Default::default(),
+                changes: vec![],
+                table_options_changed: false,
+            }],
+            modified_count: 1,
+            ..Default::default()
+        };
+
+        let plan = build_schema_sync_plan_with_plugin_for_source(
+            &result,
+            "",
+            Some("public"),
+            &DatabaseType::ClickHouse,
+            &crate::postgresql::PostgresPlugin::new(),
+        );
+
+        assert!(plan.unsupported, "{:#?}", plan);
+        assert!(!plan.sql_text.contains("ALTER TABLE"), "{:#?}", plan);
+    }
+
+    /// 回归（§9.3）：结构同步不得为解决依赖而隐式级联。Oracle 的通用
+    /// `drop_table` 带 `CASCADE CONSTRAINTS`，会静默删掉其它表指向它的外键。
+    #[test]
+    fn oracle_schema_sync_plan_drops_table_without_cascade() {
+        let plugin = crate::oracle::OraclePlugin::new();
+        assert!(
+            DatabasePlugin::drop_table(&plugin, "", None, "orders").contains("CASCADE"),
+            "通用删表保持原行为（供其它调用方使用）"
+        );
+
+        let result = SchemaCompareResult {
+            table_diffs: vec![super::super::TableDiff {
+                name: "orders".to_string(),
+                status: DiffStatus::Removed,
+                source: None,
+                target: Some(TableSchema {
+                    name: "orders".to_string(),
+                    columns: vec![schema_column("id", "NUMBER")],
+                    ..Default::default()
+                }),
+                column_diffs: vec![],
+                index_diffs: vec![],
+                foreign_key_diffs: vec![],
+                comment_changed: false,
+                object_type: Default::default(),
+                changes: vec![],
+                table_options_changed: false,
+            }],
+            removed_count: 1,
+            ..Default::default()
+        };
+        let plan = build_schema_sync_plan_with_plugin(&result, "APP", None, &plugin);
+
+        let drop = plan
+            .statements
+            .iter()
+            .find(|statement| matches!(statement.kind, SyncStatementKind::DropTable))
+            .expect("removed table must produce DROP TABLE");
+        assert_eq!(drop.sql, "DROP TABLE \"orders\";", "{}", drop.sql);
+        assert!(
+            !plan.sql_text.contains("CASCADE"),
+            "结构同步不得隐式级联：{}",
+            plan.sql_text
+        );
+    }
+
+    /// 回归（§9.3）：删除被其它表外键引用的表时，计划必须先删入向外键，
+    /// 并在删表语句上说明依赖关系，而不是静默 CASCADE。
+    #[test]
+    fn schema_sync_plan_removes_inbound_foreign_keys_before_drop_table() {
+        use super::super::{IndexSchema, SchemaForeignKeyEdge};
+
+        let orders = TableSchema {
+            name: "orders".to_string(),
+            columns: vec![schema_column("id", "INTEGER")],
+            indexes: vec![IndexSchema {
+                name: "PRIMARY".to_string(),
+                columns: vec!["id".to_string()],
+                unique: true,
+            }],
+            ..Default::default()
+        };
+        let result = SchemaCompareResult {
+            table_diffs: vec![super::super::TableDiff {
+                name: "orders".to_string(),
+                status: DiffStatus::Removed,
+                source: None,
+                target: Some(orders),
+                column_diffs: vec![],
+                index_diffs: vec![],
+                foreign_key_diffs: vec![],
+                comment_changed: false,
+                object_type: Default::default(),
+                changes: vec![],
+                table_options_changed: false,
+            }],
+            removed_count: 1,
+            // `order_items` 自己没有差异，但它指向即将被删除的表。
+            target_foreign_key_edges: vec![SchemaForeignKeyEdge {
+                table: "order_items".to_string(),
+                constraint: "fk_order_items_order".to_string(),
+                ref_table: "orders".to_string(),
+            }],
+            ..Default::default()
+        };
+        // SQLite 无法先删入向外键，改用 PostgreSQL 验证「先删外键、再删表」的排序契约。
+        let plugin = crate::postgresql::PostgresPlugin::new();
+
+        let plan = build_schema_sync_plan_with_plugin(&result, "main", None, &plugin);
+
+        let drop_fk_position = plan
+            .statements
+            .iter()
+            .position(|statement| {
+                statement.object_name.as_deref() == Some("fk_order_items_order")
+                    && statement.sql.contains("DROP CONSTRAINT")
+                    && !statement.destructive
+            })
+            .unwrap_or_else(|| panic!("必须先删入向外键：{:#?}", plan.statements));
+        let drop_table_position = plan
+            .statements
+            .iter()
+            .position(|statement| matches!(statement.kind, SyncStatementKind::DropTable))
+            .expect("removed table must produce DROP TABLE");
+        assert!(
+            drop_fk_position < drop_table_position,
+            "入向外键必须排在 DROP TABLE 之前：{:#?}",
+            plan.statements
+        );
+        let drop_fk = &plan.statements[drop_fk_position];
+        assert!(
+            drop_fk.sql.contains("\"order_items\""),
+            "删外键语句必须作用于引用方表：{}",
+            drop_fk.sql
+        );
+        let drop = &plan.statements[drop_table_position];
+        assert!(
+            drop.warnings
+                .iter()
+                .any(|warning| warning.contains("`order_items`")),
+            "删表语句必须说明依赖它的表：{:?}",
+            drop.warnings
+        );
+        assert!(!plan.sql_text.contains("CASCADE"));
+    }
+
+    /// 回归（§9.4）：SQLite 不支持 `ALTER TABLE ... DROP CONSTRAINT`，且启用外键后
+    /// 无法删除被保留表引用的表；此时必须整体跳过并提示人工重建，而不是生成执行
+    /// 必失败的 SQL。
+    #[test]
+    fn sqlite_schema_sync_plan_skips_dropping_table_with_inbound_foreign_keys() {
+        use super::super::SchemaForeignKeyEdge;
+
+        let result = SchemaCompareResult {
+            table_diffs: vec![super::super::TableDiff {
+                name: "orders".to_string(),
+                status: DiffStatus::Removed,
+                source: None,
+                target: Some(TableSchema {
+                    name: "orders".to_string(),
+                    columns: vec![schema_column("id", "INTEGER")],
+                    ..Default::default()
+                }),
+                column_diffs: vec![],
+                index_diffs: vec![],
+                foreign_key_diffs: vec![],
+                comment_changed: false,
+                object_type: Default::default(),
+                changes: vec![],
+                table_options_changed: false,
+            }],
+            removed_count: 1,
+            target_foreign_key_edges: vec![SchemaForeignKeyEdge {
+                table: "order_items".to_string(),
+                constraint: "fk_order_items_order".to_string(),
+                ref_table: "orders".to_string(),
+            }],
+            ..Default::default()
+        };
+        let plugin = crate::sqlite::SqlitePlugin::new();
+
+        let plan = build_schema_sync_plan_with_plugin(&result, "main", None, &plugin);
+
+        assert!(
+            plan.unsupported,
+            "跳过的变更必须标记 unsupported：{plan:#?}"
+        );
+        assert!(
+            !plan.sql_text.contains("DROP CONSTRAINT"),
+            "SQLite 不能生成 DROP CONSTRAINT：{}",
+            plan.sql_text
+        );
+        assert!(
+            !plan.sql_text.contains("DROP TABLE"),
+            "被引用的表不能直接删除：{}",
+            plan.sql_text
+        );
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|warning| warning.contains("rebuild `order_items`")),
+            "必须提示人工重建引用方表：{:?}",
+            plan.warnings
+        );
+    }
+
+    /// 回归（§9.3）：循环依赖无法排序时保持稳定顺序并写入 warning，不得用
+    /// CASCADE 绕过。
+    #[test]
+    fn schema_sync_plan_reports_circular_dependencies_instead_of_cascading() {
+        use super::super::{SchemaForeignKeyEdge, TableSchema};
+
+        let result = SchemaCompareResult {
+            table_diffs: vec![
+                super::super::TableDiff {
+                    name: "a".to_string(),
+                    status: DiffStatus::Removed,
+                    source: None,
+                    target: Some(TableSchema {
+                        name: "a".to_string(),
+                        columns: vec![schema_column("id", "INTEGER")],
+                        ..Default::default()
+                    }),
+                    column_diffs: vec![],
+                    index_diffs: vec![],
+                    foreign_key_diffs: vec![],
+                    comment_changed: false,
+                    object_type: Default::default(),
+                    changes: vec![],
+                    table_options_changed: false,
+                },
+                super::super::TableDiff {
+                    name: "b".to_string(),
+                    status: DiffStatus::Removed,
+                    source: None,
+                    target: Some(TableSchema {
+                        name: "b".to_string(),
+                        columns: vec![schema_column("id", "INTEGER")],
+                        ..Default::default()
+                    }),
+                    column_diffs: vec![],
+                    index_diffs: vec![],
+                    foreign_key_diffs: vec![],
+                    comment_changed: false,
+                    object_type: Default::default(),
+                    changes: vec![],
+                    table_options_changed: false,
+                },
+            ],
+            removed_count: 2,
+            target_foreign_key_edges: vec![
+                SchemaForeignKeyEdge {
+                    table: "a".to_string(),
+                    constraint: "fk_a_b".to_string(),
+                    ref_table: "b".to_string(),
+                },
+                SchemaForeignKeyEdge {
+                    table: "b".to_string(),
+                    constraint: "fk_b_a".to_string(),
+                    ref_table: "a".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+        let plugin = crate::sqlite::SqlitePlugin::new();
+
+        let plan = build_schema_sync_plan_with_plugin(&result, "main", None, &plugin);
+
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|warning| warning.contains("circular")),
+            "循环依赖必须写入 warning：{:?}",
+            plan.warnings
+        );
+        assert!(!plan.sql_text.contains("CASCADE"));
+        // 两表一起删除时外键随表消失：不为循环补任何语句，只保留稳定的删表顺序。
+        let table_drops: Vec<&str> = plan
+            .statements
+            .iter()
+            .filter_map(|statement| statement.object_name.as_deref())
+            .collect();
+        assert_eq!(table_drops, ["a", "b"], "{:#?}", plan.statements);
+        assert!(
+            plan.statements
+                .iter()
+                .all(|statement| !statement.sql.contains("DROP CONSTRAINT")),
+            "循环依赖不得生成多余的外键语句：{:#?}",
+            plan.statements
+        );
+    }
+
+    /// 回归（§9.5）：SQL Server 非默认 schema 的新增表，建表语句、内联索引和
+    /// 外键引用都必须落在同一个 `[database].[schema].[object]` 上。只替换首个
+    /// `CREATE TABLE` 前缀会把内联索引留在默认 schema。
+    #[test]
+    fn mssql_schema_sync_plan_qualifies_inline_indexes_in_added_table() {
+        use super::super::{ForeignKeySchema, IndexSchema, TableSchema};
+
+        let source = TableSchema {
+            name: "order_items".to_string(),
+            columns: vec![schema_column("id", "INT"), schema_column("order_id", "INT")],
+            indexes: vec![
+                IndexSchema {
+                    name: "PRIMARY".to_string(),
+                    columns: vec!["id".to_string()],
+                    unique: true,
+                },
+                IndexSchema {
+                    name: "ix_order_items_order".to_string(),
+                    columns: vec!["order_id".to_string()],
+                    unique: false,
+                },
+            ],
+            foreign_keys: vec![ForeignKeySchema {
+                name: "fk_order_items_order".to_string(),
+                columns: vec!["order_id".to_string()],
+                ref_table: "orders".to_string(),
+                // 引用落在源 schema 上：应随同步改写到目标 schema。
+                ref_schema: Some("source_app".to_string()),
+                ref_columns: vec!["id".to_string()],
+                on_delete: Some("CASCADE".to_string()),
+                on_update: None,
+            }],
+            comment: None,
+            ..Default::default()
+        };
+        let result = SchemaCompareResult {
+            table_diffs: vec![super::super::TableDiff {
+                name: source.name.clone(),
+                status: DiffStatus::Added,
+                source: Some(source),
+                target: None,
+                column_diffs: vec![],
+                index_diffs: vec![],
+                foreign_key_diffs: vec![],
+                comment_changed: false,
+                object_type: Default::default(),
+                changes: vec![],
+                table_options_changed: false,
+            }],
+            added_count: 1,
+            ..Default::default()
+        };
+        let plugin = crate::mssql::MsSqlPlugin::new();
+
+        let plan = build_schema_sync_plan_with_plugin_options_for_source_namespace(
+            &result,
+            "target_db",
+            Some("reporting"),
+            Some("source_db"),
+            Some("source_app"),
+            &DatabaseType::MySQL,
+            &plugin,
+            SchemaSyncPlanOptions::default(),
+        );
+
+        let create_table = plan
+            .statements
+            .iter()
+            .find(|statement| matches!(statement.kind, SyncStatementKind::CreateTable))
+            .expect("added table must produce CREATE TABLE");
+        let sql = &create_table.sql;
+        assert!(
+            sql.contains("CREATE TABLE [target_db].[reporting].[order_items]"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("INDEX [ix_order_items_order] ON [target_db].[reporting].[order_items]"),
+            "内联索引必须落在目标 schema：{sql}"
+        );
+        assert!(
+            !sql.contains("ON [order_items]"),
+            "不得留下未限定的索引目标：{sql}"
+        );
+        // SQL Server 支持 ALTER TABLE ADD CONSTRAINT，外键在建表之后单独补：
+        // 表引用和被引用表都必须是完整的三段式限定。
+        let add_fk = plan
+            .statements
+            .iter()
+            .find(|statement| statement.sql.contains("ADD CONSTRAINT"))
+            .expect("foreign key must be added after the table exists");
+        assert!(
+            add_fk
+                .sql
+                .contains("ALTER TABLE [target_db].[reporting].[order_items] ADD CONSTRAINT"),
+            "{}",
+            add_fk.sql
+        );
+        assert!(
+            add_fk
+                .sql
+                .contains("REFERENCES [target_db].[reporting].[orders]"),
+            "源 schema 上的外键引用必须改写到目标 schema：{}",
+            add_fk.sql
+        );
+        assert!(
+            !plan.sql_text.contains("source_app"),
+            "不得残留源 schema：{}",
+            plan.sql_text
+        );
+        // 被引用的表必须先建：外键语句不能排在任何 CREATE TABLE 之前。
+        let create_positions: Vec<usize> = plan
+            .statements
+            .iter()
+            .enumerate()
+            .filter(|(_, statement)| matches!(statement.kind, SyncStatementKind::CreateTable))
+            .map(|(index, _)| index)
+            .collect();
+        let fk_position = plan
+            .statements
+            .iter()
+            .position(|statement| statement.sql.contains("ADD CONSTRAINT"))
+            .unwrap();
+        assert!(
+            create_positions
+                .iter()
+                .all(|position| *position < fk_position),
+            "外键必须排在所有 CREATE TABLE 之后"
+        );
+    }
+
+    /// 回归：外部表在结构比较入口被排除后，同步计划必须显式说明跳过了什么，
+    /// 否则「没有差异」会被误解为「外部表已同步」。
+    #[test]
+    fn schema_sync_plan_warns_about_skipped_foreign_tables() {
+        use super::super::{SchemaCompareResult, SchemaCompareSkippedTable};
+
+        let result = SchemaCompareResult {
+            table_diffs: vec![],
+            skipped_foreign_tables: vec![SchemaCompareSkippedTable {
+                side: CompareSchemaSide::Source,
+                table: "remote_orders".to_string(),
+                reason: "Foreign tables are read-only and have no regular table structure, so they are excluded from schema comparison and synchronization.".to_string(),
+            }],
+            ..Default::default()
+        };
+
+        let plugin = crate::sqlite::SqlitePlugin::new();
+        let plan = build_schema_sync_plan_with_plugin(&result, "main", None, &plugin);
+
+        assert!(plan.statements.is_empty());
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|warning| warning.contains("Skipped foreign table `remote_orders` (source)")),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
+    fn sqlite_schema_sync_plan_modified_table_never_emits_constraint_alterations() {
+        use super::super::{
+            ForeignKeyDiff, ForeignKeySchema, SchemaCompareResult, TableDiff, TableSchema,
+        };
+
+        let columns = || {
+            vec![
+                schema_column("id", "INTEGER"),
+                schema_column("order_id", "INTEGER"),
+            ]
+        };
+        let source = TableSchema {
+            name: "order_items".to_string(),
+            columns: columns(),
+            indexes: vec![],
+            foreign_keys: vec![ForeignKeySchema {
+                name: "fk_order_items_order".to_string(),
+                columns: vec!["order_id".to_string()],
+                ref_table: "orders".to_string(),
+                ref_schema: None,
+                ref_columns: vec!["id".to_string()],
+                on_delete: None,
+                on_update: None,
+            }],
+            comment: None,
+            ..Default::default()
+        };
+        let target = TableSchema {
+            name: "order_items".to_string(),
+            columns: columns(),
+            indexes: vec![],
+            foreign_keys: vec![],
+            comment: None,
+            ..Default::default()
+        };
+        let result = SchemaCompareResult {
+            table_diffs: vec![TableDiff {
+                name: "order_items".to_string(),
+                status: DiffStatus::Modified,
+                source: Some(source),
+                target: Some(target),
+                column_diffs: vec![],
+                index_diffs: vec![],
+                foreign_key_diffs: vec![ForeignKeyDiff {
+                    name: "fk_order_items_order".to_string(),
+                    status: DiffStatus::Added,
+                    source: Some(ForeignKeySchema {
+                        name: "fk_order_items_order".to_string(),
+                        columns: vec!["order_id".to_string()],
+                        ref_table: "orders".to_string(),
+                        ref_schema: None,
+                        ref_columns: vec!["id".to_string()],
+                        on_delete: None,
+                        on_update: None,
+                    }),
+                    target: None,
+                    changes: vec![],
+                }],
+                comment_changed: false,
+                object_type: Default::default(),
+                changes: vec![],
+                table_options_changed: false,
+            }],
+            modified_count: 1,
+            ..Default::default()
+        };
+        let plugin = crate::sqlite::SqlitePlugin::new();
+
+        let plan = build_schema_sync_plan_with_plugin(&result, "main", None, &plugin);
+
+        assert!(
+            !plan.sql_text.contains("ADD CONSTRAINT"),
+            "SQLite 不支持 ALTER TABLE ADD CONSTRAINT：{}",
+            plan.sql_text
+        );
+        assert!(
+            !plan.sql_text.contains("DROP CONSTRAINT"),
+            "SQLite 不支持 ALTER TABLE DROP CONSTRAINT：{}",
+            plan.sql_text
+        );
+        assert!(
+            plan.sql_text
+                .contains("CONSTRAINT \"fk_order_items_order\" FOREIGN KEY"),
+            "外键应随表重建一起落地：{}",
+            plan.sql_text
+        );
+        assert!(
+            plan.requires_rebuild,
+            "SQLite 补外键也是整表重建，必须标记 requires_rebuild：{plan:#?}"
+        );
+    }
+
+    #[test]
     fn schema_sync_plan_skips_routines_and_triggers_without_ddl() {
         use super::super::{
             DiffStatus, RoutineDiff, RoutineKind, RoutineSchema, SchemaCompareResult, TriggerDiff,
@@ -5862,6 +7279,7 @@ mod tests {
             routine_diffs: vec![],
             trigger_diffs: vec![],
             table_failures: vec![],
+            skipped_foreign_tables: Vec::new(),
             table_diffs: vec![
                 TableDiff {
                     name: "active_users".to_string(),
@@ -5906,6 +7324,7 @@ mod tests {
             added_count: 1,
             removed_count: 1,
             modified_count: 1,
+            target_foreign_key_edges: Vec::new(),
         };
 
         let plan = postgres_schema_plan(&result);
@@ -5937,6 +7356,8 @@ mod tests {
             added_count: 0,
             removed_count: 0,
             modified_count: 0,
+            skipped_foreign_tables: Vec::new(),
+            target_foreign_key_edges: Vec::new(),
         };
 
         let plan = postgres_schema_plan(&result);

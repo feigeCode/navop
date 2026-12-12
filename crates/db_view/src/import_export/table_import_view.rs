@@ -4,11 +4,12 @@ use std::time::Instant;
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     ParentElement, PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, prelude::FluentBuilder, px,
+    Task, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, IndexPath, VirtualListScrollHandle,
+    ActiveTheme, Disableable, IndexPath, VirtualListScrollHandle, WindowExt,
     button::{Button, ButtonVariants as _},
+    dialog::DialogFooter,
     h_flex,
     input::{Input, InputState},
     select::{Select, SelectItem, SelectState},
@@ -17,6 +18,7 @@ use gpui_component::{
 };
 use one_assets::IconName;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use db::{CsvImportConfig, DataFormat, GlobalDbState, ImportConfig, ImportProgressEvent};
 use gpui_component::tooltip::Tooltip;
@@ -195,7 +197,14 @@ pub struct TableImportView {
 
     is_running: Entity<bool>,
     is_finished: Entity<bool>,
+    /// 用户已点击取消、任务尚未收尾：按钮显示「取消中…」并禁用，避免重复触发。
+    is_cancelling: Entity<bool>,
+    /// 当前导入任务与取消令牌；关窗或点击取消时先触发令牌再丢弃任务。
+    import_task: Option<Task<()>>,
+    cancellation: Option<CancellationToken>,
     start_time: Option<Instant>,
+    /// 用户在破坏性提示中确认后，才允许「TRUNCATE + 事务」在非原子驱动上执行。
+    allow_partial_commit: bool,
 
     validation_error: Entity<Option<String>>,
 
@@ -221,62 +230,75 @@ impl TableImportView {
             TextQualifierItem::new(t!("ImportExport.qualifier_single_quote"), "'"),
         ];
 
-        cx.new(|cx| Self {
-            connection_id: connection_id.clone(),
-            server_info: config.map(|c| c.server_info()).unwrap_or_default(),
-            database: database.into(),
-            schema,
-            table: table.unwrap_or_default(),
+        let view = cx.new(|cx| {
+            let view = Self {
+                connection_id: connection_id.clone(),
+                server_info: config.map(|c| c.server_info()).unwrap_or_default(),
+                database: database.into(),
+                schema,
+                table: table.unwrap_or_default(),
 
-            current_step: ImportStep::Config,
-            format: cx.new(|_| DataImportFormat::Csv),
+                current_step: ImportStep::Config,
+                format: cx.new(|_| DataImportFormat::Csv),
 
-            file_path: cx.new(|cx| {
-                InputState::new(window, cx).placeholder(t!("ImportExport.select_import_file"))
-            }),
-            pending_file_path: cx.new(|_| None),
+                file_path: cx.new(|cx| {
+                    InputState::new(window, cx).placeholder(t!("ImportExport.select_import_file"))
+                }),
+                pending_file_path: cx.new(|_| None),
 
-            record_separator: cx.new(|cx| {
-                SelectState::new(
-                    RecordSeparator::all(),
-                    Some(IndexPath::default()),
-                    window,
-                    cx,
-                )
-            }),
-            field_separator: cx.new(|cx| {
-                SelectState::new(
-                    FieldSeparator::all(),
-                    Some(IndexPath::default()),
-                    window,
-                    cx,
-                )
-            }),
-            text_qualifier: cx.new(|cx| {
-                SelectState::new(text_qualifier_items, Some(IndexPath::new(1)), window, cx)
-            }),
+                record_separator: cx.new(|cx| {
+                    SelectState::new(
+                        RecordSeparator::all(),
+                        Some(IndexPath::default()),
+                        window,
+                        cx,
+                    )
+                }),
+                field_separator: cx.new(|cx| {
+                    SelectState::new(
+                        FieldSeparator::all(),
+                        Some(IndexPath::default()),
+                        window,
+                        cx,
+                    )
+                }),
+                text_qualifier: cx.new(|cx| {
+                    SelectState::new(text_qualifier_items, Some(IndexPath::new(1)), window, cx)
+                }),
 
-            has_header: cx.new(|_| true),
-            stop_on_error: cx.new(|_| true),
-            use_transaction: cx.new(|_| true),
-            truncate_before: cx.new(|_| false),
+                has_header: cx.new(|_| true),
+                stop_on_error: cx.new(|_| true),
+                use_transaction: cx.new(|_| true),
+                truncate_before: cx.new(|_| false),
 
-            logs: cx.new(|_| Vec::new()),
-            scroll_handle: VirtualListScrollHandle::new(),
+                logs: cx.new(|_| Vec::new()),
+                scroll_handle: VirtualListScrollHandle::new(),
 
-            processed_records: cx.new(|_| 0),
-            error_count: cx.new(|_| 0),
-            elapsed_time: cx.new(|_| "0.00s".to_string()),
-            progress: cx.new(|_| 0.0),
+                processed_records: cx.new(|_| 0),
+                error_count: cx.new(|_| 0),
+                elapsed_time: cx.new(|_| "0.00s".to_string()),
+                progress: cx.new(|_| 0.0),
 
-            is_running: cx.new(|_| false),
-            is_finished: cx.new(|_| false),
-            start_time: None,
+                is_running: cx.new(|_| false),
+                is_finished: cx.new(|_| false),
+                is_cancelling: cx.new(|_| false),
+                import_task: None,
+                cancellation: None,
+                start_time: None,
+                allow_partial_commit: false,
 
-            validation_error: cx.new(|_| None),
+                validation_error: cx.new(|_| None),
 
-            focus_handle: cx.focus_handle(),
-        })
+                focus_handle: cx.focus_handle(),
+            };
+            // 弹窗被直接关闭时取消仍在运行的导入，避免任务在后台脱离界面继续执行。
+            cx.on_release(|view: &mut Self, _cx: &mut App| {
+                view.cancel_import_on_release();
+            })
+            .detach();
+            view
+        });
+        view
     }
 
     fn add_log(
@@ -332,20 +354,49 @@ impl TableImportView {
             return;
         }
 
+        let view = cx.entity();
         let table_name = self.table.clone();
-        self.logs.update(cx, |l, cx| {
-            l.push(LogEntry {
-                table: table_name.clone(),
-                message: t!(
-                    "ImportExport.confirm_truncate_before_import_message",
-                    table = table_name
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let confirm_view = view.clone();
+            let footer = DialogFooter::new().children(vec![
+                Button::new("cancel-truncate-import")
+                    .label(t!("Common.cancel").to_string())
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                    })
+                    .into_any_element(),
+                Button::new("confirm-truncate-import")
+                    .label(t!("Common.confirm").to_string())
+                    .danger()
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        confirm_view.update(cx, |this, cx| {
+                            this.allow_partial_commit = true;
+                            this.start_import(window, cx);
+                        });
+                    })
+                    .into_any_element(),
+            ]);
+            dialog
+                .title(t!("ImportExport.truncate_before_import").to_string())
+                .overlay_closable(false)
+                .close_button(false)
+                .footer(footer)
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            t!(
+                                "ImportExport.confirm_truncate_before_import_message",
+                                table = table_name
+                            )
+                            .to_string(),
+                        )
+                        .child(div().text_sm().child(
+                            t!("ImportExport.confirm_truncate_before_import_desc").to_string(),
+                        )),
                 )
-                .to_string(),
-            });
-            cx.notify();
         });
-        self.scroll_handle.scroll_to_bottom();
-        self.start_import(window, cx);
     }
 
     fn start_import(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -387,6 +438,12 @@ impl TableImportView {
             cx.notify();
         });
 
+        self.is_cancelling.update(cx, |c, cx| {
+            *c = false;
+            cx.notify();
+        });
+        let cancellation = CancellationToken::new();
+        self.cancellation = Some(cancellation.clone());
         self.start_time = Some(Instant::now());
 
         let global_state = cx.global::<GlobalDbState>().clone();
@@ -441,9 +498,12 @@ impl TableImportView {
         let progress = self.progress.clone();
         let is_running = self.is_running.clone();
         let is_finished = self.is_finished.clone();
+        let is_cancelling = self.is_cancelling.clone();
         let start_time = self.start_time;
+        let allow_partial_commit = self.allow_partial_commit;
+        self.allow_partial_commit = false;
 
-        cx.spawn(async move |_, cx| {
+        let import_task = cx.spawn(async move |_, cx| {
             Self::add_log(
                 &cx,
                 &logs,
@@ -490,7 +550,10 @@ impl TableImportView {
                 stop_on_error,
                 use_transaction,
                 truncate_before_import: truncate_before,
+                allow_partial_commit,
+                allow_empty_truncate: false,
                 csv_config,
+                cancellation: Some(cancellation),
             };
 
             let global_state_clone = global_state.clone();
@@ -673,10 +736,38 @@ impl TableImportView {
                     *f = true;
                     cx.notify();
                 });
+                is_cancelling.update(cx, |c, cx| {
+                    *c = false;
+                    cx.notify();
+                });
+                if result
+                    .as_ref()
+                    .is_ok_and(|import_result| import_result.cancelled)
+                {
+                    logs.update(cx, |l, cx| {
+                        l.push(LogEntry {
+                            table: "".to_string(),
+                            message: t!("ImportExport.import_cancelled").to_string(),
+                        });
+                        cx.notify();
+                    });
+                }
 
                 match result {
                     Ok(import_result) => {
-                        if import_result.success {
+                        if import_result.cancelled {
+                            logs.update(cx, |l, cx| {
+                                l.push(LogEntry {
+                                    table: "".to_string(),
+                                    message: t!(
+                                        "ImportExport.import_cancelled_summary",
+                                        rows = import_result.rows_imported
+                                    )
+                                    .to_string(),
+                                });
+                                cx.notify();
+                            });
+                        } else if import_result.success {
                             logs.update(cx, |l, cx| {
                                 l.push(LogEntry {
                                     table: "".to_string(),
@@ -736,8 +827,28 @@ impl TableImportView {
 
                 scroll_handle.scroll_to_bottom();
             });
-        })
-        .detach();
+        });
+        self.import_task = Some(import_task);
+    }
+
+    /// 请求取消当前导入：触发令牌（驱动在语句边界或立刻中断）并丢弃任务句柄。
+    fn cancel_import(&mut self, cx: &mut Context<Self>) {
+        if !*self.is_running.read(cx) || *self.is_cancelling.read(cx) {
+            return;
+        }
+        self.is_cancelling.update(cx, |c, cx| {
+            *c = true;
+            cx.notify();
+        });
+        self.cancel_import_on_release();
+    }
+
+    /// 仅触发取消令牌：视图被释放时调用，此时无需再更新界面状态。
+    fn cancel_import_on_release(&mut self) {
+        if let Some(cancellation) = self.cancellation.take() {
+            cancellation.cancel();
+        }
+        self.import_task = None;
     }
 }
 
@@ -774,7 +885,11 @@ impl Clone for TableImportView {
             progress: self.progress.clone(),
             is_running: self.is_running.clone(),
             is_finished: self.is_finished.clone(),
+            is_cancelling: self.is_cancelling.clone(),
+            import_task: None,
+            cancellation: self.cancellation.clone(),
             start_time: self.start_time,
+            allow_partial_commit: self.allow_partial_commit,
             validation_error: self.validation_error.clone(),
             focus_handle: self.focus_handle.clone(),
         }
@@ -791,6 +906,7 @@ impl Render for TableImportView {
         }
 
         let is_running = *self.is_running.read(cx);
+        let is_cancelling = *self.is_cancelling.read(cx);
         let is_finished = *self.is_finished.read(cx);
         let current_format = *self.format.read(cx);
         let progress_value = *self.progress.read(cx);
@@ -1324,13 +1440,25 @@ impl Render for TableImportView {
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .justify_end()
-                    .child(
+                    .child(if is_running {
+                        Button::new("cancel-import")
+                            .child(
+                                if is_cancelling {
+                                    t!("ImportExport.import_cancelling").to_string()
+                                } else {
+                                    t!("Common.cancel").to_string()
+                                },
+                            )
+                            .disabled(is_cancelling)
+                            .on_click(cx.listener(|view, _, _, cx| view.cancel_import(cx)))
+                    } else {
                         Button::new("cancel")
                             .child(t!("Common.cancel").to_string())
                             .on_click(|_, window, cx| {
-                                let _ = one_core::window_close::close_window_for_reuse(window, cx);
-                            }),
-                    )
+                                let _ =
+                                    one_core::window_close::close_window_for_reuse(window, cx);
+                            })
+                    })
                     .when(current_step == ImportStep::Execute && !is_running, |this| {
                         this.child(
                             Button::new("prev")

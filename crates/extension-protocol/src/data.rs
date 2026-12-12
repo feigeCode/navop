@@ -253,6 +253,19 @@ pub struct ImportAbortParams {
     pub import_id: ImportId,
 }
 
+/// [`crate::method::DATA_IMPORT_TRUNCATE`] 的参数：只作用于已开启的导入会话。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportTruncateParams {
+    pub import_id: ImportId,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImportTruncateResult {
+    /// 驱动报告的被清空行数；无法得知时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<u64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

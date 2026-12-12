@@ -2,6 +2,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::connection::DbConnection;
 
@@ -109,6 +110,56 @@ pub fn normalize_rows_per_statement(rows_per_statement: usize) -> usize {
     rows_per_statement.clamp(1, MAX_ROWS_PER_INSERT_STATEMENT)
 }
 
+/// 驱动的「清表 + 导入」能否在同一个事务里原子完成。
+///
+/// 由各数据库插件实现声明；默认 [`ImportAtomicity::Unsupported`]，表示驱动
+/// 无法保证清表失败或导入失败时目标表回到操作前状态。调用方在要求事务
+/// 原子性时（`use_transaction == true`）必须显式拒绝或降级。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImportAtomicity {
+    /// 清表与数据写入处于同一事务，失败可整体回滚。
+    Atomic,
+    /// 驱动支持事务，但清表等语句会隐式提交，失败可能残留部分结果。
+    Partial,
+    /// 驱动没有可用的回滚能力（例如外部扩展驱动的导入会话）。
+    #[default]
+    Unsupported,
+}
+
+impl std::fmt::Display for ImportAtomicity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Atomic => write!(f, "atomic"),
+            Self::Partial => write!(f, "partial"),
+            Self::Unsupported => write!(f, "unsupported"),
+        }
+    }
+}
+
+/// 一次导入/导出结束时对临时资源与连接的清理结果。
+///
+/// 清理失败不得覆盖主业务错误；调用方应把这里的告警原样展示或记录。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CleanupReport {
+    #[serde(default)]
+    pub rollback_attempted: bool,
+    #[serde(default)]
+    pub rollback_succeeded: bool,
+    #[serde(default)]
+    pub temp_paths: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// 目标表可能停留在未完成状态，需要人工核对。
+    #[serde(default)]
+    pub target_may_need_recovery: bool,
+}
+
+impl CleanupReport {
+    pub fn warning(&mut self, message: impl Into<String>) {
+        self.warnings.push(message.into());
+    }
+}
+
 /// 导入配置
 #[derive(Debug, Clone)]
 pub struct ImportConfig {
@@ -119,7 +170,17 @@ pub struct ImportConfig {
     pub stop_on_error: bool,
     pub use_transaction: bool,
     pub truncate_before_import: bool,
+    /// 显式允许「清表 + 导入」无法原子回滚时继续执行。
+    ///
+    /// 只有调用方（UI 或 API）明确确认「可能留下空表/部分数据」时才设为
+    /// `true`；默认 `false`，此时 [`ImportAtomicity::Partial`] 或
+    /// [`ImportAtomicity::Unsupported`] 的驱动会在执行任何破坏性语句前失败。
+    pub allow_partial_commit: bool,
+    /// 空输入时是否仍执行清表；默认 `false`，避免「导入空文件清空表」。
+    pub allow_empty_truncate: bool,
     pub csv_config: Option<CsvImportConfig>,
+    /// 取消信号；`None` 表示调用方不要求取消。各格式在语句/分块边界检查。
+    pub cancellation: Option<CancellationToken>,
 }
 
 impl Default for ImportConfig {
@@ -132,7 +193,10 @@ impl Default for ImportConfig {
             stop_on_error: true,
             use_transaction: true,
             truncate_before_import: false,
+            allow_partial_commit: false,
+            allow_empty_truncate: false,
             csv_config: None,
+            cancellation: None,
         }
     }
 }
@@ -158,6 +222,8 @@ pub struct ExportConfig {
     /// 仅 [`DataFormat::Sql`] 且导出结构时生效；默认关闭，避免误删目标库已有对象。
     pub drop_tables: bool,
     pub csv_config: Option<CsvExportConfig>,
+    /// 取消信号；`None` 表示调用方不要求取消。分页导出在每页边界检查。
+    pub cancellation: Option<CancellationToken>,
 }
 
 impl Default for ExportConfig {
@@ -175,21 +241,38 @@ impl Default for ExportConfig {
             rows_per_statement: DEFAULT_ROWS_PER_INSERT_STATEMENT,
             drop_tables: false,
             csv_config: None,
+            cancellation: None,
         }
     }
 }
 
 /// 导入结果
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImportResult {
     pub success: bool,
+    /// 已提交（事务模式）或已实际执行（非事务模式）的数据行数；失败回滚后为 0。
     pub rows_imported: u64,
+    /// 解析或执行失败的数据行数，用于区分「部分提交」的实际规模。
+    #[serde(default)]
+    pub failed_rows: u64,
     pub errors: Vec<String>,
     pub elapsed_ms: u128,
+    /// 本次导入所用驱动的原子性能力快照。
+    #[serde(default)]
+    pub atomicity: ImportAtomicity,
+    /// 是否真的执行了导入前的清表。
+    #[serde(default)]
+    pub truncated_before_import: bool,
+    /// 调用方请求了取消；`rows_imported` 仍是真实已提交行数。
+    #[serde(default)]
+    pub cancelled: bool,
+    /// 事务/回滚/临时资源清理结果。
+    #[serde(default)]
+    pub cleanup: CleanupReport,
 }
 
 /// 导出结果
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ExportResult {
     /// 只有全部表的结构、数据和序列状态都成功时才为 `true`。
     ///
@@ -201,6 +284,24 @@ pub struct ExportResult {
     pub output: String,
     pub rows_exported: u64,
     pub elapsed_ms: u128,
+    /// 最终文件已原子发布到 `output_path`。
+    ///
+    /// 流式导出把文件写入交给调用方（视图层），因此 handler 本身不会设置它；
+    /// 只有调用方完成「暂存 → 校验 → rename」之后才应把它置为 `true`。
+    #[serde(default)]
+    pub published: bool,
+    /// 发布后的最终路径；未发布时为空。
+    #[serde(default)]
+    pub output_path: String,
+    /// 发布前使用的暂存路径；发布成功后被删除，保留下来只为审计。
+    #[serde(default)]
+    pub temporary_path: String,
+    /// 调用方请求了取消；取消的导出不会发布最终文件。
+    #[serde(default)]
+    pub cancelled: bool,
+    /// 暂存文件清理或快照清理产生的告警，不影响主结果。
+    #[serde(default)]
+    pub cleanup: CleanupReport,
 }
 
 /// 导出进度事件

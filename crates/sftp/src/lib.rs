@@ -8,6 +8,7 @@ mod server_copy;
 mod server_copy_auth;
 mod server_copy_command;
 mod server_copy_direct;
+mod transfer_safety;
 mod upload_batch;
 
 use anyhow::{Result, anyhow};
@@ -17,6 +18,7 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
+pub use transfer_safety::{OverwritePolicy, RemoteReplaceError, TransferCapabilities};
 
 pub use file_operations::{
     calculate_directory_size, remote_path_is_same_or_descendant, total_file_size,
@@ -100,6 +102,30 @@ impl std::fmt::Display for TransferCancelled {
 }
 
 impl std::error::Error for TransferCancelled {}
+
+/// 后端无法原子替换目标，而调用方没有显式允许覆盖时的拒绝错误。
+///
+/// 与「传输被取消」「发布失败」都不同：这里没有发生任何写入，原目标完好。
+/// 调用方（UI）应据此提示用户选择保留两者或显式确认覆盖。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverwriteDenied {
+    /// 已存在的目标路径。
+    pub target: String,
+    /// 后端不能原子替换的原因（协议语义），供提示展示。
+    pub reason: String,
+}
+
+impl std::fmt::Display for OverwriteDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Refusing to overwrite {} without explicit confirmation: {}",
+            self.target, self.reason
+        )
+    }
+}
+
+impl std::error::Error for OverwriteDenied {}
 
 pub type ProgressCallback = Box<dyn Fn(TransferProgress) + Send + Sync + 'static>;
 
@@ -230,6 +256,22 @@ pub trait RemoteFileClient: Send + Sync {
     fn is_reusable(&self) -> bool {
         true
     }
+
+    /// 覆盖已有目标时的发布能力。默认声明「暂存 + 原子 rename」：SFTP 与
+    /// SCP 都在同目录写暂存文件后用一次 rename 发布，rename 失败时原目标
+    /// 不受影响。无法保证这一点的后端（FTP 的 RNTO 语义由服务端决定）
+    /// 必须覆盖为 [`TransferCapabilities::UNRELIABLE`]，上层据此在覆盖前
+    /// 做二次确认，而不是悄悄退化成「先删后写」。
+    fn transfer_capabilities(&self) -> TransferCapabilities {
+        TransferCapabilities::ATOMIC
+    }
+
+    /// 调用方是否已显式确认覆盖已有目标。
+    ///
+    /// 默认无操作：能原子替换的后端不需要确认。不能原子替换的后端（FTP）
+    /// 在未确认时拒绝覆盖已存在的目标，并在每次传输结束后清除确认，
+    /// 避免一次确认被同一连接上后续无关的传输沿用。
+    fn set_overwrite_confirmed(&mut self, _confirmed: bool) {}
 }
 
 /// SSH 专属的远程文件客户端：在 [`RemoteFileClient`] 之上增加基于
