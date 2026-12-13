@@ -7376,4 +7376,49 @@ mod tests {
                 .any(|warning| warning.contains("orders") && warning.contains("permission denied"))
         );
     }
+
+    /// 回归（9bfa）：结构同步的执行选项必须沿用计划层的事务能力判断，
+    /// 只有 PostgreSQL 的 DDL 可以按事务回滚，其余目标一律标记为非事务。
+    #[test]
+    fn schema_sync_transactional_support_is_postgres_only() {
+        assert!(schema_sync_is_transactional(&DatabaseType::PostgreSQL));
+        for unsupported in [
+            DatabaseType::MySQL,
+            DatabaseType::SQLite,
+            DatabaseType::DuckDB,
+            DatabaseType::MSSQL,
+            DatabaseType::Oracle,
+            DatabaseType::ClickHouse,
+        ] {
+            assert!(
+                !schema_sync_is_transactional(&unsupported),
+                "{unsupported:?} 的 DDL 不能依赖事务回滚"
+            );
+        }
+    }
+
+    /// 回归（9bfa）：计划层的 `non_transactional` 必须随目标驱动能力落地，
+    /// 执行前才能正确提示「失败可能留下部分完成的结构」。
+    #[test]
+    fn plan_marks_non_postgres_ddl_as_non_transactional() {
+        let result = added_table_result("accounts", vec![schema_column("id", "INTEGER")]);
+
+        let sqlite_plan = build_schema_sync_plan_with_plugin(
+            &result,
+            "main",
+            None,
+            &crate::sqlite::SqlitePlugin::new(),
+        );
+        assert!(sqlite_plan.non_transactional);
+        assert!(sqlite_plan.may_complete_partially());
+
+        let postgres_plan = build_schema_sync_plan_with_plugin(
+            &result,
+            "main",
+            Some("public"),
+            &crate::postgresql::PostgresPlugin::new(),
+        );
+        assert!(!postgres_plan.non_transactional);
+        assert!(!postgres_plan.may_complete_partially());
+    }
 }

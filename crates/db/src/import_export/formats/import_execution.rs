@@ -111,16 +111,17 @@ pub(super) async fn import_without_rows(
     let truncated = preflight_truncate(plugin, config, false)?;
     let mut errors = Vec::new();
     let mut cancelled = false;
+    // 只有清表语句真正执行成功后才标记为「已清表」：失败/取消时表仍保持原样。
+    let mut truncate_ok = false;
     if truncated && is_cancelled(config.cancellation.as_ref()) {
         // 清表是破坏性语句：取消后不得再执行。
         cancelled = true;
         errors.push(CANCELLED_MESSAGE.to_string());
     } else if truncated {
         let sql = format!("TRUNCATE TABLE {table_ref}");
-        if let Some(error) =
-            execute_truncate(plugin, connection, &sql, config.cancellation.as_ref()).await
-        {
-            errors.push(format!("Truncate failed: {error}"));
+        match execute_truncate(plugin, connection, &sql, config.cancellation.as_ref()).await {
+            Some(error) => errors.push(format!("Truncate failed: {error}")),
+            None => truncate_ok = true,
         }
     }
     Ok(ImportResult {
@@ -130,7 +131,7 @@ pub(super) async fn import_without_rows(
         errors,
         elapsed_ms,
         atomicity: plugin.import_atomicity(),
-        truncated_before_import: truncated && !cancelled,
+        truncated_before_import: truncate_ok,
         cancelled,
         ..Default::default()
     })
@@ -264,7 +265,8 @@ pub(crate) async fn execute_truncate(
 #[cfg(test)]
 mod tests {
     use super::{
-        CANCELLED_MESSAGE, ImportStatement, execute_import_statements, preflight_truncate,
+        CANCELLED_MESSAGE, ImportStatement, execute_import_statements, import_without_rows,
+        preflight_truncate,
     };
     use crate::DatabasePlugin;
     use crate::connection::{DbConnection, DbError, StreamingProgress};
@@ -717,5 +719,93 @@ mod tests {
         assert!(execution.cancelled);
         assert!(!execution.truncated);
         assert!(connection.executions().is_empty());
+    }
+
+    /// 回归：空输入 + 显式允许清表时，清表失败必须如实上报失败，
+    /// 且不能把 `truncated_before_import` 标成 true（否则 UI 会误报「已清表」）。
+    #[tokio::test]
+    async fn import_without_rows_truncate_failure_reports_failure_and_not_truncated() {
+        let connection = ScriptedConnection::new(Some("TRUNCATE"));
+        let config = ImportConfig {
+            truncate_before_import: true,
+            allow_empty_truncate: true,
+            use_transaction: true,
+            ..ImportConfig::default()
+        };
+
+        let result = import_without_rows(
+            &PostgresPlugin::new(),
+            &connection,
+            &config,
+            "\"app\".\"users\"",
+            7,
+        )
+        .await
+        .expect("empty import should report truncate failure in its result");
+
+        assert!(!result.success);
+        assert!(!result.cancelled);
+        assert_eq!(0, result.rows_imported);
+        assert!(!result.truncated_before_import);
+        assert_eq!(7, result.elapsed_ms);
+        assert_eq!(1, connection.executions().len(), "清表只应执行一次");
+        assert!(result.errors[0].starts_with("Truncate failed"));
+    }
+
+    /// 回归：空输入导入在执行清表前收到取消信号时，不得再执行破坏性语句。
+    #[tokio::test]
+    async fn import_without_rows_cancelled_before_truncate_skips_database() {
+        let connection = ScriptedConnection::new(None);
+        let token = CancellationToken::new();
+        token.cancel();
+        let config = ImportConfig {
+            truncate_before_import: true,
+            allow_empty_truncate: true,
+            cancellation: Some(token),
+            ..ImportConfig::default()
+        };
+
+        let result = import_without_rows(
+            &PostgresPlugin::new(),
+            &connection,
+            &config,
+            "\"app\".\"users\"",
+            3,
+        )
+        .await
+        .expect("cancelled empty import should not fail the caller");
+
+        assert!(result.cancelled);
+        assert!(!result.success);
+        assert!(!result.truncated_before_import);
+        assert!(connection.executions().is_empty());
+    }
+
+    /// 回归：事务批内清表语句失败时同样整批回滚，不能把驱动返回的
+    /// rows_affected 当成已提交行数，也不能留下「已清表」标记。
+    #[tokio::test]
+    async fn transactional_batch_truncate_error_rolls_back_import() {
+        let connection = ScriptedConnection::new(Some("TRUNCATE"));
+        let config = ImportConfig {
+            use_transaction: true,
+            truncate_before_import: true,
+            stop_on_error: true,
+            ..ImportConfig::default()
+        };
+
+        let execution = execute_import_statements(
+            &PostgresPlugin::new(),
+            &connection,
+            &config,
+            statements_with_truncate(),
+        )
+        .await;
+
+        assert_eq!(1, connection.executions().len());
+        assert!(connection.executions()[0].transactional);
+        assert_eq!(0, execution.rows_imported);
+        assert!(!execution.truncated);
+        assert_eq!(1, execution.errors.len());
+        assert!(execution.errors[0].starts_with("Truncate failed"));
     }
 }
