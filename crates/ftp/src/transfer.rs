@@ -16,7 +16,9 @@
 //!   不确定——都必须将连接置毒，只有完整消费了终态响应才允许复用。
 
 use anyhow::{Result, anyhow};
-use sftp::{DirectoryConflictPolicy, FileEntry, TransferCancelled, TransferProgress};
+use sftp::{
+    DirectoryConflictPolicy, FileEntry, RemoteReplaceError, TransferCancelled, TransferProgress,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -500,6 +502,9 @@ impl crate::FtpClient {
         progress: impl Fn(TransferProgress) + Send + Sync,
     ) -> Result<()> {
         self.ensure_usable()?;
+        self.refuse_unconfirmed_overwrite(remote_path).await?;
+        // 确认只覆盖这一次上传；目录上传里的后续文件在 Merge 策略下需要各自的确认。
+        self.overwrite_confirmed = false;
         let total = tokio::fs::metadata(local_path).await?.len();
         let temp_remote = temp_path(remote_path);
         let mut file = tokio::fs::File::open(local_path).await?;
@@ -605,13 +610,21 @@ impl crate::FtpClient {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 // 服务端明确拒绝 rename（如权限不足）：命令已完整收发，协议状态正常。
-                let _ = tokio::time::timeout(COMMAND_TIMEOUT, self.stream.rm(&temp_remote)).await;
-                return Err(anyhow!("Failed to move uploaded file into place: {error}"));
+                let staged_path = self.discard_staged(&temp_remote).await;
+                return Err(RemoteReplaceError::publish_failed(
+                    format!("Failed to move uploaded file into place: {error}"),
+                    staged_path,
+                )
+                .into());
             }
             Err(_) => {
                 // RNFR 可能已发出，协议状态未知：连接置毒。
                 self.poison();
-                return Err(anyhow!("Timed out renaming uploaded file into place"));
+                return Err(RemoteReplaceError::publish_failed(
+                    "Timed out renaming uploaded file into place".to_string(),
+                    Some(temp_remote.clone()),
+                )
+                .into());
             }
         }
         progress(TransferProgress {
@@ -622,6 +635,20 @@ impl crate::FtpClient {
             current_file_transferred: total,
             current_file_total: total,
         });
+        Ok(())
+    }
+
+    /// FTP 的 RNTO 是否替换已有目标由服务端决定，没有原子保证：目标已存在且
+    /// 用户没有显式确认覆盖时拒绝，而不是悄悄退化成「先删后写」。原目标不受影响。
+    async fn refuse_unconfirmed_overwrite(&mut self, remote_path: &str) -> Result<()> {
+        if !self.overwrite_confirmed && self.stat_path(remote_path).await?.is_some() {
+            return Err(sftp::OverwriteDenied {
+                target: remote_path.to_string(),
+                reason: "FTP rename does not guarantee an atomic replace of an existing file"
+                    .to_string(),
+            }
+            .into());
+        }
         Ok(())
     }
 
@@ -660,15 +687,33 @@ impl crate::FtpClient {
         {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                let _ = tokio::time::timeout(COMMAND_TIMEOUT, self.stream.rm(&temp_remote)).await;
-                return Err(anyhow!("Failed to move saved file into place: {error}"));
+                let staged_path = self.discard_staged(&temp_remote).await;
+                return Err(RemoteReplaceError::publish_failed(
+                    format!("Failed to move saved file into place: {error}"),
+                    staged_path,
+                )
+                .into());
             }
             Err(_) => {
                 self.poison();
-                return Err(anyhow!("Timed out renaming saved file into place"));
+                return Err(RemoteReplaceError::publish_failed(
+                    "Timed out renaming saved file into place".to_string(),
+                    Some(temp_remote.clone()),
+                )
+                .into());
             }
         }
         Ok(())
+    }
+
+    /// 上传暂存文件发布失败后删除它；返回没能删掉的路径。
+    ///
+    /// 连接必须仍可用（服务端明确拒绝 rename 之后的状态）。
+    async fn discard_staged(&mut self, temp_remote: &str) -> Option<String> {
+        match tokio::time::timeout(COMMAND_TIMEOUT, self.stream.rm(temp_remote)).await {
+            Ok(Ok(())) => None,
+            _ => Some(temp_remote.to_string()),
+        }
     }
 
     /// 递归删除：文件先行，目录按路径深度降序（深者先删），最后删除根目录。
@@ -728,14 +773,35 @@ impl crate::FtpClient {
             return Err(anyhow!("Local path is not a directory: {local_path}"));
         }
 
-        // 冲突策略：Replace 时先删除远端已有目录。
+        // 冲突策略：Replace 时先上传到暂存目录再整体换位，失败可恢复旧目录；
+        // Merge 策略直接写入目标目录，逐文件遵守覆盖确认。
         if conflict_policy == DirectoryConflictPolicy::Replace
             && self.path_exists(remote_path).await?
         {
-            self.delete_tree(remote_path, cancelled, |_| {}).await?;
+            return self
+                .replace_dir(local_path, remote_path, cancelled, progress)
+                .await;
         }
 
         ensure_dir(&mut self.stream, remote_path).await?;
+        let uploaded = self
+            .upload_tree_into(local_path, remote_path, cancelled, &progress)
+            .await;
+        if uploaded.is_ok() && conflict_policy == DirectoryConflictPolicy::Replace {
+            // 整目录替换是用户显式确认过的，其下所有文件的覆盖都视为已确认。
+            self.overwrite_confirmed = true;
+        }
+        uploaded
+    }
+
+    /// 把本地目录内容上传到已存在的远端目录（不删除目标目录本身）。
+    async fn upload_tree_into(
+        &mut self,
+        local_path: &str,
+        remote_path: &str,
+        cancelled: &AtomicBool,
+        progress: &(impl Fn(TransferProgress) + Send + Sync),
+    ) -> Result<()> {
         let mut pending = vec![(local_path.to_string(), remote_path.to_string())];
         while let Some((current_local, current_remote)) = pending.pop() {
             ensure_not_cancelled(cancelled)?;
@@ -769,6 +835,99 @@ impl crate::FtpClient {
             }
         }
         Ok(())
+    }
+
+    /// 目录替换：先上传到暂存目录，再把旧目录挪到备份位、暂存目录换到目标位；
+    /// 发布失败时尽力恢复旧目录，绝不「先删目标再上传」。
+    async fn replace_dir(
+        &mut self,
+        local_path: &str,
+        remote_path: &str,
+        cancelled: &AtomicBool,
+        progress: impl Fn(TransferProgress) + Send + Sync,
+    ) -> Result<()> {
+        let staging = temp_path(remote_path);
+        let backup = temp_path(remote_path);
+        // 上次中断可能留下暂存目录：直接丢弃，避免旧内容混进新目录。
+        if self.path_exists(&staging).await? {
+            self.delete_tree(&staging, &AtomicBool::new(false), |_| {})
+                .await?;
+        }
+
+        ensure_dir(&mut self.stream, &staging).await?;
+        if let Err(error) = self
+            .upload_tree_into(local_path, &staging, cancelled, &progress)
+            .await
+        {
+            // 目标目录尚未改动：清掉暂存目录后原样返回错误。
+            self.cleanup_remote_tree(&staging).await;
+            return Err(error);
+        }
+
+        // 旧目录 → 备份位。失败时旧目录仍在原位，暂存目录可安全删除。
+        if let Err(error) = self.rename_remote(remote_path, &backup).await {
+            self.cleanup_remote_tree(&staging).await;
+            return Err(RemoteReplaceError::publish_failed(
+                format!("Failed to move existing directory aside: {error}"),
+                Some(staging),
+            )
+            .into());
+        }
+        // 暂存目录 → 目标位。失败时尝试把旧目录换回去。
+        if let Err(error) = self.rename_remote(&staging, remote_path).await {
+            let restored = self.rename_remote(&backup, remote_path).await.is_ok();
+            return Err(if restored {
+                RemoteReplaceError::publish_failed(
+                    format!("Failed to publish staged directory: {error}; original restored"),
+                    Some(staging),
+                )
+            } else {
+                RemoteReplaceError::recovery_failure(
+                    format!("Failed to publish staged directory: {error}"),
+                    backup,
+                    staging,
+                )
+            }
+            .into());
+        }
+        // 新目录已生效，备份目录只是残留：删除失败不影响结果。
+        if let Err(error) = self
+            .delete_tree(&backup, &AtomicBool::new(false), |_| {})
+            .await
+        {
+            tracing::warn!(
+                path = backup,
+                %error,
+                "failed to remove replaced directory backup"
+            );
+        }
+        self.overwrite_confirmed = true;
+        Ok(())
+    }
+
+    /// 带超时的远端 rename；RNFR 可能已发出时连接置毒，避免复用到失步连接。
+    async fn rename_remote(&mut self, from: &str, to: &str) -> Result<()> {
+        match tokio::time::timeout(COMMAND_TIMEOUT, self.stream.rename(from, to)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(anyhow!("Failed to rename {from} -> {to}: {error}")),
+            Err(_) => {
+                self.poison();
+                Err(anyhow!("Timed out renaming {from} -> {to}"))
+            }
+        }
+    }
+
+    /// 尽力删除残留目录：失败只记警告，不掩盖调用方正在返回的错误。
+    async fn cleanup_remote_tree(&mut self, path: &str) {
+        if self.ensure_usable().is_err() {
+            return;
+        }
+        let result = self
+            .delete_tree(path, &AtomicBool::new(false), |_| {})
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(path, %error, "failed to remove staged remote directory");
+        }
     }
 
     /// 递归下载目录（带冲突策略）。
@@ -1056,13 +1215,19 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{deletion_order, ftp_status_code, split_remote_parent, validate_relative_path};
+    use super::{
+        RemoteReplaceError, deletion_order, ftp_status_code, split_remote_parent,
+        validate_relative_path,
+    };
+    use crate::DirectoryConflictPolicy;
     use crate::FtpClient;
-    use sftp::{FileEntry, TransferCancelled};
-    use std::sync::atomic::Ordering;
+    use sftp::{FileEntry, RemoteFileClient, TransferCancelled};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::SystemTime;
     use suppaftp::FtpError;
+    use tokio::io::AsyncReadExt;
 
     fn entry(path: &str, is_dir: bool) -> FileEntry {
         FileEntry {
@@ -1170,10 +1335,31 @@ mod tests {
     /// 记录收到的命令供断言使用。LIST/RETR 时通过预绑定的数据连接发送
     /// `listing` 内容；RETR 后按 `retr_tail` 依次发送收尾应答
     /// （正常为 `&["226 done\r\n"]`，异常场景可发送 426→226 或留空模拟停滞）。
+    /// 假服务端的额外行为开关。
+    #[derive(Default)]
+    struct FakeServerBehavior {
+        /// 拒绝 RNFR（模拟权限不足）；原文件保持不变。
+        reject_rename: bool,
+        /// 对 SIZE 返回该值，模拟目标文件已存在。
+        existing_size: Option<u64>,
+        /// STOR 之后数据连接只接收不回 226（模拟停滞）。
+        stall_after_stor: bool,
+    }
+
     async fn spawn_fake_ftp_server(
         recorded: Arc<Mutex<Vec<String>>>,
         listing: &'static str,
         retr_tail: &'static [&'static str],
+    ) -> std::net::SocketAddr {
+        spawn_fake_ftp_server_with(recorded, listing, retr_tail, FakeServerBehavior::default())
+            .await
+    }
+
+    async fn spawn_fake_ftp_server_with(
+        recorded: Arc<Mutex<Vec<String>>>,
+        listing: &'static str,
+        retr_tail: &'static [&'static str],
+        behavior: FakeServerBehavior,
     ) -> std::net::SocketAddr {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1197,6 +1383,8 @@ mod tests {
                 }
                 let command = line.trim_end().to_string();
                 recorded.lock().unwrap().push(command.clone());
+                // SIZE 的应答带数值，长度不固定，用堆缓冲承载；其余是静态字面量。
+                let sized_reply;
                 let reply: &[u8] = if command.starts_with("USER") {
                     b"331 need password\r\n"
                 } else if command.starts_with("PASS") {
@@ -1210,12 +1398,43 @@ mod tests {
                 } else if command.starts_with("CWD") {
                     b"550 no such directory\r\n"
                 } else if command.starts_with("SIZE") {
-                    b"550 SIZE not allowed\r\n"
+                    match behavior.existing_size {
+                        Some(size) => {
+                            sized_reply = format!("213 {size}\r\n").into_bytes();
+                            sized_reply.as_slice()
+                        }
+                        None => b"550 SIZE not allowed\r\n",
+                    }
                 } else if command.starts_with("PASV") {
                     let (p1, p2) = (data_port / 256, data_port % 256);
                     let reply = format!("227 Entering Passive Mode (127,0,0,1,{p1},{p2})\r\n");
                     writer.write_all(reply.as_bytes()).await.unwrap();
                     continue;
+                } else if command.starts_with("STOR") {
+                    if behavior.stall_after_stor {
+                        // 不发 150：STOR 命令交换停滞。
+                        continue;
+                    }
+                    writer
+                        .write_all(b"150 opening data connection\r\n")
+                        .await
+                        .unwrap();
+                    let (mut data, _) = data_listener.accept().await.unwrap();
+                    // 读完客户端发来的数据后关闭，再回 226。
+                    let mut sink = Vec::new();
+                    let _ = data.read_to_end(&mut sink).await;
+                    drop(data);
+                    writer.write_all(b"226 done\r\n").await.unwrap();
+                    continue;
+                } else if command.starts_with("RNFR") && behavior.reject_rename {
+                    b"550 rename refused\r\n"
+                } else if command.starts_with("RNFR") {
+                    // RFC 959：RNFR 成功应答 350，等待 RNTO。
+                    b"350 ready for RNTO\r\n"
+                } else if command.starts_with("RNTO") {
+                    b"250 ok\r\n"
+                } else if command.starts_with("DELE") {
+                    b"250 deleted\r\n"
                 } else if command.starts_with("LIST") {
                     writer
                         .write_all(b"150 opening data connection\r\n")
@@ -1266,6 +1485,18 @@ mod tests {
 
     fn recorded_commands(recorded: &Mutex<Vec<String>>) -> Vec<String> {
         recorded.lock().unwrap().clone()
+    }
+
+    /// 测试用本地临时目录：进程号 + 原子序号保证唯一。
+    async fn unique_temp_dir(label: &str) -> PathBuf {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "navop-ftp-{label}-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        dir
     }
 
     #[tokio::test]
@@ -1469,6 +1700,217 @@ mod tests {
         );
     }
 
+    /// 回归：目标已存在且用户未确认覆盖时，FTP 上传必须在任何数据传输之前拒绝，
+    /// 原文件保持不变；显式确认后才允许覆盖，且确认只对这一次上传有效。
+    #[tokio::test]
+    async fn upload_refuses_to_overwrite_without_confirmation() {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn_fake_ftp_server_with(
+            recorded.clone(),
+            "",
+            &[],
+            FakeServerBehavior {
+                existing_size: Some(3),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut client = connect_to_fake_server(addr.port()).await;
+
+        let dir = unique_temp_dir("upload-refuse").await;
+        let source = dir.join("payload.bin");
+        tokio::fs::write(&source, b"new").await.unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        // 未确认：拒绝，且不发出 STOR/RNFR。
+        let error = client
+            .upload_file(
+                source.to_str().unwrap(),
+                "/upload/payload.bin",
+                &cancelled,
+                |_| {},
+            )
+            .await
+            .expect_err("unconfirmed overwrite must be refused");
+        let denied = error
+            .downcast_ref::<sftp::OverwriteDenied>()
+            .expect("refusal must be an OverwriteDenied error");
+        assert_eq!(denied.target, "/upload/payload.bin");
+        let commands = recorded_commands(&recorded);
+        assert!(
+            !commands.iter().any(|command| command.starts_with("STOR")),
+            "refused upload must not transfer data: {commands:?}"
+        );
+        assert!(
+            !commands.iter().any(|command| command.starts_with("RNFR")),
+            "refused upload must not publish: {commands:?}"
+        );
+
+        // 显式确认后允许覆盖。
+        sftp::RemoteFileClient::set_overwrite_confirmed(&mut client, true);
+        client
+            .upload_file(
+                source.to_str().unwrap(),
+                "/upload/payload.bin",
+                &cancelled,
+                |_| {},
+            )
+            .await
+            .expect("confirmed overwrite must succeed");
+        assert!(
+            recorded_commands(&recorded)
+                .iter()
+                .any(|command| command.starts_with("RNTO")),
+            "confirmed overwrite must publish"
+        );
+
+        // 确认只对一次上传有效：下一次未确认的上传再次被拒绝。
+        let error = client
+            .upload_file(
+                source.to_str().unwrap(),
+                "/upload/payload.bin",
+                &cancelled,
+                |_| {},
+            )
+            .await
+            .expect_err("confirmation must not carry over to the next upload");
+        assert!(error.is::<sftp::OverwriteDenied>());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// 回归：FTP 的 RNTO 语义没有原子保证，必须向调用方声明「不可原子替换」，
+    /// 让 UI 在覆盖已有文件前做二次确认。
+    #[tokio::test]
+    async fn ftp_declares_non_atomic_replace_capability() {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn_fake_ftp_server(recorded.clone(), "", &[]).await;
+        let client = connect_to_fake_server(addr.port()).await;
+
+        let capabilities = RemoteFileClient::transfer_capabilities(&client);
+        assert_eq!(
+            capabilities,
+            sftp::TransferCapabilities::UNRELIABLE,
+            "FTP 必须声明不可原子替换"
+        );
+        assert!(
+            !capabilities.can_replace_atomically(),
+            "能力 gate 必须拒绝把 FTP 覆盖当成安全操作"
+        );
+        assert_eq!(
+            sftp::OverwritePolicy::for_capabilities(capabilities),
+            sftp::OverwritePolicy::Refuse,
+            "默认覆盖策略应为拒绝，除非用户显式放行"
+        );
+        // 读取能力声明不发起任何 I/O：命令记录停留在登录阶段。
+        let before = recorded_commands(&recorded);
+        let _ = RemoteFileClient::transfer_capabilities(&client);
+        let _ = RemoteFileClient::transfer_capabilities(&client);
+        assert_eq!(
+            before,
+            recorded_commands(&recorded),
+            "capability lookup must not issue commands"
+        );
+    }
+
+    /// 回归：上传的发布（RNFR/RNTO）是临界区——数据阶段被取消时不得发布半成品，
+    /// 连接置毒且原文件不被改动。
+    #[tokio::test]
+    async fn upload_cancelled_before_data_never_publishes() {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn_fake_ftp_server_with(
+            recorded.clone(),
+            "",
+            &[],
+            FakeServerBehavior {
+                stall_after_stor: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut client = connect_to_fake_server(addr.port()).await;
+
+        let dir = unique_temp_dir("upload-cancel").await;
+        let source = dir.join("payload.bin");
+        tokio::fs::write(&source, b"payload").await.unwrap();
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let waker = {
+            let cancelled = cancelled.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                cancelled.store(true, Ordering::Relaxed);
+            })
+        };
+
+        let result = client
+            .upload_file(
+                source.to_str().unwrap(),
+                "/upload/payload.bin",
+                &cancelled,
+                |_| {},
+            )
+            .await;
+        waker.await.unwrap();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        assert!(
+            result
+                .expect_err("cancelled upload must fail")
+                .is::<TransferCancelled>(),
+            "expected TransferCancelled"
+        );
+        assert!(
+            !client.is_reusable(),
+            "cancelled upload must poison the connection"
+        );
+        let commands = recorded_commands(&recorded);
+        assert!(
+            !commands.iter().any(|command| command.starts_with("RNFR")),
+            "cancelled upload must not attempt to publish: {commands:?}"
+        );
+    }
+
+    /// 回归：服务端拒绝 rename 时返回结构化错误（原目标完好、暂存已清理）。
+    #[tokio::test]
+    async fn upload_rename_refused_reports_structured_error_and_cleans_staging() {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn_fake_ftp_server_with(
+            recorded.clone(),
+            "",
+            &[],
+            FakeServerBehavior {
+                reject_rename: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut client = connect_to_fake_server(addr.port()).await;
+
+        let dir = unique_temp_dir("upload-rename").await;
+        let source = dir.join("payload.bin");
+        tokio::fs::write(&source, b"payload").await.unwrap();
+
+        let result = client
+            .upload_file(
+                source.to_str().unwrap(),
+                "/upload/payload.bin",
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let error = result.expect_err("refused rename must fail");
+        let structured = error
+            .downcast_ref::<RemoteReplaceError>()
+            .expect("publish failure must be a RemoteReplaceError");
+        assert!(!structured.target_missing());
+        assert_eq!(structured.staged_path(), None);
+        let commands = recorded_commands(&recorded);
+        assert!(
+            commands.iter().any(|command| command.starts_with("DELE ")),
+            "refused publish must clean the staged file: {commands:?}"
+        );
+    }
+
     /// 回归：数据接收完毕、服务端迟迟不发 226 时，等待完成响应阶段必须响应取消。
     #[tokio::test]
     async fn download_completion_response_respects_cancellation() {
@@ -1505,6 +1947,420 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "cancel must wake the completion wait promptly, took {elapsed:?}"
+        );
+    }
+
+    /// 目录替换测试用的假服务端清单：只实现上传目录替换会触发的命令子集。
+    #[derive(Default)]
+    struct DirServerInventory {
+        dirs: std::collections::HashSet<String>,
+        files: std::collections::HashMap<String, usize>,
+        /// 拒绝一次「暂存目录 → 目标目录」的 RNTO，模拟发布失败。
+        reject_staged_publish: bool,
+        rejected_publish_once: bool,
+        publish_target: String,
+    }
+
+    fn normalize_remote(path: &str) -> String {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn remote_parent(path: &str) -> String {
+        let path = normalize_remote(path);
+        match path.rfind('/') {
+            Some(0) | None => "/".to_string(),
+            Some(index) => path[..index].to_string(),
+        }
+    }
+
+    fn remote_listing(
+        path: &str,
+        dirs: &std::collections::HashSet<String>,
+        files: &std::collections::HashMap<String, usize>,
+    ) -> String {
+        let path = normalize_remote(path);
+        let mut body = String::new();
+        for dir in dirs {
+            let normalized = normalize_remote(dir);
+            if normalized != "/" && normalized != path && remote_parent(&normalized) == path {
+                let name = normalized.rsplit('/').next().unwrap_or(&normalized);
+                body.push_str(&format!(
+                    "drwxr-xr-x 1 owner group 0 Jan 01 2025 {name}\r\n"
+                ));
+            }
+        }
+        for (file, size) in files {
+            let normalized = normalize_remote(file);
+            if remote_parent(&normalized) == path {
+                let name = normalized.rsplit('/').next().unwrap_or(&normalized);
+                body.push_str(&format!(
+                    "-rw-r--r-- 1 owner group {size} Jan 01 2025 {name}\r\n"
+                ));
+            }
+        }
+        body
+    }
+
+    fn rename_inventory_entry(inventory: &mut DirServerInventory, from: &str, to: &str) {
+        let from = normalize_remote(from);
+        let to = normalize_remote(to);
+        if inventory.dirs.remove(&from) {
+            inventory.dirs.insert(to.clone());
+            let prefix = format!("{from}/");
+            let moved_dirs: Vec<String> = inventory
+                .dirs
+                .iter()
+                .filter_map(|dir| dir.strip_prefix(&prefix).map(|rest| format!("{to}/{rest}")))
+                .collect();
+            inventory.dirs.retain(|dir| !dir.starts_with(&prefix));
+            inventory.dirs.extend(moved_dirs);
+            let moved_files: Vec<(String, usize)> = inventory
+                .files
+                .iter()
+                .filter_map(|(file, size)| {
+                    file.strip_prefix(&prefix)
+                        .map(|rest| (format!("{to}/{rest}"), *size))
+                })
+                .collect();
+            inventory.files.retain(|file, _| !file.starts_with(&prefix));
+            inventory.files.extend(moved_files);
+            return;
+        }
+        if let Some(size) = inventory.files.remove(&from) {
+            inventory.files.insert(to, size);
+        }
+    }
+
+    /// 目录替换专用假服务端：维护 `DirServerInventory` 中的最小目录/文件清单。
+    async fn spawn_fake_ftp_dir_server(
+        recorded: Arc<Mutex<Vec<String>>>,
+        inventory: Arc<Mutex<DirServerInventory>>,
+    ) -> std::net::SocketAddr {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let data_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let data_port = data_listener.local_addr().unwrap().port();
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = tokio::io::split(stream);
+            let mut lines = tokio::io::BufReader::new(reader);
+            writer
+                .write_all(b"220 fake ftp dir server ready\r\n")
+                .await
+                .unwrap();
+            let mut cwd = "/home".to_string();
+            let mut pending_from: Option<String> = None;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if tokio::io::AsyncBufReadExt::read_line(&mut lines, &mut line)
+                    .await
+                    .unwrap_or(0)
+                    == 0
+                {
+                    break;
+                }
+                let command = line.trim_end().to_string();
+                recorded.lock().unwrap().push(command.clone());
+                if command.starts_with("USER") {
+                    writer.write_all(b"331 need password\r\n").await.unwrap();
+                } else if command.starts_with("PASS") {
+                    writer.write_all(b"230 logged in\r\n").await.unwrap();
+                } else if command.starts_with("OPTS UTF8 ON") {
+                    writer.write_all(b"200 UTF8 enabled\r\n").await.unwrap();
+                } else if command.starts_with("TYPE") {
+                    writer.write_all(b"200 type set\r\n").await.unwrap();
+                } else if command.starts_with("PWD") {
+                    let reply = format!("257 \"{cwd}\" is current directory\r\n");
+                    writer.write_all(reply.as_bytes()).await.unwrap();
+                } else if command.starts_with("CWD ") {
+                    let target = normalize_remote(command.trim_start_matches("CWD ").trim());
+                    let exists = inventory.lock().unwrap().dirs.contains(&target);
+                    if exists {
+                        cwd = target;
+                        writer.write_all(b"250 changed\r\n").await.unwrap();
+                    } else {
+                        writer
+                            .write_all(b"550 no such directory\r\n")
+                            .await
+                            .unwrap();
+                    }
+                } else if command.starts_with("CDUP") {
+                    cwd = remote_parent(&cwd);
+                    writer.write_all(b"250 ok\r\n").await.unwrap();
+                } else if command.starts_with("SIZE ") {
+                    let target = normalize_remote(command.trim_start_matches("SIZE ").trim());
+                    let size = inventory.lock().unwrap().files.get(&target).copied();
+                    match size {
+                        Some(size) => {
+                            let reply = format!("213 {size}\r\n");
+                            writer.write_all(reply.as_bytes()).await.unwrap();
+                        }
+                        None => writer.write_all(b"550 SIZE not allowed\r\n").await.unwrap(),
+                    }
+                } else if command.starts_with("MKD ") {
+                    let target = normalize_remote(command.trim_start_matches("MKD ").trim());
+                    inventory.lock().unwrap().dirs.insert(target.clone());
+                    let reply = format!("257 \"{target}\" created\r\n");
+                    writer.write_all(reply.as_bytes()).await.unwrap();
+                } else if command.starts_with("RMD ") {
+                    let target = normalize_remote(command.trim_start_matches("RMD ").trim());
+                    inventory.lock().unwrap().dirs.remove(&target);
+                    writer.write_all(b"250 removed\r\n").await.unwrap();
+                } else if command.starts_with("DELE ") {
+                    let target = normalize_remote(command.trim_start_matches("DELE ").trim());
+                    inventory.lock().unwrap().files.remove(&target);
+                    writer.write_all(b"250 deleted\r\n").await.unwrap();
+                } else if command.starts_with("PASV") {
+                    let (p1, p2) = (data_port / 256, data_port % 256);
+                    let reply = format!("227 Entering Passive Mode (127,0,0,1,{p1},{p2})\r\n");
+                    writer.write_all(reply.as_bytes()).await.unwrap();
+                } else if command.starts_with("STOR ") {
+                    let target = normalize_remote(command.trim_start_matches("STOR ").trim());
+                    writer
+                        .write_all(b"150 opening data connection\r\n")
+                        .await
+                        .unwrap();
+                    let (mut data, _) = data_listener.accept().await.unwrap();
+                    let mut sink = Vec::new();
+                    let _ = data.read_to_end(&mut sink).await;
+                    drop(data);
+                    inventory.lock().unwrap().files.insert(target, sink.len());
+                    writer.write_all(b"226 done\r\n").await.unwrap();
+                } else if command.starts_with("RNFR ") {
+                    pending_from =
+                        Some(normalize_remote(command.trim_start_matches("RNFR ").trim()));
+                    writer.write_all(b"350 ready for RNTO\r\n").await.unwrap();
+                } else if command.starts_with("RNTO ") {
+                    let to = normalize_remote(command.trim_start_matches("RNTO ").trim());
+                    let from = pending_from.take().unwrap_or_else(|| "/".to_string());
+                    let reject = {
+                        let mut inventory = inventory.lock().unwrap();
+                        let reject = inventory.reject_staged_publish
+                            && !inventory.rejected_publish_once
+                            && from != inventory.publish_target
+                            && to == inventory.publish_target;
+                        if reject {
+                            inventory.rejected_publish_once = true;
+                        } else {
+                            rename_inventory_entry(&mut inventory, &from, &to);
+                        }
+                        drop(inventory);
+                        reject
+                    };
+                    if reject {
+                        writer
+                            .write_all(b"550 cannot rename staged directory\r\n")
+                            .await
+                            .unwrap();
+                    } else {
+                        writer.write_all(b"250 ok\r\n").await.unwrap();
+                    }
+                } else if command.starts_with("LIST") {
+                    let target = command
+                        .strip_prefix("LIST ")
+                        .map(str::trim)
+                        .filter(|arg| !arg.is_empty())
+                        .map(normalize_remote)
+                        .unwrap_or_else(|| cwd.clone());
+                    let listing = {
+                        let inventory = inventory.lock().unwrap();
+                        remote_listing(&target, &inventory.dirs, &inventory.files)
+                    };
+                    writer
+                        .write_all(b"150 opening data connection\r\n")
+                        .await
+                        .unwrap();
+                    let (mut data, _) = data_listener.accept().await.unwrap();
+                    data.write_all(listing.as_bytes()).await.unwrap();
+                    drop(data);
+                    writer.write_all(b"226 done\r\n").await.unwrap();
+                } else if command.starts_with("QUIT") {
+                    writer.write_all(b"221 bye\r\n").await.unwrap();
+                    break;
+                } else {
+                    writer.write_all(b"502 not implemented\r\n").await.unwrap();
+                }
+            }
+        });
+        addr
+    }
+
+    fn seed_dir_inventory() -> Arc<Mutex<DirServerInventory>> {
+        let inventory = Arc::new(Mutex::new(DirServerInventory::default()));
+        {
+            let mut seeded = inventory.lock().unwrap();
+            for dir in ["/", "/home", "/remote"] {
+                seeded.dirs.insert(dir.to_string());
+            }
+            seeded.files.insert("/remote/old.txt".to_string(), 4);
+        }
+        inventory
+    }
+
+    fn write_local_tree(dir: &std::path::Path, files: &[(&str, &str)]) {
+        for (name, content) in files {
+            std::fs::write(dir.join(name), content).unwrap();
+        }
+    }
+
+    /// 回归：目录 Replace 必须先把旧目录移到备份位、再把暂存目录发布到目标位，
+    /// 过程中不得直接删除目标目录或其中的文件（原先实现是「先删目标再上传」）。
+    #[tokio::test]
+    async fn upload_dir_replace_publishes_staged_tree_without_deleting_target_first() {
+        use std::sync::atomic::AtomicBool;
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let inventory = seed_dir_inventory();
+        let addr = spawn_fake_ftp_dir_server(recorded.clone(), inventory.clone()).await;
+        let mut client = connect_to_fake_server(addr.port()).await;
+        let local = unique_temp_dir("replace-publish").await;
+        write_local_tree(&local, &[("a.txt", "alpha"), ("b.txt", "beta")]);
+
+        let result = client
+            .upload_dir(
+                local.to_str().unwrap(),
+                "/remote",
+                DirectoryConflictPolicy::Replace,
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .await;
+        let _ = tokio::fs::remove_dir_all(&local).await;
+        result.expect("directory replace should succeed");
+
+        let commands = recorded_commands(&recorded);
+        assert!(
+            commands
+                .iter()
+                .all(|command| !command.starts_with("DELE /remote/") && command != "RMD /remote"),
+            "replace must never delete the live target before publishing: {commands:?}"
+        );
+        let backup_index = commands
+            .iter()
+            .position(|command| command == "RNFR /remote")
+            .expect("existing directory must be moved aside before publishing");
+        let publish_index = commands
+            .iter()
+            .position(|command| {
+                let path = command.trim_start_matches("RNFR ");
+                command.starts_with("RNFR /remote.navop-tmp-")
+                    && !path.trim_start_matches('/').contains('/')
+            })
+            .expect("staged directory must be published through RNFR");
+        assert!(
+            backup_index < publish_index,
+            "publish must happen after the old directory is moved aside: {commands:?}"
+        );
+
+        let inventory = inventory.lock().unwrap();
+        assert!(inventory.files.contains_key("/remote/a.txt"));
+        assert!(inventory.files.contains_key("/remote/b.txt"));
+        assert!(
+            !inventory.files.contains_key("/remote/old.txt"),
+            "replaced tree must not keep the old contents"
+        );
+    }
+
+    /// 回归：发布步骤失败时必须把旧目录换回原位，并报告可恢复的错误。
+    #[tokio::test]
+    async fn upload_dir_replace_restores_original_directory_when_publish_fails() {
+        use std::sync::atomic::AtomicBool;
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let inventory = seed_dir_inventory();
+        {
+            let mut seeded = inventory.lock().unwrap();
+            seeded.reject_staged_publish = true;
+            seeded.publish_target = "/remote".to_string();
+        }
+        let addr = spawn_fake_ftp_dir_server(recorded.clone(), inventory.clone()).await;
+        let mut client = connect_to_fake_server(addr.port()).await;
+        let local = unique_temp_dir("replace-restore").await;
+        write_local_tree(&local, &[("a.txt", "alpha")]);
+
+        let error = client
+            .upload_dir(
+                local.to_str().unwrap(),
+                "/remote",
+                DirectoryConflictPolicy::Replace,
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .await;
+        let _ = tokio::fs::remove_dir_all(&local).await;
+        let error = error.expect_err("publish failure must surface as an error");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("original restored"),
+            "publish failure should report the restored original, got: {message}"
+        );
+        let structured = error
+            .downcast_ref::<RemoteReplaceError>()
+            .expect("publish failure must be a RemoteReplaceError");
+        assert!(structured.staged_path().is_some());
+
+        let commands = recorded_commands(&recorded);
+        let publish_index = commands
+            .iter()
+            .position(|command| {
+                let path = command.trim_start_matches("RNFR ");
+                command.starts_with("RNFR /remote.navop-tmp-")
+                    && !path.trim_start_matches('/').contains('/')
+            })
+            .expect("staged directory publish attempt must be recorded");
+        let restore_attempts = commands[publish_index..]
+            .iter()
+            .filter(|command| *command == "RNTO /remote")
+            .count();
+        assert!(
+            restore_attempts >= 2,
+            "rollback must rename the backup directory back to the target: {commands:?}"
+        );
+
+        let inventory = inventory.lock().unwrap();
+        assert!(inventory.dirs.contains("/remote"));
+        assert!(inventory.files.contains_key("/remote/old.txt"));
+    }
+
+    /// 回归：上传阶段被取消时目标目录保持原样，只清理暂存目录。
+    #[tokio::test]
+    async fn upload_dir_replace_keeps_target_when_staged_upload_is_cancelled() {
+        use std::sync::atomic::AtomicBool;
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let inventory = seed_dir_inventory();
+        let addr = spawn_fake_ftp_dir_server(recorded.clone(), inventory.clone()).await;
+        let mut client = connect_to_fake_server(addr.port()).await;
+        let local = unique_temp_dir("replace-cancelled").await;
+        write_local_tree(&local, &[("a.txt", "alpha")]);
+
+        let error = client
+            .upload_dir(
+                local.to_str().unwrap(),
+                "/remote",
+                DirectoryConflictPolicy::Replace,
+                &AtomicBool::new(true),
+                |_| {},
+            )
+            .await;
+        let _ = tokio::fs::remove_dir_all(&local).await;
+        let error = error.expect_err("cancelled staged upload must fail");
+        assert!(error.is::<TransferCancelled>(), "unexpected error: {error}");
+
+        let inventory = inventory.lock().unwrap();
+        assert!(inventory.dirs.contains("/remote"));
+        assert!(inventory.files.contains_key("/remote/old.txt"));
+        let commands = recorded_commands(&recorded);
+        assert!(
+            commands.iter().all(|command| command != "RNFR /remote"),
+            "cancelled upload must not touch the live target: {commands:?}"
         );
     }
 }

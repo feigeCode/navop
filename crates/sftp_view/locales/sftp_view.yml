@@ -476,6 +476,14 @@ Conflict:
     en: "Note: 'Apply to all similar conflicts' is checked, so every similar folder conflict will use overwrite."
     zh-CN: "注意：已勾选「应用到所有同类冲突」，确认后所有同类的文件夹冲突都会按覆盖处理。"
     zh-HK: "注意：已勾選「套用到所有同類衝突」，確認後所有同類的文件夾衝突都會按覆蓋處理。"
+  non_atomic_overwrite_title:
+    en: "This server cannot replace files atomically"
+    zh-CN: "当前服务器无法原子替换文件"
+    zh-HK: "當前伺服器無法原子替換檔案"
+  non_atomic_overwrite_warning:
+    en: "Overwriting goes through a staged upload followed by a server rename, but this protocol does not guarantee the rename replaces the target in one step. If the transfer is interrupted at that moment, the destination may be missing or only partially written. Keep both if you cannot afford to lose the current copy."
+    zh-CN: "覆盖会先上传临时文件再由服务器改名，但当前协议不保证改名会一步完成替换。若此刻传输被中断，目标文件可能缺失或只写入一部分。如果不能承受现有副本丢失，请选择「保留两者」。"
+    zh-HK: "覆蓋會先上傳臨時檔案再由伺服器改名，但當前協議不保證改名會一步完成替換。若此刻傳輸被中斷，目標檔案可能缺失或只寫入一部分。如果不能承受現有副本丟失，請選擇「保留兩者」。"
   overwrite_confirm:
     en: Overwrite Anyway
     zh-CN: 仍然覆盖
@@ -834,6 +842,10 @@ FilePicker:
 
 # 传输相关
 Transfer:
+  overwrite_refused:
+    en: "Not uploaded: %{target} already exists and this server cannot replace files atomically. The existing file is unchanged. Keep both or confirm overwrite to continue."
+    zh-CN: "未上传：%{target} 已存在，且当前服务器无法原子替换文件。现有文件未改动。请选择「保留两者」或确认覆盖后重试。"
+    zh-HK: "未上傳：%{target} 已存在，且當前伺服器無法原子替換檔案。現有檔案未改動。請選擇「保留兩者」或確認覆蓋後重試。"
   transfer_to_left:
     en: Transfer to left server
     zh-CN: 传输到左侧服务器

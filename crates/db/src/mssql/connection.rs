@@ -842,6 +842,10 @@ impl DbConnection for MssqlDbConnection {
                 debug!("[MSSQL] No statements to execute");
                 return Ok(results);
             }
+            if options.is_cancelled() {
+                results.push(options.cancelled_result(non_empty_statements[0]));
+                return Ok(results);
+            }
 
             let batch_sql = format!(
                 "SET XACT_ABORT ON;\nBEGIN TRANSACTION;\n{}\nCOMMIT;",
@@ -885,6 +889,10 @@ impl DbConnection for MssqlDbConnection {
                 let sql = sql.trim();
                 if sql.is_empty() {
                     continue;
+                }
+                if options.is_cancelled() {
+                    results.push(options.cancelled_result(sql));
+                    break;
                 }
 
                 debug!(

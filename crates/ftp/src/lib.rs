@@ -12,7 +12,10 @@ mod transfer;
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use sftp::{DirectoryConflictPolicy, FileEntry, PathMetadata, ProgressCallback, RemoteFileClient};
+use sftp::{
+    DirectoryConflictPolicy, FileEntry, PathMetadata, ProgressCallback, RemoteFileClient,
+    TransferCapabilities,
+};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -37,6 +40,9 @@ pub struct FtpClient {
     stream: AsyncRustlsFtpStream,
     /// 取消/停滞/连接中断后协议状态未知；置位后拒绝继续复用。
     poisoned: bool,
+    /// 调用方已确认允许覆盖已有目标。FTP 无法原子替换，未确认时上传到已存在
+    /// 的路径会被拒绝（见 [`crate::FtpClient::transfer_capabilities`]）。
+    overwrite_confirmed: bool,
 }
 
 impl FtpClient {
@@ -76,6 +82,7 @@ impl FtpClient {
         Ok(Self {
             stream,
             poisoned: false,
+            overwrite_confirmed: false,
         })
     }
 
@@ -131,6 +138,18 @@ impl RemoteFileClient for FtpClient {
     /// 置毒后的连接不允许被上层连接池归还复用。
     fn is_reusable(&self) -> bool {
         !self.poisoned
+    }
+
+    /// 覆盖确认只对紧随其后的一次传输有效：用户在一次冲突提示里确认的覆盖，
+    /// 不能被同一连接上后续无关的传输沿用。
+    fn set_overwrite_confirmed(&mut self, confirmed: bool) {
+        self.overwrite_confirmed = confirmed;
+    }
+
+    /// FTP 的 RNTO 是否原子替换已有目标没有协议保证（多数服务端直接失败或
+    /// 先删后改名），覆盖前必须让调用方二次确认。
+    fn transfer_capabilities(&self) -> TransferCapabilities {
+        TransferCapabilities::UNRELIABLE
     }
 
     async fn list_dir(&mut self, path: &str) -> Result<Vec<FileEntry>> {

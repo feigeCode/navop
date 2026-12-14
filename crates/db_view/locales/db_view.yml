@@ -1865,6 +1865,18 @@ ImportExport:
     en: "Import error: %{error}"
     zh-CN: "导入错误: %{error}"
     zh-HK: "匯入錯誤: %{error}"
+  import_cancelled:
+    en: "Import cancelled"
+    zh-CN: "导入已取消"
+    zh-HK: "匯入已取消"
+  import_cancelled_summary:
+    en: "Import cancelled: %{rows} rows were committed before cancellation"
+    zh-CN: "导入已取消: 取消前已提交 %{rows} 行"
+    zh-HK: "匯入已取消: 取消前已提交 %{rows} 行"
+  import_cancelling:
+    en: "Cancelling…"
+    zh-CN: "取消中…"
+    zh-HK: "取消中…"
 
   # 导入统计
   file:
@@ -1979,6 +1991,10 @@ ImportExport:
     en: "Failed to write file: %{error}"
     zh-CN: "写入文件失败: %{error}"
     zh-HK: "寫入檔案失敗: %{error}"
+  write_file_failed_short:
+    en: "Failed to write the export file; nothing was published"
+    zh-CN: "写入导出文件失败，未发布任何内容"
+    zh-HK: "寫入匯出檔案失敗，未發布任何內容"
   export_start:
     en: "Start (%{current}/%{total})"
     zh-CN: "开始 (%{current}/%{total})"
@@ -2019,6 +2035,34 @@ ImportExport:
     en: "Export error: %{error}"
     zh-CN: "导出错误: %{error}"
     zh-HK: "匯出錯誤: %{error}"
+  export_no_output:
+    en: "Export produced no file. Nothing was written to %{path}"
+    zh-CN: "导出未生成任何文件，%{path} 未被写入。"
+    zh-HK: "匯出未產生任何檔案，%{path} 未被寫入。"
+  export_cancelled:
+    en: "Export cancelled. Nothing was published to %{path}"
+    zh-CN: "导出已取消，%{path} 未发布任何内容"
+    zh-HK: "匯出已取消，%{path} 未發布任何內容"
+  export_cancelling:
+    en: "Cancelling…"
+    zh-CN: "取消中…"
+    zh-HK: "取消中…"
+  overwrite_file_title:
+    en: Overwrite Existing File
+    zh-CN: 覆盖已有文件
+    zh-HK: 覆蓋已有檔案
+  overwrite_file_message:
+    en: "File already exists: %{path}"
+    zh-CN: "文件已存在: %{path}"
+    zh-HK: "檔案已存在: %{path}"
+  overwrite_file_desc:
+    en: The existing file will be replaced only after the new export completes successfully.
+    zh-CN: 只有新导出完整成功后才会替换已有文件；导出失败或取消不会影响原文件。
+    zh-HK: 只有新匯出完整成功後才會取代已有檔案；匯出失敗或取消不會影響原檔案。
+  overwrite_file_confirm:
+    en: Overwrite
+    zh-CN: 覆盖
+    zh-HK: 覆蓋
   export_hint:
     en: "Note: Please select the export format and configure options, then click [Next] to continue."
     zh-CN: "注：请选择导出格式并配置选项，然后点击 [下一步] 继续。"
@@ -3192,6 +3236,14 @@ SqlDump:
     en: Exporting...
     zh-CN: 导出中...
     zh-HK: 匯出中...
+  cancel:
+    en: Cancel
+    zh-CN: 取消
+    zh-HK: 取消
+  cancelling:
+    en: Cancelling…
+    zh-CN: 取消中…
+    zh-HK: 取消中…
   close:
     en: Close
     zh-CN: 关闭
@@ -4305,6 +4357,14 @@ Compare:
     en: Execute Anyway
     zh-CN: 继续执行
     zh-HK: 繼續執行
+  sync_sql_partial_confirm_title:
+    en: Schema DDL Cannot Be Rolled Back
+    zh-CN: 结构变更无法回滚
+    zh-HK: 結構變更無法回復
+  sync_sql_may_complete_partially:
+    en: This target cannot roll back DDL in a transaction. If any statement fails, earlier statements stay applied and the schema may be left partially synced; fix the error and compare again before re-running.
+    zh-CN: 该目标库无法在事务中回滚 DDL。任一语句失败时，已执行的语句会保留，结构可能处于部分同步状态；请先修复错误并重新比较后再执行。
+    zh-HK: 該目標資料庫無法在交易中回復 DDL。任一語句失敗時，已執行的語句會保留，結構可能處於部分同步狀態；請先修復錯誤並重新比較後再執行。
   unnamed_object:
     en: Unnamed object
     zh-CN: 未命名对象
@@ -4401,6 +4461,10 @@ Compare:
     en: The sync plan has changed. Review the latest compare results and confirm the SQL again.
     zh-CN: 同步计划已发生变化，请检查最新比较结果并重新确认执行内容
     zh-HK: 同步計劃已發生變化，請檢查最新比較結果並重新確認執行內容
+  sync_sql_executed_recompare:
+    en: Sync SQL was executed, so the old plan is expired. Run compare again to confirm the target no longer differs.
+    zh-CN: 同步 SQL 已执行，旧计划已过期。请重新比较以确认目标结构已无差异
+    zh-HK: 同步 SQL 已執行，舊計劃已過期。請重新比較以確認目標結構已無差異
   sync_sql_executing:
     en: Executing sync SQL...
     zh-CN: 正在执行同步 SQL…

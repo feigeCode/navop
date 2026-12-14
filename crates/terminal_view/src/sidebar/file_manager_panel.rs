@@ -268,6 +268,8 @@ struct PendingUpload {
     is_dir: bool,
     has_conflict: bool,
     directory_conflict_policy: DirectoryConflictPolicy,
+    /// 用户已在冲突提示里显式确认覆盖已有目标。
+    overwrite_confirmed: bool,
 }
 
 #[derive(Clone)]
@@ -275,6 +277,8 @@ struct UploadConflictSession {
     connection_generation: u64,
     resolver: Rc<RefCell<UploadConflictResolver<PendingUpload>>>,
     existing_names: Rc<RefCell<HashSet<String>>>,
+    /// 当前连接能否原子替换目标；`false` 时文件覆盖也走二次确认。
+    atomic_replace: bool,
 }
 
 struct UploadPreparation {
@@ -286,10 +290,13 @@ struct UploadPreparation {
 struct CompletedUploadPreparation {
     request: UploadPreparation,
     remote_names: Result<HashSet<String>, String>,
+    atomic_replace: bool,
 }
 
 struct UploadPreparationTask {
     request: UploadPreparation,
+    /// 当前连接能否原子替换目标（见 [`UploadConflictDialog::atomic_replace`]）。
+    atomic_replace: bool,
     client: SharedRemoteFileClient,
     view: Entity<FileManagerPanel>,
 }
@@ -298,6 +305,8 @@ struct UploadConflictDialog {
     connection_generation: u64,
     pending_uploads: Vec<PendingUpload>,
     existing_names: HashSet<String>,
+    /// 当前连接能否原子替换目标；`false`（如 FTP）时文件覆盖也要二次确认。
+    atomic_replace: bool,
 }
 
 fn build_pending_uploads(
@@ -319,6 +328,7 @@ fn build_pending_uploads(
                 has_conflict: existing_names.is_some_and(|names| names.contains(&name)),
                 name,
                 directory_conflict_policy: DirectoryConflictPolicy::Merge,
+                overwrite_confirmed: false,
             }
         })
         .collect()
@@ -1165,6 +1175,7 @@ fn spawn_upload_preparation(
             let completed = CompletedUploadPreparation {
                 request: task.request,
                 remote_names,
+                atomic_replace: task.atomic_replace,
             };
             let _ = task.view.update_in(cx, |this, window, cx| {
                 this.handle_upload_preparation(completed, window, cx);
@@ -1340,6 +1351,10 @@ fn upload_conflict_prompt_labels(position: (usize, usize)) -> FileConflictPrompt
             .into(),
         overwrite_confirm: t!("Conflict.overwrite_confirm").to_string().into(),
         cancel: t!("Common.cancel").to_string().into(),
+        non_atomic_overwrite_title: t!("Conflict.non_atomic_overwrite_title").to_string().into(),
+        non_atomic_overwrite_warning: t!("Conflict.non_atomic_overwrite_warning")
+            .to_string()
+            .into(),
     }
 }
 
@@ -1382,6 +1397,8 @@ fn resolve_upload_conflict(
             if upload.is_dir {
                 upload.directory_conflict_policy = DirectoryConflictPolicy::Replace;
             }
+            // 覆盖是用户显式确认过的（不能原子替换的后端还会二次确认）。
+            upload.overwrite_confirmed = true;
             Some(upload)
         }
     }
@@ -3767,6 +3784,7 @@ impl FileManagerPanel {
                 remote_path: upload.remote_path,
                 is_dir: upload.is_dir,
                 directory_conflict_policy: upload.directory_conflict_policy,
+                overwrite_confirmed: upload.overwrite_confirmed,
                 display_name: upload.name.clone(),
                 title: format!("{title_prefix} · {}", upload.name).into(),
                 task_group: Some(self.background_task_group()),
@@ -3801,10 +3819,16 @@ impl FileManagerPanel {
             self.enqueue_pending_uploads(uploads, cx);
             return;
         };
+        // 能力声明只是读取，不发起 I/O；在 UI 线程读取后随任务传递。
+        let atomic_replace = client
+            .try_lock()
+            .ok()
+            .is_some_and(|client| client.transfer_capabilities().can_replace_atomically());
 
         spawn_upload_preparation(
             UploadPreparationTask {
                 request,
+                atomic_replace,
                 client,
                 view: cx.entity().clone(),
             },
@@ -3820,6 +3844,7 @@ impl FileManagerPanel {
         cx: &mut Context<Self>,
     ) {
         let request = completed.request;
+        let atomic_replace = completed.atomic_replace;
         if !is_current_generation(self.connection_generation, request.connection_generation) {
             return;
         }
@@ -3841,6 +3866,7 @@ impl FileManagerPanel {
                 connection_generation: request.connection_generation,
                 pending_uploads,
                 existing_names: remote_names,
+                atomic_replace,
             },
             window,
             cx,
@@ -3870,6 +3896,7 @@ impl FileManagerPanel {
                 connection_generation: conflict.connection_generation,
                 resolver: Rc::new(RefCell::new(resolver)),
                 existing_names: Rc::new(RefCell::new(existing_names)),
+                atomic_replace: conflict.atomic_replace,
             },
             window,
             cx,
@@ -3905,6 +3932,7 @@ impl FileManagerPanel {
             FileConflictPromptSpec {
                 name: current.name.clone().into(),
                 is_directory: current.is_dir,
+                atomic_replace: session.atomic_replace,
                 preferred,
                 show_apply_all: position.1 > 1,
                 apply_all: apply_all.clone(),
@@ -7092,6 +7120,7 @@ mod tests {
             is_dir: true,
             has_conflict,
             directory_conflict_policy: DirectoryConflictPolicy::Merge,
+            overwrite_confirmed: false,
         }
     }
 
@@ -8015,6 +8044,7 @@ mod tests {
                     is_dir: false,
                     has_conflict: false,
                     directory_conflict_policy: DirectoryConflictPolicy::Merge,
+                    overwrite_confirmed: false,
                 })
                 .collect();
             this.enqueue_pending_uploads(uploads, cx);

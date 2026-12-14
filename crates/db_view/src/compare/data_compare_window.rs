@@ -57,6 +57,7 @@ use crate::db_object_selector::{
     DbObjectSelectorPolicy, effective_database_schema, policy_for_connection,
 };
 use db::compare::SyncPlan;
+use tokio_util::sync::CancellationToken;
 
 pub struct DataCompareWindow {
     pub(super) source_connection_id: Entity<InputState>,
@@ -105,6 +106,8 @@ pub struct DataCompareWindow {
     is_executing: Entity<bool>,
     compare_task: Option<Task<()>>,
     compare_generation: u64,
+    /// 当前比较轮次的取消令牌；取消时先置位，再丢弃任务句柄。
+    compare_cancellation: Option<CancellationToken>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -235,6 +238,7 @@ impl DataCompareWindow {
                 is_executing: cx.new(|_| false),
                 compare_task: None,
                 compare_generation: 0,
+                compare_cancellation: None,
                 focus_handle: cx.focus_handle(),
                 _subscriptions: Vec::new(),
             };
@@ -378,6 +382,7 @@ impl DataCompareWindow {
         self.compare_generation = self.compare_generation.wrapping_add(1);
         let compare_generation = self.compare_generation;
         let compare_target = CompareTargetScope::from_data_params(&params);
+        self.compare_cancellation = Some(params.cancellation.clone());
         clear_sync_sql_execution_log(&self.execution_log, &self.execution_log_scroll, cx);
         self.clear_compare_preview(window, cx);
         register_connection_for_compare(&params.source_connection_id, cx);
@@ -634,7 +639,10 @@ impl DataCompareWindow {
     }
 
     fn cancel_compare(&mut self, cx: &mut Context<Self>) {
-        // 先使本轮进度/完成回调失效，再丢弃句柄取消执行器 future。
+        // 先置位取消令牌让编排层/驱动尽快停下，再使本轮进度/完成回调失效，最后丢弃句柄。
+        if let Some(token) = self.compare_cancellation.take() {
+            token.cancel();
+        }
         self.compare_generation = self.compare_generation.wrapping_add(1);
         self.compare_task = None;
         self.is_running.update(cx, |running, cx| {
@@ -764,6 +772,7 @@ impl DataCompareWindow {
                 plan_id: String::new(),
                 statements: Vec::new(),
                 sql: String::new(),
+                non_transactional: false,
             },
             |plan| selected_sync_execution_snapshot(plan, selected_ids),
         )

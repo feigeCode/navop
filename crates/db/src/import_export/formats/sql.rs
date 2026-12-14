@@ -5,7 +5,10 @@ use async_trait::async_trait;
 use chrono::Local;
 
 use super::format_import_table_reference;
-use super::sql_export::export_table_data_in_pages;
+use super::import_execution::{
+    CANCELLED_MESSAGE, execute_truncate, is_cancelled, preflight_truncate,
+};
+use super::sql_export::{EXPORT_CANCELLED_MESSAGE, export_table_data_in_pages};
 use crate::connection::DbConnection;
 use crate::executor::{ExecOptions, SqlResult};
 use crate::import_export::{
@@ -15,6 +18,18 @@ use crate::import_export::{
 use crate::{DatabasePlugin, DbError, SqlSource};
 
 pub struct SqlFormatHandler;
+
+fn cancelled_result(elapsed_ms: u128) -> ImportResult {
+    ImportResult {
+        success: false,
+        rows_imported: 0,
+        failed_rows: 0,
+        errors: vec![CANCELLED_MESSAGE.to_string()],
+        elapsed_ms,
+        cancelled: true,
+        ..Default::default()
+    }
+}
 
 fn export_header(database: &str, exported_at: &str) -> String {
     let database = database
@@ -70,12 +85,40 @@ impl FormatHandler for SqlFormatHandler {
             .create_parser(SqlSource::Script(data.to_string()))
             .map_err(|e| DbError::query(format!("Failed to create parser: {}", e)))?;
         let mut statements = collect_sql_statements(parser)?;
+        if is_cancelled(config.cancellation.as_ref()) {
+            // 解析阶段就已取消：不触碰目标表。
+            return Ok(cancelled_result(start.elapsed().as_millis()));
+        }
         let mut truncate_inserted = false;
-        if config.truncate_before_import {
-            if let Some(table) = &config.table {
+        let mut truncate_ok = false;
+        let mut truncate_failed = false;
+        if let Some(table) = &config.table {
+            if preflight_truncate(plugin, config, !statements.is_empty())? {
                 let table_ref = format_import_table_reference(plugin, config, table);
                 statements.insert(0, format!("TRUNCATE TABLE {}", table_ref));
                 truncate_inserted = true;
+            }
+        }
+        if truncate_inserted && !config.use_transaction {
+            let truncate_sql = statements.remove(0);
+            match execute_truncate(
+                plugin,
+                connection,
+                &truncate_sql,
+                config.cancellation.as_ref(),
+            )
+            .await
+            {
+                Some(error) => {
+                    let message = format!("Truncate failed: {error}");
+                    send_progress(ImportProgressEvent::Error {
+                        file: file_name.to_string(),
+                        message: message.clone(),
+                    });
+                    errors.push(message);
+                    truncate_failed = true;
+                }
+                None => truncate_ok = true,
             }
         }
         let total_statements = statements.len();
@@ -88,7 +131,7 @@ impl FormatHandler for SqlFormatHandler {
             });
         }
 
-        if !statements.is_empty() {
+        if !truncate_failed && !statements.is_empty() {
             let script = statements.join(";\n");
             let exec_options = ExecOptions {
                 stop_on_error: config.stop_on_error,
@@ -96,6 +139,7 @@ impl FormatHandler for SqlFormatHandler {
                 max_rows: None,
                 streaming: false,
                 reconnect_on_lost_connection: false,
+                cancellation: config.cancellation.clone(),
             };
 
             match connection.execute(plugin, &script, exec_options).await {
@@ -114,10 +158,12 @@ impl FormatHandler for SqlFormatHandler {
                             SqlResult::Error(err) => {
                                 let error_msg = err.message.clone();
                                 errors.push(error_msg.clone());
-                                send_progress(ImportProgressEvent::Error {
-                                    file: file_name.to_string(),
-                                    message: error_msg,
-                                });
+                                if error_msg != CANCELLED_MESSAGE {
+                                    send_progress(ImportProgressEvent::Error {
+                                        file: file_name.to_string(),
+                                        message: error_msg,
+                                    });
+                                }
                             }
                             _ => {}
                         }
@@ -133,6 +179,7 @@ impl FormatHandler for SqlFormatHandler {
                 }
             }
         }
+        let cancelled = is_cancelled(config.cancellation.as_ref());
         if config.use_transaction && !errors.is_empty() {
             total_rows = 0;
         }
@@ -142,12 +189,22 @@ impl FormatHandler for SqlFormatHandler {
             file: file_name.to_string(),
             rows_imported: total_rows,
         });
+        let truncated = truncate_inserted
+            && if config.use_transaction {
+                errors.is_empty()
+            } else {
+                truncate_ok
+            };
 
         Ok(ImportResult {
-            success: errors.is_empty(),
+            success: !cancelled && errors.is_empty(),
             rows_imported: total_rows,
             errors,
             elapsed_ms,
+            atomicity: plugin.import_atomicity(),
+            truncated_before_import: truncated,
+            cancelled,
+            ..Default::default()
         })
     }
 
@@ -339,7 +396,12 @@ impl FormatHandler for SqlFormatHandler {
         }
 
         // 阶段二：灌数据，并回写表所属序列的当前值。
+        let mut cancelled = false;
         for table in tables.iter() {
+            if is_cancelled(config.cancellation.as_ref()) {
+                cancelled = true;
+                break;
+            }
             if skipped_tables.iter().any(|skipped| skipped == table) {
                 continue;
             }
@@ -428,6 +490,11 @@ impl FormatHandler for SqlFormatHandler {
                                 }
                             }
                         }
+                        Err(e) if e.to_string() == EXPORT_CANCELLED_MESSAGE => {
+                            // 取消：停止后续表与延迟约束，不写任何错误占位。
+                            cancelled = true;
+                            break;
+                        }
                         Err(e) => {
                             let message = format!("Failed to export data for {}: {}", table, e);
                             let error_output = format!("-- {}\n\n", message);
@@ -447,28 +514,34 @@ impl FormatHandler for SqlFormatHandler {
             send_progress(ExportProgressEvent::TableFinished {
                 table: table.clone(),
             });
+            if cancelled {
+                break;
+            }
         }
 
         // 阶段三：全部数据写完后补外键，循环引用与非拓扑建表顺序都能回放。
-        for (table, statements) in deferred_constraints {
-            let statements = statements
-                .into_iter()
-                .filter(|statement| !statement.trim().is_empty())
-                .collect::<Vec<_>>();
-            if statements.is_empty() {
-                continue;
+        // 取消时不补写任何约束，避免发布半成品脚本。
+        if !cancelled {
+            for (table, statements) in deferred_constraints {
+                let statements = statements
+                    .into_iter()
+                    .filter(|statement| !statement.trim().is_empty())
+                    .collect::<Vec<_>>();
+                if statements.is_empty() {
+                    continue;
+                }
+                emit_sql_chunk(
+                    &mut output,
+                    is_streaming,
+                    &table,
+                    format!(
+                        "-- Deferred constraints for {}\n{};\n\n",
+                        table,
+                        statements.join(";\n")
+                    ),
+                    &send_progress,
+                );
             }
-            emit_sql_chunk(
-                &mut output,
-                is_streaming,
-                &table,
-                format!(
-                    "-- Deferred constraints for {}\n{};\n\n",
-                    table,
-                    statements.join(";\n")
-                ),
-                &send_progress,
-            );
         }
 
         let elapsed_ms = start.elapsed().as_millis();
@@ -478,11 +551,13 @@ impl FormatHandler for SqlFormatHandler {
         });
 
         Ok(ExportResult {
-            success: errors.is_empty(),
+            success: !cancelled && errors.is_empty(),
             errors,
             output,
             rows_exported: total_rows,
             elapsed_ms,
+            cancelled,
+            ..Default::default()
         })
     }
 }

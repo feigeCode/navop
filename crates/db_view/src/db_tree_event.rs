@@ -1806,14 +1806,20 @@ impl DatabaseEventHandler {
         let table_name = node.name.clone();
         let schema_clone = schema.clone();
         let export_view = cx.new(|cx| {
-            DataExportView::new(
+            let view = DataExportView::new(
                 connection_id,
                 database.clone(),
                 schema_clone,
                 table_name.clone(),
                 window,
                 cx,
-            )
+            );
+            // 弹窗被直接关闭时取消仍在运行的导出，避免暂存文件与后台任务脱离界面。
+            cx.on_release(|view: &mut DataExportView, _cx| {
+                view.cancel_export_on_release();
+            })
+            .detach();
+            view
         });
         let clone_connection_id = node.connection_id.clone();
         let clone_global_db_state = global_state.clone();

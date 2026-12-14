@@ -3,11 +3,13 @@ use std::time::Instant;
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 
-use super::import_execution::{ImportStatement, execute_import_statements};
+use super::import_execution::{
+    ImportStatement, execute_import_statements, import_without_rows, preflight_truncate,
+};
 use super::{format_import_table_reference, format_import_text_value, load_import_columns};
 use crate::DatabasePlugin;
 use crate::connection::DbConnection;
-use crate::import_export::{ImportConfig, ImportResult};
+use crate::import_export::{ImportAtomicity, ImportConfig, ImportResult};
 use crate::types::ColumnInfo;
 
 pub(super) struct JsonImportRequest<'a> {
@@ -25,14 +27,22 @@ pub(super) async fn import_json(request: JsonImportRequest<'_>) -> Result<Import
         .as_deref()
         .ok_or_else(|| anyhow!("Table name required for JSON import"))?;
     let rows = parse_rows(request.data)?;
+    let table_ref = format_import_table_reference(request.plugin, request.config, table);
     if rows.is_empty() {
-        return Ok(import_result(start, 0, Vec::new()));
+        return import_without_rows(
+            request.plugin,
+            request.connection,
+            request.config,
+            &table_ref,
+            start.elapsed().as_millis(),
+        )
+        .await;
     }
 
     let columns = first_row_columns(&rows)?;
     let table_columns =
         load_import_columns(request.plugin, request.connection, request.config, table).await?;
-    let table_ref = format_import_table_reference(request.plugin, request.config, table);
+    let truncated = preflight_truncate(request.plugin, request.config, true)?;
     let context = StatementContext {
         plugin: request.plugin,
         config: request.config,
@@ -40,19 +50,35 @@ pub(super) async fn import_json(request: JsonImportRequest<'_>) -> Result<Import
         columns: &columns,
         table_columns: &table_columns,
     };
-    let (statements, mut errors) = build_statements(&context, rows);
+    let (statements, mut errors) = build_statements(&context, rows, truncated);
     if request.config.use_transaction && !errors.is_empty() {
-        return Ok(import_result(start, 0, errors));
+        return Ok(import_result(
+            start,
+            0,
+            0,
+            errors,
+            request.plugin.import_atomicity(),
+            false,
+            false,
+        ));
     }
-    let (rows_imported, execution_errors) = execute_import_statements(
+    let execution = execute_import_statements(
         request.plugin,
         request.connection,
         request.config,
         statements,
     )
     .await;
-    errors.extend(execution_errors);
-    Ok(import_result(start, rows_imported, errors))
+    errors.extend(execution.errors);
+    Ok(import_result(
+        start,
+        execution.rows_imported,
+        execution.failed_rows,
+        errors,
+        request.plugin.import_atomicity(),
+        execution.truncated,
+        execution.cancelled,
+    ))
 }
 
 fn parse_rows(data: &str) -> Result<Vec<Value>> {
@@ -81,10 +107,11 @@ struct StatementContext<'a> {
 fn build_statements(
     context: &StatementContext<'_>,
     rows: Vec<Value>,
+    truncate: bool,
 ) -> (Vec<ImportStatement>, Vec<String>) {
     let mut statements = Vec::new();
     let mut errors = Vec::new();
-    if context.config.truncate_before_import {
+    if truncate {
         statements.push(ImportStatement::truncate(format!(
             "TRUNCATE TABLE {}",
             context.table_ref
@@ -163,11 +190,24 @@ fn format_text_value(
     format_import_text_value(context.plugin, &value, column, context.table_columns)
 }
 
-fn import_result(start: Instant, rows_imported: u64, errors: Vec<String>) -> ImportResult {
+fn import_result(
+    start: Instant,
+    rows_imported: u64,
+    failed_rows: u64,
+    errors: Vec<String>,
+    atomicity: ImportAtomicity,
+    truncated: bool,
+    cancelled: bool,
+) -> ImportResult {
     ImportResult {
-        success: errors.is_empty(),
+        success: !cancelled && errors.is_empty(),
         rows_imported,
+        failed_rows,
         errors,
         elapsed_ms: start.elapsed().as_millis(),
+        atomicity,
+        truncated_before_import: truncated,
+        cancelled,
+        ..Default::default()
     }
 }

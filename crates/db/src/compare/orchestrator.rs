@@ -2,6 +2,8 @@ use std::collections::HashSet;
 
 use gpui::AsyncApp;
 use one_core::gpui_tokio::Tokio;
+use one_core::storage::DatabaseType;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     ColumnInfo, DirectTableMetadataRequest, ForeignKeyDefinition, FunctionInfo, GlobalDbState,
@@ -11,15 +13,28 @@ use crate::{
 use super::{
     ColumnSchema, CompareSchemaSide, CompareTaskEvent, ForeignKeySchema, IndexSchema, RoutineKind,
     RoutineSchema, SchemaCompareOptions, SchemaCompareParams, SchemaCompareResult,
-    SchemaCompareTableFailure, SchemaObjectType, SchemaSyncPlanOptions, SchemaTypeMappingContext,
-    SyncPlan, TableSchema, TriggerSchema, compare_routines, compare_schemas_with_type_mapping,
-    compare_triggers, identifier_key,
+    SchemaCompareSkippedTable, SchemaCompareTableFailure, SchemaObjectType, SchemaSyncPlanOptions,
+    SchemaTypeMappingContext, SyncPlan, TableSchema, TriggerSchema, compare_routines,
+    compare_schemas_with_type_mapping, compare_triggers, identifier_key,
 };
+
+/// 外部表被结构比较跳过时展示给用户的原因。
+const SKIPPED_FOREIGN_TABLE_REASON: &str = "Foreign tables are read-only and have no regular table structure, so they are excluded from schema comparison and synchronization.";
 
 #[derive(Debug, Default)]
 struct LoadedSchemaTables {
     schemas: Vec<TableSchema>,
     failures: Vec<SchemaCompareTableFailure>,
+    /// 被入口过滤掉、不参与比较的外部表。
+    skipped_foreign_tables: Vec<String>,
+}
+
+/// 结构比较被取消时返回统一的取消错误，调用方据此丢弃本轮结果。
+fn ensure_not_cancelled(cancellation: &CancellationToken) -> anyhow::Result<()> {
+    if cancellation.is_cancelled() {
+        anyhow::bail!(crate::executor::CANCELLED_MESSAGE);
+    }
+    Ok(())
 }
 
 fn record_schema_table_result(
@@ -146,6 +161,7 @@ impl GlobalDbState {
             ignore_table_options,
             compare_column_order,
             type_mapping_overrides,
+            cancellation,
         } = params;
         let options = SchemaCompareOptions {
             case_sensitive_identifiers,
@@ -169,7 +185,9 @@ impl GlobalDbState {
             .database_type
             .clone();
 
-        let source = load_schema_tables(
+        let token = &cancellation;
+        ensure_not_cancelled(token)?;
+        let mut source = load_schema_tables(
             self,
             cx,
             source_connection_id.clone(),
@@ -179,9 +197,19 @@ impl GlobalDbState {
             case_sensitive_identifiers,
             compare_views,
             CompareSchemaSide::Source,
+            token,
             &mut report,
         )
         .await?;
+        ensure_not_cancelled(token)?;
+        remap_source_foreign_key_namespaces(
+            &mut source.schemas,
+            Some(source_database.as_str()),
+            source_schema.as_deref(),
+            Some(target_database.as_str()),
+            target_schema.as_deref(),
+            &target_database_type,
+        );
         let target = load_schema_tables(
             self,
             cx,
@@ -192,9 +220,11 @@ impl GlobalDbState {
             case_sensitive_identifiers,
             compare_views,
             CompareSchemaSide::Target,
+            token,
             &mut report,
         )
         .await?;
+        ensure_not_cancelled(token)?;
 
         report(CompareTaskEvent::ComparingSchema);
         let mut result = compare_schemas_with_type_mapping(
@@ -211,6 +241,7 @@ impl GlobalDbState {
                 )
             }),
         )?;
+        ensure_not_cancelled(token)?;
         if compare_routines_enabled {
             let source_routines = load_schema_routines(
                 self,
@@ -232,6 +263,7 @@ impl GlobalDbState {
             .await?;
             result.routine_diffs = compare_routines(source_routines, target_routines, &options)?;
         }
+        ensure_not_cancelled(token)?;
         if compare_triggers_enabled {
             let source_triggers = load_schema_triggers(
                 self,
@@ -252,8 +284,57 @@ impl GlobalDbState {
             result.trigger_diffs = compare_triggers(source_triggers, target_triggers, &options)?;
         }
         result.table_failures = source.failures.into_iter().chain(target.failures).collect();
+        result.skipped_foreign_tables = source
+            .skipped_foreign_tables
+            .into_iter()
+            .map(|table| SchemaCompareSkippedTable {
+                side: CompareSchemaSide::Source,
+                table,
+                reason: SKIPPED_FOREIGN_TABLE_REASON.to_string(),
+            })
+            .chain(target.skipped_foreign_tables.into_iter().map(|table| {
+                SchemaCompareSkippedTable {
+                    side: CompareSchemaSide::Target,
+                    table,
+                    reason: SKIPPED_FOREIGN_TABLE_REASON.to_string(),
+                }
+            }))
+            .collect();
         result.refresh_counts();
         Ok(result)
+    }
+}
+
+/// MySQL 家族跨库比较时，源库外键的 `ref_schema` 天然是源库名。
+///
+/// 目标侧执行时这些外键会重建成目标库内引用，所以比较前要把「指向源命名空间」
+/// 的 `ref_schema` 归一到目标命名空间，避免同步后差异永远不收敛。
+fn remap_source_foreign_key_namespaces(
+    schemas: &mut [TableSchema],
+    source_database: Option<&str>,
+    source_schema: Option<&str>,
+    target_database: Option<&str>,
+    target_schema: Option<&str>,
+    target_db_type: &DatabaseType,
+) {
+    if !crate::compare::sync_plan::is_mysql_family(target_db_type) {
+        return;
+    }
+    let Some(target_namespace) = target_schema.or(target_database) else {
+        return;
+    };
+    for schema in schemas {
+        for foreign_key in &mut schema.foreign_keys {
+            let Some(ref_schema) = foreign_key.ref_schema.as_deref() else {
+                continue;
+            };
+            let is_source_namespace = source_database
+                .is_some_and(|source| ref_schema.eq_ignore_ascii_case(source))
+                || source_schema.is_some_and(|source| ref_schema.eq_ignore_ascii_case(source));
+            if is_source_namespace {
+                foreign_key.ref_schema = Some(target_namespace.to_string());
+            }
+        }
     }
 }
 
@@ -382,8 +463,10 @@ async fn load_schema_tables(
     case_sensitive_identifiers: bool,
     compare_views: bool,
     side: CompareSchemaSide,
+    cancellation: &CancellationToken,
     report: &mut impl FnMut(CompareTaskEvent),
 ) -> anyhow::Result<LoadedSchemaTables> {
+    ensure_not_cancelled(cancellation)?;
     report(CompareTaskEvent::LoadingTableList { side });
     let query_state = db_state.clone();
     let query_connection_id = connection_id.clone();
@@ -395,7 +478,7 @@ async fn load_schema_tables(
             .await
     })
     .await?;
-    let tables = filter_schema_tables(
+    let (tables, skipped_foreign_tables) = filter_schema_tables(
         tables,
         selected_tables,
         case_sensitive_identifiers,
@@ -405,9 +488,11 @@ async fn load_schema_tables(
     let mut loaded = LoadedSchemaTables {
         schemas: Vec::with_capacity(total_tables),
         failures: Vec::new(),
+        skipped_foreign_tables,
     };
 
     for (index, table) in tables.into_iter().enumerate() {
+        ensure_not_cancelled(cancellation)?;
         let table_name = table.name.clone();
         report(CompareTaskEvent::LoadingTableSchema {
             side,
@@ -437,26 +522,38 @@ async fn load_schema_tables(
     Ok(loaded)
 }
 
+/// 返回 `(参与比较的表, 被跳过的外部表)`。
+///
+/// 外部表只做只读展示：没有普通表结构，比较后也无法生成可执行的 DDL。即使用
+/// 户显式点名外部表也不会参与比较，但会原样回报给调用方，避免静默消失。
 fn filter_schema_tables(
     tables: Vec<TableInfo>,
     selected_tables: &[String],
     case_sensitive_identifiers: bool,
     compare_views: bool,
-) -> Vec<TableInfo> {
+) -> (Vec<TableInfo>, Vec<String>) {
     let selected = selected_tables
         .iter()
         .map(|table| identifier_key(table, case_sensitive_identifiers))
         .collect::<HashSet<_>>();
-    tables
-        .into_iter()
-        .filter(|table| {
-            if table.object_type == TableObjectType::View {
-                return compare_views;
-            }
+    let mut kept = Vec::with_capacity(tables.len());
+    let mut skipped_foreign_tables = Vec::new();
+    for table in tables {
+        if table.object_type == TableObjectType::ForeignTable {
+            skipped_foreign_tables.push(table.name);
+            continue;
+        }
+        let included = if table.object_type == TableObjectType::View {
+            compare_views
+        } else {
             selected_tables.is_empty()
                 || selected.contains(&identifier_key(&table.name, case_sensitive_identifiers))
-        })
-        .collect()
+        };
+        if included {
+            kept.push(table);
+        }
+    }
+    (kept, skipped_foreign_tables)
 }
 
 async fn load_single_table_schema(
@@ -703,7 +800,7 @@ mod tests {
             },
         ];
 
-        let tables_only = filter_schema_tables(objects.clone(), &[], false, false);
+        let (tables_only, skipped) = filter_schema_tables(objects.clone(), &[], false, false);
         assert_eq!(
             tables_only
                 .iter()
@@ -711,8 +808,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["users"]
         );
+        assert!(skipped.is_empty());
 
-        let with_views = filter_schema_tables(objects, &[], false, true);
+        let (with_views, _) = filter_schema_tables(objects, &[], false, true);
         assert_eq!(
             with_views
                 .iter()
@@ -720,6 +818,59 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["users", "active_users"]
         );
+    }
+
+    #[test]
+    fn filter_schema_tables_excludes_foreign_tables_even_when_selected() {
+        let mut objects = vec![
+            TableInfo {
+                name: "users".to_string(),
+                object_type: TableObjectType::Table,
+                schema: None,
+                comment: None,
+                engine: None,
+                create_time: None,
+                charset: None,
+                collation: None,
+            },
+            TableInfo {
+                name: "remote_orders".to_string(),
+                object_type: TableObjectType::ForeignTable,
+                schema: None,
+                comment: None,
+                engine: None,
+                create_time: None,
+                charset: None,
+                collation: None,
+            },
+        ];
+
+        let (unselected, skipped) = filter_schema_tables(objects.clone(), &[], false, true);
+        assert_eq!(
+            unselected
+                .iter()
+                .map(|table| table.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["users"]
+        );
+        // 跳过的外部表必须回报给调用方，不能静默消失。
+        assert_eq!(skipped, vec!["remote_orders".to_string()]);
+
+        // 即使调用方显式点名外部表，也不能把它当成普通表去生成 DDL。
+        let (explicit, skipped) = filter_schema_tables(
+            std::mem::take(&mut objects),
+            &["users".to_string(), "remote_orders".to_string()],
+            false,
+            true,
+        );
+        assert_eq!(
+            explicit
+                .iter()
+                .map(|table| table.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["users"]
+        );
+        assert_eq!(skipped, vec!["remote_orders".to_string()]);
     }
 
     #[test]
@@ -760,7 +911,7 @@ mod tests {
             },
         ];
 
-        let filtered = filter_schema_tables(objects, &["Users".to_string()], false, true);
+        let (filtered, _) = filter_schema_tables(objects, &["Users".to_string()], false, true);
 
         assert_eq!(
             filtered

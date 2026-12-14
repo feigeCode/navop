@@ -1,7 +1,7 @@
 use super::{
     ColumnDiff, ColumnSchema, DiffStatus, ForeignKeyDiff, ForeignKeySchema, IndexDiff, IndexSchema,
-    SchemaCompareError, SchemaCompareOptions, SchemaCompareResult, SchemaObjectType,
-    SchemaTypeMappingContext, TableDiff, TableSchema, column_types_equivalent,
+    SchemaCompareError, SchemaCompareOptions, SchemaCompareResult, SchemaForeignKeyEdge,
+    SchemaObjectType, SchemaTypeMappingContext, TableDiff, TableSchema, column_types_equivalent,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -108,8 +108,36 @@ pub fn compare_schemas_with_type_mapping(
         table_diffs,
         ..Default::default()
     };
+    result.target_foreign_key_edges = collect_foreign_key_edges(&target_map);
     result.refresh_counts();
     Ok(result)
+}
+
+/// 从目标端 schema 派生外键关系图（保留原始大小写与 schema 内的表名）。
+fn collect_foreign_key_edges(
+    target_map: &HashMap<String, TableSchema>,
+) -> Vec<SchemaForeignKeyEdge> {
+    let mut edges: Vec<SchemaForeignKeyEdge> = target_map
+        .values()
+        .flat_map(|table| {
+            table
+                .foreign_keys
+                .iter()
+                .map(move |foreign_key| SchemaForeignKeyEdge {
+                    table: table.name.clone(),
+                    constraint: foreign_key.name.clone(),
+                    ref_table: foreign_key.ref_table.clone(),
+                })
+        })
+        .collect();
+    edges.sort_by(|left, right| {
+        (&left.table, &left.constraint, &left.ref_table).cmp(&(
+            &right.table,
+            &right.constraint,
+            &right.ref_table,
+        ))
+    });
+    edges
 }
 
 /// 比较单个表
@@ -810,6 +838,77 @@ mod tests {
             comment: None,
             ..Default::default()
         }
+    }
+
+    /// 回归（§9.3）：同步计划需要目标端**全部**外键关系（含没有差异的表），
+    /// 否则删除被引用的表时无法先移除入向外键。即使关闭外键比较也必须记录。
+    #[test]
+    fn compare_schemas_records_target_foreign_key_edges_including_unchanged_tables() {
+        let foreign_key = |name: &str, ref_table: &str| ForeignKeySchema {
+            name: name.to_string(),
+            columns: vec!["parent_id".to_string()],
+            ref_table: ref_table.to_string(),
+            ref_schema: None,
+            ref_columns: vec!["id".to_string()],
+            on_delete: None,
+            on_update: None,
+        };
+        let orders = TableSchema {
+            name: "Orders".to_string(),
+            columns: vec![column("id", "int", false)],
+            foreign_keys: vec![],
+            ..table("Orders", vec![])
+        };
+        let source = vec![orders.clone()];
+        let target = vec![
+            // 没有差异的表，但它引用了另一张表。
+            TableSchema {
+                foreign_keys: vec![
+                    foreign_key("fk_items_orders", "Orders"),
+                    foreign_key("fk_items_archive", "order_archive"),
+                ],
+                ..table("Order_Items", vec![])
+            },
+            TableSchema {
+                foreign_keys: vec![foreign_key("fk_audit_orders", "orders")],
+                ..table("order_audit", vec![])
+            },
+            orders,
+        ];
+
+        let options = SchemaCompareOptions {
+            compare_foreign_keys: false,
+            ..Default::default()
+        };
+        let result = compare_schemas(source, target, options).unwrap();
+
+        assert!(
+            result
+                .table_diffs
+                .iter()
+                .all(|diff| diff.status != DiffStatus::Modified),
+            "关闭外键比较时结构不应出现修改差异"
+        );
+        assert_eq!(
+            result.target_foreign_key_edges,
+            vec![
+                SchemaForeignKeyEdge {
+                    table: "Order_Items".to_string(),
+                    constraint: "fk_items_archive".to_string(),
+                    ref_table: "order_archive".to_string(),
+                },
+                SchemaForeignKeyEdge {
+                    table: "Order_Items".to_string(),
+                    constraint: "fk_items_orders".to_string(),
+                    ref_table: "Orders".to_string(),
+                },
+                SchemaForeignKeyEdge {
+                    table: "order_audit".to_string(),
+                    constraint: "fk_audit_orders".to_string(),
+                    ref_table: "orders".to_string(),
+                },
+            ]
+        );
     }
 
     #[test]

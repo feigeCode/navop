@@ -81,6 +81,11 @@ pub const DATA_IMPORT_BEGIN: &str = "data/import_begin";
 pub const DATA_IMPORT_CHUNK: &str = "data/import_chunk";
 pub const DATA_IMPORT_COMMIT: &str = "data/import_commit";
 pub const DATA_IMPORT_ABORT: &str = "data/import_abort";
+/// 在导入会话内部清空目标表，使「清表 + 写入 + 提交」处于同一事务。
+///
+/// 可选方法：驱动未在 manifest 的 `methods` 里声明时，宿主不得假设清表与导入
+/// 可以原子回滚，必须在执行任何破坏性语句前拒绝事务性导入。
+pub const DATA_IMPORT_TRUNCATE: &str = "data/import_truncate";
 pub const STREAM_READ: &str = "stream/read";
 pub const STREAM_CLOSE: &str = "stream/close";
 
@@ -199,6 +204,7 @@ pub const ALL_METHODS: &[&str] = &[
     DATA_IMPORT_CHUNK,
     DATA_IMPORT_COMMIT,
     DATA_IMPORT_ABORT,
+    DATA_IMPORT_TRUNCATE,
     STREAM_READ,
     STREAM_CLOSE,
     BLOB_OPEN,

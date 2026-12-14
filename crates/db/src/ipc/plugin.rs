@@ -1,8 +1,8 @@
 use crate::connection::{DbConnection, DbError};
 use crate::executor::{QueryResult, SqlResult, SqlSource};
 use crate::import_export::{
-    ExportConfig, ExportProgressSender, ExportResult, ImportConfig, ImportProgressSender,
-    ImportResult,
+    ExportConfig, ExportProgressSender, ExportResult, ImportAtomicity, ImportConfig,
+    ImportProgressSender, ImportResult,
 };
 use crate::ipc::client::JsonRpcClient;
 use crate::ipc::connection::ExternalDbConnection;
@@ -1091,6 +1091,23 @@ impl DatabasePlugin for ExternalDatabasePlugin {
 
     fn capabilities(&self) -> DatabaseCapabilities {
         self.driver.effective_capabilities()
+    }
+
+    fn driver_declares_method(&self, method: &str) -> bool {
+        self.driver
+            .methods
+            .iter()
+            .any(|declared| declared == method)
+    }
+
+    /// 驱动声明了会话内清表（`data/import_truncate`）才具备原子回滚能力；否则按
+    /// 最保守的 `Unsupported` 处理，事务性导入在清表前就会被拒绝。
+    fn import_atomicity(&self) -> ImportAtomicity {
+        if self.driver_declares_method(wire_method::DATA_IMPORT_TRUNCATE) {
+            ImportAtomicity::Atomic
+        } else {
+            ImportAtomicity::Unsupported
+        }
     }
 
     fn ui_manifest(&self) -> DatabaseUiManifest {
@@ -3145,18 +3162,27 @@ mod tests {
         for value in ["true", "t", "1"] {
             assert_eq!(
                 "'t'",
-                plugin.format_table_change_value(&TableCellValue::Text(value.to_string()), Some(&column))
+                plugin.format_table_change_value(
+                    &TableCellValue::Text(value.to_string()),
+                    Some(&column)
+                )
             );
         }
         for value in ["false", "f", "0"] {
             assert_eq!(
                 "'f'",
-                plugin.format_table_change_value(&TableCellValue::Text(value.to_string()), Some(&column))
+                plugin.format_table_change_value(
+                    &TableCellValue::Text(value.to_string()),
+                    Some(&column)
+                )
             );
         }
         assert_eq!(
             "'unexpected'",
-            plugin.format_table_change_value(&TableCellValue::Text("unexpected".to_string()), Some(&column))
+            plugin.format_table_change_value(
+                &TableCellValue::Text("unexpected".to_string()),
+                Some(&column)
+            )
         );
         assert_eq!(
             "'true'",
@@ -3168,7 +3194,10 @@ mod tests {
 
         let query_result = QueryResult {
             sql: "SELECT menu_check_strictly, dept_check_strictly FROM sys_role".to_string(),
-            columns: vec!["menu_check_strictly".to_string(), "dept_check_strictly".to_string()],
+            columns: vec![
+                "menu_check_strictly".to_string(),
+                "dept_check_strictly".to_string(),
+            ],
             column_meta: vec![
                 crate::executor::QueryColumnMeta::new("menu_check_strictly", "BOOLEAN"),
                 crate::executor::QueryColumnMeta::new("dept_check_strictly", "BOOLEAN"),
@@ -3232,6 +3261,21 @@ mod tests {
             Some("singlefile:/tmp/from-extra.db".to_string()),
             lifecycle.physical_open_lock_key
         );
+    }
+
+    #[test]
+    fn external_import_is_atomic_only_when_driver_declares_session_truncate() {
+        let mut driver = driver_manifest("atomic", false, "atomic.connection");
+        driver.methods = vec![wire_method::DATA_IMPORT_TRUNCATE.to_string()];
+        let plugin = ExternalDatabasePlugin::for_driver(driver);
+        assert_eq!(plugin.import_atomicity(), ImportAtomicity::Atomic);
+        assert!(plugin.driver_declares_method(wire_method::DATA_IMPORT_TRUNCATE));
+
+        let mut driver = driver_manifest("legacy", false, "legacy.connection");
+        driver.methods = vec![wire_method::DATA_IMPORT_BEGIN.to_string()];
+        let plugin = ExternalDatabasePlugin::for_driver(driver);
+        assert_eq!(plugin.import_atomicity(), ImportAtomicity::Unsupported);
+        assert!(!plugin.driver_declares_method(wire_method::DATA_IMPORT_TRUNCATE));
     }
 
     #[test]

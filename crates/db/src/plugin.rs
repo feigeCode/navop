@@ -3,8 +3,8 @@ use crate::SqlFormatOptions;
 use crate::connection::{DbConnection, DbError};
 use crate::executor::{SqlResult, SqlSource, StatementType};
 use crate::import_export::{
-    DataFormat, ExportConfig, ExportProgressSender, ExportResult, FormatHandler, ImportConfig,
-    ImportProgressSender, ImportResult,
+    DataFormat, ExportConfig, ExportProgressSender, ExportResult, FormatHandler, ImportAtomicity,
+    ImportConfig, ImportProgressSender, ImportResult,
     formats::{
         CsvFormatHandler, JsonFormatHandler, SqlFormatHandler, TxtFormatHandler, XmlFormatHandler,
     },
@@ -3291,6 +3291,19 @@ pub trait DatabasePlugin: Send + Sync {
         }
     }
 
+    /// 结构同步使用的删表语句：不得隐式级联删除其它对象的约束或数据。
+    ///
+    /// 结构同步计划自己负责依赖顺序（先删外键再删表），被引用时应当让语句失败
+    /// 而不是静默 `CASCADE`。默认与 [`Self::drop_table`] 相同。
+    fn drop_table_for_schema_sync(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> String {
+        self.drop_table(database, schema, table)
+    }
+
     /// Truncate table
     fn truncate_table(&self, _database: &str, table: &str) -> String {
         format!("TRUNCATE TABLE {}", self.quote_identifier(table))
@@ -3600,6 +3613,21 @@ pub trait DatabasePlugin: Send + Sync {
     /// Escape a string value for SQL (override for database-specific escaping)
     fn escape_sql_value(&self, value: &str) -> String {
         format!("'{}'", value.replace('\'', "''"))
+    }
+
+    /// 驱动是否在 manifest 里声明支持某个协议方法。
+    ///
+    /// 外部驱动据此做能力 gate；内置驱动一律返回 `false`。
+    fn driver_declares_method(&self, _method: &str) -> bool {
+        false
+    }
+
+    /// 驱动对「清表 + 导入」的原子回滚能力。
+    ///
+    /// 默认按最保守的 [`ImportAtomicity::Unsupported`] 处理；内置驱动必须
+    /// 显式声明，外部扩展驱动只在确认支持事务性导入时才应覆盖。
+    fn import_atomicity(&self) -> ImportAtomicity {
+        ImportAtomicity::Unsupported
     }
 
     /// Import data from the specified format

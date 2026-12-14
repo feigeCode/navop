@@ -23,6 +23,13 @@ use db_value::{
     CellState, ColumnDescriptor, DbValue, FloatWidth, Nullability, ResultBatch, ResultRow,
 };
 
+/// `execute` 收尾的结果：提交或回滚，两者必须成功其一。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalizeOutcome {
+    Committed,
+    RolledBack,
+}
+
 pub struct OracleDbConnection {
     config: DbConnectionConfig,
     conn: Arc<Mutex<Option<oracle::Connection>>>,
@@ -590,6 +597,35 @@ impl OracleDbConnection {
         })
     }
 
+    fn rollback_sync(conn: &oracle::Connection) -> Result<(), DbError> {
+        conn.rollback().map_err(|e| {
+            error!("[Oracle] Rollback failed: {}", e);
+            DbError::transaction_with_source("failed to rollback", e)
+        })
+    }
+
+    /// 提交或回滚失败后，物理连接的事务状态已无法确认：丢弃连接，避免带着未提交的
+    /// DML 回池被后续任务意外提交。返回连接级错误，让会话池关闭并重建会话。
+    ///
+    /// 丢弃通过 `guard.take()` 完成：后续语句得到 `NotConnected`，`disconnect` 无事可做，
+    /// 物理连接随最后一个 `oracle::Connection` 的 drop 关闭。
+    fn discard_after_unconfirmed_transaction(
+        conn: Arc<Mutex<Option<oracle::Connection>>>,
+        error: DbError,
+    ) -> DbError {
+        // 已经持有 `blocking_lock` 得到的 guard 在 spawn_blocking 结束时已释放；这里重新加锁。
+        let mut guard = conn.blocking_lock();
+        if guard.take().is_some() {
+            error!(
+                "[Oracle] Discarded physical connection because COMMIT/ROLLBACK could not be confirmed: {}",
+                error
+            );
+        }
+        DbError::connection(format!(
+            "transaction state could not be confirmed after a failed statement; the connection was discarded: {error}"
+        ))
+    }
+
     fn has_reached_query_row_limit(row_count: usize, max_rows: Option<usize>) -> bool {
         matches!(max_rows, Some(limit) if limit > 0 && row_count >= limit)
     }
@@ -870,6 +906,11 @@ impl DbConnection for OracleDbConnection {
         let mut saw_error = false;
 
         for (idx, sql) in statements.iter().enumerate() {
+            if options.is_cancelled() {
+                results.push(options.cancelled_result(sql));
+                saw_error = true;
+                break;
+            }
             let conn_clone = conn_arc.clone();
             let sql_clone = sql.clone();
             let sql_preview = if sql.len() > 200 {
@@ -913,19 +954,39 @@ impl DbConnection for OracleDbConnection {
             }
         }
 
-        if saw_exec && !saw_error {
-            let conn_clone = conn_arc.clone();
-            tokio::task::spawn_blocking(move || {
-                let guard = conn_clone.blocking_lock();
-                let conn = guard.as_ref().ok_or(DbError::NotConnected)?;
-                Self::commit_sync(conn)
-            })
-            .await
-            .map_err(|e| {
-                error!("[Oracle] Commit task error: {}", e);
-                DbError::Internal(format!("task error: {}", e))
-            })??;
-            debug!("[Oracle] Transaction committed");
+        if !saw_exec {
+            return Ok(results);
+        }
+
+        // 事务收尾与语句执行同生共死：要么提交，要么显式回滚。提交或回滚失败都说明
+        // 事务状态无法确认，必须丢弃物理连接，绝不能让它带着未提交的 DML 回池。
+        let finalize_rollback = saw_error;
+        let finalized = tokio::task::spawn_blocking(move || {
+            let guard = conn_arc.blocking_lock();
+            let conn = guard.as_ref().ok_or(DbError::NotConnected)?;
+            if finalize_rollback {
+                Self::rollback_sync(conn).map(|_| FinalizeOutcome::RolledBack)
+            } else {
+                Self::commit_sync(conn).map(|_| FinalizeOutcome::Committed)
+            }
+        })
+        .await
+        .map_err(|e| {
+            error!("[Oracle] Finalize task error: {}", e);
+            DbError::Internal(format!("task error: {}", e))
+        })
+        .and_then(|outcome| match outcome {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => Err(Self::discard_after_unconfirmed_transaction(
+                self.conn.clone(),
+                error,
+            )),
+        })?;
+        match finalized {
+            FinalizeOutcome::Committed => debug!("[Oracle] Transaction committed"),
+            FinalizeOutcome::RolledBack => {
+                debug!("[Oracle] Transaction rolled back after failed statement")
+            }
         }
 
         debug!(
@@ -1132,6 +1193,23 @@ impl DbConnection for OracleDbConnection {
 
             for (index, sql) in statements.into_iter().enumerate() {
                 let current = index + 1;
+                if options.is_cancelled() {
+                    if sender
+                        .send(StreamingProgress::new(
+                            current,
+                            total,
+                            SqlResult::Error(SqlErrorInfo {
+                                sql: sql.clone(),
+                                message: crate::executor::CANCELLED_MESSAGE.to_string(),
+                            }),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                    break;
+                }
                 let sql_preview = if sql.len() > 200 {
                     format!("{}...", truncate_str(&sql, 200))
                 } else {

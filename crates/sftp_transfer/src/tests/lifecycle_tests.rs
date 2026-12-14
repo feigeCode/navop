@@ -185,10 +185,7 @@ fn background_manager_cancel_of_queued_task_finishes_cancelled(cx: &mut TestAppC
             executor.snapshot(first).unwrap().state == SftpTransferState::Succeeded
         })
     });
-    assert!(started_matches(
-        &provider,
-        &[first, filler, filler_two]
-    ));
+    assert!(started_matches(&provider, &[first, filler, filler_two]));
 }
 
 #[gpui::test]
@@ -210,10 +207,11 @@ fn running_cancel_sets_cooperative_atomic_flag(cx: &mut TestAppContext) {
         SftpTransferState::Cancelling
     );
 
+    // 取消只是请求：驱动在取消生效前成功完成时，终态必须报告成功而不是 Cancelled。
     provider.complete(transfer, Ok(()));
     wait_until(cx, |cx| {
         executor.read_with(cx, |executor, _| {
-            executor.snapshot(transfer).unwrap().state == SftpTransferState::Cancelled
+            executor.snapshot(transfer).unwrap().state == SftpTransferState::Succeeded
         })
     });
 }
@@ -317,7 +315,8 @@ fn background_task(
 fn stored_connection() -> StoredConnection {
     StoredConnection::new_ssh(
         "test".to_string(),
-        SshParams { otp: None,
+        SshParams {
+            otp: None,
             remote_file: None,
             host: "localhost".to_string(),
             port: 22,

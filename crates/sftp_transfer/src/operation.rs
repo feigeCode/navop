@@ -193,6 +193,7 @@ impl TransferRequest {
                 remote_path: request.remote_path.clone(),
                 is_dir: request.is_dir,
                 directory_conflict_policy: request.directory_conflict_policy,
+                overwrite_confirmed: request.overwrite_confirmed,
                 cancelled,
             }),
             Self::Download(request) => TransferExecution::Download(SftpDownloadExecution {

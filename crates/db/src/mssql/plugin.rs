@@ -12,8 +12,8 @@ use crate::SqlFormatOptions;
 use crate::connection::{DbConnection, DbError};
 use crate::executor::SqlResult;
 use crate::import_export::{
-    ExportConfig, ExportProgressSender, ExportResult, ImportConfig, ImportProgressSender,
-    ImportResult,
+    ExportConfig, ExportProgressSender, ExportResult, ImportAtomicity, ImportConfig,
+    ImportProgressSender, ImportResult,
 };
 use crate::manifest_helpers::{
     DatabaseActionDescriptorExt, action, action_with_scope, field, option,
@@ -966,6 +966,10 @@ fn mssql_action_manifest() -> DatabaseActionManifest {
 
 #[async_trait::async_trait]
 impl DatabasePlugin for MsSqlPlugin {
+    fn import_atomicity(&self) -> ImportAtomicity {
+        ImportAtomicity::Atomic
+    }
+
     fn name(&self) -> DatabaseType {
         DatabaseType::MSSQL
     }

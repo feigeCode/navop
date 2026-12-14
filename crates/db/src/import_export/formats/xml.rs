@@ -127,6 +127,7 @@ impl FormatHandler for XmlFormatHandler {
             output,
             rows_exported: total_rows,
             elapsed_ms,
+            ..Default::default()
         })
     }
 }

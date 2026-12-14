@@ -9,8 +9,8 @@ use tracing::{debug, error, info};
 
 use crate::connection::{DbConnection, DbError, StreamingProgress};
 use crate::executor::{
-    BinaryCell, ExecOptions, ExecResult, QueryColumnMeta, QueryResult, SqlErrorInfo, SqlResult,
-    SqlSource,
+    BinaryCell, CANCELLED_MESSAGE, ExecOptions, ExecResult, QueryColumnMeta, QueryResult,
+    SqlErrorInfo, SqlResult, SqlSource,
 };
 use crate::types::FieldType;
 use crate::{DatabasePlugin, format_message, truncate_str};
@@ -23,6 +23,14 @@ use one_core::storage::DbConnectionConfig;
 pub struct DuckDbConnection {
     config: DbConnectionConfig,
     connection: Arc<Mutex<Option<Connection>>>,
+}
+
+/// 语句边界检测到取消时写入的结果，供无法借用 `ExecOptions` 的闭包使用。
+fn cancelled_result(sql: &str) -> SqlResult {
+    SqlResult::Error(SqlErrorInfo {
+        sql: sql.to_string(),
+        message: CANCELLED_MESSAGE.to_string(),
+    })
 }
 
 impl DuckDbConnection {
@@ -444,6 +452,7 @@ impl DbConnection for DuckDbConnection {
         let connection = Arc::clone(&self.connection);
         let stop_on_error = options.stop_on_error;
         let transactional = options.transactional;
+        let cancellation = options.cancellation.clone();
         spawn_blocking(move || {
             let guard = connection
                 .lock()
@@ -458,6 +467,14 @@ impl DbConnection for DuckDbConnection {
             let mut results = Vec::new();
             let mut has_error = false;
             for (sql, executable_sql) in executable {
+                if cancellation
+                    .as_ref()
+                    .is_some_and(|token| token.is_cancelled())
+                {
+                    results.push(cancelled_result(&sql));
+                    has_error = true;
+                    break;
+                }
                 let result = Self::execute_statement(conn, &executable_sql, Instant::now())
                     .with_original_sql(&sql);
                 let is_error = result.is_error();
@@ -673,6 +690,20 @@ impl DbConnection for DuckDbConnection {
 
             let total = statements.len();
             for (idx, sql) in statements.into_iter().enumerate() {
+                if options.is_cancelled() {
+                    if sender
+                        .send(StreamingProgress::new(
+                            idx + 1,
+                            total,
+                            cancelled_result(&sql),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                    break;
+                }
                 let result = self.execute(plugin, &sql, options.clone()).await?;
                 for item in result {
                     let progress = StreamingProgress::new(idx + 1, total, item);

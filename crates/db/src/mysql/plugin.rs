@@ -9,8 +9,8 @@ use rust_i18n::t;
 use crate::connection::{DbConnection, DbError};
 use crate::executor::SqlResult;
 use crate::import_export::{
-    ExportConfig, ExportProgressSender, ExportResult, ImportConfig, ImportProgressSender,
-    ImportResult,
+    ExportConfig, ExportProgressSender, ExportResult, ImportAtomicity, ImportConfig,
+    ImportProgressSender, ImportResult,
 };
 use crate::manifest_helpers::ssh_auth_options;
 use crate::mysql::connection::MysqlDbConnection;
@@ -1195,6 +1195,10 @@ impl From<ManifestFieldBuilder> for DatabaseFormField {
 
 #[async_trait::async_trait]
 impl DatabasePlugin for MySqlPlugin {
+    fn import_atomicity(&self) -> ImportAtomicity {
+        ImportAtomicity::Partial
+    }
+
     fn name(&self) -> DatabaseType {
         DatabaseType::MySQL
     }

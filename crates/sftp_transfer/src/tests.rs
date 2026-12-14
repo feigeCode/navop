@@ -346,8 +346,9 @@ fn cancellation_watcher_exits_after_success(cx: &mut TestAppContext) {
     });
 }
 
+/// 取消请求在数据阶段到达时，驱动以 `TransferCancelled` 结束，界面显示已取消。
 #[gpui::test]
-fn cancellation_wins_over_late_provider_success(cx: &mut TestAppContext) {
+fn cancelled_transfer_reports_cancelled(cx: &mut TestAppContext) {
     let provider = TestProvider::default();
     let executor = new_executor(provider.clone(), cx);
     let transfer = executor.update(cx, |executor, cx| {
@@ -359,10 +360,33 @@ fn cancellation_wins_over_late_provider_success(cx: &mut TestAppContext) {
 
     wait_until(cx, |_| provider.started() == vec![transfer]);
     assert!(executor.update(cx, |executor, cx| executor.cancel(transfer, cx)));
-    provider.complete(transfer, Ok(()));
+    provider.complete(transfer, Err(anyhow::Error::from(sftp::TransferCancelled)));
     wait_until(cx, |cx| {
         executor.read_with(cx, |executor, _| {
             executor.snapshot(transfer).unwrap().state == SftpTransferState::Cancelled
+        })
+    });
+}
+
+/// 取消在发布提交之后才落地时，远端文件已经替换成功：结果必须是成功，
+/// 不能把既成事实显示成「已取消」，否则用户会去重试一次已经完成的覆盖。
+#[gpui::test]
+fn late_provider_success_after_cancel_is_reported_as_success(cx: &mut TestAppContext) {
+    let provider = TestProvider::default();
+    let executor = new_executor(provider.clone(), cx);
+    let transfer = executor.update(cx, |executor, cx| {
+        executor.submit(
+            upload_request(SftpConnectionIdentity::Local(7), "committed"),
+            cx,
+        )
+    });
+
+    wait_until(cx, |_| provider.started() == vec![transfer]);
+    assert!(executor.update(cx, |executor, cx| executor.cancel(transfer, cx)));
+    provider.complete(transfer, Ok(()));
+    wait_until(cx, |cx| {
+        executor.read_with(cx, |executor, _| {
+            executor.snapshot(transfer).unwrap().state == SftpTransferState::Succeeded
         })
     });
 }

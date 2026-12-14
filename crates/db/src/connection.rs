@@ -3,6 +3,7 @@ use crate::executor::{ExecOptions, SqlResult, SqlSource};
 use async_trait::async_trait;
 use one_core::storage::DbConnectionConfig;
 use serde_json::Value;
+use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
@@ -146,6 +147,16 @@ impl StreamingProgress {
     }
 }
 
+/// 不持有连接锁即可请求驱动取消当前语句的共享句柄。
+///
+/// 由 [`DbConnection::cancel_handle`] 返回，与连接共享取消状态；连接断开或
+/// 不在执行中时 [`Self::cancel_current_operation`] 返回 [`DbError::NotConnected`]。
+#[async_trait]
+pub trait CancelHandle: Sync + Send {
+    /// 请求驱动取消该连接上正在执行的语句。
+    async fn cancel_current_operation(&self) -> Result<(), DbError>;
+}
+
 #[async_trait]
 pub trait DbConnection: Sync + Send {
     fn config(&self) -> &DbConnectionConfig;
@@ -197,6 +208,26 @@ pub trait DbConnection: Sync + Send {
         Err(DbError::NotSupported(
             "driver request is not supported by this connection".to_string(),
         ))
+    }
+
+    /// 请求驱动取消当前正在执行的语句。
+    ///
+    /// 与直接 drop 掉执行 future 不同，本方法让服务端尽快停止语句（例如
+    /// `pg_cancel_backend` / `KILL QUERY`），从而不必断开整个会话。默认实现
+    /// 返回 [`DbError::NotSupported`]，调用方应回退为断开会话。
+    async fn cancel_current_operation(&self) -> Result<(), DbError> {
+        Err(DbError::NotSupported(
+            "cancelling the current statement is not supported by this connection".to_string(),
+        ))
+    }
+
+    /// 返回一个不需要连接锁即可中断当前语句的共享句柄。
+    ///
+    /// 执行中的语句持有连接的独占借用，取消路径只能通过这个句柄请求驱动取消
+    /// （`pg_cancel_backend` / `KILL QUERY`）。默认 `None` 表示驱动不支持，
+    /// 调用方应回退为断开会话。句柄与连接共享取消状态，重连后自动指向新会话。
+    fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle + Send + Sync>> {
+        None
     }
 
     async fn ping(&self) -> Result<(), DbError> {

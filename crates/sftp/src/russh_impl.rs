@@ -4,7 +4,7 @@ use crate::upload_batch::{
 };
 use crate::{
     DirectoryConflictPolicy, FileEntry, PathMetadata, ProgressCallback, RemoteFileClient,
-    SftpClient, TransferCancelled, TransferProgress, is_valid_local_file_name,
+    RemoteReplaceError, SftpClient, TransferCancelled, TransferProgress, is_valid_local_file_name,
     is_valid_remote_entry_name, validate_read_size,
 };
 use anyhow::{Result, anyhow};
@@ -605,6 +605,11 @@ impl RemoteReplaceTemp {
         Ok(())
     }
 
+    /// 暂存文件未能清理时返回其路径，供结构化错误记录残留位置。
+    fn uncleaned_staged_path(&self, cleanup_failed: bool) -> Option<String> {
+        cleanup_failed.then(|| self.path.clone())
+    }
+
     fn include_cleanup_failure(
         &self,
         primary_error: anyhow::Error,
@@ -636,32 +641,37 @@ impl RemoteReplaceTemp {
         match sftp.path_kind(target).await {
             Ok(Some(RemotePathKind::Other)) => {}
             Ok(Some(RemotePathKind::Directory)) => {
-                let primary_error = anyhow!(
-                    "Failed to replace remote file {} because the existing target is a directory: {}",
-                    target,
-                    initial_error
-                );
                 let cleanup_result = self.cleanup(sftp).await;
-                return Err(self.include_cleanup_failure(primary_error, cleanup_result));
+                let staged_path = self.uncleaned_staged_path(cleanup_result.is_err());
+                return Err(RemoteReplaceError::publish_failed(
+                    format!(
+                        "Failed to replace remote file {target} because the existing target is a directory: {initial_error}"
+                    ),
+                    staged_path,
+                )
+                .into());
             }
             Ok(None) => {
-                let primary_error = anyhow!(
-                    "Failed to publish remote file {} and no existing target was found: {}",
-                    target,
-                    initial_error
-                );
                 let cleanup_result = self.cleanup(sftp).await;
-                return Err(self.include_cleanup_failure(primary_error, cleanup_result));
+                let staged_path = self.uncleaned_staged_path(cleanup_result.is_err());
+                return Err(RemoteReplaceError::publish_failed(
+                    format!(
+                        "Failed to publish remote file {target} and no existing target was found: {initial_error}"
+                    ),
+                    staged_path,
+                )
+                .into());
             }
             Err(inspect_error) => {
-                let primary_error = anyhow!(
-                    "Failed to inspect remote target {} after rename failed ({}): {}",
-                    target,
-                    initial_error,
-                    inspect_error
-                );
                 let cleanup_result = self.cleanup(sftp).await;
-                return Err(self.include_cleanup_failure(primary_error, cleanup_result));
+                let staged_path = self.uncleaned_staged_path(cleanup_result.is_err());
+                return Err(RemoteReplaceError::publish_failed(
+                    format!(
+                        "Failed to inspect remote target {target} after rename failed ({initial_error}): {inspect_error}"
+                    ),
+                    staged_path,
+                )
+                .into());
             }
         }
 
@@ -674,14 +684,16 @@ impl RemoteReplaceTemp {
         };
 
         if let Err(backup_error) = sftp.rename_path(target, &backup_path).await {
-            let primary_error = anyhow!(
-                "Failed to replace remote file {}: the server rejected direct replacement ({}), and the original could not be moved to a backup: {}",
-                target,
-                initial_error,
-                backup_error
-            );
+            // 目标未被移动，原内容仍在原位：不是「目标缺失」。
             let cleanup_result = self.cleanup(sftp).await;
-            return Err(self.include_cleanup_failure(primary_error, cleanup_result));
+            let staged_path = self.uncleaned_staged_path(cleanup_result.is_err());
+            return Err(RemoteReplaceError::publish_failed(
+                format!(
+                    "Failed to replace remote file {target}: the server rejected direct replacement ({initial_error}), and the original could not be moved to a backup: {backup_error}"
+                ),
+                staged_path,
+            )
+            .into());
         }
 
         match sftp.rename_path(&self.path, target).await {
@@ -703,36 +715,40 @@ impl RemoteReplaceTemp {
                 let restore_result = sftp.rename_path(&backup_path, target).await;
                 let cleanup_result = self.cleanup(sftp).await;
 
-                match (restore_result, cleanup_result) {
-                    (Ok(()), Ok(())) => Err(anyhow!(
-                        "Failed to publish replacement for remote file {}; the original file was restored: {}",
-                        target,
-                        publish_error
-                    )),
-                    (Ok(()), Err(cleanup_error)) => Err(anyhow!(
-                        "Failed to publish replacement for remote file {}; the original file was restored, but staged file {} could not be removed: {}; publish failed: {}",
-                        target,
-                        self.path,
-                        cleanup_error,
-                        publish_error
-                    )),
-                    (Err(restore_error), Ok(())) => Err(anyhow!(
-                        "Failed to publish replacement for remote file {}, and the original could not be restored to its original path. The original remains at {}: {}; restore failed: {}",
-                        target,
-                        backup_path,
-                        publish_error,
-                        restore_error
-                    )),
-                    (Err(restore_error), Err(cleanup_error)) => Err(anyhow!(
-                        "Failed to publish replacement for remote file {}, and the original could not be restored to its original path. The original remains at {}, and staged file {} could not be removed: {}; publish failed: {}; restore failed: {}",
-                        target,
-                        backup_path,
-                        self.path,
-                        cleanup_error,
-                        publish_error,
-                        restore_error
-                    )),
-                }
+                return match (restore_result, cleanup_result) {
+                    (Ok(()), Ok(())) => Err(RemoteReplaceError::publish_failed(
+                        format!(
+                            "Failed to publish replacement for remote file {target}; the original file was restored: {publish_error}"
+                        ),
+                        None,
+                    )
+                    .into()),
+                    (Ok(()), Err(cleanup_error)) => Err(RemoteReplaceError::publish_failed(
+                        format!(
+                            "Failed to publish replacement for remote file {target}; the original file was restored, but staged file {} could not be removed: {cleanup_error}; publish failed: {publish_error}",
+                            self.path
+                        ),
+                        Some(self.path.clone()),
+                    )
+                    .into()),
+                    (Err(restore_error), Ok(())) => Err(RemoteReplaceError::recovery_failure(
+                        format!(
+                            "Failed to publish replacement for remote file {target}, and the original could not be restored to its original path. The original remains at {backup_path}: {publish_error}; restore failed: {restore_error}"
+                        ),
+                        backup_path.clone(),
+                        self.path.clone(),
+                    )
+                    .into()),
+                    (Err(restore_error), Err(cleanup_error)) => Err(RemoteReplaceError::recovery_failure(
+                        format!(
+                            "Failed to publish replacement for remote file {target}, and the original could not be restored to its original path. The original remains at {backup_path}, and staged file {} could not be removed: {cleanup_error}; publish failed: {publish_error}; restore failed: {restore_error}",
+                            self.path
+                        ),
+                        backup_path.clone(),
+                        self.path.clone(),
+                    )
+                    .into()),
+                };
             }
         }
     }
@@ -822,6 +838,18 @@ impl RemoteDirectoryReplace {
         Ok(())
     }
 
+    /// 发布失败且原目录仍完好的错误；暂存目录清理失败时记录其路径。
+    fn publish_error(&self, message: String, cleanup_failed: bool) -> anyhow::Error {
+        RemoteReplaceError::publish_failed(message, cleanup_failed.then(|| self.path.clone()))
+            .into()
+    }
+
+    /// 发布失败且原目录被移走的错误：原内容只保留在 `backup_path`。
+    fn recovery_error(&self, message: String, backup_path: &str) -> anyhow::Error {
+        RemoteReplaceError::recovery_failure(message, backup_path.to_string(), self.path.clone())
+            .into()
+    }
+
     async fn commit<O>(mut self, operations: &O, target: &str) -> Result<()>
     where
         O: RemoteReplaceOps + Sync + ?Sized,
@@ -829,21 +857,13 @@ impl RemoteDirectoryReplace {
         let target_kind = match operations.path_kind(target).await {
             Ok(kind) => kind,
             Err(inspect_error) => {
-                let cleanup_result = self.cleanup(operations).await;
-                return match cleanup_result {
-                    Ok(()) => Err(anyhow!(
-                        "Failed to inspect remote directory target {} before replacement: {}",
-                        target,
-                        inspect_error
-                    )),
-                    Err(cleanup_error) => Err(anyhow!(
-                        "Failed to inspect remote directory target {} before replacement: {}; additionally failed to remove staged directory {}: {}",
-                        target,
-                        inspect_error,
-                        self.path,
-                        cleanup_error
-                    )),
-                };
+                let cleanup_failed = self.cleanup(operations).await.is_err();
+                return Err(self.publish_error(
+                    format!(
+                        "Failed to inspect remote directory target {target} before replacement: {inspect_error}"
+                    ),
+                    cleanup_failed,
+                ));
             }
         };
 
@@ -855,39 +875,22 @@ impl RemoteDirectoryReplace {
                         Ok(())
                     }
                     Err(publish_error) => {
-                        let cleanup_result = self.cleanup(operations).await;
-                        match cleanup_result {
-                            Ok(()) => Err(anyhow!(
-                                "Failed to publish staged remote directory {}: {}",
-                                target,
-                                publish_error
-                            )),
-                            Err(cleanup_error) => Err(anyhow!(
-                                "Failed to publish staged remote directory {}: {}; additionally failed to remove staged directory {}: {}",
-                                target,
-                                publish_error,
-                                self.path,
-                                cleanup_error
-                            )),
-                        }
+                        let cleanup_failed = self.cleanup(operations).await.is_err();
+                        Err(self.publish_error(
+                            format!("Failed to publish staged remote directory {target}: {publish_error}"),
+                            cleanup_failed,
+                        ))
                     }
                 };
             }
             Some(RemotePathKind::Other) => {
-                let cleanup_result = self.cleanup(operations).await;
-                let message = format!(
-                    "Cannot replace remote directory {} because the existing target is not a real directory; choose Keep Both or Skip instead",
-                    target
-                );
-                return match cleanup_result {
-                    Ok(()) => Err(anyhow!(message)),
-                    Err(cleanup_error) => Err(anyhow!(
-                        "{}; additionally failed to remove staged directory {}: {}",
-                        message,
-                        self.path,
-                        cleanup_error
-                    )),
-                };
+                let cleanup_failed = self.cleanup(operations).await.is_err();
+                return Err(self.publish_error(
+                    format!(
+                        "Cannot replace remote directory {target} because the existing target is not a real directory; choose Keep Both or Skip instead"
+                    ),
+                    cleanup_failed,
+                ));
             }
             Some(RemotePathKind::Directory) => {}
         }
@@ -895,42 +898,26 @@ impl RemoteDirectoryReplace {
         let backup_path = match RemoteReplaceTemp::backup_path_for(target) {
             Ok(path) => path,
             Err(path_error) => {
-                let cleanup_result = self.cleanup(operations).await;
-                return match cleanup_result {
-                    Ok(()) => Err(path_error),
-                    Err(cleanup_error) => Err(anyhow!(
-                        "{}; additionally failed to remove staged directory {}: {}",
-                        path_error,
-                        self.path,
-                        cleanup_error
-                    )),
-                };
+                let cleanup_failed = self.cleanup(operations).await.is_err();
+                return Err(self.publish_error(path_error.to_string(), cleanup_failed));
             }
         };
         if let Err(backup_error) = operations.rename_path(target, &backup_path).await {
-            let cleanup_result = self.cleanup(operations).await;
-            return match cleanup_result {
-                Ok(()) => Err(anyhow!(
-                    "Failed to move existing remote directory {} to a backup before replacement: {}",
-                    target,
-                    backup_error
-                )),
-                Err(cleanup_error) => Err(anyhow!(
-                    "Failed to move existing remote directory {} to a backup before replacement: {}; additionally failed to remove staged directory {}: {}",
-                    target,
-                    backup_error,
-                    self.path,
-                    cleanup_error
-                )),
-            };
+            // 原目录未被移走，仍在其原路径：不是「目标缺失」。
+            let cleanup_failed = self.cleanup(operations).await.is_err();
+            return Err(self.publish_error(
+                format!(
+                    "Failed to move existing remote directory {target} to a backup before replacement: {backup_error}"
+                ),
+                cleanup_failed,
+            ));
         }
 
         match operations.rename_path(&self.path, target).await {
             Ok(()) => {
                 self.committed = true;
-                // The replacement is already live. Do not convert backup cleanup into a
-                // transfer failure because callers may retry an operation that succeeded.
-                // Keep the published target and log the exact retained backup path instead.
+                // 替换已经生效。备份清理失败不能变成传输失败：调用方可能重试一次
+                // 已成功的操作。保留备份并记录确切路径。
                 if let Err(error) = operations.remove_tree_if_exists(&backup_path).await {
                     tracing::warn!(
                         path = %backup_path,
@@ -942,38 +929,34 @@ impl RemoteDirectoryReplace {
             }
             Err(publish_error) => {
                 let restore_result = operations.rename_path(&backup_path, target).await;
-                let cleanup_result = self.cleanup(operations).await;
-
-                match (restore_result, cleanup_result) {
-                    (Ok(()), Ok(())) => Err(anyhow!(
-                        "Failed to publish replacement for remote directory {}; the original directory was restored: {}",
-                        target,
-                        publish_error
-                    )),
-                    (Ok(()), Err(cleanup_error)) => Err(anyhow!(
-                        "Failed to publish replacement for remote directory {}; the original directory was restored, but staged directory {} could not be removed: {}; publish failed: {}",
-                        target,
-                        self.path,
-                        cleanup_error,
-                        publish_error
-                    )),
-                    (Err(restore_error), Ok(())) => Err(anyhow!(
-                        "Failed to publish replacement for remote directory {}, and the original could not be restored to its original path. The original remains at {}: {}; restore failed: {}",
-                        target,
-                        backup_path,
-                        publish_error,
-                        restore_error
-                    )),
-                    (Err(restore_error), Err(cleanup_error)) => Err(anyhow!(
-                        "Failed to publish replacement for remote directory {}, and the original could not be restored to its original path. The original remains at {}, and staged directory {} could not be removed: {}; publish failed: {}; restore failed: {}",
-                        target,
-                        backup_path,
-                        self.path,
-                        cleanup_error,
-                        publish_error,
-                        restore_error
-                    )),
-                }
+                let cleanup_failed = self.cleanup(operations).await.is_err();
+                let staged = self.path.as_str();
+                Err(match (restore_result, cleanup_failed) {
+                    (Ok(()), false) => self.publish_error(
+                        format!(
+                            "Failed to publish replacement for remote directory {target}; the original directory was restored: {publish_error}"
+                        ),
+                        false,
+                    ),
+                    (Ok(()), true) => self.publish_error(
+                        format!(
+                            "Failed to publish replacement for remote directory {target}; the original directory was restored, but staged directory {staged} could not be removed: publish failed: {publish_error}"
+                        ),
+                        true,
+                    ),
+                    (Err(restore_error), false) => self.recovery_error(
+                        format!(
+                            "Failed to publish replacement for remote directory {target}, and the original could not be restored to its original path. The original remains at {backup_path}: publish failed: {publish_error}; restore failed: {restore_error}"
+                        ),
+                        &backup_path,
+                    ),
+                    (Err(restore_error), true) => self.recovery_error(
+                        format!(
+                            "Failed to publish replacement for remote directory {target}, and the original could not be restored to its original path. The original remains at {backup_path}, and staged directory {staged} could not be removed: publish failed: {publish_error}; restore failed: {restore_error}"
+                        ),
+                        &backup_path,
+                    ),
+                })
             }
         }
     }
@@ -990,9 +973,11 @@ impl Drop for RemoteDirectoryReplace {
     }
 }
 
-/// Run a complete remote replace transaction. The closure owns the temporary
-/// handle and returns it after writing so this helper can flush, verify the
-/// exact byte count, close the handle, and only then publish the new name.
+/// 完整的远端替换流程：协作式取消的数据阶段 + 不可取消的校验与发布。
+///
+/// 需要在途请求也能被取消的调用方（上传）用 [`begin_remote_replace`] +
+/// `race_with_cancel` + [`publish_remote_replace`] 自行组合，发布阶段一律
+/// 不在取消竞速范围内。
 async fn with_remote_replace<F, Fut>(
     sftp: &SftpSession,
     target: &str,
@@ -1003,22 +988,53 @@ where
     F: FnOnce(SftpFile) -> Fut,
     Fut: Future<Output = Result<(SftpFile, u64)>>,
 {
-    // Preserve the existing target's ownership and permissions across the
-    // replace. The staged file is created fresh and would otherwise inherit the
-    // login user's uid/gid, silently changing ownership when overwriting a file
-    // owned by another account (e.g. root overwriting a user's file). Only root
-    // can chown to an arbitrary uid, which is exactly the problematic scenario.
-    let preserved_attributes = preserve_target_attributes(sftp, target).await;
-
-    let (mut temporary, file) = RemoteReplaceTemp::create(sftp, target).await?;
-    let (mut file, written) = match operation(file).await {
+    let (mut temporary, file, preserved_attributes) = begin_remote_replace(sftp, target).await?;
+    let (file, written) = match operation(file).await {
         Ok(result) => result,
         Err(error) => {
             let cleanup_result = temporary.cleanup(sftp).await;
             return Err(temporary.include_cleanup_failure(error, cleanup_result));
         }
     };
+    publish_remote_replace(
+        sftp,
+        target,
+        temporary,
+        file,
+        written,
+        expected_size,
+        preserved_attributes,
+    )
+    .await
+}
 
+/// 建立远端替换的暂存文件；数据阶段由调用方自行用 `race_with_cancel` 包裹，
+/// 之后必须调用 [`publish_remote_replace`] 完成校验与发布。
+///
+/// 这样拆分是为了让发布临界区（flush → 校验大小 → rename）不受取消影响：
+/// 取消只能在数据阶段生效，一旦数据写完，发布要么完整执行，要么按
+/// `RemoteReplaceError` 的恢复合同收尾。
+async fn begin_remote_replace(
+    sftp: &SftpSession,
+    target: &str,
+) -> Result<(RemoteReplaceTemp, SftpFile, Option<FileAttributes>)> {
+    let preserved_attributes = preserve_target_attributes(sftp, target).await;
+    let (temporary, file) = RemoteReplaceTemp::create(sftp, target).await?;
+    Ok((temporary, file, preserved_attributes))
+}
+
+/// 数据阶段成功后的收尾：校验写入字节数、flush、校验远端大小、发布、恢复属性。
+///
+/// 失败时清理暂存文件；发布失败按 [`RemoteReplaceError`] 返回恢复所需信息。
+async fn publish_remote_replace(
+    sftp: &SftpSession,
+    target: &str,
+    mut temporary: RemoteReplaceTemp,
+    mut file: SftpFile,
+    written: u64,
+    expected_size: u64,
+    preserved_attributes: Option<FileAttributes>,
+) -> Result<u64> {
     let validation = async {
         if written != expected_size {
             return Err(anyhow!(
@@ -2844,78 +2860,86 @@ impl RemoteFileClient for RusshSftpClient {
         // 共享连接（侧边栏与终端同一条 SSH）要在每块写入前给用户按键让路。
         let shares_interactive = self.shares_interactive_transport();
 
-        let result = race_with_cancel(
-            &cancelled,
-            with_remote_replace(
-                &self.sftp,
-                remote_path,
-                total_size,
-                |mut remote_file| async {
-                    let mut buffer = vec![0u8; BUFFER_SIZE];
-                    let mut transferred = 0u64;
-                    let started_at = Instant::now();
-                    let mut last_update = Instant::now();
+        // 数据阶段与取消竞速；校验与发布在竞速之外执行，取消不会打断 rename。
+        let (mut temporary, mut remote_file, preserved_attributes) =
+            begin_remote_replace(&self.sftp, remote_path).await?;
+        let result = race_with_cancel(&cancelled, async {
+            let write = async {
+                let mut buffer = vec![0u8; BUFFER_SIZE];
+                let mut transferred = 0u64;
+                let started_at = Instant::now();
+                let mut last_update = Instant::now();
 
-                    loop {
-                        ensure_not_cancelled(&cancelled)?;
-                        let bytes_read = local_file
-                            .read(&mut buffer)
-                            .await
-                            .map_err(|e| anyhow!("Failed to read from local file: {}", e))?;
+                loop {
+                    ensure_not_cancelled(&cancelled)?;
+                    let bytes_read = local_file
+                        .read(&mut buffer)
+                        .await
+                        .map_err(|e| anyhow!("Failed to read from local file: {}", e))?;
 
-                        if bytes_read == 0 {
-                            break;
-                        }
-
-                        if shares_interactive {
-                            ssh::yield_to_user_input().await;
-                        }
-
-                        remote_file
-                            .write_all(&buffer[..bytes_read])
-                            .await
-                            .map_err(|e| anyhow!("Failed to write to remote file: {}", e))?;
-
-                        transferred += bytes_read as u64;
-
-                        let now = Instant::now();
-                        let elapsed = now.duration_since(last_update).as_secs_f64();
-
-                        if elapsed >= 0.1 {
-                            let total_elapsed = started_at.elapsed().as_secs_f64();
-                            let speed = if total_elapsed > 0.0 {
-                                transferred as f64 / total_elapsed
-                            } else {
-                                0.0
-                            };
-
-                            progress(TransferProgress {
-                                transferred,
-                                total: total_size,
-                                speed,
-                                current_file: None,
-                                current_file_transferred: 0,
-                                current_file_total: 0,
-                            });
-
-                            last_update = now;
-                        }
+                    if bytes_read == 0 {
+                        break;
                     }
 
-                    ensure_not_cancelled(&cancelled)?;
-                    Ok((remote_file, transferred))
-                },
-            ),
-        )
+                    if shares_interactive {
+                        ssh::yield_to_user_input().await;
+                    }
+
+                    remote_file
+                        .write_all(&buffer[..bytes_read])
+                        .await
+                        .map_err(|e| anyhow!("Failed to write to remote file: {}", e))?;
+
+                    transferred += bytes_read as u64;
+
+                    let now = Instant::now();
+                    let elapsed = now.duration_since(last_update).as_secs_f64();
+
+                    if elapsed >= 0.1 {
+                        let total_elapsed = started_at.elapsed().as_secs_f64();
+                        let speed = if total_elapsed > 0.0 {
+                            transferred as f64 / total_elapsed
+                        } else {
+                            0.0
+                        };
+
+                        progress(TransferProgress {
+                            transferred,
+                            total: total_size,
+                            speed,
+                            current_file: None,
+                            current_file_transferred: 0,
+                            current_file_total: 0,
+                        });
+
+                        last_update = now;
+                    }
+                }
+
+                ensure_not_cancelled(&cancelled)?;
+                Ok((remote_file, transferred))
+            };
+            write.await
+        })
         .await;
 
-        let transferred = result.map_err(|error| {
-            anyhow!(
-                "Failed to upload {} without replacing the original: {}",
-                remote_path,
-                error
-            )
-        })?;
+        let (remote_file, transferred) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                let cleanup_result = temporary.cleanup(&self.sftp).await;
+                return Err(temporary.include_cleanup_failure(error, cleanup_result));
+            }
+        };
+        publish_remote_replace(
+            &self.sftp,
+            remote_path,
+            temporary,
+            remote_file,
+            transferred,
+            total_size,
+            preserved_attributes,
+        )
+        .await?;
 
         progress(TransferProgress {
             transferred,
@@ -3605,6 +3629,7 @@ impl RemoteFileClient for RusshSftpClient {
             .await;
             job_result?;
 
+            // 进入发布临界区之前的最后一个取消点；之后不再响应取消。
             ensure_not_cancelled(cancelled)?;
             Ok(written.load(Ordering::Relaxed))
         }
@@ -3627,12 +3652,12 @@ impl RemoteFileClient for RusshSftpClient {
             }
         };
 
+        // 发布临界区不可取消：数据阶段已全部完成，取消只可能落在「原目录已移到备份、
+        // 暂存目录尚未就位、恢复尚未完成」的窗口里。这里必须跑到「发布成功」或
+        // 「已恢复」为止；恢复失败时错误里带有备份路径。
         if let Some(replacement) = replacement {
-            race_with_cancel(
-                &cancelled,
-                self.commit_directory_replace(replacement, remote_path),
-            )
-            .await?;
+            self.commit_directory_replace(replacement, remote_path)
+                .await?;
         }
 
         progress(TransferProgress {
@@ -4444,12 +4469,61 @@ mod tests {
             .expect_err("failed publish must be reported");
 
         assert!(error.to_string().contains("original file was restored"));
+        let replace = error
+            .downcast_ref::<RemoteReplaceError>()
+            .expect("publish failure must be structured");
+        assert!(!replace.target_missing(), "original was restored");
+        assert!(replace.staged_path().is_none(), "staging was cleaned");
         let entries = operations.entries();
         assert_eq!(
             entries.get(target),
             Some(&FakeRemoteEntry::File("original content"))
         );
         assert_eq!(entries.len(), 1, "temporary and backup files must be gone");
+    }
+
+    /// 发布失败且恢复也失败时，错误必须说明原内容只剩备份路径可寻。
+    #[tokio::test]
+    async fn remote_file_replace_reports_recovery_path_when_restore_fails() {
+        let target = "/srv/notes.txt";
+        let temporary_path = "/srv/.notes.txt.navop-part-test";
+        let operations = FakeRemoteReplaceOps::new([
+            (target.to_owned(), FakeRemoteEntry::File("original content")),
+            (
+                temporary_path.to_owned(),
+                FakeRemoteEntry::File("replacement content"),
+            ),
+        ])
+        .with_failed_staged_publish()
+        .with_failed_restore();
+        let temporary = RemoteReplaceTemp {
+            path: temporary_path.to_owned(),
+            committed: false,
+            cleaned: false,
+        };
+
+        let error = temporary
+            .commit(&operations, target)
+            .await
+            .expect_err("restore failure must be reported");
+
+        let replace = error
+            .downcast_ref::<RemoteReplaceError>()
+            .expect("restore failure must be structured");
+        assert!(
+            replace.target_missing(),
+            "original is no longer at its path"
+        );
+        let recovery = replace
+            .recovery_path()
+            .expect("backup path must be reported");
+        assert!(recovery.contains(".navop-backup-"), "{recovery}");
+        let entries = operations.entries();
+        assert!(!entries.contains_key(target), "target was moved away");
+        assert_eq!(
+            entries.get(recovery),
+            Some(&FakeRemoteEntry::File("original content"))
+        );
     }
 
     #[tokio::test]
@@ -4661,6 +4735,10 @@ mod tests {
                 .to_string()
                 .contains("original directory was restored")
         );
+        let replace = error
+            .downcast_ref::<RemoteReplaceError>()
+            .expect("publish failure must be structured");
+        assert!(!replace.target_missing(), "original directory was restored");
         let entries = operations.entries();
         assert_eq!(entries.get(target), Some(&FakeRemoteEntry::Directory));
         assert_eq!(
@@ -4813,6 +4891,58 @@ mod tests {
             .expect("aborting must remove the complete staging tree");
 
         assert!(operations.entries().is_empty());
+    }
+
+    /// 发布临界区不响应取消：数据阶段结束后置位的取消标志不得影响提交结果。
+    ///
+    /// 生产代码在最后一个取消检查之后直接 `.await` 提交；这里用同样的顺序
+    /// （先置位、再提交）证明提交不看取消标志。守护的合同是：提交不得再被包进
+    /// `race_with_cancel`，否则取消可能落在「原目录已移到备份、暂存目录尚未就位」
+    /// 的窗口里。
+    #[tokio::test]
+    async fn remote_directory_replace_publishes_even_when_cancel_is_requested_before_commit() {
+        let target = "/srv/app";
+        let temporary_path = "/srv/.app.navop-part-dir-test";
+        let operations = FakeRemoteReplaceOps::new([
+            (target.to_owned(), FakeRemoteEntry::Directory),
+            (
+                format!("{target}/legacy.txt"),
+                FakeRemoteEntry::File("legacy"),
+            ),
+            (temporary_path.to_owned(), FakeRemoteEntry::Directory),
+            (
+                format!("{temporary_path}/new.txt"),
+                FakeRemoteEntry::File("new"),
+            ),
+        ]);
+        let replacement = RemoteDirectoryReplace {
+            path: temporary_path.to_owned(),
+            committed: false,
+            cleaned: false,
+        };
+        let cancelled = AtomicBool::new(true);
+
+        ensure_not_cancelled(&cancelled).expect_err("the data phase would stop here");
+        replacement
+            .commit(&operations, target)
+            .await
+            .expect("a publish that already started must not be interrupted by cancel");
+
+        let entries = operations.entries();
+        assert_eq!(entries.get(target), Some(&FakeRemoteEntry::Directory));
+        assert_eq!(
+            entries.get(&format!("{target}/new.txt")),
+            Some(&FakeRemoteEntry::File("new")),
+            "the staged content must be published"
+        );
+        assert!(
+            !entries.contains_key(&format!("{target}/legacy.txt")),
+            "the replaced directory must not keep entries missing from the source"
+        );
+        assert!(
+            entries.keys().all(|path| !path.contains(".navop-backup-")),
+            "a successful publish must not leave a backup tree"
+        );
     }
 
     #[test]

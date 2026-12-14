@@ -121,6 +121,7 @@ fn upload_request_with_source(
         remote_path: format!("/remote/{name}"),
         is_dir: false,
         directory_conflict_policy: DirectoryConflictPolicy::Merge,
+        overwrite_confirmed: false,
         display_name: name.to_string(),
         title: format!("Upload {name}").into(),
         task_group: Some("Test SFTP".into()),

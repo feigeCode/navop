@@ -7,9 +7,8 @@
 //! [`crate::ssh_config::proxy_connect_config`] 的行为，供各构造点共用。
 
 use one_core::storage::models::{
-    BastionUserFormat as StorageBastionUserFormat, JumpMode as StorageJumpMode,
-    JumpServerConfig, ProxyConfig as StorageProxyConfig, ProxyType as StorageProxyType,
-    SshAuthMethod,
+    BastionUserFormat as StorageBastionUserFormat, JumpMode as StorageJumpMode, JumpServerConfig,
+    ProxyConfig as StorageProxyConfig, ProxyType as StorageProxyType, SshAuthMethod,
 };
 use ssh::{BastionUserFormat, JumpMode, ProxyType, SshAuth};
 

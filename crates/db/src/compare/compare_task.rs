@@ -1,3 +1,5 @@
+use tokio_util::sync::CancellationToken;
+
 use super::DataCompareResult;
 
 /// Optional safety limits for one side of one table comparison.
@@ -43,6 +45,8 @@ pub struct DataCompareParams {
     pub key_columns: Vec<String>,
     pub case_sensitive_identifiers: bool,
     pub limits: DataCompareLimits,
+    /// 协作式取消：置位后编排层在每张表开始前中止，已开始的读取由驱动中断。
+    pub cancellation: CancellationToken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +161,8 @@ pub struct SchemaCompareParams {
     /// User-defined type mapping overrides. When present, these take
     /// precedence over built-in canonical type mappings.
     pub type_mapping_overrides: super::TypeMappingOverrides,
+    /// 协作式取消：置位后编排层在加载下一张表/下一侧之前中止。
+    pub cancellation: CancellationToken,
 }
 
 #[cfg(test)]
