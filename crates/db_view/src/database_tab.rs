@@ -27,7 +27,7 @@ use gpui::{
     StatefulInteractiveElement as _, Style, Styled, Task, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::WindowExt;
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{
     ActiveTheme, ElementExt as _, Icon, Sizable, Size, h_flex, notification::Notification, v_flex,
 };
@@ -92,6 +92,29 @@ fn database_tools_sidebar_size(panel_visible: bool, panel_size: Pixels) -> Sideb
 
 fn database_tools_sidebar_chrome() -> SidebarPanelChrome {
     SidebarPanelChrome::HostNoHeader
+}
+
+/// 「补录连接凭据」弹窗里的两个输入框（issue #39）。
+///
+/// 必须走 `Input` 组件：外框、背景、固定行高都在组件上，直接把
+/// `Entity<InputState>` 挂成子元素只会渲染裸编辑器——没有边框，
+/// 遮罩后的空密码框连一个字形都没有，整条看起来就是消失了。
+fn credential_prompt_fields(
+    username: &Entity<InputState>,
+    password: &Entity<InputState>,
+) -> impl IntoElement {
+    v_flex()
+        .gap_3()
+        .child(
+            div()
+                .debug_selector(|| "credential-prompt-username".to_string())
+                .child(Input::new(username).w_full()),
+        )
+        .child(
+            div()
+                .debug_selector(|| "credential-prompt-password".to_string())
+                .child(Input::new(password).w_full()),
+        )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -476,8 +499,7 @@ impl DatabaseTabView {
                                     .to_string(),
                                 ),
                         )
-                        .child(username_input.clone())
-                        .child(password_input.clone()),
+                        .child(credential_prompt_fields(&username_input, &password_input)),
                 )
                 .confirm()
                 .on_ok(move |_, window, cx| {
@@ -1360,6 +1382,8 @@ impl TabContent for DatabaseTabView {
 mod tests {
     use super::*;
     use db::ipc::{IpcDriverManifest, IpcDriverRegistry};
+    use gpui::{TestAppContext, VisualTestContext, WindowOptions};
+    use one_core::settings::AppSettings;
     use one_core::storage::DatabaseType;
     use std::collections::HashMap;
 
@@ -1384,6 +1408,87 @@ mod tests {
         assert!(source.contains("InputEvent::PressEnter"));
         assert!(source.contains("window.close_dialog(cx)"));
         assert!(source.contains("credential_prompt_subscriptions"));
+    }
+
+    /// 对照组：同一份 `InputState` 裸挂成子元素时的渲染结果。
+    ///
+    /// 裸 `Entity<InputState>` 只渲染编辑器本体——没有边框、背景和固定行高，
+    /// 空密码框遮罩后一个字形都不剩，看起来就是「密码框消失了」。
+    struct CredentialPromptProbe {
+        username: Entity<InputState>,
+        password: Entity<InputState>,
+        bare: Entity<InputState>,
+    }
+
+    impl Render for CredentialPromptProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            v_flex()
+                .p_4()
+                .w(px(460.))
+                .child(credential_prompt_fields(&self.username, &self.password))
+                .child(
+                    div()
+                        .debug_selector(|| "credential-prompt-bare".to_string())
+                        .child(self.bare.clone()),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn credential_prompt_fields_render_the_input_frame(cx: &mut TestAppContext) {
+        // issue #39 反馈：补录弹窗里只看得见用户名，密码框整块不见。
+        // 两个字段都必须带组件外框（有行高、有边框），而不是裸编辑器。
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let username = cx.new(|cx| {
+                    InputState::new(window, cx).placeholder(t!("ConnectionForm.username").to_string())
+                });
+                let password = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(t!("ConnectionForm.password").to_string())
+                        .masked(true)
+                });
+                let bare = cx.new(|cx| InputState::new(window, cx));
+                let probe = cx.new(|_| CredentialPromptProbe {
+                    username,
+                    password,
+                    bare,
+                });
+                cx.new(|cx| gpui_component::Root::new(probe, window, cx))
+            })
+            .expect("probe window should open")
+        });
+
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let username = cx
+            .debug_bounds("credential-prompt-username")
+            .expect("username field should be laid out");
+        let password = cx
+            .debug_bounds("credential-prompt-password")
+            .expect("password field should be laid out");
+        let bare = cx
+            .debug_bounds("credential-prompt-bare")
+            .expect("bare input should be laid out");
+
+        assert!(
+            username.size.height > bare.size.height,
+            "用户名框没有走 Input 组件：字段 {username:?}，裸渲染 {bare:?}"
+        );
+        assert_eq!(
+            username.size.height, password.size.height,
+            "密码框与用户名框行高不一致：{password:?}"
+        );
+        assert!(
+            password.top() >= username.bottom(),
+            "密码框应在用户名框下方，不能重叠或被裁掉：{username:?} / {password:?}"
+        );
     }
 
     fn external_config(driver_id: &str) -> DbConnectionConfig {
