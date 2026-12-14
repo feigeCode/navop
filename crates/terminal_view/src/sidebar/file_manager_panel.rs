@@ -1971,10 +1971,12 @@ impl FileManagerPanel {
                     .text_color(cx.theme().muted_foreground)
                     .child(t!("FileManager.connect_credentials_hint").to_string()),
             );
-            if let Some(input) = username_input {
-                content = content.child(input);
+            // 走 `Input` 组件而不是裸 `Entity<InputState>`：外框、背景、固定行高都在组件上，
+            // 裸渲染没有边框，遮罩后的空密码框会整条看不见（issue #39）。
+            if let Some(input) = username_input.as_ref() {
+                content = content.child(Input::new(input).w_full());
             }
-            content = content.child(password_input);
+            content = content.child(Input::new(&password_input).w_full());
             dialog
                 .title(t!("FileManager.connect_credentials_title").to_string())
                 .width(px(460.0))
@@ -8871,6 +8873,18 @@ mod tests {
         assert!(source.contains("fn submit_credential_prompt"));
         assert!(source.contains("InputEvent::PressEnter"));
         assert!(source.contains("FileManager.connect_credentials_title"));
+    }
+
+    #[test]
+    fn credential_prompt_fields_use_the_input_component() {
+        // issue #39：裸 `Entity<InputState>` 没有外框，遮罩后的空密码框整块看不见。
+        let source = include_str!("file_manager_panel.rs");
+        let prompt = source
+            .split("fn open_credential_prompt(")
+            .nth(1)
+            .expect("credential prompt builder");
+        assert!(prompt.contains("Input::new(&password_input)"));
+        assert!(prompt.contains("Input::new(input)"));
     }
 
     #[test]
