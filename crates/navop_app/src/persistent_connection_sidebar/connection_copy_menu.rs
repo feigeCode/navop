@@ -137,6 +137,7 @@ mod tests {
         StoredConnection::new_ssh(
             "SSH".to_string(),
             SshParams {
+                isolate_session: None,
                 otp: None,
                 remote_file: None,
                 sftp_default_directory: None,

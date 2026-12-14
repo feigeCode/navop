@@ -200,6 +200,7 @@ fn to_ssh_connection(
         matches!(&auth_method, SshAuthMethod::Password { password } if password.is_empty())
             .then_some(true);
     let params = SshParams {
+        isolate_session: None,
         otp: None,
         remote_file: None,
         sftp_default_directory: None,

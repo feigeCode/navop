@@ -81,6 +81,7 @@ pub(crate) struct ConnectionLink {
 /// 把深链接转成一条不落库的临时连接。
 pub(crate) fn connection_from_link(link: &ConnectionLink) -> StoredConnection {
     let params = SshParams {
+        isolate_session: None,
         host: link.host.clone(),
         port: link.port,
         username: link.username.clone(),

@@ -57,6 +57,7 @@ fn tab_duplicate_requires_a_live_local_ssh_or_serial_terminal() {
     let ssh = StoredConnection::new_ssh(
         "ssh".to_string(),
         SshParams {
+            isolate_session: None,
             otp: None,
             remote_file: None,
             sftp_default_directory: None,
@@ -233,6 +234,7 @@ fn duplicate_source_for_ssh_terminal_prefers_current_working_dir() {
     let ssh = StoredConnection::new_ssh(
         "ssh".to_string(),
         SshParams {
+            isolate_session: None,
             otp: None,
             remote_file: None,
             sftp_default_directory: None,
@@ -295,6 +297,7 @@ fn ssh_reconnect_resolves_latest_saved_connection_by_id() {
     let mut original = StoredConnection::new_ssh(
         "ssh".to_string(),
         SshParams {
+            isolate_session: None,
             otp: None,
             remote_file: None,
             sftp_default_directory: None,
@@ -335,6 +338,7 @@ fn ssh_reconnect_resolves_latest_saved_connection_by_id() {
     original.id = Some(42);
     let mut latest = original.clone();
     latest.params = serde_json::to_string(&SshParams {
+        isolate_session: None,
         otp: None,
         remote_file: None,
         sftp_default_directory: None,

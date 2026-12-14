@@ -371,6 +371,8 @@ pub struct SshFormWindow {
     keepalive_max_input: Entity<InputState>,
     allow_legacy_algorithms: bool,
     disable_shell_integration: bool,
+    /// 每个标签使用独立 SSH 连接；堡垒机资产列表不会被上一个标签复用。
+    isolate_session: bool,
 
     // 初始化
     init_script_input: Entity<TextareaState>,
@@ -1158,6 +1160,7 @@ impl SshFormWindow {
         let mut forward_agent = false;
         let mut allow_legacy_algorithms = false;
         let mut disable_shell_integration = false;
+        let mut isolate_session = false;
         let mut sftp_account_use_custom = false;
         let mut open_dual_pane_by_default = false;
         let mut detected_os_id: Option<String> = None;
@@ -1285,6 +1288,7 @@ impl SshFormWindow {
                 forward_agent = params.forward_agent.unwrap_or(false);
                 allow_legacy_algorithms = params.allow_legacy_algorithms.unwrap_or(false);
                 disable_shell_integration = params.disable_shell_integration.unwrap_or(false);
+                isolate_session = params.isolate_session_enabled();
                 terminal_encoding_select.update(cx, |select, cx| {
                     select.set_selected_value(&params.terminal_encoding, window, cx);
                 });
@@ -1605,6 +1609,7 @@ impl SshFormWindow {
             keepalive_max_input,
             allow_legacy_algorithms,
             disable_shell_integration,
+            isolate_session,
             init_script_input,
             default_directory_input,
             sftp_default_directory_input,
@@ -2103,6 +2108,7 @@ impl SshFormWindow {
             } else {
                 None
             },
+            isolate_session: self.isolate_session.then_some(true),
             x11_forwarding: if self.x11_forwarding {
                 Some(true)
             } else {
@@ -4389,6 +4395,34 @@ impl SshFormWindow {
             )
             .child(
                 self.render_form_row(
+                    &t!("SSH.isolate_session"),
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_start()
+                        .child(
+                            div().flex_shrink_0().child(
+                                Checkbox::new("isolate-session")
+                                    .checked(self.isolate_session)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.isolate_session = !this.isolate_session;
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t!("SSH.isolate_session_desc").to_string()),
+                        ),
+                )
+                .debug_selector(|| "ssh-isolate-session-row".to_string()),
+            )
+            .child(
+                self.render_form_row(
                     &t!("SSH.x11_forwarding"),
                     h_flex()
                         .w_full()
@@ -4874,6 +4908,7 @@ mod tests {
             default_directory: Some("/tmp".to_string()),
             init_script: Some("pwd".to_string()),
             disable_shell_integration: None,
+            isolate_session: None,
             jump_server: None,
             proxy: None,
             os_id: None,

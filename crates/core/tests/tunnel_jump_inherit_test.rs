@@ -16,6 +16,7 @@ fn referenced_ssh_with_jump() -> StoredConnection {
     let mut connection = StoredConnection::new_ssh(
         "prod-bastion".to_string(),
         SshParams {
+            isolate_session: None,
             otp: None,
             remote_file: None,
             disabled_jump_server: None,

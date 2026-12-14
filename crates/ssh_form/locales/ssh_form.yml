@@ -747,6 +747,14 @@ SSH:
     en: Skip the shell-integration probe and injection for this connection. Recommended for network devices (firewalls, switches) and industrial hosts that reject extra SSH channels. Loses prompt hook and command recording.
     zh-CN: 连接时跳过 Shell 集成探测与注入。建议网络设备（防火墙、交换机等仅允许单个 SSH 会话）和工控主机开启。将失去提示符感知与命令记录。
     zh-HK: 連線時跳過 Shell 整合探測與注入。建議網路設備（防火牆、交換器等僅允許單一 SSH 會話）和工控主機開啟。將失去提示符感知與命令記錄。
+  isolate_session:
+    en: Independent Connection per Tab
+    zh-CN: 每个标签独立连接
+    zh-HK: 每個標籤獨立連線
+  isolate_session_desc:
+    en: Give each terminal tab its own SSH connection instead of sharing one transport. Turn this on for bastion hosts that remember the selected asset on the connection; otherwise a new tab may only list the server picked last time.
+    zh-CN: 每个终端标签各自建立 SSH 连接，不在标签之间共享同一条连接。堡垒机（登录后在服务端菜单选择资产）建议开启，否则新标签可能只列出上次选中的服务器。
+    zh-HK: 每個終端標籤各自建立 SSH 連線，不在標籤之間共用同一條連線。堡壘機（登入後在伺服端選單選擇資產）建議開啟，否則新標籤可能只列出上次選取的伺服器。
   # 初始化
   init_script:
     en: Init Script

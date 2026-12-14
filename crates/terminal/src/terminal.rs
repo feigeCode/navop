@@ -304,6 +304,9 @@ pub struct SshTerminalConfig {
     /// 主机的一次性验证码（TOTP）密钥；配置后 keyboard-interactive 里的
     /// 验证码提示由客户端本地生成并自动应答。
     pub otp: Option<otp::OtpSecret>,
+    /// 每个标签使用独立 SSH 连接：为 `true` 时不进入应用级共享会话服务，
+    /// 避免堡垒机把登录/资产绑定串到其他标签（issue #717）。
+    pub isolate_session: bool,
 }
 
 pub struct SshConnectionUpdate {
@@ -704,6 +707,7 @@ fn resolve_ssh_connection(
         password: params.prompts_for_password() && params.auth_method.contains_password(),
     };
     let keyboard_interactive_enabled = params.keyboard_interactive_enabled();
+    let isolate_session = params.isolate_session_enabled();
     let terminal_encoding = params.terminal_encoding.into();
     let account_expect = params.account_expect.clone();
     let mut pty_config = PtyConfig::default();
@@ -750,6 +754,7 @@ fn resolve_ssh_connection(
             // 运行时注入不写远端文件，默认启用；仅显式存储的禁用值才关闭集成。
             disable_shell_integration: params.disable_shell_integration.unwrap_or(false),
             otp: params.otp,
+            isolate_session,
         },
         credential_prompt_policy,
         keyboard_interactive_enabled,
@@ -774,6 +779,14 @@ pub fn ssh_terminal_config_from_connection(
         sync_path_with_terminal: false,
     };
     resolve_ssh_connection(update, event_tx).map(|resolved| resolved.config)
+}
+
+/// 本次 SSH 连接是否允许与其他终端标签共享底层 transport。
+///
+/// 普通主机共享连接只是复用认证；堡垒机在连接上记录登录与资产选择，
+/// 共享会让新标签只看到上一次选中的资产，因此由连接设置显式关闭。
+fn shares_ssh_transport(isolate_session: bool) -> bool {
+    !isolate_session
 }
 
 /// 判断某个连接失败是否应触发「keyboard-interactive → 纯密码认证」的降级兜底。
@@ -3007,6 +3020,10 @@ impl Terminal {
     /// shell 无感，但堡垒机代理 shell 会保留上一次登录/资产选择状态，重连
     /// 后可能直接回到旧菜单（issue #592）。其他页签持有的 lease 不受影响。
     fn retire_shared_session_slot(&self, config: &SshTerminalConfig, cx: &App) {
+        // 隔离会话不在 registry 里登记，无需（也不应）碰共享槽位。
+        if !shares_ssh_transport(config.isolate_session) {
+            return;
+        }
         let Some(service) = Self::ssh_session_service(cx) else {
             return;
         };
@@ -3427,7 +3444,10 @@ impl Terminal {
         // 共享租约身份派生：需要连接 id + 凭据修订号 + 传输配置三者齐备；
         // 任一缺失（临时连接、旧数据、非装配环境）都回退到本地 manager，
         // 行为与改造前完全一致。
-        let service = Self::ssh_session_service(cx);
+        // 隔离会话（堡垒机等把资产绑定记在连接上的设备）连共享服务都不查，
+        // 每个标签各自建连（issue #717）。
+        let service =
+            Self::ssh_session_service(cx).filter(|_| shares_ssh_transport(config.isolate_session));
         let shared_identity = service
             .as_ref()
             .and_then(|_| self.derive_shared_session_identity(&config));
@@ -5897,7 +5917,7 @@ mod tests {
         receive_terminal_event_for_gpui, recent_text_from_term,
         resolve_default_windows_shell_from_env, resolve_local_working_dir,
         resolve_local_workspace_root, resolve_ssh_connection, send_coalesced_wakeup,
-        shell_escape_arg, should_install_connected_backend,
+        shell_escape_arg, shares_ssh_transport, should_install_connected_backend,
         should_retry_ssh_without_keyboard_interactive, ssh_config_with_confirmed_host_key,
         ssh_config_with_runtime_credentials,
     };
@@ -7021,6 +7041,7 @@ mod tests {
         let mut connection = StoredConnection::new_ssh(
             "Latest SSH".to_string(),
             SshParams {
+                isolate_session: None,
                 otp: None,
                 remote_file: None,
                 sftp_default_directory: None,
@@ -7094,6 +7115,7 @@ mod tests {
         let connection = StoredConnection::new_ssh(
             "Prompted SSH".to_string(),
             SshParams {
+                isolate_session: None,
                 otp: None,
                 remote_file: None,
                 sftp_default_directory: None,
@@ -7174,6 +7196,7 @@ mod tests {
         let connection = StoredConnection::new_ssh(
             "No keyboard-interactive".to_string(),
             SshParams {
+                isolate_session: None,
                 otp: None,
                 remote_file: None,
                 sftp_default_directory: None,
@@ -7240,6 +7263,7 @@ mod tests {
         let connection = StoredConnection::new_ssh(
             "Host-key retry".to_string(),
             SshParams {
+                isolate_session: None,
                 otp: None,
                 remote_file: None,
                 sftp_default_directory: None,
@@ -8713,6 +8737,43 @@ mod tests {
         assert!(
             reconnect.contains("prepare_surface_for_reconnect(true)"),
             "manual SSH reconnect must clear the stale screen and scrollback (#592)"
+        );
+    }
+
+    #[test]
+    fn isolate_session_skips_shared_transport_acquisition() {
+        assert!(
+            shares_ssh_transport(false),
+            "默认连接仍可与其他标签共享底层 transport"
+        );
+        assert!(
+            !shares_ssh_transport(true),
+            "开启独立会话后不得进入共享会话服务"
+        );
+
+        let source = include_str!("terminal.rs");
+        let attempt = source
+            .split_once("fn start_ssh_connection_attempt(")
+            .expect("SSH connection attempt should exist")
+            .1
+            .split_once("fn launch_ssh_connect(")
+            .expect("attempt body should end before the launch helper")
+            .0;
+        assert!(
+            attempt.contains("filter(|_| shares_ssh_transport(config.isolate_session))"),
+            "隔离会话必须在获取共享服务之前就被过滤掉"
+        );
+
+        let retire = source
+            .split_once("fn retire_shared_session_slot(")
+            .expect("shared-session retirement helper should exist")
+            .1
+            .split_once("\n    fn ")
+            .expect("retirement helper should have a following method")
+            .0;
+        assert!(
+            retire.contains("if !shares_ssh_transport(config.isolate_session) {"),
+            "隔离会话不在 registry 登记，不得操作共享槽位"
         );
     }
 

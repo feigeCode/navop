@@ -306,6 +306,7 @@ fn rdp_connection_from_link(link: &JumpLink, password: Option<String>) -> Stored
 /// SSH 系：用户名 `JMS-<token-id>`、密码为 token 值，认证由 Koko 完成。
 fn ssh_connection_from_link(link: &JumpLink) -> StoredConnection {
     let params = SshParams {
+        isolate_session: None,
         host: link.host.clone(),
         port: link.port,
         username: format!("JMS-{}", link.token_id),

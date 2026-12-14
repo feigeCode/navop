@@ -368,6 +368,7 @@ mod tests {
 
     fn ssh_params() -> SshParams {
         SshParams {
+            isolate_session: None,
             otp: None,
             remote_file: None,
             sftp_default_directory: None,
