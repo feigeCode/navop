@@ -573,6 +573,14 @@ pub struct SshParams {
     /// 并把选中的 keychain 私钥加入本地 ssh-agent。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_agent: Option<bool>,
+    /// 每个终端标签使用独立 SSH 连接，不在标签之间共享底层 transport。
+    ///
+    /// 堡垒机（登录后由服务端菜单选择资产）把登录与资产绑定记在连接上：
+    /// 共享连接时新标签只是同一连接上的新 channel，菜单只剩上一次选中的
+    /// 资产（issue #717）。`None` 表示保持历史行为——同配置标签共享一条连
+    /// 接以复用认证。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolate_session: Option<bool>,
     /// 要加入本地 ssh-agent 并转发的私钥（仅存在于运行时解析副本中）。
     ///
     /// 与 `auth_method` 无关：即使本连接用密码认证，只要引用的 keychain
@@ -620,6 +628,11 @@ impl SshParams {
 
     pub fn keyboard_interactive_enabled(&self) -> bool {
         self.keyboard_interactive.unwrap_or(true)
+    }
+
+    /// 是否禁止与其他终端标签共享底层 SSH 连接。
+    pub fn isolate_session_enabled(&self) -> bool {
+        self.isolate_session.unwrap_or(false)
     }
 
     /// 清除只应存在于当前连接尝试中的凭据，返回可安全持久化的参数。
@@ -3266,6 +3279,7 @@ mod tests {
         let mut connection = StoredConnection::new_ssh(
             "prod-bastion".to_string(),
             SshParams {
+                isolate_session: None,
                 otp: None,
                 remote_file: None,
                 disabled_jump_server: None,
@@ -3501,6 +3515,7 @@ mod tests {
         );
 
         let ssh = SshParams {
+            isolate_session: None,
             otp: None,
             remote_file: None,
             disabled_jump_server: None,
@@ -4695,6 +4710,7 @@ mod serial_tests {
     #[test]
     fn ssh_params_os_id_round_trips_through_json() {
         let mut params = SshParams {
+            isolate_session: None,
             otp: None,
             remote_file: None,
             disabled_jump_server: None,
@@ -4941,6 +4957,31 @@ mod serial_tests {
     }
 
     #[test]
+    fn ssh_params_isolate_session_defaults_to_shared_and_round_trips() {
+        let legacy: SshParams = serde_json::from_str(
+            r#"{"host":"example.com","port":22,"username":"root","auth_method":"Agent"}"#,
+        )
+        .expect("旧 SSH 配置缺少独立会话字段时应可反序列化");
+        assert!(
+            !legacy.isolate_session_enabled(),
+            "旧连接默认仍与其他标签共享 SSH 连接"
+        );
+        let legacy_json = serde_json::to_string(&legacy).expect("旧 SSH 配置应可序列化");
+        assert!(
+            !legacy_json.contains("isolate_session"),
+            "未开启独立会话时不应落库该字段"
+        );
+
+        let mut params = legacy;
+        params.isolate_session = Some(true);
+        let json = serde_json::to_string(&params).expect("SSH 配置应可序列化");
+        assert!(json.contains("\"isolate_session\":true"));
+
+        let parsed: SshParams = serde_json::from_str(&json).expect("SSH 配置应可再次反序列化");
+        assert!(parsed.isolate_session_enabled(), "开启后应保持独立会话");
+    }
+
+    #[test]
     fn ssh_params_credential_prompt_policy_is_backward_compatible() {
         let mut params: SshParams = serde_json::from_str(
             r#"{"host":"example.com","port":22,"username":"root","auth_method":{"Password":{"password":"secret"}}}"#,
@@ -5002,6 +5043,7 @@ mod serial_tests {
         let mut connection = StoredConnection::new_ssh(
             "example".to_string(),
             SshParams {
+                isolate_session: None,
                 otp: None,
                 remote_file: None,
                 disabled_jump_server: None,
@@ -5343,6 +5385,7 @@ mod serial_tests {
 
     fn ssh_params_for_remote_file_tests() -> SshParams {
         SshParams {
+            isolate_session: None,
             otp: None,
             remote_file: None,
             host: "ssh.example.com".to_string(),
@@ -5612,6 +5655,7 @@ mod serial_tests {
         let ssh = StoredConnection::new_ssh(
             "ssh".to_string(),
             SshParams {
+                isolate_session: None,
                 otp: None,
                 remote_file: None,
                 sftp_default_directory: None,

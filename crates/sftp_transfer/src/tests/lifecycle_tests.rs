@@ -316,6 +316,7 @@ fn stored_connection() -> StoredConnection {
     StoredConnection::new_ssh(
         "test".to_string(),
         SshParams {
+            isolate_session: None,
             otp: None,
             remote_file: None,
             host: "localhost".to_string(),

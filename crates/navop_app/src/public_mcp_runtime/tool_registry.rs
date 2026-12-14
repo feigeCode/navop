@@ -1106,6 +1106,7 @@ mod tests {
 
     fn ssh_params(host: &str) -> SshParams {
         SshParams {
+            isolate_session: None,
             otp: None,
             remote_file: None,
             sftp_default_directory: None,

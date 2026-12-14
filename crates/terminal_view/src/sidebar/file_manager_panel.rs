@@ -7138,6 +7138,7 @@ mod tests {
         let mut connection = one_core::storage::models::StoredConnection::new_ssh(
             "Terminal file manager test".to_string(),
             SshParams {
+                isolate_session: None,
                 otp: None,
                 remote_file: None,
                 sftp_default_directory: None,
@@ -7181,6 +7182,7 @@ mod tests {
         let mut connection = one_core::storage::models::StoredConnection::new_ssh(
             "Terminal file manager ftp test".to_string(),
             SshParams {
+                isolate_session: None,
                 otp: None,
                 remote_file: Some(one_core::storage::models::RemoteFileParams {
                     protocol: one_core::storage::models::RemoteFileProtocol::Ftp,
@@ -7238,6 +7240,7 @@ mod tests {
         let mut connection = one_core::storage::models::StoredConnection::new_ssh(
             "主机 B".to_string(),
             SshParams {
+                isolate_session: None,
                 otp: None,
                 remote_file: None,
                 sftp_default_directory: None,

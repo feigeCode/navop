@@ -271,6 +271,7 @@ pub(crate) fn temporary_ssh_connection_with_encoding(
         }
     );
     let params = SshParams {
+        isolate_session: None,
         otp: None,
         remote_file: None,
         host,
