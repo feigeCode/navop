@@ -4,6 +4,56 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 
 <!-- NAVOP_RELEASES -->
 
+## [v0.28.1] - 2026-12-15
+
+#### 更新内容
+
+- 导入导出与文件传输统一为「先写暂存、成功后再替换」：本地导出、SFTP 上传/下载与目录替换、SCP 上传在失败时不再删除原文件或留下半截目标文件；FTP 在目标已存在且未确认覆盖时会在传输开始前直接拒绝，确认只对紧随其后的一次上传生效。
+- 「先清表再写入」的导入把清表并入同一导入会话：取消或失败时可以撤销清表结果；MySQL 等无法原子清表的驱动会在执行任何语句前拒绝，除非显式允许部分提交，避免出现清表成功、导入失败的空表。
+- 取消后的任务按真实终态结算：后台任务在取消请求后实际成功或失败时显示真实结果，不再一直停在「取消中」；导入、导出、SQL 转储等长任务在取消时及时停止后续查询并释放会话。
+- 结构同步与数据比较更可靠：执行选项沿用计划层的事务判断；跨库比较归一化外键命名空间，同步后再次比较保持一致。
+- 列头筛选在关闭筛选面板时改为整表过滤并回到第 1 页，命中行在其他分页时首页不再空白（#305）。
+- 服务端主动断开时立即释放 SSH 租约并淘汰共享连接槽位，按 Enter 重连不再等待到超时（#704）。
+- SSH 连接高级设置新增「每个标签独立连接」开关：开启后每个终端标签各自建立 SSH 连接，不再共享同一条连接，修复堡垒机新标签只列出上一次选中资产的问题；旧连接默认保持共享会话（#717）。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.28.1) 下载桌面端安装包。
+
+#### 修复与优化
+
+- 修复本地导出「先删旧文件再改名」在改名失败时新旧文件同时不可用：改为同目录暂存并 fsync 后发布，Windows 替换失败时还原备份并在错误里给出备份路径。
+- 修复外部驱动导入的清表语句在导入会话之外单独执行、后续中止无法恢复的问题。
+- 修复 CSV/TXT/JSON 导出在接收端写失败时仍继续查询并报告成功：现在反向停止后续查询，失败结果不再标记成功。
+- 修复查询 future 被丢弃时只读事务与 pinned session 不释放、空闲清理无法回收的问题，新增会话守卫在取消、异常与正常结束时统一回滚释放。
+- 修复 Oracle 执行失败后事务状态不确定仍回池、可能被后续任务意外提交的问题：失败显式回滚，无法确认时关闭连接且不回池。
+- 修复 MySQL 空数据导入在清表失败时仍标记「已清表」的误报，并补齐导入撤销、取消与事务回滚的回归测试（SQLite / PostgreSQL / MySQL 真实库）。
+- 修复 SCP 上传在 sink 协议已关闭的通道上执行 mv、远端只留下暂存文件却报成功的问题：现在要求退出码为 0，缺失退出码按失败处理并清理暂存。
+- 修复 Windows 构建在 `-D warnings` 下因未使用导入与变量失败，避免 CI 被阻断。
+- 修复数据库连接与文件管理「输入连接凭据」弹窗密码框不可见：用户名与密码改用完整输入组件渲染，补齐外框、背景与固定行高（#39）。
+
+#### What's New
+
+- Import/export and file transfers now follow stage-then-replace: local export, SFTP upload/download and directory replace, and SCP upload no longer delete the original file or leave a half-written target when the operation fails; FTP refuses an existing target before transferring anything unless the overwrite is confirmed, and that confirmation applies only to the next upload.
+- "Truncate then import" now runs inside the same import session, so a cancel or failure can undo the truncate; drivers that cannot truncate atomically (such as MySQL) refuse before executing anything unless partial commit is explicitly allowed, so you no longer end up with an emptied table and a failed import.
+- Cancelled tasks settle on their real outcome: a background task that actually succeeds or fails after a cancel request shows that result instead of staying in "cancelling"; long-running imports, exports and SQL dumps stop their remaining queries and release sessions promptly.
+- Structure sync and data comparison are more reliable: execution options follow the plan's transaction decision, and cross-database comparison normalizes foreign-key namespaces so a second comparison stays consistent after syncing.
+- Column filters now compile into a whole-table filter and return to page 1 when the filter panel closes, so matching rows on later pages no longer leave the first page blank (#305).
+- A server-initiated disconnect releases the SSH lease and retires the shared transport slot immediately, so pressing Enter to reconnect no longer waits for a timeout (#704).
+- SSH connection advanced settings now include an "Independent Connection per Tab" switch: each terminal tab opens its own SSH connection instead of sharing one transport, fixing bastion hosts where a new tab only listed the previously selected asset; existing connections keep shared sessions by default (#717).
+
+#### Fixes and Improvements
+
+- Fixed local export deleting the old file before renaming: a failed rename could make both versions unusable. Export now stages in the same directory, fsyncs, and publishes; on Windows a failed replace restores the backup and reports its path.
+- Fixed external-driver imports running TRUNCATE outside the import session, which made a later abort unable to recover.
+- Fixed CSV/TXT/JSON exports continuing to query and reporting success after the receiver failed to write: remaining queries now stop and the failed result is no longer reported as success.
+- Fixed read-only transactions and pinned sessions leaking when a query future was dropped, which prevented idle cleanup from reclaiming them; session guards now roll back and release on cancellation, error and normal completion.
+- Fixed Oracle returning a failed execution to the pool with an uncertain transaction state, which allowed later tasks to commit uncommitted work unexpectedly: failures now roll back explicitly, and unclear states close the connection instead of pooling it.
+- Fixed a false "truncated" report when an empty-data import failed to truncate the table in MySQL, and added regression coverage for import abort, cancellation and transaction rollback on real SQLite / PostgreSQL / MySQL databases.
+- Fixed SCP uploads running mv on a channel whose sink protocol was already closed, leaving only a staged file remotely while reporting success: the publish step now requires exit code 0 and treats a missing code as failure, cleaning up the staged file.
+- Fixed Windows builds failing under `-D warnings` because of unused imports and variables, so CI is no longer blocked.
+- Fixed the password field being invisible in the "Enter connection credentials" dialog for database connections and file management: the username and password fields now render through the full input component with a border, background and fixed row height (#39).
+
+**Full Changelog**: https://github.com/feigeCode/navop/compare/v0.28.0...v0.28.1
+
 ## [v0.28.1-beta.1] - 2026-12-13
 
 #### 更新内容
