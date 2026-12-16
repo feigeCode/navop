@@ -21,12 +21,13 @@ use lsp_types::{
     Hover as LspHover, HoverContents, MarkupContent, MarkupKind, Position as LspPosition,
     Range as LspRange,
 };
-use rust_i18n::t;
 
 use crate::sql_editor::{
     ForeignSchema, SqlColumnDetail, SqlObjectType, SqlSchema, SqlTableDetail, find_foreign_schema,
 };
-use crate::table_ddl::{SqlTableRef, TableDdlSources, load_ddl_section, with_ddl_section};
+use crate::table_ddl::{
+    DdlObjectKind, SqlTableRef, TableDdlSources, load_ddl_section, with_ddl_section,
+};
 
 /// One part of a qualified SQL identifier (e.g. the `users` in `db.users`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,6 +167,7 @@ impl HoverProvider for DefaultSqlHoverProvider {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlObjectDetailsKind {
     Table,
+    View,
     Column,
     Function,
 }
@@ -186,8 +188,8 @@ pub struct SqlObjectDetails {
     pub label: String,
     /// Kind of the resolved object.
     pub kind: SqlObjectDetailsKind,
-    /// 解析到的表坐标：只有表对象（不含视图、列、函数）有值。调用方拿到连接
-    /// 上下文后用它取驱动生成的建表 DDL。
+    /// 解析到的表/视图坐标：列和函数没有值。调用方拿到连接上下文后用它取
+    /// 驱动生成的建表 DDL 或视图定义。
     pub table: Option<SqlTableRef>,
 }
 
@@ -249,11 +251,18 @@ pub fn resolve_object_details(
     })
 }
 
-/// 能生成建表 DDL 的对象坐标：只有表（视图没有建表 DDL，列/函数不是表）。
+/// 能读取 DDL 的对象坐标：表走建表器，视图走视图定义接口。
 fn ddl_table_of(object: &SqlHoverObject) -> Option<SqlTableRef> {
     match object {
-        SqlHoverObject::Table { table, detail } if detail.object_type == SqlObjectType::Table => {
-            Some(table.clone())
+        SqlHoverObject::Table { table, detail } => {
+            let mut table = table.clone();
+            table.kind = match detail.object_type {
+                SqlObjectType::Table => DdlObjectKind::Table,
+                SqlObjectType::View => DdlObjectKind::View {
+                    materialized: false,
+                },
+            };
+            Some(table)
         }
         _ => None,
     }
@@ -269,7 +278,13 @@ fn object_details_id(schema: &SqlSchema, object: &SqlHoverObject) -> String {
         .collect::<Vec<_>>()
         .join(".");
     let (kind, name) = match object {
-        SqlHoverObject::Table { table, .. } => ("table", table.name.clone()),
+        SqlHoverObject::Table { table, detail } => (
+            match detail.object_type {
+                SqlObjectType::Table => "table",
+                SqlObjectType::View => "view",
+            },
+            table.name.clone(),
+        ),
         SqlHoverObject::Column { table, column } => ("column", format!("{table}.{}", column.name)),
         SqlHoverObject::Function { signature, .. } => ("function", signature.clone()),
     };
@@ -291,7 +306,10 @@ fn object_label(object: &SqlHoverObject) -> String {
 
 fn object_kind(object: &SqlHoverObject) -> SqlObjectDetailsKind {
     match object {
-        SqlHoverObject::Table { .. } => SqlObjectDetailsKind::Table,
+        SqlHoverObject::Table { detail, .. } => match detail.object_type {
+            SqlObjectType::Table => SqlObjectDetailsKind::Table,
+            SqlObjectType::View => SqlObjectDetailsKind::View,
+        },
         SqlHoverObject::Column { .. } => SqlObjectDetailsKind::Column,
         SqlHoverObject::Function { .. } => SqlObjectDetailsKind::Function,
     }
@@ -482,6 +500,7 @@ fn current_table_ref(schema: &SqlSchema, name: String) -> SqlTableRef {
         name,
         database: schema.current_database.clone().unwrap_or_default(),
         schema: schema.current_schema.clone(),
+        kind: DdlObjectKind::Table,
     }
 }
 
@@ -619,6 +638,7 @@ fn find_foreign_table_detail(
                     name: key.clone(),
                     database: foreign.scope.database.clone(),
                     schema: foreign.scope.schema.clone(),
+                    kind: DdlObjectKind::Table,
                 },
                 detail.clone(),
             )
@@ -687,11 +707,6 @@ fn build_table_hover(name: &str, detail: &SqlTableDetail) -> String {
         ));
     }
     md.push_str("\n");
-    // 视图没有建表 DDL，而列信息仍来自元数据，这里明说一下免得用户等一个不会来的区段。
-    if detail.object_type == SqlObjectType::View {
-        md.push_str(t!("Query.object_details_view_ddl_unavailable").as_ref());
-        md.push('\n');
-    }
     md
 }
 
@@ -973,6 +988,7 @@ mod tests {
                 name: "users".into(),
                 database: "app".into(),
                 schema: Some("public".into()),
+                kind: DdlObjectKind::Table,
             }),
             details.table
         );
@@ -981,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn only_tables_carry_ddl_coordinates() {
+    fn only_tables_and_views_carry_ddl_coordinates() {
         let schema = sample_schema();
         // 列对象
         let column = resolve_object_details("select users.id", 13, &schema).unwrap();
@@ -994,7 +1010,7 @@ mod tests {
     }
 
     #[test]
-    fn view_details_have_no_ddl_coordinates_and_say_so() {
+    fn view_details_carry_ddl_coordinates_and_use_the_view_kind() {
         let schema = SqlSchema::default()
             .with_scope(Some("app".into()), Some("public".into()))
             .with_table_detail(
@@ -1016,16 +1032,22 @@ mod tests {
             );
         let details = resolve_object_details("select * from active_users", 17, &schema).unwrap();
 
-        assert_eq!(SqlObjectDetailsKind::Table, details.kind);
-        assert!(details.table.is_none());
-        assert!(
-            !details.markdown.contains("```sql"),
-            "视图不该摆建表 DDL 代码块"
+        assert_eq!(SqlObjectDetailsKind::View, details.kind);
+        assert_eq!("app.public:view:active_users", details.id);
+        assert_eq!(
+            Some(SqlTableRef {
+                name: "active_users".into(),
+                database: "app".into(),
+                schema: Some("public".into()),
+                kind: DdlObjectKind::View {
+                    materialized: false
+                },
+            }),
+            details.table
         );
         assert!(
-            details
-                .markdown
-                .contains(&t!("Query.object_details_view_ddl_unavailable").to_string())
+            !details.markdown.contains("```sql"),
+            "DDL 由驱动异步加载，不在同步 markdown 主体里"
         );
     }
 
@@ -1066,6 +1088,7 @@ mod tests {
                 name: "orders".into(),
                 database: "shop".into(),
                 schema: None,
+                kind: DdlObjectKind::Table,
             }),
             details.table
         );

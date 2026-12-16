@@ -305,6 +305,26 @@ async fn mssql_export_query_rows(
     }
 }
 
+fn mssql_view_definition_sql(database: &str, schema: &str, view: &str) -> String {
+    let database = database.trim();
+    let database_prefix = if database.is_empty() {
+        String::new()
+    } else {
+        format!("[{}].", database.replace(']', "]]"))
+    };
+    format!(
+        r#"
+        SELECT CAST(sm.definition AS NVARCHAR(MAX)) AS view_definition
+        FROM {database_prefix}sys.views v
+        INNER JOIN {database_prefix}sys.schemas s ON v.schema_id = s.schema_id
+        INNER JOIN {database_prefix}sys.sql_modules sm ON sm.object_id = v.object_id
+        WHERE s.name = N'{schema}' AND v.name = N'{view}'
+        "#,
+        schema = schema.replace('\'', "''"),
+        view = view.replace('\'', "''"),
+    )
+}
+
 fn mssql_referential_action_label(action: &str) -> String {
     action.trim().replace('_', " ")
 }
@@ -2319,6 +2339,36 @@ impl DatabasePlugin for MsSqlPlugin {
         } else {
             Ok(vec![])
         }
+    }
+
+    fn supports_view_definition(&self) -> bool {
+        true
+    }
+
+    async fn view_definition(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<&str>,
+        view: &str,
+        _materialized: bool,
+    ) -> Result<String> {
+        let schema = schema
+            .map(str::trim)
+            .filter(|schema| !schema.is_empty())
+            .unwrap_or("dbo");
+        let sql = mssql_view_definition_sql(database, schema, view);
+        let rows = mssql_export_query_rows(connection, &sql).await?;
+        rows.into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next())
+            .flatten()
+            .and_then(|definition| mssql_export_normalize_ddl(&definition))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "view definition unavailable for {schema}.{view} (encrypted or missing)"
+                )
+            })
     }
 
     async fn list_views_view(
@@ -4923,5 +4973,17 @@ mod tests {
         assert!(!info.snippets.is_empty());
 
         assert!(info.keywords.iter().any(|(k, _)| *k == "TOP"));
+    }
+
+    #[test]
+    fn view_definition_query_quotes_catalog_identifiers_and_literals() {
+        let sql = mssql_view_definition_sql("app]db", "dbo'x", "v'1");
+
+        assert!(sql.contains("FROM [app]]db].sys.views v"));
+        assert!(sql.contains("INNER JOIN [app]]db].sys.sql_modules sm"));
+        assert!(sql.contains("s.name = N'dbo''x'"));
+        assert!(sql.contains("v.name = N'v''1'"));
+        assert!(mssql_view_definition_sql("", "dbo", "v1").contains("FROM sys.views v"));
+        assert!(create_plugin().supports_view_definition());
     }
 }

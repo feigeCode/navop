@@ -825,6 +825,26 @@ pub trait DatabasePlugin: Send + Sync {
         Ok(ObjectView::default())
     }
 
+    /// 是否支持按对象读取完整视图定义。
+    fn supports_view_definition(&self) -> bool {
+        false
+    }
+
+    /// 返回可直接执行的 `CREATE VIEW` / `CREATE MATERIALIZED VIEW` 语句。
+    ///
+    /// 方言细节（`SHOW CREATE VIEW`、`DBMS_METADATA`、catalog 原文等）由各插件
+    /// 自己负责，宿主不能按列信息拼一个近似定义。
+    async fn view_definition(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<&str>,
+        view: &str,
+        _materialized: bool,
+    ) -> Result<String> {
+        anyhow::bail!("this database type does not implement view definitions for view {view}")
+    }
+
     // === Function Operations ===
 
     async fn list_functions(
