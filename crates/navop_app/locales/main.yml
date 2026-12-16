@@ -3052,10 +3052,6 @@ Connection:
     en: Connection in Use
     zh-CN: 连接正在使用中
     zh-HK: 連線正在使用中
-  in_use_cannot_edit:
-    en: "Connection \"%{conn_name}\" is in use and cannot be edited.\n\nPlease close the connection first before editing."
-    zh-CN: "连接 \"%{conn_name}\" 正在使用中，无法编辑。\n\n请先关闭该连接后再进行编辑。"
-    zh-HK: "連線 \"%{conn_name}\" 正在使用中，無法編輯。\n\n請先關閉該連線後再進行編輯。"
   in_use_cannot_delete:
     en: "Connection \"%{conn_name}\" is in use and must be closed before deletion.\n\nPlease close the connection first before deleting."
     zh-CN: "连接 \"%{conn_name}\" 正在使用中，删除前需要先关闭该连接。\n\n请先关闭该连接后再进行删除。"
