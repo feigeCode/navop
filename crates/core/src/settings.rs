@@ -1521,6 +1521,51 @@ impl LogLevel {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TabLight {
+    Running,
+    Approval,
+    Completed,
+    Failed,
+    Activity,
+    Info,
+}
+
+impl TabLight {
+    pub const ALL: [Self; 6] = [
+        Self::Running, Self::Approval, Self::Completed,
+        Self::Failed, Self::Activity, Self::Info,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Approval => "approval",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Activity => "activity",
+            Self::Info => "info",
+        }
+    }
+
+    pub fn color(self, settings: Option<&AppSettings>, theme: &Theme) -> gpui::Hsla {
+        if let Some(color) = settings
+            .and_then(|s| s.tab_light_colors.get(self.key()))
+            .and_then(|hex| gpui_component::try_parse_color(hex).ok())
+        {
+            return color;
+        }
+        match self {
+            Self::Running => gpui::rgb(if theme.background.l < 0.5 { 0x8197ff } else { 0x4054dc }).into(),
+            Self::Approval => theme.warning,
+            Self::Completed => theme.success,
+            Self::Failed => theme.danger,
+            Self::Activity => theme.info,
+            Self::Info => theme.accent,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -1550,6 +1595,10 @@ pub struct AppSettings {
     pub custom_accent_enabled: bool,
     #[serde(default = "default_custom_accent_color")]
     pub custom_accent_color: String,
+    #[serde(default = "default_true")]
+    pub tab_lights_enabled: bool,
+    #[serde(default)]
+    pub tab_light_colors: BTreeMap<String, String>,
     #[serde(default = "default_font_family")]
     pub font_family: String,
     #[serde(default = "default_font_size")]
@@ -2221,6 +2270,8 @@ impl Default for AppSettings {
             window_opacity: default_window_opacity(),
             custom_accent_enabled: false,
             custom_accent_color: default_custom_accent_color(),
+            tab_lights_enabled: true,
+            tab_light_colors: BTreeMap::new(),
             font_family: default_font_family(),
             font_size: default_font_size(),
             ui_scale_percent: default_ui_scale_percent(),
@@ -3697,6 +3748,22 @@ mod tests {
         assert_eq!(1.0, settings.window_opacity);
         assert!(!settings.custom_accent_enabled);
         assert_eq!("#3b82f6", settings.custom_accent_color);
+    }
+
+    #[test]
+    fn tab_lights_preserve_preferences_across_restarts() {
+        let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(settings.tab_lights_enabled);
+        assert!(settings.tab_light_colors.is_empty());
+        settings.tab_lights_enabled = false;
+        for kind in super::TabLight::ALL {
+            settings.tab_light_colors.insert(kind.key().into(), "#5500ff".into());
+        }
+        let saved = serde_json::to_string(&settings).unwrap();
+        let restored: AppSettings = serde_json::from_str(&saved).unwrap();
+        assert!(!restored.tab_lights_enabled);
+        assert_eq!(restored.tab_light_colors.len(), 6);
+        assert_eq!(restored.tab_light_colors, settings.tab_light_colors);
     }
 
     #[test]

@@ -1,11 +1,14 @@
 use gpui::{AppContext, Context, Entity, Window};
 use gpui_component::{
-    Colorize,
+    ActiveTheme, Colorize,
     color_picker::{ColorPickerEvent, ColorPickerState},
     slider::{SliderEvent, SliderState},
     try_parse_color,
 };
-use one_core::{settings::AppSettings, themes};
+use one_core::{
+    settings::{AppSettings, TabLight},
+    themes,
+};
 
 const DEFAULT_ACCENT_HUE: f32 = 0.61;
 const DEFAULT_ACCENT_SATURATION: f32 = 0.72;
@@ -13,6 +16,7 @@ const DEFAULT_ACCENT_LIGHTNESS: f32 = 0.52;
 
 pub struct AppearanceSettingsState {
     pub opacity_slider: Entity<SliderState>,
+    pub light_pickers: Vec<(TabLight, Entity<ColorPickerState>)>,
     pub accent_picker: Entity<ColorPickerState>,
     _subscriptions: Vec<gpui::Subscription>,
 }
@@ -36,11 +40,38 @@ impl AppearanceSettingsState {
             )
         });
         let accent_picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(accent));
-        let _subscriptions = vec![
+        let mut _subscriptions = vec![
             subscribe_opacity(&opacity_slider, cx),
             subscribe_accent(&accent_picker, cx),
         ];
+        let light_pickers = TabLight::ALL
+            .into_iter()
+            .map(|kind| {
+                let color = kind.color(Some(&settings), cx.theme());
+                let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(color));
+                _subscriptions.push(cx.subscribe(
+                    &picker,
+                    move |_, _, event: &ColorPickerEvent, cx| {
+                        let ColorPickerEvent::Change(value) = event else {
+                            return;
+                        };
+                        AppSettings::update_and_save(cx, |settings| {
+                            if let Some(color) = value {
+                                settings
+                                    .tab_light_colors
+                                    .insert(kind.key().into(), color.to_hex());
+                            } else {
+                                settings.tab_light_colors.remove(kind.key());
+                            }
+                        });
+                        cx.refresh_windows();
+                    },
+                ));
+                (kind, picker)
+            })
+            .collect();
         Self {
+            light_pickers,
             opacity_slider,
             accent_picker,
             _subscriptions,
@@ -48,6 +79,12 @@ impl AppearanceSettingsState {
     }
 
     pub fn sync_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (kind, picker) in &self.light_pickers {
+            let color = kind.color(Some(AppSettings::global(cx)), cx.theme());
+            if picker.read(cx).value() != Some(color) {
+                picker.update(cx, |picker, cx| picker.set_value(color, window, cx));
+            }
+        }
         let value = AppSettings::global(cx).window_opacity * 100.0;
         if (self.opacity_slider.read(cx).value().start() - value).abs() <= f32::EPSILON {
             return;

@@ -165,7 +165,12 @@ impl TerminalWorkspace {
         let Some(fallback) = self.split_tree.remove(pane_id) else {
             return;
         };
-        self.panes.remove(&pane_id);
+        if let Some(removed) = self.panes.remove(&pane_id) {
+            cx.emit(TabContentEvent::Command(
+                removed.entity_id(),
+                one_core::tab_container::CommandPhase::Idle,
+            ));
+        }
         self.pane_tab_metadata.remove(&pane_id);
         self.pane_subscriptions.remove(&pane_id);
         if self.active_pane_id == pane_id {
