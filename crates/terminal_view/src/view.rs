@@ -38,6 +38,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod blink_cursor;
 pub(crate) mod block_selection;
 mod history_prompt_rules;
+mod approval_notice;
 mod keychain_prompt;
 mod mouse_input;
 mod paste_safety;
@@ -328,6 +329,7 @@ pub struct TerminalView {
     shell_prompt_input_active: bool,
     /// 本地 shell 命令是否处于执行阶段，由 OSC 133;C 到下一次 prompt/input 维护。
     local_command_running: bool,
+    approval_notice: approval_notice::ApprovalNotice,
     /// 上一次已向 TabContainer 广播的连接状态，用于在变化时刷新标签页徽标。
     last_connection_status: Option<one_core::tab_container::TabConnectionStatus>,
     /// X11 成功只在每次状态跃迁时轻提示一次，不占用终端底部空间。

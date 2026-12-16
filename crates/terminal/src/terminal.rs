@@ -129,6 +129,7 @@ pub enum TerminalModelEvent {
     InputStart,
     /// shell 命令开始执行（OSC 133;C）
     CommandStart,
+    CommandFinished(i32),
     /// 终端标题已更改
     TitleChanged(String),
     /// 终端响铃
@@ -4146,6 +4147,7 @@ impl Terminal {
             }
             TerminalEvent::CommandFinished { exit_code } => {
                 tracing::debug!("命令执行完毕，退出码: {}", exit_code);
+                cx.emit(TerminalModelEvent::CommandFinished(exit_code));
                 let accepted = self.command_record_gate.command_finished(exit_code);
                 self.accept_recorded_command(accepted, cx);
             }

@@ -354,6 +354,7 @@ impl TerminalView {
             history_prompt_scroll_handle: ScrollHandle::new(),
             shell_prompt_input_active: false,
             local_command_running: false,
+            approval_notice: Default::default(),
             last_connection_status: None,
             x11_ready_notified: false,
             suggestion_debounce: None,

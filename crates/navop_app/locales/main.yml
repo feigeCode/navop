@@ -3608,6 +3608,38 @@ Settings:
         en: Appearance
         zh-CN: 外观
         zh-HK: 外觀
+      tab_lights:
+        en: Tab status lights
+        zh-CN: 标签提示灯
+        zh-HK: 分頁提示燈
+      tab_light_running:
+        en: Running
+        zh-CN: 运行中
+        zh-HK: 執行中
+      tab_light_approval:
+        en: Awaiting approval
+        zh-CN: 待审批
+        zh-HK: 待審批
+      tab_light_completed:
+        en: Completed
+        zh-CN: 已完成
+        zh-HK: 已完成
+      tab_light_failed:
+        en: Failed
+        zh-CN: 失败
+        zh-HK: 失敗
+      tab_light_activity:
+        en: Background output
+        zh-CN: 后台输出
+        zh-HK: 背景輸出
+      tab_light_info:
+        en: Information
+        zh-CN: 普通提醒
+        zh-HK: 一般提醒
+      tab_light_reset:
+        en: Reset indicator colors
+        zh-CN: 恢复提示灯默认颜色
+        zh-HK: 還原提示燈預設顏色
       application_section:
         en: Application Appearance
         zh-CN: 应用外观
