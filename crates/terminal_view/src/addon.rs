@@ -484,6 +484,24 @@ fn link_click_hint() -> &'static str {
     }
 }
 
+pub(crate) fn link_modifier(modifiers: Modifiers) -> bool {
+    if cfg!(target_os = "macos") { modifiers.platform } else { modifiers.control }
+}
+
+// Keep paired parentheses in paths, but exclude surrounding prose.
+fn url_in_prose(raw: &str) -> &str {
+    let mut depth = 0;
+    for (i, c) in raw.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return url_in_prose(&raw[..i]),
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    raw.trim_end_matches(['.', ',', ';', '!', '\'', ':'])
+}
+
 /// WebLinks Addon - Detect and handle URLs
 pub struct WebLinksAddon {
     url_regex: regex::Regex,
@@ -501,7 +519,7 @@ impl WebLinksAddon {
     pub fn new() -> Self {
         Self {
             url_regex: regex::Regex::new(
-                r"(?i)(https?://|file://|mailto:|git://|ssh://)[^\s<>\[\]{}|\\^`\x00-\x1f\x7f]+",
+                r#"(?i)(https?://|file://|mailto:|git://|ssh://)[^\s<>\[\]{}|\\^`\x00-\x1f\x7f"（）。，；！？、：“”‘’【】《》]+"#,
             )
             .expect("Invalid URL regex"),
             hovered_link: None,
@@ -528,11 +546,12 @@ impl WebLinksAddon {
 
         for mat in self.url_regex.find_iter(line_text) {
             let start_col = line_text[..mat.start()].chars().count();
-            let end_col = line_text[..mat.end()].chars().count();
+            let url = url_in_prose(mat.as_str());
+            let end_col = start_col + url.chars().count();
 
             if col >= start_col && col < end_col {
                 self.hovered_link = Some(HoveredLink {
-                    url: mat.as_str().to_string(),
+                    url: url.to_string(),
                     line: screen_line,
                     col_range: start_col..end_col,
                 });
@@ -567,7 +586,7 @@ impl TerminalAddon for WebLinksAddon {
     }
 
     fn on_mouse_down(&mut self, context: &mut TerminalAddonMouseContext) -> bool {
-        if !context.modifiers.platform {
+        if !link_modifier(context.modifiers) {
             return false;
         }
 
@@ -1541,7 +1560,7 @@ impl TerminalAddon for FilePathAddon {
     }
 
     fn on_mouse_down(&mut self, context: &mut TerminalAddonMouseContext) -> bool {
-        if !context.is_local || !context.modifiers.platform {
+        if !context.is_local || !link_modifier(context.modifiers) {
             return false;
         }
 
@@ -2490,6 +2509,18 @@ mod tests {
     }
 
     #[test]
+    fn link_boundaries_preserve_balanced_paths() {
+        let mut addon = super::WebLinksAddon::new();
+        for tail in ["）后文", "),", "。", "，下一项", "】", "."] {
+            let url = "https://example.org/a_(b)?q=1&x=2";
+            let line = format!("{url}{tail}");
+            assert!(addon.detect_url_at(&line, 0, 0));
+            assert_eq!(addon.hovered_link().unwrap().url, url);
+            assert!(!addon.detect_url_at(&line, url.len(), 0));
+        }
+    }
+
+    #[test]
     fn default_addons_open_a_hovered_link_on_platform_click() {
         use super::{TerminalAddonMouseContext, link_click_hint};
         use gpui::Modifiers;
@@ -2500,7 +2531,8 @@ mod tests {
         let line = "See https://github.com/feigeCode/navop/pull/593 for details";
         let col = char_column(line, line.find("github.com").expect("url present"));
         let platform = Modifiers {
-            platform: true,
+            platform: cfg!(target_os = "macos"),
+            control: !cfg!(target_os = "macos"),
             ..Default::default()
         };
         let mut opened = Vec::new();
