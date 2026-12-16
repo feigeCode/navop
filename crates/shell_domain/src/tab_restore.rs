@@ -20,6 +20,36 @@ use terminal_view::{TerminalWorkspace, TerminalWorkspaceEvent};
 
 use crate::session_logs::SessionLogsPage;
 
+// Missing key = legacy local tab. Empty value = follow the default WSL distribution.
+pub(super) const WSL_DISTRO: &str = "terminal.wsl_distribution";
+
+fn restored_local(settings: &AppSettings, distro: Option<&str>) -> Option<(terminal::LocalConfig, Option<String>)> {
+    match distro {
+        None => Some((local_config_from_settings(settings, None).ok()?, None)),
+        Some(_) if !cfg!(windows) => None,
+        Some("") => Some((
+            terminal::local_config_from_settings_with_profile(
+                settings, one_core::settings::LocalTerminalProfileKind::Wsl, None,
+            ).ok()?,
+            Some("WSL".into()),
+        )),
+        Some(name) => Some((terminal::local_config_for_wsl_distro(name).ok()?, Some(name.into()))),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn restore_wsl_ignores_default_windows_shell() {
+    let settings = AppSettings::default();
+    let (ubuntu, title) = restored_local(&settings, Some("Ubuntu")).unwrap();
+    assert_eq!(title.as_deref(), Some("Ubuntu"));
+    assert_eq!(ubuntu.args, ["--distribution", "Ubuntu", "--cd", "~"]);
+    let (default, _) = restored_local(&settings, Some("")).unwrap();
+    assert!(default.shell.unwrap().ends_with("wsl.exe"));
+    assert_eq!(default.args, ["--cd", "~"]);
+    assert!(restored_local(&settings, None).unwrap().0.shell.is_none());
+}
+
 /// shell 产品注册到 `app_kit::tabs` 的恢复器。
 pub struct ShellTabRestorer;
 
@@ -61,8 +91,12 @@ fn restore_terminal(
     match state.from.as_ref() {
         // 本地终端的 id 形如 `terminal-{millis}`，没有连接可查。
         "home" => {
-            let config = local_config_from_settings(AppSettings::global(cx), None).ok()?;
-            let view = cx.new(|cx| TerminalWorkspace::new_with_index(config, None, window, cx));
+            let (config, title) = restored_local(
+                AppSettings::global(cx), state.metadata.get(WSL_DISTRO).map(String::as_str),
+            )?;
+            let view = cx.new(|cx| TerminalWorkspace::new_local_with_profile_title(
+                config, title, None, window, cx,
+            ));
             if let Some(snapshot) = snapshot.as_deref() {
                 view.update(cx, |ws, cx| ws.restore_plain_text_snapshot(snapshot, cx));
             }
