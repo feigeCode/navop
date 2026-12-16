@@ -52,9 +52,7 @@ impl AppearanceSettingsState {
                 _subscriptions.push(cx.subscribe(
                     &picker,
                     move |_, _, event: &ColorPickerEvent, cx| {
-                        let ColorPickerEvent::Change(value) = event else {
-                            return;
-                        };
+                        let ColorPickerEvent::Change(value) = event;
                         AppSettings::update_and_save(cx, |settings| {
                             if let Some(color) = value {
                                 settings
