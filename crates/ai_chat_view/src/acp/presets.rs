@@ -252,11 +252,6 @@ const PRESETS: &[BuiltinAcpAgentPreset] = &[
         "siGit Code",
         &["exec", "--yes", "--", "@smbcloud/sigit@1.7.5"],
     ),
-    npm_preset(
-        "agoragentic-acp",
-        "Agoragentic",
-        &["exec", "--yes", "--", "agoragentic-mcp@1.3.0", "--acp"],
-    ),
 ];
 
 /// 按 id 找预设。
@@ -328,6 +323,19 @@ mod tests {
                 .any(|arg| arg.starts_with("--package=") || arg.contains('@'));
             assert!(pinned, "npm presets must pin the package: {id}");
         }
+    }
+
+    #[test]
+    fn withdrawn_agoragentic_preset_is_not_offered() {
+        assert!(
+            builtin_acp_agent_preset("agoragentic-acp").is_none(),
+            "Agoragentic withdrew from the ACP registry and deprecated the legacy npm package"
+        );
+        assert!(
+            builtin_acp_agent_presets()
+                .iter()
+                .all(|preset| preset.id != "agoragentic-acp" && preset.name != "Agoragentic")
+        );
     }
 
     #[test]
