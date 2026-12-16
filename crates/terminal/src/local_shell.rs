@@ -41,7 +41,13 @@ fn local_config_from_profile_settings(
     profile: &LocalTerminalProfileSettings,
     working_dir: Option<String>,
 ) -> Result<LocalConfig> {
-    let (shell, args) = resolve_profile(profile)?;
+    let (shell, mut args) = resolve_profile(profile)?;
+    // Without --cd WSL inherits the Windows profile directory from ConPTY.
+    if cfg!(windows) && profile.kind == LocalTerminalProfileKind::Wsl
+        && working_dir.as_deref().is_none_or(|path| path.trim().is_empty())
+    {
+        args.extend(["--cd".into(), "~".into()]);
+    }
     Ok(LocalConfig {
         shell,
         args,

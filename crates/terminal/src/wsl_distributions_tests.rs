@@ -112,8 +112,8 @@ fn distro_launch_config_uses_the_distribution_argument_form() {
         config.shell
     );
     assert_eq!(
-        vec!["--distribution".to_string(), "Ubuntu-22.04".to_string()],
-        config.args
+        config.args,
+        ["--distribution", "Ubuntu-22.04", "--cd", "~"]
     );
     assert!(config.working_dir.is_none());
     // 继承 LocalConfig::default() 的基础终端环境变量
@@ -128,8 +128,8 @@ fn distro_launch_config_uses_the_distribution_argument_form() {
 fn distro_launch_config_trims_names_and_rejects_blank_names() {
     let config = local_config_for_wsl_distro_with("wsl.exe".into(), "  Debian-12  ").unwrap();
     assert_eq!(
-        vec!["--distribution".to_string(), "Debian-12".to_string()],
-        config.args
+        config.args,
+        ["--distribution", "Debian-12", "--cd", "~"]
     );
     assert!(local_config_for_wsl_distro_with("wsl.exe".into(), "   ").is_err());
 }
