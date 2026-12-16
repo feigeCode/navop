@@ -227,6 +227,14 @@ pub struct TerminalExecOutput {
 
 /// Terminal backend trait - abstracts local PTY and SSH backends
 pub trait TerminalBackend: Send {
+    fn owns_login_prompt(&self) -> bool {
+        false
+    }
+
+    fn awaiting_manual_retry(&self) -> bool {
+        false
+    }
+
     fn write(&self, data: Vec<u8>);
     fn resize(&self, size: TerminalSize);
     fn shutdown(&self);

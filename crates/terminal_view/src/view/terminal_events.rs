@@ -260,6 +260,9 @@ impl TerminalView {
             Some(request) => {
                 let capture = CredentialCapture::for_request(request);
                 self.inject_capture_prompt(&capture, cx);
+                self.dismiss_history_prompt();
+                self.typed_history_pending = None;
+                self.typed_history_awaiting = None;
                 self.credential_capture = Some(capture);
             }
             None => {

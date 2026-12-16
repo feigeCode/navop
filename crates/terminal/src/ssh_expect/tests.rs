@@ -136,7 +136,10 @@ fn answers_a_later_command_again_but_not_a_rejected_retry() {
 
     // 凭据被拒：git 紧接着原样再问一次，交给用户处理。
     assert!(script.advance(GIT_USERNAME, later(now, 3)).is_empty());
+    assert!(script.awaiting_manual_retry(later(now, 3)));
     assert!(script.advance(GIT_PASSWORD, later(now, 4)).is_empty());
+    assert!(script.awaiting_manual_retry(later(now, 4)));
+    assert!(!script.awaiting_manual_retry(later(now, 20)));
     // 超过判定窗口后，后面的命令再提示时恢复自动应答。
     assert_eq!(
         answered(&mut script, GIT_USERNAME, later(now, 20)),

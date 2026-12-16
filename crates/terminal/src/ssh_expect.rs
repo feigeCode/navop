@@ -183,6 +183,10 @@ impl SshLoginExpect {
         by_password.then_some(self.steps.len() - 1)
     }
 
+    pub(crate) fn awaiting_manual_retry(&self, now: Instant) -> bool {
+        self.is_rejected_repeat(self.prompt.candidate(), now)
+    }
+
     fn is_rejected_repeat(&self, line: &[u8], now: Instant) -> bool {
         self.last_completed.as_ref().is_some_and(|last| {
             now.duration_since(last.answered_at) < REJECT_WINDOW

@@ -2,6 +2,7 @@ use super::*;
 
 impl TerminalView {
     pub(super) fn dismiss_history_prompt(&mut self) {
+        self.suggestion_debounce.take();
         self.history_prompt.dismiss();
     }
 
