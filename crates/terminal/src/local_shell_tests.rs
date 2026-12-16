@@ -102,6 +102,17 @@ fn macos_app_bundle_resolves_to_its_internal_executable() {
 }
 
 #[test]
+#[cfg(windows)]
+fn wsl_starts_in_linux_home_unless_a_directory_was_requested() {
+    let settings = AppSettings::default();
+    let launch = |dir| local_config_from_settings_with_profile(
+        &settings, LocalTerminalProfileKind::Wsl, dir,
+    ).unwrap();
+    assert_eq!(launch(None).args, ["--cd", "~"]);
+    assert!(launch(Some(r"C:\project".into())).args.is_empty());
+}
+
+#[test]
 fn windows_wsl_profile_resolves_the_wsl_command() {
     let (wsl, wsl_args) = resolve_windows_profile(LocalTerminalProfileKind::Wsl).unwrap();
     assert!(wsl.to_ascii_lowercase().ends_with("wsl.exe"));

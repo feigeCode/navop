@@ -83,7 +83,7 @@ pub(crate) fn local_config_for_wsl_distro_with(wsl: String, distro: &str) -> Res
     anyhow::ensure!(!distro.is_empty(), "WSL distribution name is required");
     Ok(LocalConfig {
         shell: Some(wsl),
-        args: vec!["--distribution".into(), distro.into()],
+        args: vec!["--distribution".into(), distro.into(), "--cd".into(), "~".into()],
         working_dir: None,
         ..LocalConfig::default()
     })

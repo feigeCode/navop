@@ -2,7 +2,7 @@ use anyhow::Context as _;
 use async_trait::async_trait;
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -575,6 +575,7 @@ async fn run_zmodem_transfer_while_servicing_actor<C: SshChannel>(
 }
 
 pub struct SshBackend {
+    prompt_status: Arc<AtomicU8>,
     command_tx: UnboundedSender<SshCommand>,
     exec_ids: Arc<AtomicU64>,
     performance_metrics: Arc<TerminalPerformanceMetrics>,
@@ -864,6 +865,8 @@ impl SshBackend {
             expect_password,
             disable_shell_integration,
         } = request;
+        let prompt_status = Arc::new(AtomicU8::new(PROMPT_IDLE));
+        let actor_prompt = prompt_status.clone();
         let login_expect = SshLoginExpect::new(
             &account_expect,
             &expect_username,
@@ -1406,7 +1409,25 @@ impl SshBackend {
                 if data.is_empty() {
                     continue;
                 }
-                let expect_sends = login_expect.advance(&data, Instant::now());
+                let elevation = if session_password.is_enabled() {
+                    session_password.observe(&String::from_utf8_lossy(&data), Instant::now())
+                } else {
+                    None
+                };
+                let expect_sends = if elevation.is_some() {
+                    Default::default()
+                } else {
+                    login_expect.advance(&data, Instant::now())
+                };
+                // Publish before forwarding bytes to the terminal parser.
+                let status = if elevation.is_some() || session_password.is_armed() || !expect_sends.is_empty() {
+                    PROMPT_OWNED
+                } else if login_expect.awaiting_manual_retry(Instant::now()) {
+                    PROMPT_RETRY
+                } else {
+                    PROMPT_IDLE
+                };
+                actor_prompt.store(status, Ordering::Release);
                 login_expect_timeout = login_expect
                     .time_to_login_deadline(Instant::now())
                     .map(|remaining| Box::pin(tokio::time::sleep(remaining)));
@@ -1420,18 +1441,13 @@ impl SshBackend {
                         break 'actor;
                     }
                 }
-                if session_password.is_enabled() {
-                    let observed = String::from_utf8_lossy(&data);
-                    if let Some(send) =
-                        session_password.observe(&observed, std::time::Instant::now())
+                if let Some(send) = elevation {
+                    if let Err(error) = send_terminal_data(&mut channel, &send)
+                        .await
+                        .context("failed to send SSH session password response")
                     {
-                        if let Err(error) = send_terminal_data(&mut channel, &send)
-                            .await
-                            .context("failed to send SSH session password response")
-                        {
-                            disconnect_error = Some(error);
-                            break 'actor;
-                        }
+                        disconnect_error = Some(error);
+                        break 'actor;
                     }
                 }
                 let was_injecting = shell_integration.is_injecting();
@@ -1673,6 +1689,7 @@ impl SshBackend {
         });
 
         Ok(Self {
+            prompt_status,
             command_tx,
             exec_ids,
             performance_metrics,
@@ -1984,6 +2001,7 @@ mod tests {
     fn backend_with_x11_status(x11_status: Option<ssh::X11ForwardingStatus>) -> SshBackend {
         let (command_tx, _command_rx) = unbounded_channel();
         SshBackend {
+            prompt_status: Default::default(),
             command_tx,
             exec_ids: Arc::new(AtomicU64::new(1)),
             performance_metrics: Arc::new(TerminalPerformanceMetrics::enabled()),
@@ -2237,6 +2255,7 @@ mod tests {
         let (command_tx, mut command_rx) = unbounded_channel();
         let metrics = Arc::new(TerminalPerformanceMetrics::enabled());
         let backend = SshBackend {
+            prompt_status: Default::default(),
             command_tx,
             exec_ids: Arc::new(AtomicU64::new(1)),
             performance_metrics: metrics.clone(),
@@ -3307,6 +3326,7 @@ mod tests {
         let (command_tx, mut command_rx) = unbounded_channel();
         let transfer_cancellation = ActiveTransferCancellation::default();
         let backend = SshBackend {
+            prompt_status: Default::default(),
             command_tx,
             exec_ids: Arc::new(AtomicU64::new(1)),
             performance_metrics: Arc::new(TerminalPerformanceMetrics::enabled()),
@@ -3480,7 +3500,19 @@ mod tests {
     }
 }
 
+const PROMPT_IDLE: u8 = 0;
+const PROMPT_OWNED: u8 = 1;
+const PROMPT_RETRY: u8 = 2;
+
 impl TerminalBackend for SshBackend {
+    fn awaiting_manual_retry(&self) -> bool {
+        self.prompt_status.load(Ordering::Acquire) == PROMPT_RETRY
+    }
+
+    fn owns_login_prompt(&self) -> bool {
+        self.prompt_status.load(Ordering::Acquire) == PROMPT_OWNED
+    }
+
     fn write(&self, data: Vec<u8>) {
         self.performance_metrics
             .record_input(TerminalInputMetricSource::User, data.len());

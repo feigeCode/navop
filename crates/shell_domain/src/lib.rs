@@ -290,6 +290,8 @@ impl TabOpener for TerminalTabOpener {
             return false;
         };
         let settings = AppSettings::global(cx);
+        let kind = profile.as_ref().map(|p| local_profile_kind(p.kind))
+            .unwrap_or(settings.local_terminal_profile.kind);
         let (config, profile_title) = match profile.as_ref() {
             None => (
                 local_config_from_settings(settings, None),
@@ -362,7 +364,11 @@ impl TabOpener for TerminalTabOpener {
                 cx,
             )
         });
-        let item = TabItem::from_dyn(tab_id, "home", Arc::new(view));
+        let mut item = TabItem::from_dyn(tab_id, "home", Arc::new(view));
+        if kind == one_core::settings::LocalTerminalProfileKind::Wsl {
+            let distro = profile.as_ref().and_then(|p| p.id.clone()).unwrap_or_default();
+            item = item.with_metadata([(tab_restore::WSL_DISTRO.into(), distro)].into());
+        }
         home.open_tab_with_focus(item, window, cx)
     }
 }

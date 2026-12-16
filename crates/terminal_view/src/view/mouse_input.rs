@@ -196,7 +196,7 @@ pub(super) fn should_extend_selection_on_shift_click(
 /// 终端自己打开链接/本地路径的手势：平台修饰键 + 左键（Windows/Linux 是 Ctrl，
 /// macOS 是 ⌘），与链接类 addon 的判定一致。
 pub(super) fn is_link_click(button: MouseButton, modifiers: Modifiers) -> bool {
-    button == MouseButton::Left && modifiers.platform
+    button == MouseButton::Left && crate::addon::link_modifier(modifiers)
 }
 
 pub(super) fn should_scroll_to_bottom_on_user_input(
