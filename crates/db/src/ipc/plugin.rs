@@ -990,6 +990,54 @@ impl DatabasePlugin for ExternalDatabasePlugin {
         Ok(views.into_iter().map(view_info_from_wire).collect())
     }
 
+    fn supports_view_definition(&self) -> bool {
+        self.driver.methods.is_empty()
+            || self
+                .driver
+                .methods
+                .iter()
+                .any(|method| method == wire_method::SCHEMA_VIEW_DEFINITION)
+    }
+
+    async fn view_definition(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<&str>,
+        view: &str,
+        materialized: bool,
+    ) -> Result<String> {
+        let result: wire_schema::ViewDefinitionResult = self
+            .metadata(
+                connection,
+                wire_method::SCHEMA_VIEW_DEFINITION,
+                serde_json::json!({
+                    "database": database,
+                    "schema": schema,
+                    "view": view,
+                }),
+            )
+            .await?;
+        let definition = result.sql.trim().trim_end_matches(';').trim_end();
+        anyhow::ensure!(
+            !definition.is_empty(),
+            "driver schema/view_definition returned no SQL for view {view}"
+        );
+        if definition
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("CREATE "))
+        {
+            return Ok(definition.to_string());
+        }
+        let reference = self.format_table_reference(database, schema, view);
+        let keyword = if materialized || result.is_materialized {
+            "CREATE MATERIALIZED VIEW"
+        } else {
+            "CREATE VIEW"
+        };
+        Ok(format!("{keyword} {reference} AS\n{definition}"))
+    }
+
     async fn list_views_view(
         &self,
         connection: &dyn DbConnection,
@@ -2647,6 +2695,23 @@ mod tests {
                         "extra": null
                     }]))
                 }
+                wire_method::SCHEMA_VIEW_DEFINITION => {
+                    let view = params["view"].as_str().unwrap_or_default();
+                    Ok(match view {
+                        "already_ddl" => serde_json::json!({
+                            "sql": "CREATE VIEW \"mockdb\".\"already_ddl\" AS SELECT 1;",
+                            "is_materialized": false
+                        }),
+                        "materialized_view" => serde_json::json!({
+                            "sql": "SELECT 1",
+                            "is_materialized": true
+                        }),
+                        _ => serde_json::json!({
+                            "sql": "SELECT 1",
+                            "is_materialized": false
+                        }),
+                    })
+                }
                 wire_method::SCHEMA_OBJECT_VIEW => self
                     .object_view
                     .clone()
@@ -4293,5 +4358,58 @@ mod tests {
         column.length = None;
         column.length_unit = Some(LengthUnit::Char);
         assert_eq!(column_type_string(&column), "VARCHAR");
+    }
+
+    #[tokio::test]
+    async fn view_definition_wraps_driver_body_into_executable_create_view() {
+        let mut driver = driver_manifest("view-driver", false, "view.connection");
+        driver.methods = vec![wire_method::SCHEMA_VIEW_DEFINITION.to_string()];
+        let plugin = ExternalDatabasePlugin::for_driver(driver);
+        let connection = DriverRequestOnlyConnection::new();
+
+        let sql = plugin
+            .view_definition(&connection, "mockdb", Some("public"), "v1", false)
+            .await
+            .unwrap();
+
+        assert_eq!("CREATE VIEW \"mockdb\".\"v1\" AS\nSELECT 1", sql);
+        assert!(plugin.supports_view_definition());
+    }
+
+    #[tokio::test]
+    async fn view_definition_preserves_driver_ddl_and_materialized_kind() {
+        let mut driver = driver_manifest("view-driver", false, "view.connection");
+        driver.methods = vec![wire_method::SCHEMA_VIEW_DEFINITION.to_string()];
+        let plugin = ExternalDatabasePlugin::for_driver(driver);
+        let connection = DriverRequestOnlyConnection::new();
+
+        let ddl = plugin
+            .view_definition(&connection, "mockdb", None, "already_ddl", false)
+            .await
+            .unwrap();
+        assert_eq!("CREATE VIEW \"mockdb\".\"already_ddl\" AS SELECT 1", ddl);
+
+        let materialized = plugin
+            .view_definition(&connection, "mockdb", None, "materialized_view", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            "CREATE MATERIALIZED VIEW \"mockdb\".\"materialized_view\" AS\nSELECT 1",
+            materialized
+        );
+    }
+
+    #[test]
+    fn view_definition_capability_follows_declared_driver_methods() {
+        let mut driver = driver_manifest("view-driver", false, "view.connection");
+        driver.methods = vec![wire_method::SCHEMA_VIEWS.to_string()];
+        let unsupported = ExternalDatabasePlugin::for_driver(driver.clone());
+        assert!(!unsupported.supports_view_definition());
+
+        driver
+            .methods
+            .push(wire_method::SCHEMA_VIEW_DEFINITION.to_string());
+        let supported = ExternalDatabasePlugin::for_driver(driver);
+        assert!(supported.supports_view_definition());
     }
 }

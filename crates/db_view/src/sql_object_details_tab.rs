@@ -42,13 +42,13 @@ pub fn object_details_tab_id(object_id: &str) -> String {
 pub struct ObjectDetailsRequest {
     /// markdown 主体 + 对象身份（tab id / 标题 / 图标）。
     pub details: SqlObjectDetails,
-    /// 建表 DDL 的来源；只有表对象（`details.table` 有值）才会用到。
+    /// 对象 DDL 的来源；表/视图对象（`details.table` 有值）才会用到。
     pub ddl: Option<TableDdlSources>,
     /// 发起方所在的页签容器，见 [`open_object_details_tab`]。
     pub host: Option<Entity<TabContainer>>,
 }
 
-/// 一次 DDL 生成的目标：表坐标 + 来源。
+/// 一次 DDL 生成的目标：表/视图坐标 + 来源。
 #[derive(Clone)]
 pub struct DdlSubject {
     table: SqlTableRef,
@@ -104,7 +104,7 @@ struct DetailsTabContent {
 impl DetailsTabContent {
     fn of(request: &ObjectDetailsRequest) -> Self {
         let details = &request.details;
-        // 表坐标与来源齐备才去取 DDL；视图/列/函数本身就没有建表 DDL。
+        // 表/视图坐标与来源齐备才去取 DDL；列和函数没有对象级 DDL。
         let ddl = match (&details.table, &request.ddl) {
             (Some(table), Some(sources)) => Some(DdlSubject {
                 table: table.clone(),
@@ -151,6 +151,7 @@ fn add_object_details_tab(
 fn object_details_icon(kind: SqlObjectDetailsKind) -> IconName {
     match kind {
         SqlObjectDetailsKind::Table => IconName::Table,
+        SqlObjectDetailsKind::View => IconName::View,
         SqlObjectDetailsKind::Column => IconName::Column,
         SqlObjectDetailsKind::Function => IconName::FileText,
     }
@@ -182,7 +183,7 @@ impl SqlObjectDetailsTab {
         tab
     }
 
-    /// 取驱动生成的建表 DDL，拿到后就地替换页签内容。
+    /// 取驱动生成的对象 DDL，拿到后就地替换页签内容。
     fn load_ddl(&self, ddl: DdlSubject, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let section = load_ddl_section(Some(&ddl.table), Some(&ddl.sources), cx).await;
@@ -239,6 +240,7 @@ impl TabContent for SqlObjectDetailsTab {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::table_ddl::DdlObjectKind;
     use gpui::TestAppContext;
     use one_core::storage::DatabaseType;
 
@@ -253,17 +255,24 @@ mod tests {
                 name: "users".into(),
                 database: "app".into(),
                 schema: Some("public".into()),
+                kind: DdlObjectKind::Table,
             }),
         }
     }
 
-    /// 视图与列一样没有建表 DDL，所以 `table` 是 `None`。
     fn view_details() -> SqlObjectDetails {
         SqlObjectDetails {
-            kind: SqlObjectDetailsKind::Table,
-            table: None,
+            kind: SqlObjectDetailsKind::View,
+            table: Some(SqlTableRef {
+                name: "active_users".into(),
+                database: "app".into(),
+                schema: Some("public".into()),
+                kind: DdlObjectKind::View {
+                    materialized: false,
+                },
+            }),
             label: "active_users".into(),
-            id: "app.public:table:active_users".into(),
+            id: "app.public:view:active_users".into(),
             ..table_details()
         }
     }
@@ -318,6 +327,7 @@ mod tests {
     fn object_kinds_get_distinct_icons() {
         let icons = [
             object_details_icon(SqlObjectDetailsKind::Table),
+            object_details_icon(SqlObjectDetailsKind::View),
             object_details_icon(SqlObjectDetailsKind::Column),
             object_details_icon(SqlObjectDetailsKind::Function),
         ];
@@ -331,17 +341,14 @@ mod tests {
     }
 
     #[test]
-    fn ddl_is_only_requested_for_tables_that_have_a_source() {
+    fn ddl_is_requested_for_tables_and_views_that_have_a_source() {
         let ddl = Some(stub_sources("CREATE TABLE `users` (`id` INT);"));
 
         assert!(content_of(table_details(), ddl.clone()).ddl.is_some());
+        assert!(content_of(view_details(), ddl.clone()).ddl.is_some());
         assert!(
-            content_of(table_details(), None).ddl.is_none(),
+            content_of(view_details(), None).ddl.is_none(),
             "没有连接上下文（内嵌编辑器）时不取 DDL"
-        );
-        assert!(
-            content_of(view_details(), ddl).ddl.is_none(),
-            "视图没有建表 DDL"
         );
     }
 

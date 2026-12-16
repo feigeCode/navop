@@ -66,6 +66,13 @@ impl SqlitePlugin {
         (!sql.is_empty()).then(|| sql.to_string())
     }
 
+    fn view_definition_sql(view: &str) -> String {
+        format!(
+            "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = '{}'",
+            view.replace('\'', "''")
+        )
+    }
+
     fn foreign_key_changed(left: &ForeignKeyDefinition, right: &ForeignKeyDefinition) -> bool {
         left.columns != right.columns
             || left.ref_table != right.ref_table
@@ -1121,6 +1128,34 @@ impl DatabasePlugin for SqlitePlugin {
         } else {
             Err(anyhow::anyhow!("Unexpected result type"))
         }
+    }
+
+    fn supports_view_definition(&self) -> bool {
+        true
+    }
+
+    async fn view_definition(
+        &self,
+        connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<&str>,
+        view: &str,
+        _materialized: bool,
+    ) -> Result<String> {
+        let sql = Self::view_definition_sql(view);
+        let result = connection
+            .query(&sql)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to read view definition: {}", e))?;
+        let SqlResult::Query(query_result) = result else {
+            return Err(anyhow::anyhow!("Unexpected result type"));
+        };
+        if query_result.rows.is_empty() {
+            return Err(anyhow::anyhow!("view {view} was not found"));
+        }
+        crate::metadata_read::metadata_text(&query_result, 0, 0, "utf8mb4")?
+            .and_then(|sql| Self::normalize_catalog_sql(&sql))
+            .ok_or_else(|| anyhow::anyhow!("view definition is unavailable for {view}"))
     }
 
     async fn list_views_view(
@@ -2656,5 +2691,30 @@ mod tests {
         assert!(!info.functions.is_empty());
         assert!(!info.data_types.is_empty());
         assert!(!info.snippets.is_empty());
+    }
+
+    #[test]
+    fn view_definition_reads_sqlite_master_with_escaped_view_name() {
+        assert_eq!(
+            "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'v''1'",
+            SqlitePlugin::view_definition_sql("v'1")
+        );
+        assert!(create_plugin().supports_view_definition());
+    }
+
+    #[tokio::test]
+    async fn view_definition_returns_the_stored_create_view_statement() {
+        let (_temp_dir, connection) = create_connection().await;
+        connection
+            .query("CREATE VIEW active_users AS SELECT 1 AS id;")
+            .await
+            .expect("view creation should succeed");
+
+        let sql = create_plugin()
+            .view_definition(&connection, "main", None, "active_users", false)
+            .await
+            .expect("view definition should load");
+
+        assert_eq!("CREATE VIEW active_users AS SELECT 1 AS id", sql);
     }
 }

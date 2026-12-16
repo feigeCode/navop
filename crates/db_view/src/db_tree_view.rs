@@ -567,6 +567,10 @@ pub enum DbTreeViewEvent {
     CopyTable { node_id: String },
     /// 清空表
     TruncateTable { node_id: String },
+    /// 查看视图定义
+    ViewDefinition { node_id: String },
+    /// 复制视图 DDL
+    CopyViewDdl { node_id: String },
     /// 删除视图
     DeleteView { node_id: String },
     /// 定位到当前激活的标签页对应的节点
