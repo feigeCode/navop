@@ -1739,6 +1739,20 @@ impl TerminalScrollProxy {
     }
 
     /// UI 辅助检测不能等待解析线程；锁忙时保留原状态，等待下一次 Wakeup。
+    pub fn try_prompt_lines(&self, context: usize) -> Option<(usize, String, String, usize)> {
+        let term = self.term.try_lock_unfair()?;
+        let grid = term.grid();
+        let cursor = grid.cursor.point.line.0;
+        let top = -(term.history_size() as i32);
+        let mut previous = String::new();
+        for line in (cursor - context as i32).max(top)..cursor {
+            previous.extend(grid[Line(line)][..].iter().map(|cell| cell.c));
+            previous.push('\n');
+        }
+        let current = grid[Line(cursor)][..].iter().map(|cell| cell.c).collect();
+        Some(((cursor - top) as usize, current, previous, grid.display_offset()))
+    }
+
     pub fn try_recent_text(&self, max_lines: usize) -> Option<TerminalTextSnapshot> {
         let term = self.term.try_lock_unfair()?;
         Some(recent_text_from_term(&term, max_lines))
@@ -4541,6 +4555,19 @@ impl Terminal {
     }
 
     /// 获取 SSH 连接配置（仅 SSH 终端）
+    pub fn connection_generation(&self) -> u64 {
+        self.connection_generation
+    }
+
+    pub fn awaiting_manual_retry(&self) -> bool {
+        self.backend.as_ref().is_some_and(|backend| backend.awaiting_manual_retry())
+    }
+
+    pub fn owns_login_prompt(&self) -> bool {
+        self.backend.as_ref().is_some_and(|backend| backend.owns_login_prompt())
+            || self.ssh_credential_request().is_some() || self.ssh_mfa_request().is_some()
+    }
+
     pub fn ssh_config(&self) -> Option<&SshTerminalConfig> {
         self.ssh_config.as_ref()
     }

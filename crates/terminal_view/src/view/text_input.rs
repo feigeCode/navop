@@ -109,23 +109,33 @@ impl TerminalView {
             return;
         }
         self.write_input_to_terminal(&data, cx);
-        self.broadcast_user_input(&data, cx);
+        if !self.sensitive_input() {
+            self.broadcast_user_input(&data, cx);
+        }
     }
 
     pub(super) fn write_broadcast_input(&mut self, data: Vec<u8>, cx: &mut Context<Self>) {
+        if self.sensitive_input() { return; }
         if !self.is_live_ssh_terminal(cx) {
             return;
         }
         self.write_input_to_terminal(&data, cx);
     }
 
+    pub(super) fn sensitive_input(&self) -> bool {
+        self.credential_capture.is_some() || self.keychain_prompt.sensitive
+            || self.keychain_prompt.active_prompt.is_some()
+    }
+
     pub(super) fn write_input_to_terminal(&mut self, data: &[u8], cx: &mut Context<Self>) {
         if !self.accepts_live_terminal_input(cx) {
             return;
         }
+        self.keychain_prompt.manual_input(data);
+        self.dismiss_keychain_prompt(cx);
         // issue #570：没有 shell 集成的设备只能靠键入内容补历史。这里先记住
         // 候选行，等终端把同一行回显出来再入库（见 handle_terminal_event）。
-        if one_core::settings::AppSettings::global(cx).terminal_record_typed_history {
+        if !self.sensitive_input() && one_core::settings::AppSettings::global(cx).terminal_record_typed_history {
             let buffer = self.typed_history_pending.take().unwrap_or_default();
             let (buffer, submitted) = typed_history_line_after_input(&buffer, data);
             self.typed_history_pending = (!buffer.is_empty()).then_some(buffer);
@@ -238,6 +248,10 @@ impl TerminalView {
             return;
         }
 
+        if self.handle_keychain_key(event, _window, cx) {
+            return;
+        }
+
         // 断开状态下 Enter 直接触发重连（提示已写入终端网格）。
         if self.try_reconnect_on_enter(&event.keystroke, _window, cx) {
             return;
@@ -294,15 +308,6 @@ impl TerminalView {
 
         let modifiers = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
-        tracing::debug!(
-            target: "terminal.history_prompt",
-            reason = "key_event",
-            key,
-            modifiers = ?modifiers,
-            shell_mode = ?mode,
-            "terminal key event"
-        );
-
         // 历史命令搜索浮层：走快捷键配置（默认 ctrl-alt-r，不与 shell 原生 Ctrl+R 冲突；
         // 用户可在快捷键设置里改成 Ctrl+R 或其它任意按键，也可以清空禁用）。
         let history_search_shortcuts = shortcuts_for(

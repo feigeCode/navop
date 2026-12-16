@@ -14,7 +14,72 @@ pub struct CredentialRepository {
     pub(crate) conn: SqliteConnection,
 }
 
+/// Picker metadata only. Never retain password sends or key material in the UI.
+#[derive(Clone, Default)]
+pub struct LoginCandidate {
+    pub id: i64,
+    pub name: String,
+    pub username: Option<String>,
+    pub has_password: bool,
+    pub username_rule: String,
+    pub password_rule: String,
+    pub updated_at: i64,
+}
+
 impl CredentialRepository {
+    pub fn login_candidates(&self) -> Result<Vec<LoginCandidate>> {
+        let rows = self.conn.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, username, COALESCE(password != '', 0), updated_at, ssh_expect
+                 FROM credential_entries",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    LoginCandidate {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        username: row.get(2)?,
+                        has_password: row.get(3)?,
+                        updated_at: row.get(4)?,
+                        ..Default::default()
+                    },
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        rows.into_iter()
+            .map(|(mut item, encrypted)| {
+                let rules = decrypt_ssh_expect(encrypted)?;
+                item.username_rule = rules.username.expect;
+                item.password_rule = rules.password.expect;
+                if !rules.username.send.trim().is_empty() {
+                    item.username = Some(rules.username.send);
+                }
+                item.has_password |= !rules.password.send.is_empty();
+                Ok(item)
+            })
+            .collect()
+    }
+
+    pub fn login_password(&self, item: &LoginCandidate) -> Result<Option<String>> {
+        let row = self.conn.with_connection(|conn| {
+            Ok(conn.query_row(
+                "SELECT password, ssh_expect FROM credential_entries WHERE id = ?1 AND updated_at = ?2",
+                [item.id, item.updated_at],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+            ).optional()?)
+        })?;
+        let Some((password, encrypted)) = row else {
+            return Ok(None);
+        };
+        let send = decrypt_ssh_expect(encrypted)?.password.send;
+        if !send.is_empty() {
+            return Ok(Some(send));
+        }
+        decrypt_secret(password)
+    }
+
     pub fn new(conn: SqliteConnection) -> Self {
         Self { conn }
     }

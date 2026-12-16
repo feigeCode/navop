@@ -105,6 +105,10 @@ impl SessionPasswordExpect {
     }
 
     /// 是否需要对输出做观察（未启用时调用方可以跳过解码）。
+    pub(crate) fn is_armed(&self) -> bool {
+        self.armed_until.is_some_and(|until| Instant::now() < until)
+    }
+
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled
     }
@@ -322,10 +326,12 @@ mod tests {
                 .observe("alice@host:~$ su - root\r\nPass", now)
                 .is_none()
         );
+        assert!(expect.is_armed());
         let payload = expect
             .observe("word:", now + Duration::from_millis(120))
             .expect("su prompt answered");
         assert_eq!(fill_text(&payload), "root-pass");
+        assert!(expect.is_armed());
     }
 
     #[test]
@@ -475,6 +481,7 @@ mod tests {
             .observe("Password: ", now + Duration::from_millis(100))
             .expect("prompt answered");
         assert_eq!(fill_text(&payload), "root-pass");
+        assert!(expect.is_armed());
     }
 
     #[test]

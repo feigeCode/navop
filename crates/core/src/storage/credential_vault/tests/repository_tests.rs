@@ -173,6 +173,38 @@ fn repository_rejects_ciphertext_encrypted_with_another_master_key() {
 }
 
 #[test]
+fn login_candidates_use_expect_overrides_and_reject_stale_password_requests() {
+    let _guard = crypto_guard();
+    crypto::set_master_key_for_session("picker-test-key").unwrap();
+    let (_temp, connection, repository) = test_repository();
+    let mut credential = CredentialEntry::new("Example");
+    credential.username = Some("other".into());
+    credential.ssh_expect.username.expect = "login:".into();
+    credential.ssh_expect.username.send = "alice".into();
+    credential.ssh_expect.password.send = "test-only".into();
+    let id = repository.insert(&mut credential).unwrap();
+    let item = repository.login_candidates().unwrap().pop().unwrap();
+    assert_eq!(item.username.as_deref(), Some("alice"));
+    assert_eq!(item.username_rule, "login:");
+    assert!(item.has_password);
+    assert_eq!(
+        repository.login_password(&item).unwrap().as_deref(),
+        Some("test-only")
+    );
+    connection
+        .with_connection(|conn| {
+            conn.execute(
+                "UPDATE credential_entries SET updated_at = updated_at + 1 WHERE id = ?1",
+                [id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(repository.login_password(&item).unwrap().is_none());
+    crypto::clear_master_key();
+}
+
+#[test]
 fn repository_summary_reads_capabilities_while_vault_is_locked() {
     let _guard = crypto_guard();
     crypto::set_master_key_for_session("credential-vault-summary-key")
