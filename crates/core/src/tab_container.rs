@@ -49,6 +49,17 @@ const TAB_CHAR_WIDTH_BUDGET: f32 = 12.0;
 /// 标签中除标题外的固定 UI 预算：序号 + 图标 + 状态标 + 关闭按钮 +
 /// gap_2 间距 + px_3 内边距。宽裕估算，确保上限不误伤正常标题。
 const TAB_CHROME_BUDGET: f32 = 160.0;
+/// 每个运行中标签的图标底色采用稳定哈希，保证同一窗口切换前后颜色一致。
+const TAB_IDENTITY_COLOR_SEED: u32 = 0x811c_9dc5;
+const TAB_IDENTITY_COLOR_PRIME: u32 = 0x0100_0193;
+const TAB_ICON_BADGE_SIZE: Pixels = px(20.0);
+const TAB_ICON_BADGE_RADIUS: Pixels = px(4.0);
+const TAB_ICON_ACTIVE_BG_OPACITY: f32 = 0.28;
+const TAB_ICON_INACTIVE_BG_OPACITY: f32 = 0.12;
+const TAB_ICON_ACTIVE_BORDER_OPACITY: f32 = 0.75;
+const TAB_ICON_INACTIVE_BORDER_OPACITY: f32 = 0.32;
+
+type TabIdentityPalette = [gpui::Hsla; 6];
 
 #[derive(Clone, Copy)]
 struct TitlebarPlatform {
@@ -117,6 +128,64 @@ fn render_tab_title(title: SharedString, text_color: gpui::Hsla) -> AnyElement {
         .text_color(text_color)
         .text_ellipsis()
         .child(title)
+        .into_any_element()
+}
+
+fn tab_identity_color_index(tab_id: &str, palette_len: usize) -> usize {
+    if palette_len == 0 {
+        return 0;
+    }
+    let mut hash = TAB_IDENTITY_COLOR_SEED;
+    for byte in tab_id.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(TAB_IDENTITY_COLOR_PRIME);
+    }
+    hash as usize % palette_len
+}
+
+fn tab_identity_palette(theme: &gpui_component::Theme) -> TabIdentityPalette {
+    [
+        theme.blue,
+        theme.cyan,
+        theme.green,
+        theme.yellow,
+        theme.magenta,
+        theme.red,
+    ]
+}
+
+fn tab_identity_color(palette: &TabIdentityPalette, tab_id: &str) -> gpui::Hsla {
+    palette[tab_identity_color_index(tab_id, palette.len())]
+}
+
+/// 给运行中的标签图标加一层稳定的主题色底片，当前标签再增强一档。
+/// 这样多窗口/多标签时即使图标本身相同，也能一眼区分并定位当前所在标签。
+fn render_tab_icon(
+    icon: Icon,
+    tab_id: &str,
+    is_active: bool,
+    palette: &TabIdentityPalette,
+) -> AnyElement {
+    let accent = tab_identity_color(palette, tab_id);
+    div()
+        .flex_shrink_0()
+        .size(TAB_ICON_BADGE_SIZE)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(TAB_ICON_BADGE_RADIUS)
+        .bg(accent.opacity(if is_active {
+            TAB_ICON_ACTIVE_BG_OPACITY
+        } else {
+            TAB_ICON_INACTIVE_BG_OPACITY
+        }))
+        .border_1()
+        .border_color(accent.opacity(if is_active {
+            TAB_ICON_ACTIVE_BORDER_OPACITY
+        } else {
+            TAB_ICON_INACTIVE_BORDER_OPACITY
+        }))
+        .child(icon)
         .into_any_element()
 }
 
@@ -4524,6 +4593,7 @@ impl TabContainer {
         let view = cx.entity();
 
         let theme = cx.theme();
+        let tab_identity_palette = tab_identity_palette(theme);
         let bg_color = self.tab_bar_bg_color.unwrap_or(theme.tab_bar);
         let border_color = self.tab_bar_border_color.unwrap_or(theme.border);
         let active_tab_color = self.active_tab_bg_color.unwrap_or(theme.background);
@@ -5107,7 +5177,12 @@ impl TabContainer {
                             })
                             .child(render_tab_display_number(display_number, tab_text_color))
                             .when_some(icon, |el, icon| {
-                                el.child(div().flex_shrink_0().flex().items_center().child(icon))
+                                el.child(render_tab_icon(
+                                    icon,
+                                    tab_id.as_ref(),
+                                    is_active,
+                                    &tab_identity_palette,
+                                ))
                             })
                             .child(render_connection_status_badges(
                                 connection_status,
@@ -7733,5 +7808,31 @@ mod tests {
             vec!["first".to_string()],
             regular_tab_ids(&container, &mut cx)
         );
+    }
+
+    #[test]
+    fn tab_identity_color_is_stable_and_distinguishes_six_common_window_tabs() {
+        let ids = [
+            "terminal-6",
+            "terminal-3",
+            "terminal-2",
+            "terminal-1",
+            "terminal-15",
+            "terminal-7",
+        ];
+        let colors: Vec<_> = ids
+            .iter()
+            .map(|id| tab_identity_color_index(id, 6))
+            .collect();
+        let unique: HashSet<_> = colors.iter().copied().collect();
+
+        assert_eq!(6, unique.len(), "六个标签应命中六个不同色阶");
+        for id in ids {
+            assert_eq!(
+                tab_identity_color_index(id, 6),
+                tab_identity_color_index(id, 6),
+                "同一个窗口的图标标识色在重排/切换后必须保持不变"
+            );
+        }
     }
 }
