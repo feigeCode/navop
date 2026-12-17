@@ -11,7 +11,11 @@ use crate::tab_actions::{
 };
 use crate::tab_navigation::{ActiveTabSlot, tab_number_target};
 use crate::tab_switcher::{TabSwitcherEntry, open_tab_switcher_dialog};
-use gpui::KeyBinding;
+#[path = "terminal_status.rs"]
+mod terminal_status;
+pub use terminal_status::CommandPhase;
+use terminal_status::TerminalStatus;
+use gpui::{Animation, AnimationExt, KeyBinding};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Bounds, Context, Decorations, Div, Element,
@@ -442,6 +446,7 @@ pub enum TabContentEvent {
     ContentChanged,
     /// Tab emitted an explicit user-facing attention notification (e.g. OSC 9 / 777 / BEL).
     Attention(TabAttention),
+    Command(EntityId, CommandPhase),
     /// Update the source identifier used to associate this content with its owner.
     SourceChanged { from: SharedString },
     /// Ask the owning container to close this content through its normal
@@ -456,6 +461,7 @@ impl std::fmt::Debug for TabContentEvent {
         match self {
             Self::StateChanged => formatter.write_str("StateChanged"),
             Self::ContentChanged => formatter.write_str("ContentChanged"),
+            Self::Command(_, phase) => formatter.debug_tuple("Command").field(phase).finish(),
             Self::Attention(attention) => {
                 formatter.debug_tuple("Attention").field(attention).finish()
             }
@@ -1435,6 +1441,7 @@ pub struct TabContainer {
     tab_bar_scroll_handle: ScrollHandle,
     closing_tabs: HashSet<SharedString>,
     activity_tabs: HashSet<String>,
+    command_tabs: HashMap<String, TerminalStatus>,
     attention_tabs: HashMap<String, TabAttention>,
     tab_content_subscriptions: Vec<Subscription>,
     renaming_tab_id: Option<SharedString>,
@@ -1509,6 +1516,7 @@ impl TabContainer {
             tab_bar_scroll_handle: ScrollHandle::new(),
             closing_tabs: HashSet::new(),
             activity_tabs: HashSet::new(),
+            command_tabs: HashMap::new(),
             attention_tabs: HashMap::new(),
             tab_content_subscriptions: Vec::new(),
             renaming_tab_id: None,
@@ -2117,6 +2125,18 @@ impl TabContainer {
                     cx.notify();
                 }
             }
+            TabContentEvent::Command(pane, phase) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.content().content_id(cx) == content_id) {
+                    let id = self.tabs[index].id().to_string();
+                    let active = self.regular_tab_is_active(index) && window.is_window_active();
+                    if matches!(phase, CommandPhase::Started) {
+                        self.attention_tabs.remove(&id);
+                        self.activity_tabs.remove(&id);
+                    }
+                    self.command_tabs.entry(id).or_default().update(*pane, *phase, active);
+                    cx.notify();
+                }
+            }
             TabContentEvent::Attention(attention) => {
                 self.handle_content_attention(content_id, attention.clone(), window, cx);
             }
@@ -2187,6 +2207,11 @@ impl TabContainer {
         let window_is_active = window.is_window_active();
 
         if !tab_is_active {
+            if attention.kind == TabAttentionKind::Info
+                && self.attention_tabs.get(&tab_id).is_some_and(|old| old.kind == TabAttentionKind::Approval)
+            {
+                return;
+            }
             self.attention_tabs
                 .insert(tab_id.clone(), attention.clone());
             cx.notify();
@@ -2445,6 +2470,7 @@ impl TabContainer {
             self.tabs.remove(index);
             self.closing_tabs.remove(&removed_tab_id);
             clear_tab_activity(&mut self.activity_tabs, removed_tab_id.as_ref());
+            self.command_tabs.remove(removed_tab_id.as_ref());
             self.attention_tabs.remove(removed_tab_id.as_ref());
 
             let mut activated_regular = None;
@@ -2478,6 +2504,7 @@ impl TabContainer {
                 let new_tab_id = new_tab.id().to_string();
                 clear_tab_activity(&mut self.activity_tabs, &new_tab_id);
                 self.attention_tabs.remove(&new_tab_id);
+                if let Some(status) = self.command_tabs.get_mut(&new_tab_id) { status.exit = None; }
                 activated_regular = Some((self.active_index, new_tab_id));
             }
 
@@ -2992,6 +3019,7 @@ impl TabContainer {
             let tab_id = new_tab.id().to_string();
             clear_tab_activity(&mut self.activity_tabs, &tab_id);
             self.attention_tabs.remove(&tab_id);
+            if let Some(status) = self.command_tabs.get_mut(&tab_id) { status.exit = None; }
 
             cx.emit(TabContainerEvent::TabActivated { index, id: tab_id });
             if switching_content {
@@ -3288,6 +3316,7 @@ impl TabContainer {
     ) {
         self.tabs.clear();
         self.activity_tabs.clear();
+        self.command_tabs.clear();
         self.attention_tabs.clear();
 
         for tab_state in &state.tabs {
@@ -3366,6 +3395,7 @@ impl TabContainer {
         let was_active = self.regular_tab_is_active(index);
         let tab = self.tabs.remove(index);
         clear_tab_activity(&mut self.activity_tabs, tab.id().as_ref());
+        self.command_tabs.remove(tab.id().as_ref());
         self.attention_tabs.remove(tab.id().as_ref());
 
         if self.tabs.is_empty() {
@@ -4611,11 +4641,11 @@ impl TabContainer {
             .tab_close_button_color
             .unwrap_or(theme.muted_foreground);
         let close_btn_hover_color = theme.secondary_hover;
-        // 标签状态配色：仅任务完成使用绿色，任务进行中（后台输出）使用蓝色，待审批使用橙黄色，普通提醒使用主题强调色
-        let activity_color = theme.info;
-        let attention_approval_color = theme.warning;
-        let attention_completed_color = theme.success;
-        let attention_info_color = theme.accent;
+        use crate::settings::TabLight;
+        let settings = cx.try_global::<AppSettings>();
+        let lights_enabled = settings.is_none_or(|s| s.tab_lights_enabled);
+        let [running, approval, completed, failed, activity, info] =
+            TabLight::ALL.map(|kind| kind.color(settings, theme));
         // 外壳可以覆盖非活动页签描边；没覆盖时沿用主题边框的淡描边。
         let inactive_tab_border_color = self
             .inactive_tab_border_color
@@ -4941,6 +4971,19 @@ impl TabContainer {
                         };
                         let has_activity =
                             !is_active && tab_attention.is_none() && self.activity_tabs.contains(tab_id.as_ref());
+                        let status = self.command_tabs.get(tab_id.as_ref());
+                        let elapsed = status.and_then(TerminalStatus::elapsed);
+                        let exit = status.and_then(|status| status.exit).filter(|_| !is_active);
+                        let dot = match tab_attention.as_ref().map(|a| a.kind) {
+                            _ if !lights_enabled => None,
+                            Some(TabAttentionKind::Approval) => Some((approval, false)),
+                            Some(TabAttentionKind::Completed) => Some((completed, false)),
+                            Some(TabAttentionKind::Info) => Some((info, false)),
+                            None if elapsed.is_some() => Some((running, true)),
+                            None if exit == Some(0) => Some((completed, false)),
+                            None if exit.is_some() => Some((failed, false)),
+                            None => has_activity.then_some((activity, false)),
+                        };
                         let display_number =
                             tab_display_number(ActiveTabSlot::Regular(idx), pinned_tab_count);
                         let rename_input_for_tab = self
@@ -4962,6 +5005,8 @@ impl TabContainer {
                                     SharedString::from(format!("{tooltip_base}\n{summary}"))
                                 }
                             }
+                            None if elapsed.is_some() => format!("{tooltip_base} · ▶ {}s", elapsed.unwrap_or_default()).into(),
+                            None if exit.is_some() => format!("{tooltip_base} · Exit {}", exit.unwrap_or_default()).into(),
                             None => tooltip_base,
                         };
                         let show_title_tooltip = tab_shows_title_tooltip(
@@ -5000,22 +5045,8 @@ impl TabContainer {
                                     .border_color(active_tab_border_color)
                             })
                             .when(!is_active, |el| {
-                                let status_tint = tab_attention
-                                    .as_ref()
-                                    .map(|attention| match attention.kind {
-                                        TabAttentionKind::Approval => attention_approval_color,
-                                        TabAttentionKind::Completed => attention_completed_color,
-                                        TabAttentionKind::Info => attention_info_color,
-                                    })
-                                    .or_else(|| has_activity.then_some(activity_color));
-                                if let Some(tint) = status_tint {
-                                    el.bg(tint.opacity(0.16))
-                                        .border_color(tint.opacity(0.65))
-                                        .hover(move |style| style.bg(tint.opacity(0.24)))
-                                } else {
-                                    el.hover(move |style| style.bg(hover_tab_color))
-                                        .bg(inactive_tab_color)
-                                }
+                                el.hover(move |style| style.bg(hover_tab_color))
+                                    .bg(inactive_tab_color)
                             })
                             .text_color(tab_text_color)
                             .when(show_title_tooltip, |el| {
@@ -5023,34 +5054,18 @@ impl TabContainer {
                                     Tooltip::new(tooltip_text.clone()).build(window, cx)
                                 })
                             })
-                            .when_some(tab_attention, |el, attention| {
-                                let dot_color = match attention.kind {
-                                    TabAttentionKind::Approval => attention_approval_color,
-                                    TabAttentionKind::Completed => attention_completed_color,
-                                    TabAttentionKind::Info => attention_info_color,
-                                };
-                                el.child(
-                                    div()
-                                        .id(SharedString::from(format!("tab-attention-{idx}")))
-                                        .absolute()
-                                        .top(px(4.0))
-                                        .left(px(5.0))
-                                        .size(px(8.0))
-                                        .rounded_full()
-                                        .bg(dot_color),
-                                )
-                            })
-                            .when(has_activity, |el| {
-                                el.child(
-                                    div()
-                                        .id(SharedString::from(format!("tab-activity-{idx}")))
-                                        .absolute()
-                                        .top(px(5.0))
-                                        .left(px(6.0))
-                                        .size(px(7.0))
-                                        .rounded_full()
-                                        .bg(activity_color),
-                                )
+                            .when_some(dot, |el, (color, pulse)| {
+                                let indicator = div().absolute().top(px(5.0)).left(px(6.0))
+                                    .size(px(8.0)).rounded_full();
+                                if pulse {
+                                    el.child(indicator.bg(color).with_animation(
+                                        SharedString::from(format!("tab-pulse-{tab_id}")),
+                                        Animation::new(std::time::Duration::from_secs(3)).repeat(),
+                                        |dot, delta| dot.opacity(0.7 + 0.3 * (delta * std::f32::consts::TAU).cos()),
+                                    ))
+                                } else {
+                                    el.child(indicator.bg(color))
+                                }
                             })
                             .map(|el| {
                                 el.cursor_grab()

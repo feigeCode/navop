@@ -55,7 +55,52 @@ pub fn render(
         .child(render_opacity(options, &state, cx))
         .child(render_palette(cx))
         .child(render_accent(&state, cx))
+        .child(render_tab_lights(&state, cx))
         .into_any_element()
+}
+
+fn render_tab_lights(state: &Entity<AppearanceSettingsState>, cx: &App) -> impl IntoElement {
+    let enabled = AppSettings::global(cx).tab_lights_enabled;
+    let pickers = &state.read(cx).light_pickers;
+    v_flex()
+        .gap_3()
+        .w_full()
+        .child(
+            h_flex()
+                .justify_between()
+                .child(t!("Settings.General.Appearance.tab_lights"))
+                .child(Switch::new("tab-lights-enabled").checked(enabled).on_click(
+                    |checked, _, cx| {
+                        AppSettings::update_and_save(cx, |s| s.tab_lights_enabled = *checked);
+                        cx.refresh_windows();
+                    },
+                )),
+        )
+        .when(enabled, |section| {
+            section
+                .child(h_flex().flex_wrap().gap_3().children(pickers.iter().map(
+                    |(kind, picker)| {
+                        let label = format!("Settings.General.Appearance.tab_light_{}", kind.key());
+                        h_flex()
+                            .gap_2()
+                            .text_sm()
+                            .child(t!(&label).to_string())
+                            .child(ColorPicker::new(picker).small())
+                    },
+                )))
+                .child(
+                    h_flex().child(
+                        Button::new("tab-lights-reset")
+                            .small()
+                            .ghost()
+                            .label(t!("Settings.General.Appearance.tab_light_reset"))
+                            .on_click(|_, _, cx| {
+                                AppSettings::update_and_save(cx, |s| s.tab_light_colors.clear());
+                                cx.refresh_windows();
+                            }),
+                    ),
+                )
+        })
 }
 
 fn render_layout(cx: &App) -> impl IntoElement {

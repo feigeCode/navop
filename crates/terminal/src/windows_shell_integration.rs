@@ -15,6 +15,30 @@ function global:__NavopWriteOsc([string] $Payload) {
 }
 
 function global:prompt {
+    $succeeded = $?
+    if ($global:__NavopCommandPending) {
+        $global:__NavopCommandPending = $false
+        $result = if ($succeeded) { 0 } else { 1 }
+        if (-not $succeeded -and $global:LASTEXITCODE -and
+            $global:LASTEXITCODE -ne $global:__NavopPreviousExit) {
+            $result = $global:LASTEXITCODE
+        }
+        __NavopWriteOsc "133;D;$result"
+    }
+
+    # Preserve PSReadLine's editing and history policy. Never emit command text.
+    if (-not $global:__NavopReadLine -and $function:PSConsoleHostReadLine) {
+        $global:__NavopReadLine = $function:PSConsoleHostReadLine
+        function global:PSConsoleHostReadLine {
+            $line = & $global:__NavopReadLine @args
+            if (-not [string]::IsNullOrWhiteSpace($line)) {
+                $global:__NavopPreviousExit = $global:LASTEXITCODE
+                $global:__NavopCommandPending = $true
+                __NavopWriteOsc '133;C'
+            }
+            return $line
+        }
+    }
     $path = (Get-Location).Path.Replace('\', '/')
     __NavopWriteOsc "7;file://localhost/$path"
     __NavopWriteOsc '133;A'
@@ -143,6 +167,8 @@ mod tests {
     fn powershell_script_emits_current_directory_osc_event() {
         let script = powershell_integration_script();
 
+        assert!(script.contains("133;C"));
+        assert!(script.contains("133;D;$result"));
         assert!(script.contains("Get-Location"));
         assert!(script.contains("file://localhost/"));
         assert!(script.contains("[char]27"));

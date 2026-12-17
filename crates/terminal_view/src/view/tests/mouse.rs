@@ -356,7 +356,8 @@ fn playback_sgr_mode_never_defers_local_left_button_selection() {
 #[test]
 fn link_click_is_platform_modifier_with_left_button() {
     let platform = Modifiers {
-        platform: true,
+        platform: cfg!(target_os = "macos"),
+        control: !cfg!(target_os = "macos"),
         ..Default::default()
     };
 

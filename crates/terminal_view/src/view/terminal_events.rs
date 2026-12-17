@@ -3,6 +3,7 @@ use super::credential_capture::{
     sanitize_notice_text, should_emit_connecting_notice,
 };
 use super::*;
+use one_core::tab_container::CommandPhase;
 
 impl TerminalView {
     /// 回显确认（issue #570）：终端把同一行文本回显出来，才算这条命令真的被提交。
@@ -35,18 +36,31 @@ impl TerminalView {
     ) {
         match event {
             TerminalModelEvent::InputStart => {
+                self.approval_notice = Default::default();
+                if self.local_command_running {
+                    cx.emit(TabContentEvent::Command(cx.entity_id(), CommandPhase::Idle));
+                }
                 self.shell_prompt_input_active = true;
                 self.local_command_running = false;
             }
             TerminalModelEvent::PromptStart => {
+                if self.local_command_running {
+                    cx.emit(TabContentEvent::Command(cx.entity_id(), CommandPhase::Idle));
+                }
                 self.shell_prompt_input_active = false;
                 self.local_command_running = false;
             }
             TerminalModelEvent::CommandStart => {
                 self.shell_prompt_input_active = false;
                 self.local_command_running = true;
+                cx.emit(TabContentEvent::Command(cx.entity_id(), CommandPhase::Started));
+            }
+            TerminalModelEvent::CommandFinished(code) => {
+                self.local_command_running = false;
+                cx.emit(TabContentEvent::Command(cx.entity_id(), CommandPhase::Finished(*code)));
             }
             TerminalModelEvent::ChildExit(_) => {
+                cx.emit(TabContentEvent::Command(cx.entity_id(), CommandPhase::Idle));
                 self.shell_prompt_input_active = false;
                 self.local_command_running = false;
             }
@@ -63,6 +77,7 @@ impl TerminalView {
                 self.sync_recording_ticker(cx);
                 self.sync_credential_capture(cx);
                 self.sync_keychain_prompt(cx);
+                self.schedule_approval_scan(cx);
                 self.ensure_ssh_tool_panels(window, cx);
                 self.sync_zmodem_background_task(None, cx);
                 self.focus_terminal_after_connect_if_ready(window, cx);
@@ -129,6 +144,7 @@ impl TerminalView {
             }
             TerminalModelEvent::PromptStart
             | TerminalModelEvent::InputStart
+            | TerminalModelEvent::CommandFinished(_)
             | TerminalModelEvent::CommandStart => {
                 cx.notify();
             }
@@ -143,7 +159,13 @@ impl TerminalView {
                     notification.title.clone(),
                     notification.body.clone(),
                 );
-                cx.emit(TabContentEvent::Attention(attention));
+                if attention.kind != one_core::tab_container::TabAttentionKind::Info {
+                    // A long-lived interactive CLI has paused or finished its turn.
+                    cx.emit(TabContentEvent::Command(cx.entity_id(), CommandPhase::Idle));
+                }
+                if self.approval_notice.accept_native(&attention) {
+                    cx.emit(TabContentEvent::Attention(attention));
+                }
             }
             TerminalModelEvent::ChildExit(_) => {
                 cx.notify();
@@ -260,6 +282,9 @@ impl TerminalView {
             Some(request) => {
                 let capture = CredentialCapture::for_request(request);
                 self.inject_capture_prompt(&capture, cx);
+                self.dismiss_history_prompt();
+                self.typed_history_pending = None;
+                self.typed_history_awaiting = None;
                 self.credential_capture = Some(capture);
             }
             None => {
