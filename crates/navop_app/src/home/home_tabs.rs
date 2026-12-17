@@ -299,13 +299,15 @@ impl HomePage {
 
     #[cfg(feature = "shell")]
     pub(crate) fn add_monitor_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_monitor_tab_connections(cx);
         let tabs = self.active_tab_container(cx);
-        let connections = self.connections.clone();
+        let home = cx.entity();
         window.defer(cx, move |window, cx| {
             tabs.update(cx, |tabs, cx| {
                 tabs.activate_or_add_tab_lazy(
                     "monitor",
                     |window, cx| {
+                        let connections = home.read(cx).connections.clone();
                         let view = cx.new(|cx| MonitorTab::new(connections, window, cx));
                         view.update(cx, |view, cx| view.restart_sampling(cx));
                         TabItem::new("monitor", "home", view)
@@ -314,6 +316,25 @@ impl HomePage {
                     cx,
                 );
             });
+        });
+    }
+
+    /// 连接列表异步加载或增删改后，把最新主机同步给已打开的监控页。
+    #[cfg(feature = "shell")]
+    pub(crate) fn sync_monitor_tab_connections(&self, cx: &mut Context<Self>) {
+        let tab_container = self.active_tab_container(cx);
+        let monitor = tab_container
+            .read(cx)
+            .tabs()
+            .iter()
+            .find(|tab| tab.id() == "monitor")
+            .and_then(|tab| tab.content().view().downcast::<MonitorTab>().ok());
+        let Some(monitor) = monitor else {
+            return;
+        };
+        let connections = self.connections.clone();
+        monitor.update(cx, |monitor, cx| {
+            monitor.set_connections(connections, cx);
         });
     }
 

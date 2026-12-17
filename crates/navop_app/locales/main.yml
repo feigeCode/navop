@@ -211,6 +211,14 @@ Monitor:
     en: When on, this host is sampled on the Monitor page and in the connection list on the Home page
     zh-CN: 开启后，监控页与首页连接列表都会采集这台主机的资源占用
     zh-HK: 開啟後，監控頁與首頁連線清單都會採集這台主機的資源佔用
+  open_ssh_tooltip:
+    en: Double-click to open SSH
+    zh-CN: 双击打开 SSH
+    zh-HK: 雙擊開啟 SSH
+  resize_card_tooltip:
+    en: Drag the bottom edge to resize this host card
+    zh-CN: 拖动底部边缘调整卡片高度
+    zh-HK: 拖曳底部邊緣調整卡片高度
   enabled_summary:
     en: "%{enabled}/%{total} monitored"
     zh-CN: 已开启 %{enabled}/%{total}
@@ -3337,9 +3345,9 @@ Settings:
         zh-CN: 默认启动页
         zh-HK: 預設啟動頁
       default_page_desc:
-        en: AI Workbench is pinned at startup only when selected; otherwise it opens from the sidebar
-        zh-CN: 仅选择 AI 工作台时启动并固定显示；选择首页时可从侧边栏打开
-        zh-HK: 僅選擇 AI 工作台時啟動並固定顯示；選擇首頁時可從側邊欄開啟
+        en: Choose which page opens at startup. Select Monitor to see host status immediately; Home and AI Workbench stay available from the sidebar.
+        zh-CN: 选择软件启动时打开的页面；选择监控页可直接查看各主机运行状态，首页和 AI 工作台仍可从侧边栏打开
+        zh-HK: 選擇軟體啟動時開啟的頁面；選擇監控頁可直接檢視各主機執行狀態，首頁和 AI 工作台仍可從側邊欄開啟
       default_page_home:
         en: Home
         zh-CN: 首页
@@ -3348,6 +3356,10 @@ Settings:
         en: AI Workbench
         zh-CN: AI 工作台
         zh-HK: AI 工作台
+      default_page_monitor:
+        en: Monitor
+        zh-CN: 监控
+        zh-HK: 監控
       require_master_key:
         en: Require master key on startup
         zh-CN: 启动时要求输入主密钥
