@@ -2034,13 +2034,28 @@ impl NavopApp {
                 });
             });
         }
-        if settings.startup_default_page == StartupDefaultPage::AiWorkbench {
-            let home_for_ai_workbench = home_page.clone();
-            window.defer(cx, move |window, cx| {
-                home_for_ai_workbench.update(cx, |home, cx| {
-                    home.add_ai_workbench_tab(window, cx);
+        match settings.startup_default_page {
+            StartupDefaultPage::Home => {}
+            StartupDefaultPage::AiWorkbench => {
+                let home_for_ai_workbench = home_page.clone();
+                window.defer(cx, move |window, cx| {
+                    home_for_ai_workbench.update(cx, |home, cx| {
+                        home.add_ai_workbench_tab(window, cx);
+                    });
                 });
-            });
+            }
+            StartupDefaultPage::Monitor =>
+            {
+                #[cfg(feature = "shell")]
+                if crate::product::supports_shell_domain() {
+                    let home_for_monitor = home_page.clone();
+                    window.defer(cx, move |window, cx| {
+                        home_for_monitor.update(cx, |home, cx| {
+                            home.add_monitor_tab(window, cx);
+                        });
+                    });
+                }
+            }
         }
         let appearance_subscription = window.observe_window_appearance(|_, cx| {
             let settings = AppSettings::current(cx);
@@ -2642,6 +2657,8 @@ mod tests {
         assert!(constructor.contains("settings.startup_default_page"));
         assert!(constructor.contains("StartupDefaultPage::AiWorkbench"));
         assert!(constructor.contains("home.add_ai_workbench_tab(window, cx)"));
+        assert!(constructor.contains("StartupDefaultPage::Monitor"));
+        assert!(constructor.contains("home.add_monitor_tab(window, cx)"));
         assert!(!constructor.contains("DefaultAgentChatPanel::new_workbench"));
     }
 

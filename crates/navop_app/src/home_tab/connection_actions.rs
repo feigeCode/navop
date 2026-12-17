@@ -22,21 +22,9 @@ impl HomePage {
         let Some(connection_id) = connection.id else {
             return;
         };
-        if cx.global::<ActiveConnections>().is_active(connection_id) {
-            let name = connection.name;
-            window.open_dialog(cx, move |dialog, _window, _cx| {
-                dialog
-                    .title(t!("Connection.in_use_title").to_string().into_any_element())
-                    .child(
-                        t!("Connection.in_use_cannot_edit", conn_name = name)
-                            .to_string()
-                            .into_any_element(),
-                    )
-                    .alert()
-            });
-            return;
-        }
 
+        // 正在使用的连接也允许编辑：不再用“使用中”直接阻止打开表单；保存后
+        // 由各领域的连接更新流程决定现有会话如何保持或重连。
         // 扩展连接（含历史内置 MQTT）由扩展运行时提供的表单编辑；其余类型统一
         // 走通用连接表单宿主，由各领域包注册的 provider 构建具体表单。
         if matches!(
@@ -408,6 +396,35 @@ mod edit_routing_tests {
         assert!(
             !production.contains("show_ssh_form"),
             "公共主页不再持有 SSH 表单构造"
+        );
+    }
+
+    #[test]
+    fn active_connections_can_still_be_edited() {
+        let source = include_str!("connection_actions.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        let edit_fn = production
+            .split("pub(crate) fn edit_connection(")
+            .nth(1)
+            .expect("edit_connection handler")
+            .split("\n    }\n")
+            .next()
+            .expect("edit_connection body");
+
+        assert!(
+            !edit_fn.contains("ActiveConnections"),
+            "正在使用的连接也必须允许打开编辑表单"
+        );
+        assert!(
+            !edit_fn.contains("in_use_cannot_edit"),
+            "编辑连接不应再弹出使用中禁止编辑的提示"
+        );
+        assert!(
+            edit_fn.contains("app_kit::connection_actions::edit_connection"),
+            "允许编辑后仍应走统一连接表单入口"
         );
     }
 }

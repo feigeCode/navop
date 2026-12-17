@@ -17,8 +17,8 @@ use db::{
     schema_for_new_query,
 };
 use gpui::{
-    App, AppContext, AsyncApp, Context, Entity, ParentElement, PathPromptOptions, Styled,
-    Subscription, Window, div, px,
+    App, AppContext, AsyncApp, ClipboardItem, Context, Entity, ParentElement, PathPromptOptions,
+    Styled, Subscription, Window, div, px,
 };
 use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::DialogButtonProps;
@@ -59,6 +59,7 @@ const TAB_META_TABLE: &str = "table";
 const TAB_META_DATABASE_TYPE: &str = "database_type";
 const TAB_KIND_TABLE_DATA: &str = "table_data";
 const TAB_KIND_VIEW_DATA: &str = "view_data";
+const TAB_KIND_VIEW_DEFINITION: &str = "view_definition";
 const TAB_KIND_TABLE_DESIGNER: &str = "table_designer";
 const TAB_KIND_NAMED_QUERY: &str = "named_query";
 const TAB_KIND_FUNCTION: &str = "function";
@@ -282,6 +283,104 @@ async fn grant_new_database(
     }
 }
 
+struct ViewDefinitionTabOpen {
+    tab_container: Entity<TabContainer>,
+    connection_id: String,
+    database: String,
+    schema: Option<String>,
+    database_type: DatabaseType,
+    execution_history: Entity<ExecutionHistoryPanel>,
+    view: String,
+    materialized: bool,
+    tab_id: String,
+    tab_metadata: HashMap<String, String>,
+}
+
+fn open_view_definition_tab(
+    request: ViewDefinitionTabOpen,
+    sql: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let ViewDefinitionTabOpen {
+        tab_container,
+        connection_id,
+        database,
+        schema,
+        database_type,
+        execution_history,
+        view,
+        materialized: _,
+        tab_id,
+        tab_metadata,
+    } = request;
+    let title = t!("DbTreeEvent.view_definition_title", view = view.as_str()).to_string();
+    let host_tab_container = tab_container.clone();
+    let tab_id_for_item = tab_id.clone();
+    let connection_id_for_item = connection_id.clone();
+    tab_container.update(cx, |container, cx| {
+        container.activate_or_add_tab_lazy(
+            tab_id,
+            move |window, cx| {
+                let sql_editor = cx.new(|cx| {
+                    let editor = SqlEditorTab::new_with_config(
+                        crate::sql_editor_view::SqlEditorTabConfig {
+                            title: title.into(),
+                            connection_id: connection_id.clone(),
+                            available_connection_ids: vec![connection_id.clone()],
+                            database_type,
+                            file_path: None,
+                            new_file_directory: None,
+                            initial_database: Some(database),
+                            initial_schema: schema,
+                            execution_history,
+                            tab_container: host_tab_container,
+                        },
+                        window,
+                        cx,
+                    );
+                    editor.set_sql(sql, window, cx);
+                    editor
+                });
+                TabItem::new(tab_id_for_item, connection_id_for_item, sql_editor)
+                    .with_metadata(tab_metadata)
+            },
+            window,
+            cx,
+        );
+    });
+}
+
+fn show_view_definition_copy_result(
+    result: anyhow::Result<String>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    match result {
+        Ok(sql) => {
+            cx.write_to_clipboard(ClipboardItem::new_string(sql));
+            window.push_notification(
+                Notification::success(t!("DbTreeEvent.view_definition_copied").to_string())
+                    .autohide(true),
+                cx,
+            );
+        }
+        Err(error) => {
+            window.push_notification(
+                Notification::error(
+                    t!(
+                        "DbTreeEvent.load_view_definition_failed",
+                        error = error.to_string()
+                    )
+                    .to_string(),
+                )
+                .autohide(true),
+                cx,
+            );
+        }
+    }
+}
+
 impl DatabaseEventHandler {
     pub(crate) fn new(
         db_tree_view: &Entity<DbTreeView>,
@@ -395,6 +494,23 @@ impl DatabaseEventHandler {
                                 window,
                                 cx,
                             );
+                        }
+                    }
+                    DbTreeViewEvent::ViewDefinition { node_id } => {
+                        if let Some(node) = get_node(&node_id, cx) {
+                            Self::handle_view_definition(
+                                node,
+                                tab_container,
+                                global_state,
+                                execution_history.clone(),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    DbTreeViewEvent::CopyViewDdl { node_id } => {
+                        if let Some(node) = get_node(&node_id, cx) {
+                            Self::handle_copy_view_ddl(node, global_state, window, cx);
                         }
                     }
                     DbTreeViewEvent::OpenFunction { node_id } => {
@@ -1454,6 +1570,125 @@ impl DatabaseEventHandler {
                 cx,
             );
         });
+    }
+
+    fn view_definition_target(node: &DbNode) -> Option<(String, Option<String>, String, bool)> {
+        if !matches!(
+            node.node_type,
+            DbNodeType::View | DbNodeType::MaterializedView
+        ) {
+            return None;
+        }
+        Some((
+            node.get_database_name().unwrap_or_default(),
+            node.get_schema_name(),
+            node.name.clone(),
+            node.node_type == DbNodeType::MaterializedView,
+        ))
+    }
+
+    /// 读取视图定义，并在 SQL 编辑器中打开可查看/复制的 CREATE VIEW 脚本。
+    fn handle_view_definition(
+        node: DbNode,
+        tab_container: Entity<TabContainer>,
+        global_state: GlobalDbState,
+        execution_history: Entity<ExecutionHistoryPanel>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some((database, schema, view, materialized)) = Self::view_definition_target(&node)
+        else {
+            Self::show_error(
+                window,
+                t!("DbTreeEvent.view_definition_unavailable").to_string(),
+                cx,
+            );
+            return;
+        };
+        let tab_id = format!(
+            "view-definition-{}-{}-{}-{}",
+            node.connection_id,
+            database,
+            schema.as_deref().unwrap_or(""),
+            view
+        );
+        let tab_metadata = Self::tab_metadata_for_node(&node, TAB_KIND_VIEW_DEFINITION);
+        let request = ViewDefinitionTabOpen {
+            tab_container,
+            connection_id: node.connection_id,
+            database,
+            schema,
+            database_type: node.database_type,
+            execution_history,
+            view,
+            materialized,
+            tab_id,
+            tab_metadata,
+        };
+        let window_handle = window.window_handle();
+
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let result = global_state
+                .view_definition_direct(
+                    &request.connection_id,
+                    &request.database,
+                    request.schema.clone(),
+                    &request.view,
+                    request.materialized,
+                )
+                .await;
+            let _ = cx.update_window(window_handle, |_entity, window, cx| match result {
+                Ok(sql) => open_view_definition_tab(request, sql, window, cx),
+                Err(error) => {
+                    Self::show_error(
+                        window,
+                        t!(
+                            "DbTreeEvent.load_view_definition_failed",
+                            error = error.to_string()
+                        )
+                        .to_string(),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 读取视图定义并写入剪贴板。
+    fn handle_copy_view_ddl(
+        node: DbNode,
+        global_state: GlobalDbState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some((database, schema, view, materialized)) = Self::view_definition_target(&node)
+        else {
+            Self::show_error(
+                window,
+                t!("DbTreeEvent.view_definition_unavailable").to_string(),
+                cx,
+            );
+            return;
+        };
+        let connection_id = node.connection_id.clone();
+        let window_handle = window.window_handle();
+
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let result = global_state
+                .view_definition_direct(
+                    &connection_id,
+                    &database,
+                    schema,
+                    &view,
+                    materialized,
+                )
+                .await;
+            let _ = cx.update_window(window_handle, |_entity, window, cx| {
+                show_view_definition_copy_result(result, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// 加载函数定义并在 SQL 编辑器中打开可替换脚本
@@ -4837,6 +5072,42 @@ mod tests {
             run_sql_file_target(&node),
             (Some("gzss-pro".to_string()), None)
         );
+    }
+
+    #[test]
+    fn view_definition_target_carries_scope_view_and_materialized_kind() {
+        let view = node_with_metadata(
+            DbNodeType::View,
+            "active_users",
+            &[("database", "app"), ("schema", "public")],
+        );
+        assert_eq!(
+            DatabaseEventHandler::view_definition_target(&view),
+            Some((
+                "app".to_string(),
+                Some("public".to_string()),
+                "active_users".to_string(),
+                false,
+            ))
+        );
+
+        let materialized = node_with_metadata(
+            DbNodeType::MaterializedView,
+            "daily_totals",
+            &[("database", "app"), ("schema", "public")],
+        );
+        assert_eq!(
+            DatabaseEventHandler::view_definition_target(&materialized),
+            Some((
+                "app".to_string(),
+                Some("public".to_string()),
+                "daily_totals".to_string(),
+                true,
+            ))
+        );
+
+        let table = node_with_metadata(DbNodeType::Table, "users", &[]);
+        assert_eq!(None, DatabaseEventHandler::view_definition_target(&table));
     }
 
     #[test]

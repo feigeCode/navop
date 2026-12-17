@@ -1294,6 +1294,14 @@ View:
     en: View Data
     zh-CN: 查看视图数据
     zh-HK: 檢視視圖資料
+  view_definition:
+    en: View Definition
+    zh-CN: 查看定义
+    zh-HK: 檢視定義
+  copy_ddl:
+    en: Copy DDL
+    zh-CN: 复制 DDL
+    zh-HK: 複製 DDL
   delete_view:
     en: Delete View
     zh-CN: 删除视图
@@ -1530,10 +1538,6 @@ Query:
     en: "Failed to generate DDL: %{error}"
     zh-CN: "生成 DDL 失败: %{error}"
     zh-HK: "產生 DDL 失敗: %{error}"
-  object_details_view_ddl_unavailable:
-    en: Views have no CREATE TABLE DDL; the columns above come from the metadata.
-    zh-CN: 视图没有建表 DDL，上面的列信息来自元数据。
-    zh-HK: 檢視表沒有建表 DDL，上面的欄位資訊來自中繼資料。
   no_hover_details_at_cursor:
     en: No database object details at the cursor
     zh-CN: 光标处没有可查看的数据库对象详情
@@ -2219,6 +2223,22 @@ DbTreeEvent:
     en: "Failed to load procedure: %{error}"
     zh-CN: "加载存储过程失败：%{error}"
     zh-HK: "載入預存程序失敗：%{error}"
+  view_definition_title:
+    en: "%{view} - View"
+    zh-CN: "%{view} - 视图"
+    zh-HK: "%{view} - 檢視表"
+  view_definition_unavailable:
+    en: This object does not support view definitions.
+    zh-CN: 当前对象不支持查看视图定义。
+    zh-HK: 目前物件不支援檢視定義。
+  load_view_definition_failed:
+    en: "Failed to load view definition: %{error}"
+    zh-CN: "加载视图定义失败：%{error}"
+    zh-HK: "載入檢視定義失敗：%{error}"
+  view_definition_copied:
+    en: View DDL copied to clipboard
+    zh-CN: 视图 DDL 已复制到剪贴板
+    zh-HK: 檢視 DDL 已複製到剪貼簿
   design_table_title:
     en: "Design Table: %{table}"
     zh-CN: "设计表: %{table}"

@@ -103,6 +103,14 @@ impl DuckDbPlugin {
         filters.join(" AND ")
     }
 
+    fn view_definition_sql(database: &str, schema: Option<&str>, view: &str) -> String {
+        let filter = Self::query_filter(database, schema, "view_name", view);
+        format!(
+            "SELECT sql FROM duckdb_views() \
+             WHERE internal = FALSE AND temporary = FALSE AND {filter} LIMIT 1"
+        )
+    }
+
     fn normalize_column_definition(&self, column: &ColumnDefinition) -> ColumnDefinition {
         let mut normalized = column.clone();
         normalized.is_auto_increment = false;
@@ -1245,6 +1253,30 @@ impl DatabasePlugin for DuckDbPlugin {
             .collect())
     }
 
+    fn supports_view_definition(&self) -> bool {
+        true
+    }
+
+    async fn view_definition(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<&str>,
+        view: &str,
+        _materialized: bool,
+    ) -> Result<String> {
+        let sql = Self::view_definition_sql(database, schema, view);
+        let rows = self
+            .query_rows(connection, &sql, "Failed to read view definition")
+            .await?;
+        rows.into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next())
+            .flatten()
+            .and_then(|sql| Self::normalize_catalog_sql(&sql))
+            .ok_or_else(|| anyhow::anyhow!("view definition is unavailable for {view}"))
+    }
+
     async fn list_views_view(
         &self,
         connection: &dyn DbConnection,
@@ -1936,5 +1968,16 @@ mod tests {
         ));
         assert!(sql.contains("DROP TABLE \"order_items\";"));
         assert!(sql.contains("ALTER TABLE \"order_items_duckdb_tmp\" RENAME TO \"order_items\";"));
+    }
+
+    #[test]
+    fn view_definition_query_filters_by_database_schema_and_name() {
+        let sql = DuckDbPlugin::view_definition_sql("analytics", Some("reporting"), "v'1");
+
+        assert!(sql.contains("duckdb_views()"));
+        assert!(sql.contains("view_name = 'v''1'"));
+        assert!(sql.contains("database_name = 'analytics'"));
+        assert!(sql.contains("schema_name = 'reporting'"));
+        assert!(create_plugin().supports_view_definition());
     }
 }

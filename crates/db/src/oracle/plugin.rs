@@ -89,6 +89,27 @@ impl OraclePlugin {
         (!sql.is_empty()).then(|| sql.to_string())
     }
 
+    fn view_definition_sql(schema: Option<&str>, view: &str, materialized: bool) -> String {
+        let object_type = if materialized {
+            "MATERIALIZED_VIEW"
+        } else {
+            "VIEW"
+        };
+        let view = Self::sql_literal(view);
+        match schema.map(str::trim).filter(|schema| !schema.is_empty()) {
+            Some(owner) => format!(
+                "SELECT DBMS_METADATA.GET_DDL('{}', {}, {}) FROM DUAL",
+                object_type,
+                view,
+                Self::sql_literal(owner)
+            ),
+            None => format!(
+                "SELECT DBMS_METADATA.GET_DDL('{}', {}) FROM DUAL",
+                object_type, view
+            ),
+        }
+    }
+
     // 导出 DDL 加载器整体消费多列行数据（表/列注释、索引 DDL），由调用方按
     // 列索引解析；此处的 legacy `rows` 投影属于“整体交给定义加载器”的例外，
     // 逐格迁移到 metadata_read 改动过大，暂保留。
@@ -2140,6 +2161,28 @@ impl DatabasePlugin for OraclePlugin {
         } else {
             Ok(vec![])
         }
+    }
+
+    fn supports_view_definition(&self) -> bool {
+        true
+    }
+
+    async fn view_definition(
+        &self,
+        connection: &dyn DbConnection,
+        _database: &str,
+        schema: Option<&str>,
+        view: &str,
+        materialized: bool,
+    ) -> Result<String> {
+        let sql = Self::view_definition_sql(schema, view, materialized);
+        let rows = Self::export_query_rows(connection, &sql, "Oracle view DDL query").await?;
+        rows.into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next())
+            .flatten()
+            .and_then(|definition| Self::normalize_export_ddl(&definition))
+            .ok_or_else(|| anyhow::anyhow!("view definition is unavailable for {view}"))
     }
 
     async fn list_views_view(
@@ -4797,5 +4840,14 @@ mod tests {
                 .iter()
                 .any(|(f, _)| f.starts_with("SYS_GUID"))
         );
+    }
+
+    #[test]
+    fn view_definition_uses_dbms_metadata_with_typed_object_kind() {
+        let view = OraclePlugin::view_definition_sql(Some("APP"), "V'1", false);
+        assert!(view.contains("DBMS_METADATA.GET_DDL('VIEW', 'V''1', 'APP')"));
+        let materialized = OraclePlugin::view_definition_sql(None, "MV1", true);
+        assert!(materialized.contains("DBMS_METADATA.GET_DDL('MATERIALIZED_VIEW', 'MV1')"));
+        assert!(create_plugin().supports_view_definition());
     }
 }

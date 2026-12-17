@@ -108,6 +108,7 @@ pub enum StartupDefaultPage {
     #[default]
     Home,
     AiWorkbench,
+    Monitor,
 }
 
 /// 「记住主密码」时主密钥的保存位置。
@@ -340,13 +341,16 @@ impl StartupDefaultPage {
         match self {
             StartupDefaultPage::Home => "home",
             StartupDefaultPage::AiWorkbench => "ai_workbench",
+            StartupDefaultPage::Monitor => "monitor",
         }
     }
 
     pub fn from_str(value: &str) -> Self {
         match value {
             "home" => StartupDefaultPage::Home,
-            _ => StartupDefaultPage::AiWorkbench,
+            "monitor" => StartupDefaultPage::Monitor,
+            "ai_workbench" => StartupDefaultPage::AiWorkbench,
+            _ => StartupDefaultPage::default(),
         }
     }
 }
@@ -1834,6 +1838,9 @@ pub struct AppSettings {
     /// 默认空集合表示不为任何连接采集。
     #[serde(default)]
     pub monitored_connection_ids: BTreeSet<i64>,
+    /// 监控页每张主机卡片的固定高度（像素），键为连接 ID；缺省时按内容自适应。
+    #[serde(default)]
+    pub monitor_card_heights: std::collections::HashMap<String, f32>,
     /// 连接列表排序方式
     #[serde(default)]
     pub connection_sort_order: ConnectionSortOrder,
@@ -2351,6 +2358,7 @@ impl Default for AppSettings {
             home_show_recent_connections: true,
             home_show_host_metrics: true,
             monitored_connection_ids: BTreeSet::new(),
+            monitor_card_heights: std::collections::HashMap::new(),
             connection_sort_order: ConnectionSortOrder::default(),
             home_navigation_menu_expanded: true,
             connection_sidebar_expanded: true,
@@ -3448,6 +3456,21 @@ mod tests {
     }
 
     #[test]
+    fn monitor_card_heights_round_trip_and_default_empty() {
+        let mut settings = AppSettings::default();
+        assert!(settings.monitor_card_heights.is_empty());
+        settings.monitor_card_heights.insert("7".to_string(), 320.0);
+
+        let json = serde_json::to_string(&settings).expect("serialize app settings");
+        let restored: AppSettings = serde_json::from_str(&json).expect("roundtrip");
+        assert_eq!(Some(&320.0), restored.monitor_card_heights.get("7"));
+
+        let legacy: AppSettings =
+            serde_json::from_value(serde_json::json!({})).expect("legacy settings");
+        assert!(legacy.monitor_card_heights.is_empty());
+    }
+
+    #[test]
     fn home_show_recent_connections_defaults_on_and_round_trips() {
         // 默认开启(与历史行为一致)。
         assert!(AppSettings::default().home_show_recent_connections);
@@ -4367,6 +4390,24 @@ mod tests {
         .expect("startup_default_page 应能读取");
 
         assert_eq!(StartupDefaultPage::Home, settings.startup_default_page);
+    }
+
+    #[test]
+    fn startup_default_page_round_trips_monitor() {
+        for page in [
+            StartupDefaultPage::Home,
+            StartupDefaultPage::AiWorkbench,
+            StartupDefaultPage::Monitor,
+        ] {
+            assert_eq!(page, StartupDefaultPage::from_str(page.as_str()));
+        }
+
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({
+            "startup_default_page": "monitor"
+        }))
+        .expect("monitor startup page should deserialize");
+
+        assert_eq!(StartupDefaultPage::Monitor, settings.startup_default_page);
     }
 
     #[test]

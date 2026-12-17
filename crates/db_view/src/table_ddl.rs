@@ -1,8 +1,8 @@
-//! 建表 DDL：与表设计器的 DDL 预览走同一条链路（驱动生成）。
+//! 对象 DDL：与表设计器的 DDL 预览走同一条链路（驱动生成）。
 //!
 //! 悬停浮层、对象详情页签、右键「复制 DDL」三处共用这里的结果。DDL 由建表器
-//! 驱动按方言生成，因此与表设计器里看到的完全一致：引号风格、主键、索引、自增、
-//! 表选项（ENGINE/CHARSET/COLLATE/COMMENT）都由驱动决定，不再有本地手搓的近似版。
+//! 或视图定义接口按方言生成，因此与数据库里实际对象一致：引号风格、主键、索引、
+//! 自增、表选项和视图 SQL 都由驱动决定，不再有本地手搓的近似版。
 
 use std::rc::Rc;
 
@@ -13,7 +13,14 @@ use one_core::gpui_tokio::Tokio;
 use one_core::storage::DatabaseType;
 use rust_i18n::t;
 
-/// 快照里一张表/视图的坐标：表名 + 它所在的 database/schema。
+/// 需要读取 DDL 的对象类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DdlObjectKind {
+    Table,
+    View { materialized: bool },
+}
+
+/// 快照里一张表/视图的坐标：对象名 + 它所在的 database/schema。
 ///
 /// 表可能来自当前 scope，也可能来自限定名（`otherdb.users`）里的外库/外 schema，
 /// 所以坐标跟着解析结果走，而不是一律当成当前 scope。
@@ -22,6 +29,7 @@ pub struct SqlTableRef {
     pub name: String,
     pub database: String,
     pub schema: Option<String>,
+    pub kind: DdlObjectKind,
 }
 
 /// 生成 DDL 需要的连接上下文。编辑器提供它；内嵌在单元格里的编辑器没有，
@@ -40,6 +48,7 @@ pub struct TableDdlTarget {
     pub name: String,
     pub database: String,
     pub schema: Option<String>,
+    pub kind: DdlObjectKind,
 }
 
 impl SqlTableRef {
@@ -51,11 +60,12 @@ impl SqlTableRef {
             name: self.name.clone(),
             database: self.database.clone(),
             schema: self.schema.clone(),
+            kind: self.kind,
         }
     }
 }
 
-/// 建表 DDL 的加载器。
+/// 对象 DDL 的加载器。
 ///
 /// 生产用 [`TableDdlLoader::driven`]；测试注入桩，这样悬停/详情页签/复制 DDL
 /// 的行为不连库也能验证。
@@ -69,7 +79,7 @@ impl TableDdlLoader {
         Self(Rc::new(load))
     }
 
-    /// 走驱动生成（与表设计器的 DDL 预览同一条链路）。
+    /// 走驱动生成（表走建表器，视图走视图定义接口）。
     ///
     /// 全局状态在这里就捉住带进异步块：`AsyncApp` 没有 `global::<T>()`。
     pub fn driven(global_state: GlobalDbState) -> Self {
@@ -86,7 +96,7 @@ impl TableDdlLoader {
     }
 }
 
-/// 建表 DDL 的来源：加载器 + 编辑器所在的连接。
+/// 对象 DDL 的来源：加载器 + 编辑器所在的连接。
 #[derive(Clone)]
 pub struct TableDdlSources {
     loader: TableDdlLoader,
@@ -154,7 +164,7 @@ pub fn with_ddl_section(body: &str, section: Option<&TableDdlSection>) -> String
     }
 }
 
-/// 加载 DDL 区段。表坐标与来源齐全才有区段；列/函数/视图，或没有连接上下文的
+/// 加载 DDL 区段。表/视图坐标与来源齐全才有区段；列/函数，或没有连接上下文的
 /// 内嵌编辑器都返回 `None`。
 pub async fn load_ddl_section(
     table: Option<&SqlTableRef>,
@@ -181,14 +191,29 @@ async fn fetch_driven_ddl(
     let global_state = global_state.clone();
     let target = target.clone();
     Tokio::spawn_result(cx, async move {
-        global_state
-            .export_table_ddl_direct(
-                &target.connection_id,
-                &target.database,
-                target.schema.clone(),
-                &target.name,
-            )
-            .await
+        match target.kind {
+            DdlObjectKind::Table => {
+                global_state
+                    .export_table_ddl_direct(
+                        &target.connection_id,
+                        &target.database,
+                        target.schema.clone(),
+                        &target.name,
+                    )
+                    .await
+            }
+            DdlObjectKind::View { materialized } => {
+                global_state
+                    .view_definition_direct(
+                        &target.connection_id,
+                        &target.database,
+                        target.schema.clone(),
+                        &target.name,
+                        materialized,
+                    )
+                    .await
+            }
+        }
     })
     .await
 }
@@ -203,6 +228,7 @@ mod tests {
             name: "users".into(),
             database: "app".into(),
             schema: Some("public".into()),
+            kind: DdlObjectKind::Table,
         }
     }
 
@@ -240,8 +266,30 @@ mod tests {
                 name: "users".into(),
                 database: "app".into(),
                 schema: Some("public".into()),
+                kind: DdlObjectKind::Table,
             },
             target
+        );
+    }
+
+    #[test]
+    fn ddl_target_carries_the_view_kind_and_materialized_flag() {
+        let view = SqlTableRef {
+            name: "active_users".into(),
+            database: "app".into(),
+            schema: Some("public".into()),
+            kind: DdlObjectKind::View {
+                materialized: true,
+            },
+        };
+
+        let target = view.ddl_target(&context());
+
+        assert_eq!(
+            DdlObjectKind::View {
+                materialized: true
+            },
+            target.kind
         );
     }
 

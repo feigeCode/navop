@@ -4695,6 +4695,52 @@ impl GlobalDbState {
             .await
     }
 
+    /// 读取视图定义 DDL——与 [`Self::export_table_ddl_direct`] 同构的直连入口。
+    ///
+    /// 不从已加载的对象树里取缓存文本，因为 SQL Server / Oracle 等列表接口并不
+    /// 返回定义，且用户可能在对象树未展开时直接操作对象列表里的视图。
+    pub async fn view_definition_direct(
+        &self,
+        connection_id: &str,
+        database: &str,
+        schema: Option<String>,
+        view: &str,
+        materialized: bool,
+    ) -> anyhow::Result<String> {
+        require_tokio_runtime("database metadata query")?;
+        let config = self
+            .get_config(connection_id)
+            .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", connection_id))?;
+        let mut config = config.clone();
+        if config.database_type != DatabaseType::Oracle {
+            config.database = Some(database.to_string());
+        }
+
+        let plugin = self.get_plugin(&config.database_type)?;
+        let session_id = self
+            .connection_manager
+            .create_session(config, &self.db_manager)
+            .await?;
+
+        let result = async {
+            let mut guard = self
+                .connection_manager
+                .get_session_connection(&session_id)
+                .await?;
+            let conn = guard
+                .connection()
+                .ok_or_else(|| anyhow::anyhow!("Session connection not found"))?;
+            plugin
+                .view_definition(conn, database, schema.as_deref(), view, materialized)
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e))
+        }
+        .await;
+
+        self.finish_direct_metadata_session(&session_id, result)
+            .await
+    }
+
     /// Loads schema-compare metadata using one session and one connection.
     pub async fn load_table_metadata_direct(
         &self,
