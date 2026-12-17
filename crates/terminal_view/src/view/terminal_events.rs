@@ -168,6 +168,10 @@ impl TerminalView {
                 }
             }
             TerminalModelEvent::ChildExit(_) => {
+                self.dismiss_keychain_prompt(cx);
+                self.dismiss_history_prompt();
+                self.typed_history_pending = None;
+                self.typed_history_awaiting = None;
                 cx.notify();
             }
             TerminalModelEvent::ClipboardStore(data) => {
@@ -256,7 +260,14 @@ impl TerminalView {
                     // 会话已死，全屏应用不会再重绘；先回主屏让提示可见。
                     text.push_str("\x1b[?1049l");
                 }
-                text.push_str(&connection_notice_text(&state));
+                let terminal = self.terminal.read(cx);
+                if terminal.live_connection_kind() == Some(TerminalConnectionKind::Local)
+                    && terminal.child_exited().is_some()
+                {
+                    text.push_str(&super::credential_capture::local_exit_notice(&state));
+                } else {
+                    text.push_str(&connection_notice_text(&state));
+                }
                 self.inject_terminal_notice(&text, cx);
             }
             _ => {}

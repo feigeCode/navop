@@ -133,6 +133,7 @@ impl TerminalView {
     pub(super) fn accepts_live_terminal_input(&self, cx: &App) -> bool {
         let terminal = self.terminal.read(cx);
         live_terminal_input_supported(terminal.live_connection_kind())
+            && terminal.child_exited().is_none()
             && terminal.ssh_credential_request().is_none()
             && terminal.telnet_credential_request().is_none()
             && terminal.ssh_mfa_request().is_none()
