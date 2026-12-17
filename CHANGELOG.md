@@ -4,6 +4,40 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 
 <!-- NAVOP_RELEASES -->
 
+## [v0.28.2] - 2026-12-17
+
+#### 更新内容
+
+- 标签页状态更好辨认：外观设置新增「标签提示灯」开关，可分别配置运行中、待审批、已完成、失败、后台输出、普通提醒六种状态的颜色；运行中标签带脉冲提示，悬停可看已运行时间与退出码。运行中标签图标也改用按标签固定的色标，切换或拖动排序后颜色保持不变。
+- 数据库视图支持「查看定义」与「复制 DDL」：可从对象树右键菜单或对象详情读取视图 SQL，在只读 SQL 页签中查看或直接复制；已覆盖内置数据库与外部 IPC 驱动。
+- 监控页支持拖动卡片底部调整高度，并按连接保存到重启后恢复；双击卡片的服务器信息区域可打开对应的 SSH 连接；设置 → 通用 → 启动默认页新增「监控」，启动时即可显示监控并随连接变化自动刷新。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.28.2) 下载桌面端安装包。
+
+#### 修复与优化
+
+- 修复终端链接点击修饰键跨平台不一致：macOS 使用 Command，Windows / Linux 使用 Ctrl；识别链接时不再把尾随标点或未配对的括号并入地址。
+- 协调 SSH 登录 Expect 与 sudo / su 提权口令提示，避免多个提示争夺输入；重新实现钥匙串候选选择器，支持方向键选择、Enter 确认、Esc 取消。敏感输入不会写入命令历史，也不会广播到其他终端窗格。
+- 修复恢复 WSL 终端标签时丢失原发行版选择：现在会按标签保存的发行版恢复；本地 WSL 启动目录改为用户主目录，避免继承 Windows 配置目录。
+- 主页允许直接编辑正在使用的连接，不再要求先关闭；保存后由对应连接的更新流程决定保持或重连。
+- AI 聊天移除已下线的 Agoragentic ACP 预设，内置列表不再提供该选项。
+
+#### What's New
+
+- Tab status is easier to read: Appearance settings now include a "Tab status lights" switch with separate colors for Running, Awaiting approval, Completed, Failed, Background output and Information. Running tabs pulse and show elapsed time plus the exit code on hover. Running tab icons also use a stable per-tab color that survives switching and drag reordering.
+- Database views now offer "View Definition" and "Copy DDL": load the view SQL from the object tree context menu or object details, then inspect it in a read-only SQL tab or copy it directly. Built-in databases and external IPC drivers are supported.
+- Monitor cards can be resized by dragging their bottom edge, with heights saved per connection across restarts. Double-clicking a card's server information opens the corresponding SSH connection. Settings → General → Default Startup Page now includes Monitor, so it can start with the app and refresh as connections change.
+
+#### Fixes and Improvements
+
+- Fixed terminal link click modifiers differing across platforms: use Command on macOS and Ctrl on Windows / Linux. Link detection no longer includes trailing punctuation or unmatched parentheses in the address.
+- Coordinated SSH login Expect prompts with sudo / su elevation password prompts so they no longer compete for input. The keychain candidate picker was rebuilt with arrow-key selection, Enter to confirm and Esc to cancel. Sensitive input is kept out of command history and is not broadcast to other terminal panes.
+- Fixed restored WSL terminal tabs losing their selected distribution: each tab now restores the distribution it saved. Local WSL shells start in the user's home directory instead of inheriting the Windows profile directory.
+- Connections currently in use can now be edited from Home without closing them first; saving keeps or reconnects through the domain's existing connection update flow.
+- Removed the retired Agoragentic ACP preset from AI chat so it is no longer offered in the built-in list.
+
+**Full Changelog**: https://github.com/feigeCode/navop/compare/v0.28.1...v0.28.2
+
 ## [v0.28.1] - 2026-12-15
 
 #### 更新内容
