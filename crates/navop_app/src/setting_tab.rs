@@ -901,6 +901,22 @@ impl SettingsPanel {
             );
         }
         let default_master_key_setting = master_key_setting_enabled(&default_settings, is_portable);
+        let mut startup_page_options = vec![
+            (
+                SharedString::from(StartupDefaultPage::Home.as_str()),
+                t!("Settings.General.Startup.default_page_home").into(),
+            ),
+            (
+                SharedString::from(StartupDefaultPage::AiWorkbench.as_str()),
+                t!("Settings.General.Startup.default_page_ai_workbench").into(),
+            ),
+        ];
+        if crate::product::supports_shell_domain() {
+            startup_page_options.push((
+                SharedString::from(StartupDefaultPage::Monitor.as_str()),
+                t!("Settings.General.Startup.default_page_monitor").into(),
+            ));
+        }
         let master_key_storage_description = {
             let mut description =
                 t!("Settings.General.Startup.master_key_storage_desc").to_string();
@@ -983,21 +999,7 @@ impl SettingsPanel {
                                 SettingItem::new(
                                     t!("Settings.General.Startup.default_page"),
                                     SettingField::dropdown(
-                                        vec![
-                                        (
-                                            SharedString::from(StartupDefaultPage::Home.as_str()),
-                                            t!("Settings.General.Startup.default_page_home").into(),
-                                        ),
-                                        (
-                                            SharedString::from(
-                                                StartupDefaultPage::AiWorkbench.as_str(),
-                                            ),
-                                            t!(
-                                                "Settings.General.Startup.default_page_ai_workbench"
-                                            )
-                                            .into(),
-                                        ),
-                                    ],
+                                        startup_page_options,
                                         |cx: &App| {
                                             SharedString::from(
                                                 AppSettings::global(cx)
@@ -4581,12 +4583,14 @@ mod tests {
     }
 
     #[test]
-    fn startup_page_setting_is_wired_to_home_and_ai_workbench() {
+    fn startup_page_setting_is_wired_to_home_ai_workbench_and_monitor() {
         let source = include_str!("setting_tab.rs");
         let implementation = source.split("#[cfg(test)]").next().unwrap();
         assert!(implementation.contains("Settings.General.Startup.default_page"));
         assert!(implementation.contains("Settings.General.Startup.default_page_home"));
         assert!(implementation.contains("Settings.General.Startup.default_page_ai_workbench"));
+        assert!(implementation.contains("Settings.General.Startup.default_page_monitor"));
+        assert!(implementation.contains("StartupDefaultPage::Monitor"));
         assert!(implementation.contains("settings.startup_default_page = page"));
     }
 

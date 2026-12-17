@@ -188,6 +188,8 @@ impl HomePage {
                         // 立即将新连接添加到列表，避免异步加载的时序问题
                         this.connections.push(connection.clone());
                         cx.notify();
+                        #[cfg(feature = "shell")]
+                        this.sync_monitor_tab_connections(cx);
                         // 然后异步重新加载以确保数据一致性
                         this.load_connections(cx);
                         // 如果已登录且密钥已解锁，自动触发同步
@@ -207,6 +209,8 @@ impl HomePage {
                             this.connections.push(connection.clone());
                         }
                         cx.notify();
+                        #[cfg(feature = "shell")]
+                        this.sync_monitor_tab_connections(cx);
                         // 然后异步重新加载以确保数据一致性
                         this.load_connections(cx);
                         // 如果已登录且密钥已解锁，自动触发同步
@@ -219,6 +223,8 @@ impl HomePage {
                         // 立即从列表中移除连接
                         this.connections.retain(|c| c.id != Some(*connection_id));
                         cx.notify();
+                        #[cfg(feature = "shell")]
+                        this.sync_monitor_tab_connections(cx);
                         // 然后异步重新加载以确保数据一致性
                         this.load_connections(cx);
                         // 如果已登录且密钥已解锁，自动触发同步

@@ -13,12 +13,13 @@ use std::time::Duration;
 use chrono::Local;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, Hsla, InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled,
-    Task, Window, div, linear_color_stop, linear_gradient, px,
+    Anchor, AnyElement, App, AppContext as _, Axis, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render,
+    SharedString, StatefulInteractiveElement, Styled, Task, Window, div, linear_color_stop,
+    linear_gradient, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, Sizable, StyledExt,
+    ActiveTheme, Disableable, Icon, InteractiveElementExt, Sizable, StyledExt,
     button::{Button, DropdownButton},
     chart::{AreaChart, LineChart},
     h_flex,
@@ -28,6 +29,7 @@ use gpui_component::{
     scroll::ScrollableElement as _,
     spinner::Spinner,
     switch::Switch,
+    tooltip::Tooltip,
     v_flex,
 };
 use one_assets::IconName;
@@ -37,13 +39,25 @@ use one_core::storage::{
     ConnectionRepository, ConnectionType, GlobalStorageState, StoredConnection,
 };
 use one_core::tab_container::{TabContent, TabContentEvent};
+use one_ui::resize_handle::{ResizePanel, resize_handle};
 use one_ui::{IconButton, IconButtonRole, IconSize};
 use rust_i18n::t;
 use terminal_view::{HostMonitorSession, HostMonitorSnapshot};
 
 const MONITOR_HISTORY_LIMIT: usize = 30;
 const MONITOR_CARD_MIN_WIDTH: gpui::Pixels = px(220.0);
+const MONITOR_CARD_MIN_HEIGHT: Pixels = px(112.0);
+const MONITOR_CARD_MAX_HEIGHT: Pixels = px(960.0);
+const MONITOR_CARD_FALLBACK_HEIGHT: Pixels = px(220.0);
 const MONITOR_STAGGER_DELAY: Duration = Duration::from_millis(220);
+
+#[derive(Clone, Copy)]
+struct MonitorCardResizeSession {
+    connection_id: i64,
+    start_y: Pixels,
+    start_height: Pixels,
+    previous_height: Option<Pixels>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RefreshInterval {
@@ -88,6 +102,7 @@ struct MonitorCard {
     connection: StoredConnection,
     title: String,
     address: String,
+    height: Option<Pixels>,
     snapshot: Option<HostMonitorSnapshot>,
     state: MonitorCardState,
     last_updated: Option<String>,
@@ -97,16 +112,12 @@ struct MonitorCard {
 }
 
 impl MonitorCard {
-    fn new(connection: StoredConnection) -> Self {
-        let params = connection.to_ssh_params().ok();
-        let address = params
-            .as_ref()
-            .map(|params| format!("{}@{}:{}", params.username, params.host, params.port))
-            .unwrap_or_else(|| connection.name.clone());
+    fn new(connection: StoredConnection, height: Option<Pixels>) -> Self {
         Self {
             title: connection.name.clone(),
-            address,
+            address: monitor_card_address(&connection),
             connection,
+            height,
             snapshot: None,
             state: MonitorCardState::Idle,
             last_updated: None,
@@ -114,6 +125,24 @@ impl MonitorCard {
             rx_history: Vec::new(),
             tx_history: Vec::new(),
         }
+    }
+
+    /// 更新连接元数据；返回（展示信息是否变化，采集配置是否变化）。
+    fn update_connection(&mut self, connection: StoredConnection) -> (bool, bool) {
+        let previous_title = self.title.clone();
+        let previous_address = self.address.clone();
+        let previous_params = self.connection.params.clone();
+        let previous_type = self.connection.connection_type;
+        let previous_revision = self.connection.credential_revision;
+
+        self.title = connection.name.clone();
+        self.address = monitor_card_address(&connection);
+        let metadata_changed = self.title != previous_title || self.address != previous_address;
+        let sampling_changed = previous_params != connection.params
+            || previous_type != connection.connection_type
+            || previous_revision != connection.credential_revision;
+        self.connection = connection;
+        (metadata_changed, sampling_changed)
     }
 
     fn apply_snapshot(&mut self, snapshot: HostMonitorSnapshot) {
@@ -146,6 +175,39 @@ impl MonitorCard {
     }
 }
 
+fn monitor_card_address(connection: &StoredConnection) -> String {
+    connection
+        .to_ssh_params()
+        .map(|params| format!("{}@{}:{}", params.username, params.host, params.port))
+        .unwrap_or_else(|_| connection.name.clone())
+}
+
+fn monitor_card_height_key(connection_id: i64) -> String {
+    connection_id.to_string()
+}
+
+fn sanitize_monitor_card_height(height: f32) -> Pixels {
+    if height.is_finite() {
+        px(height).clamp(MONITOR_CARD_MIN_HEIGHT, MONITOR_CARD_MAX_HEIGHT)
+    } else {
+        MONITOR_CARD_FALLBACK_HEIGHT
+    }
+}
+
+fn persisted_monitor_card_height(
+    heights: &HashMap<String, f32>,
+    connection_id: i64,
+) -> Option<Pixels> {
+    heights
+        .get(&monitor_card_height_key(connection_id))
+        .copied()
+        .map(sanitize_monitor_card_height)
+}
+
+fn resized_monitor_card_height(start_height: Pixels, start_y: Pixels, current_y: Pixels) -> Pixels {
+    (start_height + (current_y - start_y)).clamp(MONITOR_CARD_MIN_HEIGHT, MONITOR_CARD_MAX_HEIGHT)
+}
+
 pub(crate) struct MonitorTab {
     focus_handle: FocusHandle,
     search_input: Entity<InputState>,
@@ -153,6 +215,8 @@ pub(crate) struct MonitorTab {
     cards: Vec<MonitorCard>,
     interval: RefreshInterval,
     sampling_tasks: HashMap<i64, Task<()>>,
+    card_resize: Option<MonitorCardResizeSession>,
+    measured_card_heights: HashMap<i64, Pixels>,
 }
 
 impl MonitorTab {
@@ -174,11 +238,15 @@ impl MonitorTab {
         })
         .detach();
 
+        let saved_heights = AppSettings::global(cx).monitor_card_heights.clone();
         let mut cards = connections
             .into_iter()
             .filter(|connection| connection.connection_type == ConnectionType::SshSftp)
-            .filter(|connection| connection.id.is_some())
-            .map(MonitorCard::new)
+            .filter_map(|connection| {
+                let connection_id = connection.id?;
+                let height = persisted_monitor_card_height(&saved_heights, connection_id);
+                Some(MonitorCard::new(connection, height))
+            })
             .collect::<Vec<_>>();
         cards.sort_by_cached_key(|card| card.title.to_lowercase());
 
@@ -189,6 +257,66 @@ impl MonitorTab {
             cards,
             interval: RefreshInterval::FiveSeconds,
             sampling_tasks: HashMap::new(),
+            card_resize: None,
+            measured_card_heights: HashMap::new(),
+        }
+    }
+
+    /// 首页连接异步加载或增删改后，把最新连接同步到监控页；保留已有快照与卡片高度。
+    pub(crate) fn set_connections(
+        &mut self,
+        connections: Vec<StoredConnection>,
+        cx: &mut Context<Self>,
+    ) {
+        let saved_heights = AppSettings::global(cx).monitor_card_heights.clone();
+        let mut incoming = connections
+            .into_iter()
+            .filter(|connection| connection.connection_type == ConnectionType::SshSftp)
+            .filter_map(|connection| connection.id.map(|id| (id, connection)))
+            .collect::<HashMap<_, _>>();
+
+        let previous_len = self.cards.len();
+        self.cards.retain(|card| {
+            card.connection
+                .id
+                .is_some_and(|id| incoming.contains_key(&id))
+        });
+        let removed_cards = self.cards.len() != previous_len;
+
+        let mut metadata_changed = removed_cards;
+        let mut sampling_changed = removed_cards;
+        for card in &mut self.cards {
+            let Some(connection_id) = card.connection.id else {
+                continue;
+            };
+            let Some(connection) = incoming.remove(&connection_id) else {
+                continue;
+            };
+            let (metadata, sampling) = card.update_connection(connection);
+            metadata_changed |= metadata;
+            sampling_changed |= sampling;
+        }
+        for (connection_id, connection) in incoming {
+            let height = persisted_monitor_card_height(&saved_heights, connection_id);
+            self.cards.push(MonitorCard::new(connection, height));
+            metadata_changed = true;
+            sampling_changed = true;
+        }
+        if metadata_changed {
+            self.cards
+                .sort_by_cached_key(|card| card.title.to_lowercase());
+        }
+        let current_ids = self
+            .cards
+            .iter()
+            .filter_map(|card| card.connection.id)
+            .collect::<BTreeSet<_>>();
+        self.sampling_tasks
+            .retain(|connection_id, _| current_ids.contains(connection_id));
+        if sampling_changed {
+            self.restart_sampling(cx);
+        } else if metadata_changed {
+            cx.notify();
         }
     }
 
@@ -372,6 +500,122 @@ impl MonitorTab {
         cx.notify();
     }
 
+    fn resize_card_height(
+        &mut self,
+        connection_id: i64,
+        position: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(position) = position else {
+            self.finish_card_resize(cx);
+            return;
+        };
+        let session = match self.card_resize {
+            Some(session) if session.connection_id == connection_id => session,
+            _ => {
+                let Some(card) = self
+                    .cards
+                    .iter()
+                    .find(|card| card.connection.id == Some(connection_id))
+                else {
+                    return;
+                };
+                let start_height = card
+                    .height
+                    .or_else(|| self.measured_card_heights.get(&connection_id).copied())
+                    .unwrap_or(MONITOR_CARD_FALLBACK_HEIGHT);
+                let session = MonitorCardResizeSession {
+                    connection_id,
+                    start_y: position.y,
+                    start_height,
+                    previous_height: card.height,
+                };
+                self.card_resize = Some(session);
+                session
+            }
+        };
+
+        let next_height =
+            resized_monitor_card_height(session.start_height, session.start_y, position.y);
+        let next_height = if next_height == session.start_height {
+            session.previous_height
+        } else {
+            Some(next_height)
+        };
+        let Some(card) = self
+            .cards
+            .iter_mut()
+            .find(|card| card.connection.id == Some(connection_id))
+        else {
+            return;
+        };
+        if card.height != next_height {
+            card.height = next_height;
+            cx.notify();
+        }
+    }
+
+    fn finish_card_resize(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.card_resize.take() else {
+            return;
+        };
+        let Some(card) = self
+            .cards
+            .iter()
+            .find(|card| card.connection.id == Some(session.connection_id))
+        else {
+            return;
+        };
+        if card.height == session.previous_height {
+            return;
+        }
+        let key = monitor_card_height_key(session.connection_id);
+        let value = card.height.map(|height| f32::from(height));
+        AppSettings::update_and_save(cx, |settings| {
+            if let Some(value) = value {
+                settings.monitor_card_heights.insert(key, value);
+            } else {
+                settings.monitor_card_heights.remove(&key);
+            }
+        });
+    }
+
+    fn open_ssh_for_card(
+        &mut self,
+        connection_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(home_page) = cx
+            .try_global::<crate::navop_app::GlobalHomePage>()
+            .map(|global| global.home_page.clone())
+        else {
+            return;
+        };
+        let connection = home_page
+            .read(cx)
+            .connections
+            .iter()
+            .find(|connection| connection.id == Some(connection_id))
+            .cloned()
+            .or_else(|| {
+                self.cards
+                    .iter()
+                    .find(|card| card.connection.id == Some(connection_id))
+                    .map(|card| card.connection.clone())
+            });
+        let Some(connection) = connection else {
+            return;
+        };
+        // 打开连接会计算标签序号并读取当前所有标签标题，其中包含本监控页。
+        // 不能在 MonitorTab 的更新租约内同步执行，否则会触发同一实体的重入读取。
+        window.defer(cx, move |window, cx| {
+            home_page.update(cx, |home, cx| {
+                home.open_connection_from_quick(&connection, window, cx);
+            });
+        });
+    }
+
     fn filtered_card_indices(&self) -> Vec<usize> {
         self.cards
             .iter()
@@ -506,6 +750,8 @@ impl MonitorTab {
         let accent = cx.theme().chart_1;
         let accent_soft = accent.opacity(0.12);
         let status = self.render_status(card, cx);
+        let height = card.height;
+        let ssh_tooltip: SharedString = t!("Monitor.open_ssh_tooltip").to_string().into();
 
         let card_body =
             v_flex()
@@ -516,10 +762,13 @@ impl MonitorTab {
                 .border_color(cx.theme().border)
                 .bg(cx.theme().background)
                 .p_5()
+                .relative()
+                .when_some(height, |this, height| this.h(height).overflow_hidden())
                 .child(
                     h_flex()
                         .w_full()
                         .min_w_0()
+                        .flex_shrink_0()
                         .items_center()
                         .gap_3()
                         .child(
@@ -540,9 +789,15 @@ impl MonitorTab {
                         )
                         .child(
                             v_flex()
+                                .id(SharedString::from(format!(
+                                    "monitor-card-identity-{card_id}"
+                                )))
                                 .flex_1()
                                 .min_w_0()
                                 .gap_0p5()
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(ssh_tooltip.clone()).build(window, cx)
+                                })
                                 .child(
                                     h_flex()
                                         .min_w_0()
@@ -609,6 +864,7 @@ impl MonitorTab {
                                     .checked(monitored)
                                     .tooltip(t!("Monitor.card_toggle_tooltip").to_string())
                                     .on_click(cx.listener(move |this, checked, _, cx| {
+                                        cx.stop_propagation();
                                         this.set_card_monitoring(card_id, *checked, cx);
                                     })),
                                 ),
@@ -623,6 +879,7 @@ impl MonitorTab {
                                 .tooltip(t!("Monitor.refresh_host"))
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.restart_card_sampling(card_id, cx);
                                     },
                                 )),
@@ -633,6 +890,7 @@ impl MonitorTab {
                     this.child(
                         div()
                             .w_full()
+                            .flex_shrink_0()
                             .rounded_md()
                             .bg(cx.theme().danger.opacity(0.08))
                             .px_3()
@@ -642,13 +900,75 @@ impl MonitorTab {
                             .child(error),
                     )
                 })
-                .child(self.render_metrics(card, cx));
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .when(height.is_some(), |this| {
+                            this.flex_1().min_h_0().overflow_hidden()
+                        })
+                        .child(self.render_metrics(card, cx)),
+                );
+
+        let view = cx.entity();
+        let content = gpui_component::ElementExt::on_prepaint(
+            div().w_full().min_w_0(),
+            move |bounds, _, cx| {
+                view.update(cx, |this, _| {
+                    if this.measured_card_heights.get(&card_id).copied() != Some(bounds.size.height)
+                    {
+                        this.measured_card_heights
+                            .insert(card_id, bounds.size.height);
+                    }
+                });
+            },
+        )
+        .id(SharedString::from(format!(
+            "monitor-card-content-{card_id}"
+        )))
+        .debug_selector(move || format!("monitor-card-content-{card_id}"))
+        .on_double_click(cx.listener(move |this, _, window, cx| {
+            this.open_ssh_for_card(card_id, window, cx);
+        }))
+        .child(card_body);
 
         div()
             .id(SharedString::from(format!("monitor-card-{card_id}")))
+            .relative()
             .w_full()
             .min_w_0()
-            .child(card_body)
+            .flex_shrink_0()
+            .child(content)
+            .child(self.render_card_resize_handle(card_id, cx))
+            .into_any_element()
+    }
+
+    fn render_card_resize_handle(&self, card_id: i64, cx: &mut Context<Self>) -> AnyElement {
+        let view = cx.entity();
+        let resize = one_ui::theme_geometry().resize;
+        let tooltip: SharedString = t!("Monitor.resize_card_tooltip").to_string().into();
+        let handle = resize_handle::<ResizePanel, ResizePanel>(
+            SharedString::from(format!("monitor-card-resize-{card_id}")),
+            Axis::Vertical,
+        )
+        .inline()
+        .idle_line_color(cx.theme().border)
+        .on_resize(move |position, _, cx| {
+            view.update(cx, |this, cx| {
+                this.resize_card_height(card_id, position, cx);
+            });
+        });
+        div()
+            .id(SharedString::from(format!(
+                "monitor-card-resize-hit-{card_id}"
+            )))
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(-resize.edge_padding)
+            .h(resize.hit_area())
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .child(handle)
             .into_any_element()
     }
 
@@ -692,7 +1012,8 @@ impl MonitorTab {
             if let MonitorCardState::Failed(_) = &card.state {
                 return h_flex()
                     .w_full()
-                    .min_h(px(120.0))
+                    .when(card.height.is_some(), |this| this.h_full())
+                    .when(card.height.is_none(), |this| this.min_h(px(120.0)))
                     .items_center()
                     .justify_center()
                     .gap_2()
@@ -708,7 +1029,8 @@ impl MonitorTab {
             }
             return h_flex()
                 .w_full()
-                .min_h(px(120.0))
+                .when(card.height.is_some(), |this| this.h_full())
+                .when(card.height.is_none(), |this| this.min_h(px(120.0)))
                 .items_center()
                 .justify_center()
                 .gap_2()
@@ -740,7 +1062,8 @@ impl MonitorTab {
         let card_id = card.connection.id.unwrap_or_default();
         h_flex()
             .w_full()
-            .min_h(px(120.0))
+            .when(card.height.is_some(), |this| this.h_full())
+            .when(card.height.is_none(), |this| this.min_h(px(120.0)))
             .items_center()
             .justify_center()
             .gap_3()
@@ -773,6 +1096,7 @@ impl MonitorTab {
                     .small()
                     .label(t!("Monitor.start_monitoring").to_string())
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
                         this.set_card_monitoring(card_id, true, cx);
                     })),
             )
@@ -1461,7 +1785,7 @@ mod tests {
         assert!(monitored_cards(&cards, &std::collections::BTreeSet::new()).is_empty());
     }
 
-    fn monitor_card_for_test(id: i64) -> MonitorCard {
+    fn monitor_connection_for_test(id: i64) -> StoredConnection {
         let params: SshParams = serde_json::from_value(serde_json::json!({
             "host": "example.com",
             "port": 22,
@@ -1471,7 +1795,148 @@ mod tests {
         .expect("ssh params");
         let mut connection = StoredConnection::new_ssh(format!("host-{id}"), params, None);
         connection.id = Some(id);
-        MonitorCard::new(connection)
+        connection
+    }
+
+    fn monitor_card_for_test(id: i64) -> MonitorCard {
+        MonitorCard::new(monitor_connection_for_test(id), None)
+    }
+
+    #[gpui::test]
+    fn dragging_card_resize_handle_updates_and_persists_height(cx: &mut gpui::TestAppContext) {
+        use gpui::{
+            AppContext as _, Bounds, Modifiers, MouseButton, Point, VisualTestContext,
+            WindowBounds, WindowOptions, px, size,
+        };
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(AppSettings::default());
+        });
+        let connection = monitor_connection_for_test(7);
+        let selector: &'static str =
+            Box::leak("monitor-card-content-7".to_string().into_boxed_str());
+        let window = cx.update(|cx| {
+            let bounds = Bounds::centered(None, size(px(1100.), px(900.)), cx);
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |window, cx| {
+                        let view = cx.new(|cx| MonitorTab::new(vec![connection], window, cx));
+                        cx.new(|cx| gpui_component::Root::new(view, window, cx))
+                    },
+                )
+                .expect("open monitor tab fixture");
+            window
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+
+        let before = visual.debug_bounds(selector).expect("monitor card bounds");
+        let handle = visual
+            .debug_bounds("resize-handle-band-vertical")
+            .expect("card resize handle");
+        assert!(
+            handle.top() <= before.bottom() && handle.bottom() >= before.bottom(),
+            "resize handle should straddle the card's bottom edge"
+        );
+        let start = handle.center();
+        let drag_start = Point {
+            x: start.x,
+            y: start.y + px(5.0),
+        };
+        let end = Point {
+            x: start.x,
+            y: start.y + px(80.0),
+        };
+        visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(start, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(drag_start, MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+        visual.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+        visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+
+        let after = visual
+            .debug_bounds(selector)
+            .expect("resized monitor card bounds");
+        assert!(
+            after.size.height > before.size.height,
+            "dragging down should increase the card height"
+        );
+        let persisted = visual.read(|cx| {
+            AppSettings::global(cx)
+                .monitor_card_heights
+                .get("7")
+                .copied()
+        });
+        assert_eq!(Some(f32::from(after.size.height)), persisted);
+    }
+
+    #[test]
+    fn monitor_card_resize_clamps_to_supported_bounds() {
+        let start = px(240.0);
+
+        assert_eq!(
+            px(280.0),
+            resized_monitor_card_height(start, px(100.0), px(140.0))
+        );
+        assert_eq!(
+            MONITOR_CARD_MAX_HEIGHT,
+            resized_monitor_card_height(start, px(100.0), px(2000.0))
+        );
+        assert_eq!(
+            MONITOR_CARD_MIN_HEIGHT,
+            resized_monitor_card_height(start, px(100.0), px(-2000.0))
+        );
+    }
+
+    #[test]
+    fn persisted_monitor_card_heights_are_sanitized() {
+        let mut heights = HashMap::new();
+        heights.insert("7".to_string(), 300.0);
+        assert_eq!(Some(px(300.0)), persisted_monitor_card_height(&heights, 7));
+
+        heights.insert("7".to_string(), f32::NAN);
+        assert_eq!(
+            Some(MONITOR_CARD_FALLBACK_HEIGHT),
+            persisted_monitor_card_height(&heights, 7)
+        );
+
+        heights.insert("7".to_string(), 1.0);
+        assert_eq!(
+            Some(MONITOR_CARD_MIN_HEIGHT),
+            persisted_monitor_card_height(&heights, 7)
+        );
+        assert_eq!(None, persisted_monitor_card_height(&heights, 8));
+    }
+
+    #[test]
+    fn updating_a_monitor_card_preserves_its_custom_height() {
+        let mut card = monitor_card_for_test(1);
+        card.height = Some(px(320.0));
+        let mut updated = card.connection.clone();
+        updated.name = "renamed".to_string();
+        updated.params = serde_json::json!({
+            "host": "other.example.com",
+            "port": 2222,
+            "username": "admin",
+            "auth_method": "None",
+        })
+        .to_string();
+
+        let (metadata_changed, sampling_changed) = card.update_connection(updated);
+
+        assert!(metadata_changed);
+        assert!(sampling_changed);
+        assert_eq!("renamed", card.title);
+        assert!(card.address.contains("other.example.com"));
+        assert_eq!(Some(px(320.0)), card.height);
     }
 
     #[test]
@@ -1485,6 +1950,28 @@ mod tests {
         assert!(source.contains("session.disconnect().await"));
         assert!(source.contains("this.restart_sampling(cx)"));
         assert!(!source.contains("probe_host_resource_usage("));
+    }
+
+    #[test]
+    fn monitor_cards_support_resize_double_click_and_connection_sync() {
+        let source = include_str!("monitor_tab.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(source.contains("Axis::Vertical"));
+        assert!(source.contains(".on_resize("));
+        assert!(source.contains(".on_double_click("));
+        assert!(source.contains("open_connection_from_quick"));
+        assert!(
+            source.contains("window.defer(cx, move |window, cx|"),
+            "打开 SSH 必须延后到 MonitorTab 更新租约结束，避免标签标题重入读取"
+        );
+
+        let data = include_str!("home_tab/data.rs");
+        assert!(data.contains("sync_monitor_tab_connections(cx)"));
+        let tabs = include_str!("home/home_tabs.rs");
+        assert!(tabs.contains("fn sync_monitor_tab_connections"));
+        assert!(tabs.contains("monitor.set_connections(connections, cx)"));
     }
 
     #[test]

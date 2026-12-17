@@ -31,6 +31,8 @@ impl HomePage {
         if self.saved_connections_locked() {
             tracing::warn!("主密钥未解锁，暂缓加载本地连接，避免将加密密码解密为空");
             self.connections.clear();
+            #[cfg(feature = "shell")]
+            self.sync_monitor_tab_connections(cx);
             cx.notify();
             return;
         }
@@ -52,6 +54,8 @@ impl HomePage {
                     _ = this.update(cx, |this, cx| {
                         this.connections = connections;
                         this.prune_connection_selection();
+                        #[cfg(feature = "shell")]
+                        this.sync_monitor_tab_connections(cx);
                         #[cfg(feature = "shell")]
                         this.refresh_host_metrics(cx);
                         cx.notify();
