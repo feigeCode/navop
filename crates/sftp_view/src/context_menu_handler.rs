@@ -2,7 +2,9 @@
 //!
 //! 本模块实现 FileListPanel 右键菜单的所有功能
 
+use crate::endpoint::DragSource;
 use crate::file_clipboard::{ClipboardEndpoint, FileClipboardKind};
+use crate::file_list_panel::DraggedFileItems;
 use crate::{
     ActiveExtract, ExtractConflictAction, FileListPanelEvent, PanelSide, SftpView, SftpViewEvent,
     build_remote_extract_command, build_remote_extract_conflict_check_command, exec_remote_command,
@@ -137,6 +139,46 @@ impl SftpView {
                 {
                     let _ = view.update_in(cx, |this, window, cx| {
                         this.download_selected_into(directory, window, cx);
+                    });
+                }
+            })
+            .detach();
+    }
+
+    /// 系统文件管理器无法接收尚未落地的远端路径；窗口外释放后显式选择下载目录。
+    pub(super) fn download_dragged_to_directory(
+        &mut self,
+        dragged: DraggedFileItems,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sftp_client.is_none()
+            || dragged.source != DragSource::RemoteRight
+            || dragged.is_empty()
+        {
+            return;
+        }
+
+        let view = cx.entity().clone();
+        let future = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            multiple: false,
+            directories: true,
+            prompt: Some(t!("File.download_to_directory_prompt").to_string().into()),
+        });
+
+        window
+            .spawn(cx, async move |cx| {
+                if let Ok(Ok(Some(mut paths))) = future.await
+                    && let Some(directory) = paths.pop()
+                {
+                    let _ = view.update_in(cx, |this, window, cx| {
+                        this.handle_remote_files_drop_to_local_dir(
+                            dragged.clone(),
+                            directory,
+                            window,
+                            cx,
+                        );
                     });
                 }
             })

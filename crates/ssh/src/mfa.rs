@@ -114,6 +114,65 @@ pub fn needs_manual_input(prompts: &[KeyboardInteractivePrompt]) -> bool {
         .any(|prompt| !is_otp_prompt(&prompt.prompt) && !is_password_prompt(&prompt.prompt))
 }
 
+/// 密码类提示是否必须交给用户输入（而不是用保存的凭据静默应答）。
+///
+/// 密码方法还没通过时（`after_password_accepted == false`），密码提示就是「保存的密码
+/// 在这里填」，由客户端静默应答；一旦服务器已经接受了密码（RFC 4252 partial success）
+/// 又来问密码，说明它要的是**另一个**口令——例如堡垒机在通过堡垒机口令后要求资产账号
+/// 密码、或要求重新输入新口令——此时再提交同一个保存密码只会被拒，必须让用户输入。
+pub fn password_prompt_needs_manual_input(
+    request: &KeyboardInteractiveRequest,
+    prompt: &str,
+) -> bool {
+    request.after_password_accepted && is_password_prompt(prompt)
+}
+
+/// 把一轮提示组装成应答：密码类提示用保存的凭据，其余按用户输入顺序消费。
+///
+/// `responses` 只包含需要用户输入的提示的回答（顺序与提示顺序一致）。
+pub fn answers_for_keyboard_interactive(
+    request: &KeyboardInteractiveRequest,
+    responses: &[String],
+    saved_jump_password: Option<&str>,
+    saved_target_password: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    let mut response_index = 0;
+    let mut answers = Vec::with_capacity(request.prompts.len());
+
+    for prompt in &request.prompts {
+        if is_password_prompt(&prompt.prompt) && !request.after_password_accepted {
+            let password = match request.target {
+                crate::KeyboardInteractiveTarget::JumpServer => saved_jump_password,
+                crate::KeyboardInteractiveTarget::TargetServer => saved_target_password,
+            };
+            answers.push(
+                password
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("SSH password prompt has no configured password")
+                    })?
+                    .to_string(),
+            );
+        } else {
+            let response = responses
+                .get(response_index)
+                .ok_or_else(|| anyhow::anyhow!("SSH MFA response is missing"))?;
+            if response.trim().is_empty() {
+                return Err(anyhow::anyhow!("SSH MFA response is empty"));
+            }
+            answers.push(response.clone());
+            response_index += 1;
+        }
+    }
+
+    if response_index == responses.len() {
+        Ok(answers)
+    } else {
+        Err(anyhow::anyhow!(
+            "SSH MFA response count does not match prompts"
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,7 +190,84 @@ mod tests {
                     echo: false,
                 })
                 .collect(),
+            after_password_accepted: false,
         }
+    }
+
+    fn request_after_password_accepted(prompts: &[&str]) -> KeyboardInteractiveRequest {
+        KeyboardInteractiveRequest {
+            after_password_accepted: true,
+            ..request(prompts)
+        }
+    }
+
+    #[test]
+    fn password_prompt_after_partial_success_needs_manual_input() {
+        // 正常情况：密码还没提交过，保存的密码静默应答。
+        assert!(!password_prompt_needs_manual_input(
+            &request(&["Password: "]),
+            "Password: "
+        ));
+        // 密码已被接受（例如 JumpServer 密码通过后要资产账号密码），必须让用户输入。
+        assert!(password_prompt_needs_manual_input(
+            &request_after_password_accepted(&["Password: "]),
+            "Password: "
+        ));
+        // 验证码提示与这个开关无关，永远走输入。
+        assert!(!password_prompt_needs_manual_input(
+            &request(&["Verification code: "]),
+            "Verification code: "
+        ));
+    }
+
+    #[test]
+    fn answers_use_saved_password_before_password_is_accepted() {
+        let request = request(&["Password: "]);
+        // 测试用的请求目标是 TargetServer，因此取的是「目标服务器保存密码」。
+        let answers = answers_for_keyboard_interactive(
+            &request,
+            &[],
+            Some("jump-secret"),
+            Some("asset-secret"),
+        )
+        .expect("password prompt should be answered with the saved password");
+        assert_eq!(answers, vec!["asset-secret"]);
+    }
+
+    #[test]
+    fn answers_consume_user_input_for_password_prompt_after_partial_success() {
+        // JumpServer 直连：堡垒机口令已通过，接着要求资产账号密码。此时不能拿保存的
+        // 堡垒机口令冒充资产密码，必须交用户输入。
+        let request = request_after_password_accepted(&["Password: "]);
+        let answers = answers_for_keyboard_interactive(
+            &request,
+            &["asset-secret".to_string()],
+            Some("jump-secret"),
+            None,
+        )
+        .expect("user input should answer the asset password prompt");
+        assert_eq!(answers, vec!["asset-secret"]);
+    }
+
+    #[test]
+    fn answers_fail_loudly_when_post_partial_password_has_no_user_input() {
+        let request = request_after_password_accepted(&["Password: "]);
+        let error = answers_for_keyboard_interactive(&request, &[], Some("jump-secret"), None)
+            .expect_err("saved password must not be reused after it was accepted");
+        assert!(error.to_string().contains("SSH MFA response is missing"));
+    }
+
+    #[test]
+    fn answers_mix_user_input_and_saved_password_in_prompt_order() {
+        let request = request(&["Password: ", "Verification code: "]);
+        let answers = answers_for_keyboard_interactive(
+            &request,
+            &["123456".to_string()],
+            None,
+            Some("asset-secret"),
+        )
+        .expect("mixed prompts should answer in order");
+        assert_eq!(answers, vec!["asset-secret", "123456"]);
     }
 
     fn otp() -> OtpSecret {

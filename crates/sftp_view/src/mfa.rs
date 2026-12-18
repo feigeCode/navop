@@ -502,6 +502,7 @@ mod tests {
             target: KeyboardInteractiveTarget::TargetServer,
             name: "MFA".to_string(),
             instructions: String::new(),
+            after_password_accepted: false,
             prompts: prompts
                 .iter()
                 .map(|prompt| KeyboardInteractivePrompt {

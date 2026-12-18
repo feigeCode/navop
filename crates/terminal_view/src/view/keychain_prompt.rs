@@ -11,6 +11,7 @@ use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use one_core::storage::{
     CredentialRepository, GlobalStorageState, LoginCandidate as KeychainPickerEntry,
 };
+use terminal::normalize_controlled_credential_prompt;
 
 use super::TerminalView;
 
@@ -111,12 +112,13 @@ pub(super) fn detect_credential_prompt(recent_text: &str) -> Option<DetectedProm
         .find(|line| !line.trim().is_empty())?
         .trim();
 
-    if !(last_line.ends_with(':') || last_line.ends_with('：')) {
+    let normalized = normalize_controlled_credential_prompt(last_line);
+    if normalized.is_none() && !(last_line.ends_with(':') || last_line.ends_with('：')) {
         return None;
     }
 
     // 过滤 shell 提示符（如 `user@host:~$` 或含路径的普通行），只认明确的凭据提示。
-    let lower = last_line.to_ascii_lowercase();
+    let lower = normalized.unwrap_or(last_line).to_ascii_lowercase();
     let kind = if is_username_prompt(&lower) {
         PromptKind::Username
     } else if is_password_prompt(&lower) {
@@ -231,7 +233,10 @@ fn precise(pattern: &str, prompt: &DetectedPrompt) -> bool {
     if pattern.is_empty() || pattern.len() > 512 {
         return false;
     }
-    if pattern.eq_ignore_ascii_case(&prompt.line) {
+    if pattern.eq_ignore_ascii_case(&prompt.line)
+        || normalize_controlled_credential_prompt(&prompt.line)
+            .is_some_and(|normalized| pattern.eq_ignore_ascii_case(normalized))
+    {
         return true;
     }
     if let Some(url) = target(prompt) {
@@ -240,7 +245,8 @@ fn precise(pattern: &str, prompt: &DetectedPrompt) -> bool {
             return true;
         }
     }
-    if !pattern.contains(':') && !pattern.contains('：')
+    let controlled = normalize_controlled_credential_prompt(&prompt.line).is_some();
+    if (!controlled && !pattern.contains(':') && !pattern.contains('：'))
         || pattern.contains(".*")
         || pattern.contains(".+")
         || !pattern.chars().any(char::is_alphabetic)
@@ -251,7 +257,13 @@ fn precise(pattern: &str, prompt: &DetectedPrompt) -> bool {
     regex::RegexBuilder::new(&format!(r"\A(?:{pattern})\z"))
         .size_limit(128 * 1024)
         .build()
-        .is_ok_and(|re| re.is_match(&prompt.line) && !re.is_match(":") && !re.is_match("other:"))
+        .is_ok_and(|re| {
+            (re.is_match(&prompt.line)
+                || normalize_controlled_credential_prompt(&prompt.line)
+                    .is_some_and(|normalized| re.is_match(normalized)))
+                && !re.is_match(":")
+                && !re.is_match("other:")
+        })
 }
 
 #[derive(Clone)]
@@ -262,6 +274,14 @@ struct Login {
 }
 
 impl Login {
+    fn accepts_controlled_sequence(&self, prompt: &DetectedPrompt) -> bool {
+        normalize_controlled_credential_prompt(&self.prompt.line) == Some("USERNAME:")
+            && normalize_controlled_credential_prompt(&prompt.line) == Some("PASSWORD:")
+            && precise(&self.account.username_rule, &self.prompt)
+            && (self.account.password_rule.trim().is_empty()
+                || precise(&self.account.password_rule, prompt))
+    }
+
     fn accepts(&self, prompt: &DetectedPrompt) -> bool {
         if self.started.elapsed() > Duration::from_secs(60)
             || !self.account.has_password
@@ -271,6 +291,9 @@ impl Login {
                 && !precise(&self.account.password_rule, prompt))
         {
             return false;
+        }
+        if self.accepts_controlled_sequence(prompt) {
+            return true;
         }
         match (target(&self.prompt), target(prompt)) {
             (Some(user), Some(mut pass)) => {
@@ -292,6 +315,13 @@ impl Login {
             _ => false,
         }
     }
+}
+
+fn may_begin_credential_prompt(line: &str, context: usize, sensitive: bool) -> bool {
+    sensitive
+        || context != 0
+        || line.ends_with([':', '：'])
+        || normalize_controlled_credential_prompt(line).is_some()
 }
 
 fn unique_user(
@@ -366,7 +396,7 @@ impl TerminalView {
         if !changed && !rejected {
             return;
         }
-        if changed && !state.sensitive && context == 0 && !line.ends_with([':', '：']) {
+        if changed && !may_begin_credential_prompt(line, context, state.sensitive) {
             return;
         }
         let editing = state.sensitive && state.input_row == Some(row);
@@ -877,6 +907,76 @@ mod tests {
             pass.resource.as_deref(),
             Some("https://alice@sh-code.mthreads.com")
         );
+    }
+
+    #[test]
+    fn controlled_fields_support_colon_and_explicit_no_colon_rules() {
+        for rule in [
+            r"(?i)(?:login|username)\s*:",
+            r"(?i)^<< USERNAME >>$",
+            "USERNAME:",
+        ] {
+            let prompt = detect_credential_prompt("  << USERNAME >>  ").unwrap();
+            assert_eq!(prompt.kind, PromptKind::Username);
+            assert_eq!(prompt.line, "<< USERNAME >>");
+            assert!(precise(rule, &prompt), "{rule}");
+        }
+        let prompt = detect_credential_prompt("<< PASSWORD >>").unwrap();
+        assert_eq!(prompt.kind, PromptKind::Password);
+        assert!(precise(r"(?i)password\s*:", &prompt));
+        assert!(precise(r"(?i)^<< PASSWORD >>$", &prompt));
+    }
+
+    #[test]
+    fn controlled_fields_must_be_complete_standalone_lines() {
+        for line in [
+            "note << USERNAME >> suffix",
+            "prefix << USERNAME >>",
+            "<< USERNAME >> suffix",
+            "<< USERNAME >>:",
+            "<< USERNAME >",
+            "<< USER >>",
+            "<<  USERNAME  >>",
+            "note << PASSWORD >> suffix",
+            "<< PASSWORD >> suffix",
+        ] {
+            assert!(detect_credential_prompt(line).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn controlled_fields_pass_the_sync_prompt_gate() {
+        assert!(may_begin_credential_prompt("<< USERNAME >>", 0, false));
+        assert!(may_begin_credential_prompt("<< PASSWORD >>", 0, false));
+        assert!(!may_begin_credential_prompt(
+            "note << USERNAME >>",
+            0,
+            false
+        ));
+        assert!(!may_begin_credential_prompt("plain output", 0, false));
+    }
+
+    #[test]
+    fn controlled_username_can_continue_to_the_matching_password() {
+        let entry = KeychainPickerEntry {
+            id: 42,
+            username: Some("alice".into()),
+            username_rule: r"(?i)(?:login|username)\s*:".into(),
+            password_rule: r"(?i)password\s*:".into(),
+            has_password: true,
+            ..Default::default()
+        };
+        let login = Login {
+            account: entry,
+            prompt: detect_credential_prompt("<< USERNAME >>").unwrap(),
+            started: Instant::now(),
+        };
+        assert!(login.accepts(&detect_credential_prompt("<< PASSWORD >>").unwrap()));
+        assert!(login.accepts(&detect_credential_prompt("Password:").unwrap()));
+
+        let mut wrong_account = login.clone();
+        wrong_account.account.username_rule = "Other:".into();
+        assert!(!wrong_account.accepts(&detect_credential_prompt("<< PASSWORD >>").unwrap()));
     }
 
     #[test]

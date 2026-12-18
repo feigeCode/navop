@@ -320,6 +320,7 @@ mod tests {
             target: KeyboardInteractiveTarget::TargetServer,
             name: "Authentication".to_string(),
             instructions: String::new(),
+            after_password_accepted: false,
             prompts: vec![prompt("Password:"), prompt("Verification code:")],
         };
 
@@ -348,6 +349,7 @@ mod tests {
             target: KeyboardInteractiveTarget::JumpServer,
             name: "Jump".to_string(),
             instructions: String::new(),
+            after_password_accepted: false,
             prompts: vec![prompt("Additional info:")],
         };
 
@@ -367,6 +369,7 @@ mod tests {
             target: KeyboardInteractiveTarget::TargetServer,
             name: "Password authentication".to_string(),
             instructions: String::new(),
+            after_password_accepted: false,
             prompts: vec![prompt("Password:"), prompt("密码：")],
         };
 
@@ -384,6 +387,7 @@ mod tests {
             target: KeyboardInteractiveTarget::TargetServer,
             name: "Password authentication".to_string(),
             instructions: String::new(),
+            after_password_accepted: false,
             prompts: vec![prompt("Password:"), prompt("Verification code:")],
         };
 
@@ -397,6 +401,7 @@ mod tests {
             target: KeyboardInteractiveTarget::TargetServer,
             name: "Password authentication".to_string(),
             instructions: String::new(),
+            after_password_accepted: false,
             prompts: vec![prompt("Password:")],
         };
 
@@ -417,6 +422,7 @@ mod tests {
             target: KeyboardInteractiveTarget::JumpServer,
             name: "Verification".to_string(),
             instructions: "Enter code".to_string(),
+            after_password_accepted: false,
             prompts: vec![prompt("Password:"), prompt("Code:")],
         };
 

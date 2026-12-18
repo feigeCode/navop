@@ -5,6 +5,8 @@ use anyhow::{Context as _, Result, bail};
 use one_core::storage::TerminalExpectSend;
 use regex::bytes::Regex;
 
+use crate::normalize_controlled_credential_prompt;
+
 use super::prompt_line::{is_prompt_like, resource_prompt_parts};
 use super::send::compile_login_send;
 
@@ -56,6 +58,13 @@ fn resolve_send<'a>(send: &'a str, fallback: Option<&'a str>) -> Option<&'a str>
 impl ExpectStep {
     /// 这一行是否是本步骤在等的提示。
     pub(super) fn matches(&self, line: &[u8]) -> bool {
+        if std::str::from_utf8(line)
+            .ok()
+            .and_then(normalize_controlled_credential_prompt)
+            .is_some_and(|prompt| self.regex.is_match(prompt.as_bytes()))
+        {
+            return true;
+        }
         if let Some((credential, colon)) = resource_prompt_parts(line) {
             // Git 资源提示只能按明确的凭据名称匹配简写规则，不能从 URL 中匹配凭据词。
             let prompt = [credential, colon].concat();

@@ -1,3 +1,4 @@
+mod credential_prompt;
 pub mod encoding;
 pub(crate) mod exec_capture;
 pub(crate) mod exec_supervisor;
@@ -36,6 +37,7 @@ mod workspace_source;
 mod wsl_distributions;
 pub mod zmodem;
 
+pub use credential_prompt::normalize_controlled_credential_prompt;
 pub use exec_supervisor::TerminalExecError;
 pub use line_timeline::{LineTimelineSample, SharedLineTimeline};
 pub use local_shell::{

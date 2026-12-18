@@ -5,15 +5,17 @@ use async_trait::async_trait;
 use chrono::Utc;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task,
-    Window, div, linear_color_stop, linear_gradient, px,
+    AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    InteractiveElement, IntoElement, ListSizingBehavior, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window, div,
+    linear_color_stop, linear_gradient, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable, Size, StyledExt,
     button::Button,
     chart::{AreaChart, LineChart, PieChart},
     h_flex,
+    input::{InputEvent, InputState, NumberInputEvent, StepAction},
     progress::Progress,
     spinner::Spinner,
     switch::Switch,
@@ -33,15 +35,21 @@ use ssh::{
     KeyboardInteractiveTarget, RusshChannel, SshAuth, SshChannel, SshSessionManager,
 };
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::sidebar::terminal_input::{TerminalInput, TerminalNumberInput};
 use crate::theme::TerminalColors;
 
 const REFRESH_INTERVAL_SECS: u64 = 3;
 const HISTORY_LIMIT: usize = 30;
 const MAX_HISTORY_X_AXIS_LABELS: usize = 6;
+const DEFAULT_PROCESS_DISPLAY_LIMIT: usize = 100;
+const MIN_PROCESS_DISPLAY_LIMIT: usize = 1;
+const MAX_PROCESS_DISPLAY_LIMIT: usize = 1000;
+const PROCESS_DISPLAY_LIMIT_STEP: usize = 10;
 const SERVER_MONITOR_PREFS_FILE: &str = "server-monitor.json";
 /// 旧版本曾把监控脚本写入该远端目录；启动监控时按 best-effort 清理，采集本身不再写入主机。
 const LEGACY_REMOTE_HELPER_DIR: &str = "$HOME/.onetcli-monitor";
@@ -190,7 +198,7 @@ emit_number "running" "$(ps -eo stat= | awk '$1 ~ /^R/ {c++} END {print c+0}')"
 emit_number "blocked" "$(ps -eo stat= | awk '$1 ~ /^D/ {c++} END {print c+0}')"
 emit_number "sleeping" "$(ps -eo stat= | awk '$1 ~ /^S/ {c++} END {print c+0}')"
 echo "  topsCostCpu:"
-ps -eo pid=,pcpu=,rss=,args= --sort=-pcpu | head -n 5 | awk '
+ps -eo pid=,pcpu=,rss=,args= --sort=-pcpu | awk '
   {
     pid=$1; cpu=$2; mem=$3; $1=""; $2=""; $3=""
     sub(/^ +/, "", $0)
@@ -199,7 +207,7 @@ ps -eo pid=,pcpu=,rss=,args= --sort=-pcpu | head -n 5 | awk '
   }
 '
 echo "  topsCostMemory:"
-ps -eo pid=,pcpu=,rss=,args= --sort=-rss | head -n 5 | awk '
+ps -eo pid=,pcpu=,rss=,args= --sort=-rss | awk '
   {
     pid=$1; cpu=$2; mem=$3; $1=""; $2=""; $3=""
     sub(/^ +/, "", $0)
@@ -509,6 +517,42 @@ struct ProcessStats {
     top_memory: Vec<ProcessEntry>,
 }
 
+fn filtered_process_indices(entries: &[ProcessEntry], query: &str, limit: usize) -> Vec<usize> {
+    let query = query.trim();
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| process_matches_query(entry, query))
+        .map(|(index, _)| index)
+        .take(limit)
+        .collect()
+}
+
+fn process_matches_query(entry: &ProcessEntry, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let name_matches = entry
+        .command
+        .as_bytes()
+        .windows(query.len())
+        .any(|candidate| candidate.eq_ignore_ascii_case(query.as_bytes()));
+    name_matches
+        || (query.bytes().all(|byte| byte.is_ascii_digit())
+            && query.parse::<u32>().is_ok_and(|pid| pid == entry.pid))
+}
+
+fn normalized_process_limit(value: &str, current: usize) -> usize {
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return current;
+    }
+    value
+        .parse::<usize>()
+        .map(|limit| limit.clamp(MIN_PROCESS_DISPLAY_LIMIT, MAX_PROCESS_DISPLAY_LIMIT))
+        .unwrap_or(current)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NetworkTotals {
     interfaces: Vec<NetworkInterfaceTotal>,
@@ -581,6 +625,12 @@ enum MonitorTab {
     Npu,
 }
 
+#[derive(Clone, Copy)]
+enum ProcessColumn {
+    Cpu,
+    Memory,
+}
+
 #[derive(Clone)]
 struct HistoryPoint {
     label: SharedString,
@@ -649,6 +699,15 @@ pub struct ServerMonitorPanel {
     cpu_history: Vec<f64>,
     rx_history: Vec<f64>,
     tx_history: Vec<f64>,
+    process_search_input_state: Entity<InputState>,
+    process_limit_input_state: Entity<InputState>,
+    process_query: String,
+    process_display_limit: usize,
+    filtered_cpu_indices: Vec<usize>,
+    filtered_memory_indices: Vec<usize>,
+    process_cpu_scroll_handle: UniformListScrollHandle,
+    process_memory_scroll_handle: UniformListScrollHandle,
+    _subscriptions: Vec<Subscription>,
     colors: TerminalColors,
 }
 
@@ -670,8 +729,21 @@ impl ServerMonitorPanel {
         session_manager: Arc<SshSessionManager>,
         auto_show: bool,
         colors: TerminalColors,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let process_search_input_state = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!("ServerMonitor.process_filter_placeholder"))
+        });
+        let process_limit_input_state = cx.new(|cx| {
+            InputState::new(window, cx).default_value(DEFAULT_PROCESS_DISPLAY_LIMIT.to_string())
+        });
+        let subscriptions = Self::subscribe_process_inputs(
+            &process_search_input_state,
+            &process_limit_input_state,
+            window,
+            cx,
+        );
         Self {
             connection_id,
             session_manager,
@@ -691,8 +763,116 @@ impl ServerMonitorPanel {
             cpu_history: Vec::new(),
             rx_history: Vec::new(),
             tx_history: Vec::new(),
+            process_search_input_state,
+            process_limit_input_state,
+            process_query: String::new(),
+            process_display_limit: DEFAULT_PROCESS_DISPLAY_LIMIT,
+            filtered_cpu_indices: Vec::new(),
+            filtered_memory_indices: Vec::new(),
+            process_cpu_scroll_handle: UniformListScrollHandle::new(),
+            process_memory_scroll_handle: UniformListScrollHandle::new(),
+            _subscriptions: subscriptions,
             colors,
         }
+    }
+
+    fn subscribe_process_inputs(
+        search: &Entity<InputState>,
+        limit: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        let search_entity = search.clone();
+        let search_subscription = cx.subscribe_in(
+            search,
+            window,
+            move |this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.process_query = search_entity.read(cx).value().to_string();
+                    this.refresh_process_filter();
+                    this.reset_process_scroll_positions();
+                    cx.notify();
+                }
+            },
+        );
+        let limit_entity = limit.clone();
+        let limit_change = cx.subscribe_in(
+            limit,
+            window,
+            move |this, _state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = limit_entity.read(cx).value().to_string();
+                    let parsed = value.trim().parse::<usize>().ok();
+                    let next = normalized_process_limit(&value, this.process_display_limit);
+                    this.set_process_display_limit(next);
+                    if parsed.is_some_and(|parsed| parsed != next) {
+                        limit_entity.update(cx, |state, cx| {
+                            state.set_value(next.to_string(), window, cx);
+                        });
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        let limit_entity = limit.clone();
+        let limit_step = cx.subscribe_in(
+            limit,
+            window,
+            move |this, _state, event: &NumberInputEvent, window, cx| {
+                let NumberInputEvent::Step(action) = event;
+                let next = match action {
+                    StepAction::Increment => this
+                        .process_display_limit
+                        .saturating_add(PROCESS_DISPLAY_LIMIT_STEP),
+                    StepAction::Decrement => this
+                        .process_display_limit
+                        .saturating_sub(PROCESS_DISPLAY_LIMIT_STEP),
+                };
+                let next = next.clamp(MIN_PROCESS_DISPLAY_LIMIT, MAX_PROCESS_DISPLAY_LIMIT);
+                this.set_process_display_limit(next);
+                limit_entity.update(cx, |state, cx| {
+                    state.set_value(next.to_string(), window, cx);
+                });
+                cx.notify();
+            },
+        );
+        vec![search_subscription, limit_change, limit_step]
+    }
+
+    fn set_process_display_limit(&mut self, limit: usize) {
+        if self.process_display_limit == limit {
+            return;
+        }
+        self.process_display_limit = limit;
+        self.refresh_process_filter();
+        self.reset_process_scroll_positions();
+    }
+
+    fn reset_process_scroll_positions(&mut self) {
+        self.process_cpu_scroll_handle = UniformListScrollHandle::new();
+        self.process_memory_scroll_handle = UniformListScrollHandle::new();
+    }
+
+    fn refresh_process_filter(&mut self) {
+        let Some(process) = self
+            .current_stats
+            .as_ref()
+            .and_then(|stats| stats.process.as_ref())
+        else {
+            self.filtered_cpu_indices.clear();
+            self.filtered_memory_indices.clear();
+            return;
+        };
+        self.filtered_cpu_indices = filtered_process_indices(
+            &process.top_cpu,
+            &self.process_query,
+            self.process_display_limit,
+        );
+        self.filtered_memory_indices = filtered_process_indices(
+            &process.top_memory,
+            &self.process_query,
+            self.process_display_limit,
+        );
     }
 
     pub fn set_colors(&mut self, colors: TerminalColors, cx: &mut Context<Self>) {
@@ -904,6 +1084,7 @@ impl ServerMonitorPanel {
         }
 
         self.current_stats = Some(stats);
+        self.refresh_process_filter();
         if !self
             .available_monitor_tabs()
             .contains(&self.active_monitor_tab)
@@ -1513,7 +1694,35 @@ impl ServerMonitorPanel {
             .into_any_element()
     }
 
-    fn render_process_lists(&self, _cx: &mut Context<Self>) -> AnyElement {
+    fn render_process_controls(&self) -> AnyElement {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .w_full()
+            .child(
+                div().flex_1().min_w(px(0.0)).child(
+                    TerminalInput::new(&self.process_search_input_state, self.colors.clone())
+                        .xsmall()
+                        .cleanable(true),
+                ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(self.colors.muted_foreground)
+                    .child(t!("ServerMonitor.process_display_limit")),
+            )
+            .child(
+                div().w(px(104.0)).flex_shrink_0().child(
+                    TerminalNumberInput::new(&self.process_limit_input_state, self.colors.clone())
+                        .xsmall(),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn render_process_lists(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(process) = self
             .current_stats
             .as_ref()
@@ -1522,21 +1731,102 @@ impl ServerMonitorPanel {
             return placeholder(t!("ServerMonitor.unavailable"), &self.colors);
         };
 
-        h_flex()
-            .gap_4()
-            .items_start()
+        v_flex()
+            .gap_2()
             .w_full()
+            .child(self.render_process_controls())
+            .child(
+                h_flex()
+                    .gap_4()
+                    .items_start()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .child(self.render_process_column(
+                        ProcessColumn::Cpu,
+                        t!("ServerMonitor.by_cpu").to_string(),
+                        process.top_cpu.len(),
+                        cx,
+                    ))
+                    .child(self.render_process_column(
+                        ProcessColumn::Memory,
+                        t!("ServerMonitor.by_memory").to_string(),
+                        process.top_memory.len(),
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_process_column(
+        &self,
+        column: ProcessColumn,
+        title: String,
+        total: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (id, indices, scroll_handle) = match column {
+            ProcessColumn::Cpu => (
+                "server-monitor-process-cpu",
+                &self.filtered_cpu_indices,
+                &self.process_cpu_scroll_handle,
+            ),
+            ProcessColumn::Memory => (
+                "server-monitor-process-memory",
+                &self.filtered_memory_indices,
+                &self.process_memory_scroll_handle,
+            ),
+        };
+        let count = indices.len();
+        let summary = div()
+            .text_xs()
+            .text_color(self.colors.muted_foreground)
+            .child(format!("{count} / {total}"));
+        let rows = if count == 0 {
+            div()
+                .text_xs()
+                .text_color(self.colors.muted_foreground)
+                .child(t!("ServerMonitor.process_no_results"))
+                .into_any_element()
+        } else {
+            uniform_list(id, count, {
+                cx.processor(move |this, range: Range<usize>, _window, _cx| {
+                    let Some(process) = this
+                        .current_stats
+                        .as_ref()
+                        .and_then(|stats| stats.process.as_ref())
+                    else {
+                        return Vec::new();
+                    };
+                    let (entries, indices) = match column {
+                        ProcessColumn::Cpu => (&process.top_cpu, &this.filtered_cpu_indices),
+                        ProcessColumn::Memory => {
+                            (&process.top_memory, &this.filtered_memory_indices)
+                        }
+                    };
+                    range
+                        .map(|index| {
+                            render_process_entry(entries[indices[index]].clone(), &this.colors)
+                        })
+                        .collect()
+                })
+            })
+            .h(px(320.0))
+            .w_full()
+            .track_scroll(scroll_handle)
+            .with_sizing_behavior(ListSizingBehavior::Auto)
+            .into_any_element()
+        };
+        v_flex()
+            .flex_1()
             .min_w(px(0.0))
-            .child(render_process_column(
-                t!("ServerMonitor.by_cpu").to_string(),
-                process.top_cpu.clone(),
-                &self.colors,
-            ))
-            .child(render_process_column(
-                t!("ServerMonitor.by_memory").to_string(),
-                process.top_memory.clone(),
-                &self.colors,
-            ))
+            .gap_1()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(div().text_xs().font_semibold().child(title))
+                    .child(summary),
+            )
+            .child(rows)
             .into_any_element()
     }
 }
@@ -1601,61 +1891,50 @@ impl MemorySegment {
     }
 }
 
-fn render_process_column(
-    title: String,
-    entries: Vec<ProcessEntry>,
-    colors: &TerminalColors,
-) -> AnyElement {
+fn render_process_entry(entry: ProcessEntry, colors: &TerminalColors) -> AnyElement {
     let foreground = colors.foreground;
     let muted = colors.muted;
     let muted_foreground = colors.muted_foreground;
     let accent = colors.accent;
 
+    let command = entry.command.clone();
+    let tooltip_command = command.clone();
+    let display_command = command.clone();
     v_flex()
-        .flex_1()
+        .id(SharedString::from(format!(
+            "process-{}-{}",
+            entry.pid, command
+        )))
+        .w_full()
         .min_w(px(0.0))
-        .gap_1()
-        .child(div().text_xs().font_semibold().child(title))
-        .children(entries.into_iter().map(|entry| {
-            let command = entry.command.clone();
-            let tooltip_command = command.clone();
-            let display_command = command.clone();
-            v_flex()
-                .id(SharedString::from(format!(
-                    "process-{}-{}",
-                    entry.pid, command
-                )))
+        .rounded_md()
+        .bg(muted)
+        .text_color(foreground)
+        .p_2()
+        .gap_0p5()
+        .cursor_pointer()
+        .hover(|style| style.bg(accent.opacity(0.16)))
+        .tooltip(move |window, cx| Tooltip::new(tooltip_command.clone()).build(window, cx))
+        .child(
+            h_flex()
+                .justify_between()
+                .child(div().text_xs().child(format!("#{}", entry.pid)))
+                .child(div().text_xs().text_color(muted_foreground).child(format!(
+                    "{:.1}% · {}",
+                    entry.cpu,
+                    format_kib(entry.memory)
+                ))),
+        )
+        .child(
+            div()
                 .w_full()
                 .min_w(px(0.0))
-                .rounded_md()
-                .bg(muted)
-                .text_color(foreground)
-                .p_2()
-                .gap_0p5()
-                .cursor_pointer()
-                .hover(|style| style.bg(accent.opacity(0.16)))
-                .tooltip(move |window, cx| Tooltip::new(tooltip_command.clone()).build(window, cx))
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .child(div().text_xs().child(format!("#{}", entry.pid)))
-                        .child(div().text_xs().text_color(muted_foreground).child(format!(
-                            "{:.1}% · {}",
-                            entry.cpu,
-                            format_kib(entry.memory)
-                        ))),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .text_xs()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(display_command),
-                )
-        }))
+                .text_xs()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(display_command),
+        )
         .into_any_element()
 }
 
@@ -2861,9 +3140,10 @@ mod tests {
         AcceleratorVendor, CpuSnapshot, HistoryLimit, HostMonitorMfaResponder, HostResourceUsage,
         MemoryStats, NetworkRateSample, NetworkTotals, ProcessEntry, REMOTE_MONITOR_SCRIPT,
         build_collect_command, build_host_monitor_snapshot, build_legacy_cleanup_command,
-        history_points, history_tick_margin, network_sampling_interval, parse_cpu_snapshot_output,
-        parse_probe_sample_output, parse_server_stats, push_history_point, sample_cpu_usage,
-        sample_network_rates, split_sections,
+        filtered_process_indices, history_points, history_tick_margin, network_sampling_interval,
+        normalized_process_limit, parse_cpu_snapshot_output, parse_probe_sample_output,
+        parse_server_stats, push_history_point, sample_cpu_usage, sample_network_rates,
+        split_sections,
     };
 
     #[test]
@@ -3022,6 +3302,7 @@ process:
             target: ssh::KeyboardInteractiveTarget::TargetServer,
             name: "Keyboard-interactive authentication".to_string(),
             instructions: String::new(),
+            after_password_accepted: false,
             prompts: vec![
                 ssh::KeyboardInteractivePrompt {
                     prompt: "Password:".to_string(),
@@ -3046,6 +3327,7 @@ process:
             target: ssh::KeyboardInteractiveTarget::TargetServer,
             name: "Keyboard-interactive authentication".to_string(),
             instructions: String::new(),
+            after_password_accepted: false,
             prompts: vec![ssh::KeyboardInteractivePrompt {
                 prompt: "Password: ".to_string(),
                 echo: false,
@@ -3060,6 +3342,7 @@ process:
             target: ssh::KeyboardInteractiveTarget::TargetServer,
             name: "Keyboard-interactive authentication".to_string(),
             instructions: String::new(),
+            after_password_accepted: false,
             prompts: Vec::new(),
         };
         assert_eq!(responder.auto_answers(&continuation), Some(Vec::new()));
@@ -3143,6 +3426,127 @@ process:
                 .and_then(|section| section.get("topsCostCpu[0].command")),
             Some(&"sshd".to_string())
         );
+    }
+
+    #[test]
+    fn remote_process_collection_does_not_truncate_ps_output() {
+        let process_script = REMOTE_MONITOR_SCRIPT
+            .split("echo \"process:\"")
+            .nth(1)
+            .and_then(|script| script.split("echo \"accelerators:\"").next())
+            .expect("process section should exist");
+
+        assert_eq!(
+            process_script
+                .matches("ps -eo pid=,pcpu=,rss=,args= --sort=")
+                .count(),
+            2
+        );
+        assert!(
+            !process_script.contains("| head"),
+            "CPU 和内存排行必须向解析层提供完整 ps 快照"
+        );
+    }
+
+    #[test]
+    fn parse_server_stats_keeps_every_process_entry_and_remote_order() {
+        use std::fmt::Write as _;
+
+        let mut payload = String::from(
+            "process:\n  all: 24\n  running: 2\n  blocked: 0\n  sleeping: 22\n  topsCostCpu:\n",
+        );
+        for index in 0..12 {
+            write!(
+                payload,
+                "    - pid: {}\n      cpu: {}.5\n      memory: {}\n      command: worker-{}\n",
+                100 + index,
+                index,
+                1024 + index,
+                index
+            )
+            .expect("CPU fixture should render");
+        }
+        payload.push_str("  topsCostMemory:\n");
+        for index in (0..12).rev() {
+            write!(
+                payload,
+                "    - pid: {}\n      cpu: {}.5\n      memory: {}\n      command: worker-{}\n",
+                100 + index,
+                index,
+                1024 + index,
+                index
+            )
+            .expect("memory fixture should render");
+        }
+
+        let stats = parse_server_stats(&payload).expect("process payload should parse");
+        let process = stats.process.expect("process section should parse");
+
+        assert_eq!(process.top_cpu.len(), 12);
+        assert_eq!(process.top_memory.len(), 12);
+        assert_eq!(
+            process.top_cpu[11],
+            ProcessEntry::new(111, 11.5, 1035, "worker-11")
+        );
+        assert_eq!(
+            process.top_memory[0],
+            ProcessEntry::new(111, 11.5, 1035, "worker-11")
+        );
+        assert_eq!(process.top_memory[11].pid, 100);
+    }
+
+    fn filter_fixture() -> Vec<ProcessEntry> {
+        vec![
+            ProcessEntry::new(12, 1.0, 10, "FireFox"),
+            ProcessEntry::new(112, 2.0, 20, "database"),
+            ProcessEntry::new(212, 3.0, 30, "FIREFOX-helper"),
+            ProcessEntry::new(13, 4.0, 40, "pid-12-helper"),
+            ProcessEntry::new(42, 5.0, 50, "服务进程"),
+        ]
+    }
+
+    #[test]
+    fn filtered_process_indices_matches_name_ascii_case_insensitively_and_exact_pid() {
+        let entries = filter_fixture();
+
+        assert_eq!(
+            filtered_process_indices(&entries, "firefox", 100),
+            vec![0, 2]
+        );
+        assert_eq!(filtered_process_indices(&entries, "12", 100), vec![0, 3]);
+        assert_eq!(filtered_process_indices(&entries, "0012", 100), vec![0]);
+        assert_eq!(filtered_process_indices(&entries, "服务", 100), vec![4]);
+        assert!(filtered_process_indices(&entries, "missing", 100).is_empty());
+    }
+
+    #[test]
+    fn filtered_process_indices_trims_query_and_honors_display_limits() {
+        let entries = filter_fixture();
+
+        assert_eq!(
+            filtered_process_indices(&entries, "  firefox  ", 100),
+            vec![0, 2]
+        );
+        assert!(filtered_process_indices(&entries, "", 0).is_empty());
+        assert_eq!(filtered_process_indices(&entries, "", 1), vec![0]);
+        assert_eq!(filtered_process_indices(&entries, "", 3), vec![0, 1, 2]);
+        assert_eq!(
+            filtered_process_indices(&entries, "", 100),
+            vec![0, 1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn normalized_process_limit_rejects_invalid_input_and_clamps_numeric_input() {
+        assert_eq!(normalized_process_limit("", 7), 7);
+        assert_eq!(normalized_process_limit("invalid", 7), 7);
+        assert_eq!(normalized_process_limit("-1", 7), 7);
+        assert_eq!(normalized_process_limit("+1", 7), 7);
+        assert_eq!(normalized_process_limit("999999999999999999999999", 7), 7);
+        assert_eq!(normalized_process_limit("0", 7), 1);
+        assert_eq!(normalized_process_limit("1", 7), 1);
+        assert_eq!(normalized_process_limit(" 25 ", 7), 25);
+        assert_eq!(normalized_process_limit("1001", 7), 1000);
     }
 
     #[test]
