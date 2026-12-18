@@ -339,7 +339,8 @@ fn resource_matches_session_kind(resource: &ResourceRef, kind: Option<&str>) -> 
     };
     match kind {
         "all" => true,
-        "database" | "db" => is_database_resource(&resource.kind),
+        "database" | "db" => is_database_resource(&resource.kind)
+            || resource.capabilities.contains(&ResourceCapability::DatabaseQuery),
         "ssh" | "ssh_sftp" => {
             matches!(resource.kind, ResourceKind::Ssh | ResourceKind::Sftp)
                 || resource

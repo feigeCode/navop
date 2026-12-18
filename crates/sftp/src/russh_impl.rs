@@ -1704,6 +1704,24 @@ impl RusshSftpClient {
         })
     }
 
+    /// For unattended file operations, never open a second channel to execute an owner lookup.
+    pub fn disable_owner_lookup(&mut self) {
+        self.owner_lookup_disabled = true;
+    }
+
+    /// Close a dedicated short-lived session without affecting a shared terminal transport.
+    pub async fn close_owned(self) {
+        const CLOSE_GRACE: Duration = Duration::from_secs(1);
+        if let SessionOwner::Owned { session, _jump_session } = self.owner {
+            let _ = self.sftp.close().await;
+            // Keep the jump transport alive until queued channel closes have drained.
+            let _ = tokio::time::timeout(CLOSE_GRACE, async {
+                let _ = session.disconnect(russh::Disconnect::ByApplication, "", "English").await;
+                let _ = session.await;
+            }).await;
+        }
+    }
+
     pub(crate) fn accepted_server_public_key(&self) -> Option<&str> {
         self.accepted_server_public_key.as_deref()
     }
@@ -3126,6 +3144,9 @@ impl RemoteFileClient for RusshSftpClient {
             validate_read_size(content.len(), max_bytes)?;
         }
 
+        // Wait for the close acknowledgement so a one-shot client does not tear down
+        // the SSH transport while the server is still answering pipelined reads.
+        remote_file.close().await?;
         if content.len() != total_size {
             return Err(anyhow!(
                 "Unexpected EOF while reading remote file {}: received {} of {} bytes",

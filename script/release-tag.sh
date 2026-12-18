@@ -31,6 +31,7 @@ RELEASE_MANIFESTS=(
   "${REPO_ROOT}/apps/navop/Cargo.toml"
   "${REPO_ROOT}/apps/navop-shell/Cargo.toml"
   "${REPO_ROOT}/apps/navop-data/Cargo.toml"
+  "${REPO_ROOT}/apps/navop-server/Cargo.toml"
 )
 RELEASE_VERSION="${TAG#v}"
 

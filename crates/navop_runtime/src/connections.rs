@@ -32,6 +32,7 @@ enum ConnectionTool {
     Find,
     Delete,
     Test,
+    TestSaved,
     OpenSession,
 }
 
@@ -82,6 +83,15 @@ struct ConnectionToolHandler {
     session_opener: Option<Arc<dyn ConnectionSessionOpener>>,
     save_notifier: Option<Arc<dyn ConnectionSaveNotifier>>,
     tool: ConnectionTool,
+}
+
+/// Saved connections only: no desktop hooks, editing or session creation.
+#[cfg(feature = "database")]
+pub fn saved_connection_registry(repo: Arc<ConnectionRepository>) -> ToolRegistry {
+    let tools = [ConnectionTool::List, ConnectionTool::Show, ConnectionTool::TestSaved];
+    ToolRegistry::new(tools.into_iter().map(|tool| {
+        Arc::new(ConnectionToolHandler::new(repo.clone(), None, tool)) as Arc<dyn ToolHandler>
+    }).collect())
 }
 
 pub fn connection_tool_registry(repo: Arc<ConnectionRepository>) -> ToolRegistry {
@@ -198,10 +208,11 @@ impl ConnectionToolHandler {
             ConnectionTool::Delete => {
                 management::delete(&self.repo, self.workspaces.as_ref(), input)
             }
-            ConnectionTool::Test => {
+            ConnectionTool::Test | ConnectionTool::TestSaved => {
                 #[cfg(feature = "database")]
                 {
-                    management::test_connection(&self.repo, self.workspaces.as_ref(), input).await
+                    let repos = (&*self.repo, self.workspaces.as_ref());
+                    management::test_connection(repos, input, matches!(self.tool, ConnectionTool::TestSaved)).await
                 }
                 #[cfg(not(feature = "database"))]
                 {
@@ -332,10 +343,14 @@ impl ToolHandler for ConnectionToolHandler {
                 "Delete a saved connection by numeric id. Use connections.find or connections.show first if the id is not known.",
                 false,
             ),
-            ConnectionTool::Test => (
+            ConnectionTool::Test | ConnectionTool::TestSaved => (
                 "connections.test",
                 "Test saved connection",
-                "Test whether a saved database connection can actually connect and ping. This is different from connections.validate, which only validates request shape before saving. Non-database connection kinds return a structured unsupported_kind result.",
+                if matches!(self.tool, ConnectionTool::TestSaved) {
+                    "Test a saved database, Redis or SSH/SFTP connection using enabled backends."
+                } else {
+                    "Test whether a saved database connection can actually connect and ping. This is different from connections.validate, which only validates request shape before saving. Non-database connection kinds return a structured unsupported_kind result."
+                },
                 false,
             ),
             ConnectionTool::OpenSession => (
@@ -368,7 +383,7 @@ impl ToolHandler for ConnectionToolHandler {
 
     fn target_spec(&self) -> ToolTargetSpec {
         match self.tool {
-            ConnectionTool::Show | ConnectionTool::Test => {
+            ConnectionTool::Show | ConnectionTool::Test | ConnectionTool::TestSaved => {
                 ToolTargetSpec::required_with_capabilities(
                     Vec::new(),
                     vec![ResourceCapability::ManageConnection],
@@ -419,7 +434,7 @@ fn input_schema(tool: ConnectionTool) -> Value {
         ConnectionTool::Validate => create_schema(),
         ConnectionTool::Save => save_schema(),
         ConnectionTool::Delete => id_schema(),
-        ConnectionTool::Test | ConnectionTool::OpenSession => json!({
+        ConnectionTool::Test | ConnectionTool::TestSaved | ConnectionTool::OpenSession => json!({
             "type": "object",
             "properties": { "connection": connection_ref_schema() },
             "required": ["connection"]

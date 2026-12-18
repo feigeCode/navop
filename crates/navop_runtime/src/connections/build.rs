@@ -310,8 +310,10 @@ pub(super) fn redacted_values(value: &Value) -> Value {
 }
 
 fn secret_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    key.contains("password") || key.contains("passphrase") || key.contains("secret")
+    let normalized = key.to_ascii_lowercase().replace(['_', '-'], "");
+    ["password", "passphrase", "secret", "token", "privatekey", "apikey", "otp", "accountexpect"]
+        .iter()
+        .any(|field| normalized.contains(field))
 }
 
 fn parse_database_type(value: &str) -> Result<DatabaseType, ToolError> {

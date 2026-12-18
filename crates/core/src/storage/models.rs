@@ -1,11 +1,14 @@
+#[cfg(feature = "desktop")]
 use crate::cloud_sync::sync_type::SyncableItem;
 use crate::crypto;
 use crate::storage::credential_vault::CredentialReference;
 use crate::storage::traits::Entity;
 use connection_tunnel::SshTunnelConfig;
+#[cfg(feature = "desktop")]
 use gpui::Global;
-use gpui_component::Size::Large;
-use gpui_component::{Icon, Sizable};
+#[cfg(feature = "desktop")]
+use gpui_component::{Icon, Sizable, Size::Large};
+#[cfg(feature = "desktop")]
 use one_assets::IconName;
 use otp::OtpSecret;
 use serde::{Deserialize, Serialize};
@@ -28,6 +31,7 @@ pub struct ActiveConnectionLease {
     conn_id: i64,
 }
 
+#[cfg(feature = "desktop")]
 impl Global for ActiveConnections {}
 
 impl ActiveConnections {
@@ -174,6 +178,7 @@ impl ConnectionType {
         }
     }
 
+    #[cfg(feature = "desktop")]
     pub fn icon(&self) -> IconName {
         match self {
             ConnectionType::All => IconName::Server,
@@ -314,6 +319,7 @@ impl DatabaseType {
         }
     }
 
+    #[cfg(feature = "desktop")]
     pub fn as_icon(&self) -> Icon {
         match self {
             DatabaseType::MySQL => IconName::MySQLColor.color().with_size(Large),
@@ -330,6 +336,7 @@ impl DatabaseType {
             DatabaseType::External { .. } => IconName::Database.color().with_size(Large),
         }
     }
+    #[cfg(feature = "desktop")]
     pub fn as_node_icon(&self) -> Icon {
         match self {
             DatabaseType::MySQL => IconName::MySQLLineColor.color().with_size(Large),
@@ -662,6 +669,7 @@ impl SshParams {
     }
 
     /// 选择连接图标：手动指定优先，其次按探测到的操作系统 ID，未识别时默认 Linux 企鹅。
+    #[cfg(feature = "desktop")]
     pub fn os_icon(&self) -> IconName {
         ssh_os_icon(self.icon.as_deref().or(self.os_id.as_deref()))
     }
@@ -714,6 +722,7 @@ pub const SSH_ICON_IDS: &[&str] = &[
 
 /// 根据图标 ID（通常为 /etc/os-release 的 ID 或手动选择值）选择 SSH 连接图标，
 /// 未识别时默认 Linux 企鹅。
+#[cfg(feature = "desktop")]
 pub fn ssh_os_icon(os_id: Option<&str>) -> IconName {
     match os_id {
         Some("ubuntu") => IconName::UbuntuColor,
@@ -2343,6 +2352,7 @@ impl Workspace {
     }
 }
 
+#[cfg(feature = "desktop")]
 impl SyncableItem for Workspace {
     fn local_id(&self) -> Option<i64> {
         self.id
@@ -2518,6 +2528,7 @@ impl Entity for StoredConnection {
     }
 }
 
+#[cfg(feature = "desktop")]
 impl SyncableItem for StoredConnection {
     fn local_id(&self) -> Option<i64> {
         self.id
@@ -4653,6 +4664,7 @@ mod serial_tests {
     }
 
     #[test]
+    #[cfg(feature = "desktop")]
     fn ssh_os_icon_maps_known_distros_and_defaults_to_penguin() {
         use super::ssh_os_icon;
 
@@ -5145,6 +5157,7 @@ mod serial_tests {
         assert_eq!(StoredTerminalType::Xterm.as_str(), "xterm");
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn ssh_params_manual_icon_overrides_detected_os() {
         let mut params: SshParams = serde_json::from_str(

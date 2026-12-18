@@ -188,7 +188,7 @@ fn build_spawn_config(
     connection_config: Option<&DbConnectionConfig>,
 ) -> SpawnConfig {
     let cwd = command_working_dir(driver);
-    let program = resolve_command_program(command_for_current_platform(driver), &cwd);
+    let program = resolve_command_program(driver.current_platform_command(), &cwd);
     let socket_name = default_socket_name();
 
     let mut config = SpawnConfig::new(program)
@@ -223,11 +223,10 @@ fn has_explicit_path_component(command: &str) -> bool {
     command.contains('/') || command.contains('\\')
 }
 
-fn command_for_current_platform(driver: &IpcDriverManifest) -> &str {
-    if cfg!(windows) {
-        command_for_platform(driver, "windows")
-    } else {
-        command_for_platform(driver, "default")
+impl IpcDriverManifest {
+    /// Resolve the same entry point for packaging diagnostics and process launch.
+    pub fn current_platform_command(&self) -> &str {
+        command_for_platform(self, if cfg!(windows) { "windows" } else { "default" })
     }
 }
 

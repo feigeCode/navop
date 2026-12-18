@@ -41,6 +41,21 @@ async fn runtime_writes_and_removes_discovery_file() {
 }
 
 #[tokio::test]
+async fn a_second_host_cannot_replace_live_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("public-mcp.json");
+    let start = || PublicMcpRuntime::start_with_discovery_path(
+        PublicMcpRegistry::default(), PublicMcpMode::Persistent,
+        PermissionMode::Deny, path.clone(),
+    );
+    let first = start().await.unwrap();
+    assert!(start().await.is_err());
+    assert_eq!(first.bind_addr().port(), read_discovery(&path).unwrap().port);
+    drop(first);
+    assert!(start().await.is_ok());
+}
+
+#[tokio::test]
 async fn runtime_exposes_active_client_count() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("public-mcp.json");

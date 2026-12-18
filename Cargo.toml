@@ -54,6 +54,7 @@ members = [
     "apps/navop",
     "apps/navop-shell",
     "apps/navop-data",
+    "apps/navop-server",
     "crates/ssh",
     "crates/otp",
     "crates/x11_forwarding",
@@ -69,6 +70,7 @@ members = [
     "crates/runtime_database",
     "crates/runtime_redis",
     "crates/runtime_sftp",
+    "crates/runtime_ssh",
     "crates/mongodb-runtime",
     "crates/redis_view",
     "crates/license_tool",
@@ -180,6 +182,7 @@ runtime_core = { path = "crates/runtime_core" }
 runtime_database = { path = "crates/runtime_database" }
 runtime_redis = { path = "crates/runtime_redis" }
 runtime_sftp = { path = "crates/runtime_sftp" }
+runtime_ssh = { path = "crates/runtime_ssh" }
 mongodb-runtime = { path = "crates/mongodb-runtime" }
 one-ui = { path = "crates/one_ui" }
 one-assets = { path = "crates/one-assets" }

@@ -152,6 +152,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The server never migrates a desktop profile implicitly, in either direction.
+pub fn check_schema(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT version FROM _migrations")?;
+    let applied = stmt.query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    anyhow::ensure!(
+        applied.len() == MIGRATIONS.len() && MIGRATIONS.iter().all(|(v, _)| applied.contains(*v)),
+        "profile schema differs from this Navop version; use a matching server"
+    );
+    Ok(())
+}
+
 pub fn run_migrations(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS _migrations (

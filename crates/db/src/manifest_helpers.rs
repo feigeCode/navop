@@ -8,6 +8,7 @@ use crate::schema_preferences::{
     DEFAULT_SCHEMA_PARAM, SCHEMA_FILTER_EXCLUDE_PARAM, SCHEMA_FILTER_INCLUDE_PARAM,
     SCHEMA_FILTER_MODE_PARAM,
 };
+#[cfg(feature = "desktop")]
 use connection_form::SshAuthOption;
 
 pub(crate) fn tab(
@@ -103,6 +104,12 @@ pub(crate) fn option(value: &str, label_i18n_key: &str) -> FormSelectOption {
     }
 }
 
+#[cfg(not(feature = "desktop"))]
+pub(crate) fn ssh_auth_options() -> Vec<FormSelectOption> {
+    Vec::new()
+}
+
+#[cfg(feature = "desktop")]
 pub(crate) fn ssh_auth_options() -> Vec<FormSelectOption> {
     SshAuthOption::TUNNEL
         .iter()

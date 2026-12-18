@@ -10,7 +10,7 @@ anyhow.workspace = true
 chrono.workspace = true
 futures.workspace = true
 connection_tunnel.workspace = true
-one-core.workspace = true
+one-core = { path = "../core", default-features = false }
 rust-i18n.workspace = true
 serde.workspace = true
 serde_json.workspace = true

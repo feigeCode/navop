@@ -189,9 +189,9 @@ jobs:
       - name: Install system dependencies
         if: ${{ matrix.platform != 'windows' }}
         run: script/bootstrap
-      - name: Install lrzsz on Linux
+      - name: Install Linux test services
         if: ${{ matrix.platform == 'linux' }}
-        run: sudo apt-get update && sudo apt-get install -y lrzsz
+        run: sudo apt-get update && sudo apt-get install -y lrzsz redis-server python3-venv
       - name: Install lrzsz on macOS
         if: ${{ matrix.platform == 'macos' }}
         run: brew list lrzsz >/dev/null 2>&1 || brew install lrzsz
@@ -214,6 +214,28 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ contains(matrix.target, 'i686') && 'x86' || 'x64' }}
+      - name: Verify standalone headless server
+        if: ${{ matrix.platform == 'linux' }}
+        run: |
+          set -euo pipefail
+          cargo tree --locked --color never -p navop-server -e normal --prefix none > /tmp/navop-server.tree
+          if grep -E '^(gpui|one-ui |terminal_view |db_view |navop_app )' /tmp/navop-server.tree; then exit 1; fi
+          cargo build --locked -p navop-server
+          ldd target/debug/navop-server > /tmp/navop-server.ldd
+          if grep -Ei 'lib(wayland|X11|xkbcommon|GL\.|gtk)' /tmp/navop-server.ldd; then exit 1; fi
+          timeout 120 python3 -B apps/navop-server/tests/smoke.py target/debug/navop-server
+          timeout 120 python3 -B apps/navop-server/tests/drivers.py target/debug/navop-server
+          python3 -m venv "$RUNNER_TEMP/navop-services"
+          "$RUNNER_TEMP/navop-services/bin/pip" install 'asyncssh==2.24.2'
+          timeout 150 "$RUNNER_TEMP/navop-services/bin/python" -B apps/navop-server/tests/services.py target/debug/navop-server
+      - name: Verify minimal Linux server image
+        if: ${{ matrix.platform == 'linux' }}
+        run: |
+          set -euo pipefail
+          context=$(mktemp -d)
+          cp target/debug/navop-server apps/navop-server/Dockerfile "$context/"
+          docker build --tag navop-server:ci "$context"
+          timeout 120 python3 -B apps/navop-server/tests/container.py navop-server:ci
       - name: Test Linux
         if: ${{ matrix.platform == 'linux' }}
         run: |

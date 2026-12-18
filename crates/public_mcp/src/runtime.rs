@@ -34,6 +34,7 @@ pub enum PublicMcpState {
 pub struct PublicMcpRuntime {
     server: LoopbackMcpServer,
     discovery_path: PathBuf,
+    _discovery_lock: std::fs::File,
     permission_mode: SharedPermissionMode,
 }
 
@@ -85,7 +86,17 @@ impl PublicMcpRuntime {
         discovery_path: PathBuf,
         approval_manager: PublicMcpApprovalManager,
     ) -> Result<Self> {
-        let _ = remove_discovery(&discovery_path);
+        // The desktop and headless hosts must never replace each other's endpoint.
+        if let Some(parent) = discovery_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(discovery_path.with_extension("lock"))?;
+        lock.try_lock()
+            .map_err(|error| anyhow::anyhow!("cannot acquire MCP discovery lock: {error}"))?;
         let token = generate_token();
         let shared_permission = SharedPermissionMode::new(permission_mode);
         let protocol = PublicMcpServer::with_shared_permission_and_approval(
@@ -99,6 +110,7 @@ impl PublicMcpRuntime {
         Ok(Self {
             server,
             discovery_path,
+            _discovery_lock: lock,
             permission_mode: shared_permission,
         })
     }
@@ -122,7 +134,11 @@ impl PublicMcpRuntime {
 
 impl Drop for PublicMcpRuntime {
     fn drop(&mut self) {
-        let _ = remove_discovery(&self.discovery_path);
+        if crate::discovery::read_discovery(&self.discovery_path).is_ok_and(|document| {
+            document.pid == std::process::id() && document.port == self.bind_addr().port()
+        }) {
+            let _ = remove_discovery(&self.discovery_path);
+        }
     }
 }
 
