@@ -38,6 +38,9 @@ pub struct ResponsesRequest {
     pub base_url: Option<String>,
     #[serde(skip_serializing)]
     pub extra_headers: Option<HashMap<String, String>>,
+    /// 强制直接 Responses 调用时禁止静默回退 Chat，避免上层误学路由或丢失推理参数。
+    #[serde(skip)]
+    pub disable_chat_fallback: bool,
 
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,

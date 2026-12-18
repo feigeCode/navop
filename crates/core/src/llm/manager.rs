@@ -118,8 +118,9 @@ impl Default for ProviderManager {
 fn provider_cache_signature(config: &ProviderConfig, proxy_url: Option<&str>) -> String {
     let extra_headers = serde_json::to_string(&config.extra_headers).unwrap_or_default();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         config.provider_type.as_str(),
+        config.api_mode.as_str(),
         config.model,
         config.api_base.as_deref().unwrap_or_default(),
         config.api_version.as_deref().unwrap_or_default(),
@@ -185,7 +186,7 @@ impl Global for GlobalProviderState {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::types::ProviderType;
+    use crate::llm::types::{ApiMode, ProviderType};
 
     #[test]
     fn provider_cache_signature_changes_with_model() {
@@ -199,6 +200,23 @@ mod tests {
         };
         let mut changed = base.clone();
         changed.model = "qwen3.5-plus".to_string();
+
+        assert_ne!(
+            provider_cache_signature(&base, None),
+            provider_cache_signature(&changed, None)
+        );
+    }
+
+    #[test]
+    fn provider_cache_signature_changes_with_api_mode() {
+        let base = ProviderConfig {
+            id: 1,
+            provider_type: ProviderType::OpenAICompatible,
+            model: "gpt-6-astra".to_string(),
+            ..Default::default()
+        };
+        let mut changed = base.clone();
+        changed.api_mode = ApiMode::Responses;
 
         assert_ne!(
             provider_cache_signature(&base, None),
