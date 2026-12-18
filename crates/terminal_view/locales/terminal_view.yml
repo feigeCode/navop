@@ -1530,6 +1530,18 @@ ServerMonitor:
     en: By Memory
     zh-CN: 按内存
     zh-HK: 按記憶體
+  process_filter_placeholder:
+    en: Filter by process name or exact PID
+    zh-CN: 按进程名称或精确 PID 筛选
+    zh-HK: 按行程名稱或精確 PID 篩選
+  process_display_limit:
+    en: Rows
+    zh-CN: 显示数量
+    zh-HK: 顯示數量
+  process_no_results:
+    en: No matching processes
+    zh-CN: 没有匹配的进程
+    zh-HK: 沒有匹配的行程
   awaiting_data:
     en: Awaiting next sample...
     zh-CN: 等待下一次采样...

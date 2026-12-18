@@ -1154,6 +1154,7 @@ impl TerminalSidebar {
                     session_manager,
                     pending.auto_show_server_monitor,
                     colors,
+                    window,
                     cx,
                 )
             });
@@ -1386,6 +1387,7 @@ impl TerminalSidebar {
                         manager,
                         auto_show_server_monitor,
                         colors.clone(),
+                        window,
                         cx,
                     )
                 })
