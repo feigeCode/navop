@@ -614,7 +614,7 @@ impl NshTab {
             &self.contribution,
             self.route.as_deref(),
             connection,
-            self.launch_context.take(),
+            self.launch_context.clone(),
             self.surface_panel.as_deref(),
             self.surface_anchor.as_deref(),
         ));
@@ -654,7 +654,11 @@ impl NshTab {
             ..AppOptions::default()
         };
         // 事件泵先于 handler 建好：`navop.event.subscribe` 会把订阅交给它。
-        let pump = EventPump::new(self.channel.clone(), Arc::clone(&session));
+        let pump = EventPump::new(
+            self.channel.clone(),
+            Arc::clone(&session),
+            &host_abi.permissions,
+        );
 
         // 先把能力挂到通道上，再让页面跑起来。
         abi::register(
@@ -777,6 +781,7 @@ fn params_payload(
 /// `{handle,cursor,events:[{seq,data}]}` 推给页面；流结束推
 /// `{handle,cursor,done:true}`，溢出推 `EVENT_OVERFLOW` 并结束订阅。
 pub(crate) struct EventPump {
+    permissions: extension_component::PermissionSet,
     channel: HostChannel,
     session: Arc<NshSession>,
     /// 在订的订阅：handle → 泵任务的取消位（`unsubscribe` / 页面关闭时掐）。
@@ -789,8 +794,13 @@ const EVENT_BATCH: u32 = 64;
 const EVENT_POLL_MS: u32 = 500;
 
 impl EventPump {
-    pub(crate) fn new(channel: HostChannel, session: Arc<NshSession>) -> Arc<Self> {
+    pub(crate) fn new(
+        channel: HostChannel,
+        session: Arc<NshSession>,
+        permissions: &[String],
+    ) -> Arc<Self> {
         Arc::new(Self {
+            permissions: extension_component::PermissionSet::new(permissions),
             channel,
             session,
             subscriptions: Mutex::new(HashMap::new()),
@@ -967,6 +977,9 @@ impl EventPump {
                 };
                 match received {
                     Ok(data) => {
+                        if !super::host_events::visible(&pump.permissions, &topic, &data) {
+                            continue;
+                        }
                         cursor += 1;
                         let frame = json!({
                             "handle": frame_handle,
@@ -1191,6 +1204,13 @@ impl one_core::tab_container::TabContent for NshTab {
 }
 
 impl NshTab {
+    pub(crate) fn receive_context(&mut self, context: Value) {
+        self.launch_context = Some(context.clone());
+        if self.view.is_some() {
+            let _ = self.channel.send("navop.app.context", context);
+        }
+    }
+
     pub(crate) fn extension_id(&self) -> &SharedString {
         &self.extension_id
     }

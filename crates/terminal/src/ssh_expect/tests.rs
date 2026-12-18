@@ -80,6 +80,66 @@ fn answers_login_prompts_in_order() {
 }
 
 #[test]
+fn answers_controlled_fields_from_split_csi_and_bracketed_paste_output() {
+    let mut script = git_script();
+    let now = Instant::now();
+
+    assert!(script.advance(b"\x1b[?20", now).is_empty());
+    assert!(script.advance(b"04h\x1b[36m<< USER", now).is_empty());
+    assert_eq!(
+        answered(&mut script, b"NAME >>\x1b[0m\x1b[?2004l ", now),
+        ["alice"]
+    );
+    assert!(
+        script
+            .advance(b"alice\r\n\x1b[?2004h\x1b[36m<< PASS", later(now, 1))
+            .is_empty()
+    );
+    assert_eq!(
+        answered(&mut script, b"WORD >>\x1b[0m ", later(now, 1)),
+        ["token"]
+    );
+}
+
+#[test]
+fn controlled_fields_support_colon_and_explicit_no_colon_rules() {
+    let now = Instant::now();
+    for (username, password) in [
+        (r"(?i)(?:login|username)\s*:", r"(?i)password\s*:"),
+        (r"(?i)^<< USERNAME >>$", r"(?i)^<< PASSWORD >>$"),
+    ] {
+        let mut script = script(config((username, "alice"), (password, "secret")));
+        assert_eq!(answered(&mut script, b"<< USERNAME >>", now), ["alice"]);
+        assert_eq!(
+            answered(&mut script, b"alice\r\n<< PASSWORD >>", later(now, 1)),
+            ["secret"]
+        );
+    }
+}
+
+#[test]
+fn controlled_field_normalization_rejects_embedded_or_malformed_lines() {
+    let now = Instant::now();
+    for prompt in [
+        "note << USERNAME >> suffix",
+        "prefix << USERNAME >>",
+        "<< USERNAME >> suffix",
+        "<< USERNAME >>:",
+        "<< USERNAME >",
+        "<< USER >>",
+        "<<  USERNAME  >>",
+        "note << PASSWORD >> suffix",
+        "<< PASSWORD >> suffix",
+    ] {
+        let mut script = git_script();
+        assert!(
+            script.advance(prompt.as_bytes(), now).is_empty(),
+            "{prompt}"
+        );
+    }
+}
+
+#[test]
 fn ignores_completed_lines_that_merely_contain_the_keyword() {
     let mut script = script(config((r"(?i)login", "admin"), (r"(?i)password", "secret")));
     let now = Instant::now();

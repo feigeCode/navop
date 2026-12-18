@@ -33,7 +33,6 @@
 //!    `App`。所以要等 provider 的调用都先 `into_reply()`（`HostReply` 是
 //!    `Send`），再搬到 tokio 线程上跑，结论回主线程/引擎线程应答。
 
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use nsh_engine::{HostCall, HostChannel, HostReply};
@@ -120,94 +119,6 @@ pub(crate) fn register(
     register_capability_plane(channel, &abi, &session, pump);
     register_dev(channel, &abi, &session, dispatcher);
     register_ai_plane(channel, &abi, &session, dispatcher);
-}
-/// 主线程上打开 shell app：解析窗口 → `open_shell_app_with_context`。
-///
-/// 窗口解析复用 dev openApp 的兜底思路（活动窗口 → 主窗口），但这里在
-/// 主线程任务里直接拿得到 `cx.defer` + `AnyWindowHandle::update`，不需要
-/// navop_app 的私有 helper。窗口不存在时返回错误文本（settle_dev 会转成
-/// 参数错误回给页面）。
-pub(crate) fn open_app_on_main(
-    extension_id: &str,
-    route: Option<String>,
-    context: Value,
-    cx: &mut gpui::App,
-) -> Result<Value, String> {
-    let extension_id = extension_id.to_string();
-    let context = (!context.is_null()).then_some(context);
-    let opened = Rc::new(std::cell::Cell::new(false));
-    let opened_flag = Rc::clone(&opened);
-    // 打开 app 要窗口，等这一帧的借用结束再做（同 dev openApp）。
-    cx.defer(move |cx| {
-        let Some(window) = cx
-            .active_window()
-            .or_else(|| cx.window_stack().and_then(|stack| stack.first().copied()))
-        else {
-            tracing::warn!(
-                extension_id,
-                ?route,
-                "no window available for navop.app.open"
-            );
-            return;
-        };
-        let _ = window.update(cx, |_, window, cx| {
-            match &context {
-                Some(context) => extension_view::open_shell_app_with_context(
-                    &extension_id,
-                    route.as_deref(),
-                    context.clone(),
-                    window,
-                    cx,
-                ),
-                None => extension_view::open_shell_app(&extension_id, route.as_deref(), window, cx),
-            }
-            opened_flag.set(true);
-        });
-    });
-    // 打开动作被 `defer` 排到下一帧：这里只能确认“已入队”。窗口不在时
-    // `defer` 里会记一条 warn——调用方不该因为当帧还没窗口就报错。
-    let _ = opened.get();
-    Ok(json!({ "ok": true }))
-}
-
-/// 在指定页签容器里打开扩展页面（数据库标签页内的 `App.open` 用）。
-///
-/// 和 [`open_app_on_main`] 的区别只在落点：这里把页面开进 `container` 自己的
-/// 页签栏（与触发它的数据库标签页同栏），窗口从主线程活动窗口取。
-pub(crate) fn open_app_in_container(
-    container: gpui::Entity<one_core::tab_container::TabContainer>,
-    extension_id: &str,
-    route: Option<String>,
-    context: Value,
-    cx: &mut gpui::App,
-) -> Result<Value, String> {
-    let extension_id = extension_id.to_string();
-    let context = (!context.is_null()).then_some(context);
-    cx.defer(move |cx| {
-        let Some(window) = cx
-            .active_window()
-            .or_else(|| cx.window_stack().and_then(|stack| stack.first().copied()))
-        else {
-            tracing::warn!(
-                extension_id,
-                ?route,
-                "no window available for navop.app.open"
-            );
-            return;
-        };
-        let _ = window.update(cx, |_, window, cx| {
-            extension_view::open_shell_app_in_container(
-                &extension_id,
-                route.as_deref(),
-                context.clone().unwrap_or(Value::Null),
-                container,
-                window,
-                cx,
-            );
-        });
-    });
-    // 和 `open_app_on_main` 一样：打开被排到下一帧，这里只能确认“已入队”。
-    Ok(json!({ "ok": true }))
 }
 
 /// `host.post("navop.log", { level, message, fields })`。
@@ -391,9 +302,7 @@ impl DevOp {
 /// - `navop.ai.open` / `navop.ai.ask`：保留名字，但宿主没有可展开的侧栏，
 /// 宿主不再内置 AI 侧栏：页面要自己挂 `nativeComponent("navop.ai")`。
 fn ai_unavailable() -> HostFailure {
-    invalid_argument(
-        "宿主不再内置 AI 侧栏；请在页面里用 nativeComponent(\"navop.ai\") 自己挂一个",
-    )
+    invalid_argument("宿主不再内置 AI 侧栏；请在页面里用 nativeComponent(\"navop.ai\") 自己挂一个")
 }
 
 fn register_ai_plane(
@@ -495,7 +404,11 @@ fn register_capability_plane(
             reject(reply, cancelled());
             return;
         }
-        let backend = payload_str(&data, "backend");
+        let backend = if data.get("backend").is_some() {
+            payload_str(&data, "backend")
+        } else {
+            abi_for_open.single_backend()
+        };
         let resource_type = payload_str(&data, "resourceType");
         let config = payload_value(&data, "config");
         let cancel = session_for_open.call_token();
@@ -659,6 +572,17 @@ fn register_capability_plane(
         }
         let handle = payload_str(&data, "handle");
         let kind = payload_str(&data, "kind");
+        if handle.as_deref() == Some(super::host_events::HOST_HANDLE) {
+            let topic = kind.as_deref().unwrap_or_default();
+            if !super::host_events::supported(topic) {
+                reject(reply, invalid_argument("未知宿主事件"));
+                return;
+            }
+            if topic.starts_with("db.") && !abi_for_subscribe.has_module("navop.db") {
+                reject(reply, permission_denied("db"));
+                return;
+            }
+        }
         let since = payload_u64(&data, "since").unwrap_or(0);
         let cancel = session_for_subscribe.call_token();
         let pump = Arc::clone(&pump_for_subscribe);

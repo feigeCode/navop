@@ -1,7 +1,8 @@
 use gpui::{
-    Anchor, AnyElement, App, Context, Entity, ExternalDragPayload, FileDragPaths, FocusHandle,
-    Focusable, IntoElement, ListSizingBehavior, MouseButton, MouseDownEvent, ParentElement, Render,
-    Styled, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    Anchor, AnyElement, App, Bounds, Context, Entity, ExternalDragPayload, FileDragPaths,
+    FocusHandle, Focusable, IntoElement, ListSizingBehavior, MouseButton, MouseDownEvent,
+    MouseUpEvent, ParentElement, Point, Render, Styled, UniformListScrollHandle, Window, div,
+    prelude::*, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Icon, InteractiveElementExt, Sizable,
@@ -18,8 +19,10 @@ use one_ui::ContentState;
 use one_ui::IconSize;
 use remote_file_editor::{external_editor_menu_label, external_editors_for_file};
 use rust_i18n::t;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::SystemTime;
 
 use crate::endpoint::DragSource;
@@ -365,6 +368,7 @@ pub struct FileListPanel {
 
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
+    external_drag_started: Rc<RefCell<Option<DraggedFileItems>>>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -436,6 +440,7 @@ impl FileListPanel {
             path_input,
             scroll_handle: UniformListScrollHandle::new(),
             focus_handle,
+            external_drag_started: Rc::new(RefCell::new(None)),
             _subscriptions: subscriptions,
         }
     }
@@ -1685,6 +1690,8 @@ pub enum FileListPanelEvent {
         target_path: String,
         items: DraggedFileItems,
     },
+    /// 远端文件实际拖拽后在窗口外松开，由宿主选择本地下载目录。
+    RemoteDragReleasedOutside(DraggedFileItems),
     /// 在服务器端打包当前选中的文件/文件夹后下载
     DownloadArchive,
     Edit {
@@ -1791,6 +1798,40 @@ pub(crate) fn external_drag_payload_for(items: &DraggedFileItems) -> Option<Exte
         })
         .collect::<Vec<_>>();
     (!entries.is_empty()).then(|| ExternalDragPayload::Files(FileDragPaths::new(entries)))
+}
+
+fn should_download_released_remote_drag(
+    items: Option<&DraggedFileItems>,
+    has_active_drag: bool,
+    pointer_outside: bool,
+) -> bool {
+    has_active_drag
+        && pointer_outside
+        && items.is_some_and(|items| {
+            items.is_remote && items.source == DragSource::RemoteRight && !items.is_empty()
+        })
+}
+
+fn handle_remote_drag_mouse_up(
+    view: &Entity<FileListPanel>,
+    started_items: &Rc<RefCell<Option<DraggedFileItems>>>,
+    event: &MouseUpEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let items = started_items.borrow_mut().take();
+    let viewport = Bounds::new(Point::default(), window.viewport_size());
+    if !should_download_released_remote_drag(
+        items.as_ref(),
+        cx.has_active_drag(),
+        !viewport.contains(&event.position),
+    ) {
+        return;
+    }
+    let items = items.expect("拖拽下载条件已确认载荷存在");
+    view.update(cx, |_, cx| {
+        cx.emit(FileListPanelEvent::RemoteDragReleasedOutside(items));
+    });
 }
 
 impl DraggedFileItems {
@@ -1919,8 +1960,8 @@ mod tests {
         DirectorySizeState, DraggedFileItem, DraggedFileItems, FileColumn,
         FileContextMenuCapabilities, FileItem, FileListContentState, TransferMenuAction,
         directory_context_menu_capabilities, display_file_name, external_drag_payload_for,
-        file_context_menu_capabilities, file_list_content_state, format_file_size, size_sort_key,
-        transfer_menu_action,
+        file_context_menu_capabilities, file_list_content_state, format_file_size,
+        should_download_released_remote_drag, size_sort_key, transfer_menu_action,
     };
     use crate::endpoint::DragSource;
     use std::collections::HashSet;
@@ -2200,6 +2241,47 @@ mod tests {
 
         assert!(external_drag_payload_for(&items).is_none());
     }
+
+    #[test]
+    fn remote_drag_download_requires_an_active_drag_released_outside() {
+        let mut items = dragged_items(vec![dragged_item("server.log", true)], true);
+        items.source = DragSource::RemoteRight;
+
+        assert!(should_download_released_remote_drag(
+            Some(&items),
+            true,
+            true
+        ));
+        assert!(!should_download_released_remote_drag(
+            Some(&items),
+            false,
+            true
+        ));
+        assert!(!should_download_released_remote_drag(
+            Some(&items),
+            true,
+            false
+        ));
+        assert!(!should_download_released_remote_drag(None, true, true));
+    }
+
+    #[test]
+    fn local_and_left_remote_drags_do_not_open_the_right_download_picker() {
+        let local = dragged_items(vec![dragged_item("local.log", false)], false);
+        let mut left_remote = dragged_items(vec![dragged_item("remote.log", true)], true);
+        left_remote.source = DragSource::RemoteLeft;
+
+        assert!(!should_download_released_remote_drag(
+            Some(&local),
+            true,
+            true
+        ));
+        assert!(!should_download_released_remote_drag(
+            Some(&left_remote),
+            true,
+            true
+        ));
+    }
 }
 
 impl gpui::EventEmitter<FileListPanelEvent> for FileListPanel {}
@@ -2347,11 +2429,15 @@ impl Render for FileListPanel {
                                     let ctx_drag_source = drag_source;
                                     let ctx_opposite_is_remote = opposite_is_remote;
                                     let ctx_view = view.clone();
+                                    let started_external_drag = state.external_drag_started.clone();
+                                    let drag_started = started_external_drag.clone();
+                                    let external_drag_view = view.clone();
 
                                     div()
                                         .id(list_ix)
                                         .cursor_pointer()
-                                        .on_drag(drag_items, |drag, _, _, cx| {
+                                        .on_drag(drag_items, move |drag, _, _, cx| {
+                                            *drag_started.borrow_mut() = Some(drag.clone());
                                             cx.new(|_| drag.clone())
                                         })
                                         .external_drag_payload(
@@ -2373,6 +2459,18 @@ impl Render for FileListPanel {
                                                 }
                                             }
                                         }))
+                                        .on_mouse_up_out(
+                                            MouseButton::Left,
+                                            move |event, window, cx| {
+                                                handle_remote_drag_mouse_up(
+                                                    &external_drag_view,
+                                                    &started_external_drag,
+                                                    event,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        )
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(

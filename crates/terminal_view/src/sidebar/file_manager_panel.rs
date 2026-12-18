@@ -11,10 +11,11 @@ use crate::transfer_notice::{TransferAction, transfer_finish_notification};
 use chrono::{DateTime, Local};
 use ftp::{FtpClient, FtpConnectConfig};
 use gpui::{
-    Anchor, AnyElement, AnyWindowHandle, App, ClipboardItem, Context, Entity, EventEmitter,
+    Anchor, AnyElement, AnyWindowHandle, App, Bounds, ClipboardItem, Context, Entity, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, Hsla, IntoElement, KeyBinding, ListSizingBehavior,
-    MouseButton, MouseDownEvent, ParentElement, PathPromptOptions, Render, SharedString, Styled,
-    UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
+    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, PathPromptOptions, Point, Render,
+    SharedString, Styled, UniformListScrollHandle, Window, actions, div, prelude::*, px,
+    uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, InteractiveElementExt, Sizable, Size, WindowExt,
@@ -1454,6 +1455,56 @@ fn download_targets_for_selection(
         .collect()
 }
 
+fn download_targets_for_drag(
+    current_path: &str,
+    items: &[RemoteFileItem],
+    filtered_indices: &[usize],
+    selected_indices: &HashSet<usize>,
+    filtered_ix: usize,
+) -> Vec<DownloadTarget> {
+    if should_use_context_selection(selected_indices, filtered_ix) {
+        download_targets_for_selection(current_path, items, filtered_indices, selected_indices)
+    } else {
+        download_targets_for_selection(
+            current_path,
+            items,
+            filtered_indices,
+            &HashSet::from([filtered_ix]),
+        )
+    }
+}
+
+fn take_drag_download_targets(
+    started_targets: &Rc<RefCell<Option<Vec<DownloadTarget>>>>,
+    has_active_drag: bool,
+    pointer_outside: bool,
+) -> Option<Vec<DownloadTarget>> {
+    let targets = started_targets.borrow_mut().take();
+    (has_active_drag && pointer_outside)
+        .then_some(targets)
+        .flatten()
+}
+
+fn handle_file_drag_mouse_up(
+    view: &Entity<FileManagerPanel>,
+    started_targets: &Rc<RefCell<Option<Vec<DownloadTarget>>>>,
+    event: &MouseUpEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let viewport = Bounds::new(Point::default(), window.viewport_size());
+    let Some(targets) = take_drag_download_targets(
+        started_targets,
+        cx.has_active_drag(),
+        !viewport.contains(&event.position),
+    ) else {
+        return;
+    };
+    view.update(cx, |this, cx| {
+        this.download_targets(targets, window, cx);
+    });
+}
+
 fn clipboard_entries_for_selection(
     current_path: &str,
     items: &[RemoteFileItem],
@@ -1609,6 +1660,7 @@ pub struct FileManagerPanel {
     filtered_indices: Vec<usize>,
     /// 选中项索引（基于 filtered_indices 的下标）
     selected_indices: HashSet<usize>,
+    external_drag_targets: Rc<RefCell<Option<Vec<DownloadTarget>>>>,
     /// Shift 范围选择的锚点（基于 filtered_indices 的下标）
     selection_anchor_index: Option<usize>,
     /// 排序列
@@ -1800,6 +1852,7 @@ impl FileManagerPanel {
             items: Vec::new(),
             filtered_indices: Vec::new(),
             selected_indices: HashSet::new(),
+            external_drag_targets: Rc::new(RefCell::new(None)),
             selection_anchor_index: None,
             sort_column: SortColumn::Name,
             sort_order: SortOrder::Ascending,
@@ -6833,13 +6886,38 @@ impl FileManagerPanel {
                                                     is_dir,
                                                     size: item.size,
                                                 };
+                                                let drag_targets = download_targets_for_drag(
+                                                    &current_path,
+                                                    &state.items,
+                                                    &state.filtered_indices,
+                                                    &state.selected_indices,
+                                                    filtered_ix,
+                                                );
+                                                let started_external_drag =
+                                                    state.external_drag_targets.clone();
+                                                let drag_started = started_external_drag.clone();
+                                                let external_drag_view = view.clone();
                                                 div()
                                                     .id(list_ix)
                                                     .cursor_pointer()
                                                     .hover(move |s| s.bg(hover))
-                                                    .on_drag(drag_payload, |drag, _, _, cx| {
+                                                    .on_drag(drag_payload, move |drag, _, _, cx| {
+                                                        *drag_started.borrow_mut() =
+                                                            Some(drag_targets.clone());
                                                         cx.new(|_| drag.clone())
                                                     })
+                                                    .on_mouse_up_out(
+                                                        MouseButton::Left,
+                                                        move |event, window, cx| {
+                                                            handle_file_drag_mouse_up(
+                                                                &external_drag_view,
+                                                                &started_external_drag,
+                                                                event,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )
                                                     .on_drop(cx.listener({
                                                         let drop_target = full_path.clone();
                                                         move |this,
@@ -8866,6 +8944,92 @@ mod tests {
         assert_eq!(1, targets.len());
         assert_eq!("safe.txt", targets[0].name);
         assert_eq!("/srv/app/safe.txt", targets[0].path);
+    }
+
+    #[test]
+    fn dragging_a_selected_row_downloads_the_whole_selection() {
+        let items = vec![
+            super::RemoteFileItem {
+                name: "app.log".to_string(),
+                size: 10,
+                modified: std::time::UNIX_EPOCH,
+                is_dir: false,
+                permissions: String::new(),
+                owner: None,
+                directory_size: super::DirectorySizeState::Unknown,
+            },
+            super::RemoteFileItem {
+                name: "data.db".to_string(),
+                size: 20,
+                modified: std::time::UNIX_EPOCH,
+                is_dir: false,
+                permissions: String::new(),
+                owner: None,
+                directory_size: super::DirectorySizeState::Unknown,
+            },
+        ];
+
+        let targets = super::download_targets_for_drag(
+            "/srv/app",
+            &items,
+            &[0, 1],
+            &HashSet::from([0usize, 1usize]),
+            1,
+        );
+
+        assert_eq!(2, targets.len());
+        assert_eq!("/srv/app/app.log", targets[0].path);
+        assert_eq!("/srv/app/data.db", targets[1].path);
+    }
+
+    #[test]
+    fn dragging_an_unselected_row_downloads_only_that_row() {
+        let items = vec![super::RemoteFileItem {
+            name: "app.log".to_string(),
+            size: 10,
+            modified: std::time::UNIX_EPOCH,
+            is_dir: false,
+            permissions: String::new(),
+            owner: None,
+            directory_size: super::DirectorySizeState::Unknown,
+        }];
+
+        let targets =
+            super::download_targets_for_drag("/srv/app", &items, &[0], &HashSet::new(), 0);
+
+        assert_eq!(1, targets.len());
+        assert_eq!("/srv/app/app.log", targets[0].path);
+    }
+
+    #[test]
+    fn dragging_uses_the_source_snapshot_not_the_mouse_up_listener_row() {
+        let app = super::DownloadTarget {
+            name: "app.log".to_string(),
+            path: "/srv/app/app.log".to_string(),
+            is_dir: false,
+        };
+        let data = super::DownloadTarget {
+            name: "data.db".to_string(),
+            path: "/srv/app/data.db".to_string(),
+            is_dir: false,
+        };
+        let started = std::rc::Rc::new(std::cell::RefCell::new(Some(vec![app.clone()])));
+
+        let targets =
+            super::take_drag_download_targets(&started, true, true).expect("source drag snapshot");
+
+        assert_eq!(vec![app], targets);
+        assert!(started.borrow().is_none(), "another row cannot replay it");
+        assert!(super::take_drag_download_targets(&started, true, true).is_none());
+
+        *started.borrow_mut() = Some(vec![data.clone()]);
+        assert!(super::take_drag_download_targets(&started, true, false).is_none());
+        assert!(
+            started.borrow().is_none(),
+            "inside release clears the marker"
+        );
+        *started.borrow_mut() = Some(vec![data]);
+        assert!(super::take_drag_download_targets(&started, false, true).is_none());
     }
 
     #[test]

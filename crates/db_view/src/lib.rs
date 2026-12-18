@@ -1,8 +1,8 @@
 rust_i18n::i18n!("locales", fallback = "en");
 
+mod auto_session;
 pub mod common;
 pub mod compare;
-mod auto_session;
 pub mod connection_form_window;
 pub mod database_objects_tab;
 #[cfg(test)]
@@ -18,23 +18,24 @@ mod database_users_toolbar;
 pub mod database_view_plugin;
 pub mod db_object_selector;
 mod db_tree_event;
-mod db_tree_search;
 pub mod db_tree_registry;
+mod db_tree_search;
 pub mod db_tree_view;
 mod driver_i18n;
 pub mod er_diagram;
 pub mod extension_menu;
-pub mod extension_panels;
 #[cfg(test)]
 mod extension_menu_contract_tests;
+pub mod extension_panels;
+pub mod extension_targets;
 mod import_export;
 mod object_list_selection;
 pub mod search_shortcut;
 pub mod settings;
 mod sidebar;
-pub mod sql_editor;
 #[cfg(test)]
 mod sql_cache_runtime_contract_tests;
+pub mod sql_editor;
 #[cfg(test)]
 mod sql_editor_completion_tests;
 mod sql_editor_definition;

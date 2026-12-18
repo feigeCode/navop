@@ -429,6 +429,7 @@ pub struct AuthFailureMessages {
     pub auto_publickey_next_step: String,
     pub keyboard_interactive_required: String,
     pub keyboard_interactive_failed: String,
+    pub keyboard_interactive_no_prompt: String,
     pub keyboard_interactive_cancelled: String,
     pub chain_failed: String,
     pub chain_incomplete: String,
@@ -453,6 +454,31 @@ pub struct KeyboardInteractiveRequest {
     pub name: String,
     pub instructions: String,
     pub prompts: Vec<KeyboardInteractivePrompt>,
+    /// 这轮提示出现在密码方法**已被服务器接受**（RFC 4252 partial success）之后。
+    ///
+    /// 该标志回答「保存的密码还能不能用来应答密码类提示」：密码已经被接受过一次，
+    /// 再静默提交同一个密码只可能是错的（例如堡垒机在密码通过后要求资产账号密码，
+    /// 或要求一次新的口令），所以应答器应当把它当成需要用户输入的提示。
+    pub after_password_accepted: bool,
+}
+
+impl KeyboardInteractiveRequest {
+    /// 构造一轮提示；`after_password_accepted` 见字段文档。
+    pub fn new(
+        target: KeyboardInteractiveTarget,
+        name: String,
+        instructions: String,
+        prompts: Vec<KeyboardInteractivePrompt>,
+        after_password_accepted: bool,
+    ) -> Self {
+        Self {
+            target,
+            name,
+            instructions,
+            prompts,
+            after_password_accepted,
+        }
+    }
 }
 
 #[async_trait]
@@ -1252,12 +1278,14 @@ where
                     target = ?target,
                     "SSH connection enables MFA responder, try keyboard-interactive first"
                 );
+                // 这是密码还没提交过的第一轮交互：密码类提示仍可由保存的密码静默应答。
                 let attempt = authenticate_keyboard_interactive(
                     session,
                     username,
                     target,
                     responder.clone(),
                     messages,
+                    false,
                 )
                 .await?;
 
@@ -1311,14 +1339,25 @@ where
         return Ok(());
     }
 
-    if auth_result_allows_keyboard_interactive(&auth_result) {
+    if let Some(after_password_accepted) = auth_result_waits_for_keyboard_interactive(&auth_result)
+    {
         return match authenticate_keyboard_interactive(
-            session, username, target, responder, messages,
+            session,
+            username,
+            target,
+            responder,
+            messages,
+            after_password_accepted,
         )
         .await?
         {
             KeyboardInteractiveAttempt::Authenticated => Ok(()),
-            KeyboardInteractiveAttempt::Unavailable | KeyboardInteractiveAttempt::Rejected => {
+            // 服务器没下发任何提示就拒了 keyboard-interactive：这不是用户输错验证码，
+            // 单独给一条可诊断的文案，避免用户以为是验证码问题反复重试。
+            KeyboardInteractiveAttempt::Unavailable => {
+                anyhow::bail!(messages.keyboard_interactive_no_prompt.clone());
+            }
+            KeyboardInteractiveAttempt::Rejected => {
                 anyhow::bail!(messages.keyboard_interactive_failed.clone());
             }
         };
@@ -1327,12 +1366,19 @@ where
     anyhow::bail!(failure_message.to_string());
 }
 
-fn auth_result_allows_keyboard_interactive(auth_result: &client::AuthResult) -> bool {
+/// 服务器是否还要求用 keyboard-interactive 补齐认证；是则返回「密码方法是否已被接受」。
+///
+/// RFC 4252 的 partial success 表示密码这一环已经过了，之后下发的提示不该再用保存的
+/// 密码应答（见 `KeyboardInteractiveRequest::after_password_accepted`）。
+fn auth_result_waits_for_keyboard_interactive(auth_result: &client::AuthResult) -> Option<bool> {
     match auth_result {
         client::AuthResult::Failure {
-            remaining_methods, ..
-        } => remaining_methods.contains(&russh::MethodKind::KeyboardInteractive),
-        client::AuthResult::Success => false,
+            remaining_methods,
+            partial_success,
+        } if remaining_methods.contains(&russh::MethodKind::KeyboardInteractive) => {
+            Some(*partial_success)
+        }
+        _ => None,
     }
 }
 
@@ -1403,6 +1449,7 @@ async fn authenticate_keyboard_interactive<H>(
     target: KeyboardInteractiveTarget,
     responder: Option<Arc<dyn KeyboardInteractiveResponder>>,
     messages: &AuthFailureMessages,
+    after_password_accepted: bool,
 ) -> Result<KeyboardInteractiveAttempt>
 where
     H: client::Handler,
@@ -1467,13 +1514,23 @@ where
                 prompted = true;
                 // 服务器在此下发提示：一旦这里成功应答后传输中断，日志至少要能指出
                 // 「认证往返已经开始」，而不是只剩一个裸的 russh 传输错误。
+                // 提示原文也要记下来：堡垒机（JumpServer/koko 等）到底问了什么，是判断
+                // 「提示该由用户输入还是用保存密码静默应答」的唯一依据，见
+                // httpgui issue「堡垒机直连 MFA 二次验证失败」。
                 tracing::debug!(
                     target = ?target,
                     prompt_count = prompts.len(),
+                    after_password_accepted,
+                    prompts = %summarize_keyboard_interactive_prompts(&prompts),
                     "SSH keyboard-interactive prompt received"
                 );
-                let request =
-                    build_keyboard_interactive_request(target, name, instructions, prompts);
+                let request = build_keyboard_interactive_request(
+                    target,
+                    name,
+                    instructions,
+                    prompts,
+                    after_password_accepted,
+                );
                 let answers = request_keyboard_interactive_responses(
                     responder.clone(),
                     request,
@@ -1494,19 +1551,40 @@ fn build_keyboard_interactive_request(
     name: String,
     instructions: String,
     prompts: Vec<client::Prompt>,
+    after_password_accepted: bool,
 ) -> KeyboardInteractiveRequest {
-    KeyboardInteractiveRequest {
+    KeyboardInteractiveRequest::new(
         target,
         name,
         instructions,
-        prompts: prompts
+        prompts
             .into_iter()
             .map(|prompt| KeyboardInteractivePrompt {
                 prompt: prompt.prompt,
                 echo: prompt.echo,
             })
             .collect(),
-    }
+        after_password_accepted,
+    )
+}
+
+/// 把一轮提示压成一行日志：逐条保留前 60 个字符，够看出提示类型即可。
+fn summarize_keyboard_interactive_prompts(prompts: &[client::Prompt]) -> String {
+    const MAX_PROMPT_CHARS: usize = 60;
+    prompts
+        .iter()
+        .map(|prompt| {
+            let prompt = prompt.prompt.trim();
+            let mut chars = prompt.chars();
+            let truncated: String = chars.by_ref().take(MAX_PROMPT_CHARS).collect();
+            if chars.next().is_some() {
+                format!("{truncated}…")
+            } else {
+                truncated
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 async fn request_keyboard_interactive_responses(
@@ -1617,6 +1695,7 @@ fn default_auth_failure_messages() -> AuthFailureMessages {
         no_local_identity: t!("Ssh.auth_no_local_identity").to_string(),
         auto_publickey_next_step: t!("Ssh.auth_auto_publickey_next_step").to_string(),
         keyboard_interactive_required: t!("Ssh.auth_keyboard_interactive_required").to_string(),
+        keyboard_interactive_no_prompt: t!("Ssh.auth_keyboard_interactive_no_prompt").to_string(),
         keyboard_interactive_failed: t!("Ssh.auth_keyboard_interactive_failed").to_string(),
         keyboard_interactive_cancelled: t!("Ssh.auth_keyboard_interactive_cancelled").to_string(),
         chain_failed: t!("Ssh.auth_chain_failed").to_string(),
@@ -1825,12 +1904,17 @@ where
             ChainCandidate::KeyboardInteractive => {
                 keyboard_interactive_attempted = true;
                 attempts += 1;
+                // 链里的密码因素已经通过时，后续提示同样不能再拿保存密码静默作答。
+                let after_password_accepted = factors.iter().enumerate().any(|(index, factor)| {
+                    satisfied[index] && matches!(factor, SshAuth::Password(_))
+                });
                 match authenticate_keyboard_interactive(
                     session,
                     username,
                     target,
                     responder.clone(),
                     &messages,
+                    after_password_accepted,
                 )
                 .await?
                 {
@@ -1841,7 +1925,7 @@ where
                     }
                     // 服务器没下发提示，说明还有因素要先行完成，继续下一个候选。
                     KeyboardInteractiveAttempt::Unavailable => {
-                        failures.push(messages.keyboard_interactive_failed.clone());
+                        failures.push(messages.keyboard_interactive_no_prompt.clone());
                     }
                 }
             }
@@ -2177,6 +2261,7 @@ mod tests {
             no_local_identity: "no_local_identity".to_string(),
             auto_publickey_next_step: "next_step".to_string(),
             keyboard_interactive_required: "keyboard_interactive_required".to_string(),
+            keyboard_interactive_no_prompt: "keyboard_interactive_no_prompt".to_string(),
             keyboard_interactive_failed: "keyboard_interactive_failed".to_string(),
             keyboard_interactive_cancelled: "keyboard_interactive_cancelled".to_string(),
             chain_failed: "chain_failed".to_string(),
@@ -2452,7 +2537,35 @@ mod tests {
             partial_success: false,
         };
 
-        assert!(auth_result_allows_keyboard_interactive(&result));
+        assert_eq!(
+            auth_result_waits_for_keyboard_interactive(&result),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn keyboard_interactive_after_partial_success_marks_password_as_accepted() {
+        let result = client::AuthResult::Failure {
+            remaining_methods: russh::MethodSet::from(
+                &[russh::MethodKind::KeyboardInteractive][..],
+            ),
+            partial_success: true,
+        };
+
+        assert_eq!(
+            auth_result_waits_for_keyboard_interactive(&result),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn password_failure_without_keyboard_interactive_needs_no_second_round() {
+        let result = client::AuthResult::Failure {
+            remaining_methods: russh::MethodSet::from(&[russh::MethodKind::Password][..]),
+            partial_success: false,
+        };
+
+        assert_eq!(auth_result_waits_for_keyboard_interactive(&result), None);
     }
 
     #[test]
@@ -2504,6 +2617,7 @@ mod tests {
                 prompt: "Verification code:".to_string(),
                 echo: false,
             }],
+            after_password_accepted: false,
         };
 
         let responses =

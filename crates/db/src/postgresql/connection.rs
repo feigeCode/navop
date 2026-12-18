@@ -29,6 +29,8 @@ use connection_tunnel::TunnelGuard;
 use db_value::{ColumnDescriptor, Nullability, ResultBatch, ResultRow};
 use tokio::sync::mpsc;
 
+mod batches;
+
 const NUMERIC_POSITIVE: u16 = 0x0000;
 const NUMERIC_NEGATIVE: u16 = 0x4000;
 const NUMERIC_NAN: u16 = 0xC000;
@@ -1044,6 +1046,16 @@ impl CancelHandle for PostgresCancelHandle {
 
 #[async_trait]
 impl DbConnection for PostgresDbConnection {
+    async fn query_batches(
+        &self,
+        request: crate::BoundQuery,
+        tx: mpsc::Sender<SqlResult>,
+    ) -> Result<(), DbError> {
+        let guard = self.client.lock().await;
+        let client = guard.as_ref().ok_or(DbError::NotConnected)?;
+        batches::read(client, request, tx).await
+    }
+
     fn config(&self) -> &DbConnectionConfig {
         &self.config
     }

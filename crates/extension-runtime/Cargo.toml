@@ -30,6 +30,7 @@ sha2 = { workspace = true }
 tar = "0.4"
 tempfile = "3"
 thiserror = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 tree-sitter = { version = "0.26", features = ["wasm"] }
 

@@ -1998,6 +1998,9 @@ impl SftpView {
                         cx,
                     );
                 }
+                FileListPanelEvent::RemoteDragReleasedOutside(items) => {
+                    this.download_dragged_to_directory(items.clone(), window, cx);
+                }
                 _ => {
                     this.handle_remote_context_menu_event(event, window, cx);
                 }

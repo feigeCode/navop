@@ -522,6 +522,11 @@ impl TerminalMfaResponder {
 
     /// 用已配置的 OTP 密钥自动应答整组提示；无法全自动应答时返回 `None`。
     fn auto_answered_responses(&self, request: &KeyboardInteractiveRequest) -> Option<Vec<String>> {
+        // 密码已经被服务器接受过的那一轮，任何提示都不能再用保存的密码静默作答
+        // （见 KeyboardInteractiveRequest::after_password_accepted）。
+        if request.after_password_accepted {
+            return None;
+        }
         let otp = self.otp.as_ref()?;
         let password = match request.target {
             KeyboardInteractiveTarget::JumpServer => self.jump_password.as_deref(),
@@ -587,10 +592,28 @@ impl TerminalMfaResponder {
 #[async_trait]
 impl KeyboardInteractiveResponder for TerminalMfaResponder {
     async fn respond(&self, request: KeyboardInteractiveRequest) -> Result<Vec<String>> {
+        // 每一轮提示都要留痕：堡垒机到底问了什么，是判断「该弹输入框还是静默应答」的
+        // 唯一依据，事后只有这条日志能复盘。
+        tracing::debug!(
+            target = ?request.target,
+            after_password_accepted = request.after_password_accepted,
+            name = %request.name,
+            prompts = %request
+                .prompts
+                .iter()
+                .map(|prompt| prompt.prompt.trim())
+                .collect::<Vec<_>>()
+                .join(" | "),
+            "terminal SSH MFA responder received keyboard-interactive prompts"
+        );
+
         let terminal_prompts = request
             .prompts
             .iter()
-            .filter(|prompt| !is_ssh_password_prompt(&prompt.prompt))
+            .filter(|prompt| {
+                !is_ssh_password_prompt(&prompt.prompt)
+                    || ssh::password_prompt_needs_manual_input(&request, &prompt.prompt)
+            })
             .map(|prompt| TerminalMfaPrompt {
                 prompt: prompt.prompt.clone(),
                 echo: prompt.echo,
@@ -661,37 +684,8 @@ fn keyboard_interactive_answers_for_terminal(
     jump_password: Option<&str>,
     target_password: Option<&str>,
 ) -> Result<Vec<String>> {
-    let mut response_index = 0;
-    let mut answers = Vec::with_capacity(request.prompts.len());
-
-    for prompt in &request.prompts {
-        if is_ssh_password_prompt(&prompt.prompt) {
-            let password = match request.target {
-                KeyboardInteractiveTarget::JumpServer => jump_password,
-                KeyboardInteractiveTarget::TargetServer => target_password,
-            };
-            answers.push(
-                password
-                    .ok_or_else(|| anyhow!("SSH password prompt has no configured password"))?
-                    .to_string(),
-            );
-        } else {
-            let response = responses
-                .get(response_index)
-                .ok_or_else(|| anyhow!("SSH MFA response is missing"))?;
-            if response.trim().is_empty() {
-                return Err(anyhow!("SSH MFA response is empty"));
-            }
-            answers.push(response.clone());
-            response_index += 1;
-        }
-    }
-
-    if response_index == responses.len() {
-        Ok(answers)
-    } else {
-        Err(anyhow!("SSH MFA response count does not match prompts"))
-    }
+    // 应答策略（保存密码只能用在密码方法接受之前）在 ssh crate 里，终端只负责取配置。
+    ssh::answers_for_keyboard_interactive(request, responses, jump_password, target_password)
 }
 
 fn is_ssh_password_prompt(prompt: &str) -> bool {
@@ -845,13 +839,6 @@ fn ssh_config_with_runtime_credentials(
         }
     }
 
-    let jump_password = config
-        .ssh_config
-        .jump_server
-        .as_ref()
-        .and_then(|jump| password_from_ssh_auth(&jump.auth));
-    let target_password = password_from_ssh_auth(&config.ssh_config.auth);
-
     // 堡垒机直连（BastionDirect）模式下目标认证被跳过，实际认证的是堡垒机会话：
     // 运行时输入的密码必须同时注入 jump.auth，否则「连接时输入密码」在该模式下
     // 永远拿到空密码。
@@ -881,6 +868,16 @@ fn ssh_config_with_runtime_credentials(
             }
         }
     }
+
+    // MFA 应答器要用的密码必须在运行时凭据注入**之后**读取：堡垒机直连时用户填的密码
+    // 只在上面那段才写进 jump.auth，提前取会让应答器永远拿到 None（issue 现场：
+    // 堡垒机直连 + 连接时输入密码 → keyboard-interactive 拿保存密码静默作答 → 失败）。
+    let jump_password = config
+        .ssh_config
+        .jump_server
+        .as_ref()
+        .and_then(|jump| password_from_ssh_auth(&jump.auth));
+    let target_password = password_from_ssh_auth(&config.ssh_config.auth);
 
     let responder = TerminalMfaResponder::new(event_tx, jump_password, target_password)
         .with_otp(base_config.otp.clone());
@@ -7220,6 +7217,124 @@ mod tests {
         assert!(base.ssh_config.keyboard_interactive_responder.is_none());
     }
 
+    /// 堡垒机直连 + 连接时输入密码：运行时密码必须同时进入 jump.auth 与 MFA 应答器，
+    /// 否则应答器拿到的是保存值 None，keyboard-interactive 密码提示只能用空密码作答。
+    #[tokio::test]
+    async fn bastion_direct_runtime_password_reaches_responder() {
+        let connection = StoredConnection::new_ssh(
+            "Bastion direct".to_string(),
+            SshParams {
+                isolate_session: None,
+                otp: None,
+                remote_file: None,
+                sftp_default_directory: None,
+                disabled_jump_server: None,
+                sftp_account: None,
+                host: "10.0.0.8".to_string(),
+                forward_agent: None,
+                agent_forward_key: None,
+                port: 22,
+                username: "hufei".to_string(),
+                auth_method: SshAuthMethod::Password {
+                    password: "stored-asset-password".to_string(),
+                },
+                credential_reference: None,
+                prompt_username: None,
+                prompt_password: None,
+                keyboard_interactive: Some(true),
+                terminal_encoding: Default::default(),
+                terminal_type: Default::default(),
+                connect_timeout: None,
+                keepalive_interval: None,
+                keepalive_max: None,
+                default_directory: None,
+                init_script: None,
+                disable_shell_integration: None,
+                x11_forwarding: None,
+                allow_legacy_algorithms: None,
+                jump_server: Some(one_core::storage::models::JumpServerConfig {
+                    host: "jump.example.com".to_string(),
+                    port: 2222,
+                    username: "hufei".to_string(),
+                    auth_method: SshAuthMethod::Password {
+                        password: String::new(),
+                    },
+                    credential_reference: None,
+                    mode: one_core::storage::models::JumpMode::BastionDirect,
+                    bastion: Some(one_core::storage::models::BastionTarget {
+                        asset: "asset-uuid".to_string(),
+                        account: "root".to_string(),
+                        user_format: one_core::storage::models::BastionUserFormat::JumpServer,
+                    }),
+                }),
+                proxy: None,
+                os_id: None,
+                icon: None,
+                icon_file_path: None,
+                account_expect: Default::default(),
+                proxy_command: None,
+            },
+            None,
+        );
+        let (resolve_event_tx, _resolve_event_rx) = unbounded_channel();
+        let base = resolve_ssh_connection(
+            SshConnectionUpdate {
+                connection,
+                working_dir: None,
+                sync_path_with_terminal: false,
+            },
+            resolve_event_tx,
+        )
+        .expect("堡垒机直连配置应可解析")
+        .config;
+        // 存储的堡垒机口令为空：用户是在连接时现场输入的。
+        assert!(matches!(
+            base.ssh_config
+                .jump_server
+                .as_ref()
+                .expect("跳板机配置")
+                .auth,
+            SshAuth::Password(ref password) if password.is_empty()
+        ));
+        let (event_tx, _event_rx) = unbounded_channel();
+
+        let (runtime, responder) = ssh_config_with_runtime_credentials(
+            &base,
+            &TerminalSshCredentials {
+                username: None,
+                password: Some("typed-jump-password".to_string()),
+            },
+            event_tx,
+            true,
+        )
+        .expect("运行时密码应可注入堡垒机配置");
+
+        let jump = runtime.ssh_config.jump_server.as_ref().expect("跳板机配置");
+        assert_eq!(
+            jump.bastion_login_username().as_deref(),
+            Some("hufei#root#asset-uuid")
+        );
+        assert!(
+            matches!(jump.auth, SshAuth::Password(ref password) if password == "typed-jump-password"),
+            "运行时输入的密码必须写进堡垒机认证配置"
+        );
+
+        let answers = responder
+            .respond(KeyboardInteractiveRequest {
+                after_password_accepted: false,
+                target: ssh::KeyboardInteractiveTarget::JumpServer,
+                name: "MFA".to_string(),
+                instructions: String::new(),
+                prompts: vec![ssh::KeyboardInteractivePrompt {
+                    prompt: "Password:".to_string(),
+                    echo: false,
+                }],
+            })
+            .await
+            .expect("密码提示应由运行时密码静默应答");
+        assert_eq!(vec!["typed-jump-password".to_string()], answers);
+    }
+
     #[test]
     fn terminal_ssh_credentials_disable_keyboard_interactive_responder() {
         let connection = StoredConnection::new_ssh(
@@ -7986,6 +8101,7 @@ mod tests {
         let task = tokio::spawn(async move {
             pending
                 .respond(KeyboardInteractiveRequest {
+                    after_password_accepted: false,
                     target: ssh::KeyboardInteractiveTarget::JumpServer,
                     name: "MFA".to_string(),
                     instructions: "Enter code".to_string(),
@@ -8028,6 +8144,7 @@ mod tests {
         let task = tokio::spawn(async move {
             pending
                 .respond(KeyboardInteractiveRequest {
+                    after_password_accepted: false,
                     target: ssh::KeyboardInteractiveTarget::JumpServer,
                     name: "MFA".to_string(),
                     instructions: "Enter your one-time password".to_string(),
@@ -8070,6 +8187,7 @@ mod tests {
         let task = tokio::spawn(async move {
             pending
                 .respond(KeyboardInteractiveRequest {
+                    after_password_accepted: false,
                     target: ssh::KeyboardInteractiveTarget::TargetServer,
                     name: "MFA".to_string(),
                     instructions: "Enter code".to_string(),
@@ -8148,6 +8266,7 @@ mod tests {
         let task = tokio::spawn(async move {
             pending
                 .respond(KeyboardInteractiveRequest {
+                    after_password_accepted: false,
                     target: ssh::KeyboardInteractiveTarget::TargetServer,
                     name: "MFA".to_string(),
                     instructions: String::new(),
@@ -8172,6 +8291,7 @@ mod tests {
     fn terminal_mfa_answers_jump_mfa_and_both_password_rounds() {
         let jump_password = keyboard_interactive_answers_for_terminal(
             &KeyboardInteractiveRequest {
+                after_password_accepted: false,
                 target: ssh::KeyboardInteractiveTarget::JumpServer,
                 name: String::new(),
                 instructions: String::new(),
@@ -8189,6 +8309,7 @@ mod tests {
 
         let jump_mfa = keyboard_interactive_answers_for_terminal(
             &KeyboardInteractiveRequest {
+                after_password_accepted: false,
                 target: ssh::KeyboardInteractiveTarget::JumpServer,
                 name: String::new(),
                 instructions: String::new(),
@@ -8206,6 +8327,7 @@ mod tests {
 
         let target_password = keyboard_interactive_answers_for_terminal(
             &KeyboardInteractiveRequest {
+                after_password_accepted: false,
                 target: ssh::KeyboardInteractiveTarget::TargetServer,
                 name: String::new(),
                 instructions: String::new(),
@@ -8226,6 +8348,7 @@ mod tests {
     fn terminal_mfa_does_not_replace_one_time_password_with_login_password() {
         let answers = keyboard_interactive_answers_for_terminal(
             &KeyboardInteractiveRequest {
+                after_password_accepted: false,
                 target: ssh::KeyboardInteractiveTarget::TargetServer,
                 name: "MFA".to_string(),
                 instructions: "Enter your one-time password".to_string(),
@@ -8257,6 +8380,7 @@ mod tests {
         let task = tokio::spawn(async move {
             pending
                 .respond(KeyboardInteractiveRequest {
+                    after_password_accepted: false,
                     target: ssh::KeyboardInteractiveTarget::TargetServer,
                     name: "MFA".to_string(),
                     instructions: String::new(),
@@ -8292,6 +8416,7 @@ mod tests {
         let task = tokio::spawn(async move {
             pending
                 .respond(KeyboardInteractiveRequest {
+                    after_password_accepted: false,
                     target: ssh::KeyboardInteractiveTarget::TargetServer,
                     name: "MFA".to_string(),
                     instructions: String::new(),

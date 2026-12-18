@@ -862,6 +862,13 @@
 - **验证方式**：`cargo test -p extension-runtime -p extension_view -p terminal_view -p db_view`；`extension_view::composite_marketplace_tests` 用真实 GPUI window 断言过滤条件。扩展侧 `npm run lint:manifests` 会校验 placement 枚举。
 - **适用范围**：`crates/extension-runtime/src/extension/manifest/contributes/panels.rs`、`crates/core/src/extension_marketplace.rs`、`crates/navop_app/src/extension_panels.rs`、`crates/terminal_view/src/sidebar`、`crates/db_view/src/{extension_panels,sidebar,database_tab}.rs`、`navop-extensions/extensions/composite/{server-logs,server-containers}`。
 
+- **标题**：堡垒机（JumpServer/koko）二次认证阶段不能复用密码，也不能把「无提示拒绝」报成验证码错误（Issue #660）
+- **触发信号**：堡垒机直连 + 双因素认证时，界面不出现 MFA 输入框就报「MFA/keyboard-interactive 二次认证失败」；或服务器在 password 成功后用 partial success 只允许 keyboard-interactive，客户端却把 `Password:` 类提示静默用保存密码作答。
+- **根因 / 约束**：koko 用 `PartialSuccessError{Next: KeyboardInteractiveCallback}` 表达「密码已通过、还要 MFA」，此时再交同一密码必然被拒；`crates/terminal/src/terminal.rs` 的 `ssh_config_with_runtime_credentials` 在运行时密码注入 `jump.auth` 之前读取 `jump_password`，堡垒机直连 + 连接时输入密码时应答器拿到 `None`；`authenticate_keyboard_interactive` 的 `Unavailable`（服务器没下发任何提示）与 `Rejected` 共用同一文案，掩盖了真实原因。
+- **正确做法**：`KeyboardInteractiveRequest` 携带 `after_password_accepted`（来自 `AuthResult` 的 partial-success 标记）；密码被接受后所有提示都交给用户输入（`ssh::password_prompt_needs_manual_input`），保存密码只能用在密码方法被接受之前（`ssh::answers_for_keyboard_interactive` 统一裁决，终端只取配置）；运行时密码必须在注入之后读取；`Unavailable` 使用独立文案 `auth_keyboard_interactive_no_prompt`；每一轮 keyboard-interactive 提示都要打 debug 日志（prompt 摘要），否则失败现场无据可查。
+- **验证方式**：`cargo test -p ssh`（`tests/bastion_jumpserver_mfa.rs` 用假 koko：初始只广告 password/publickey、密码通过后用 partial success 换出 keyboard-interactive）、`cargo test -p terminal --lib`（`bastion_direct_runtime_password_reaches_responder`）；变异验证：把 `password_prompt_needs_manual_input` 改回 false 或把 `Unavailable` 改回 `keyboard_interactive_failed`，对应用例必须转红。
+- **适用范围**：`crates/ssh/src/{ssh,mfa}.rs`、`crates/ssh/locales/ssh.yml`、`crates/sftp/{src/russh_impl.rs,locales/sftp.yml}`、`crates/terminal/src/terminal.rs`。
+
 ### 执行原则
 
 1. 先澄清，再实现；先缩小边界，再扩展范围。
