@@ -1207,6 +1207,10 @@ impl From<ManifestFieldBuilder> for DatabaseFormField {
 
 #[async_trait::async_trait]
 impl DatabasePlugin for MySqlPlugin {
+    fn supports_bound_query(&self) -> bool {
+        true
+    }
+
     fn import_atomicity(&self) -> ImportAtomicity {
         ImportAtomicity::Partial
     }

@@ -33,14 +33,25 @@ use serde_json::{Value, json};
 use super::abi::HostAbi;
 
 /// 一个页面挂载的 navop.db 状态：会话句柄表。
+struct Session {
+    resource: DbSessionResource,
+    database: Option<String>,
+}
+
 pub(crate) struct DbPlane {
-    sessions: Mutex<HashMap<String, DbSessionResource>>,
+    pub(super) cursors: super::native_api::cursor::Cursors,
+    sessions: Mutex<HashMap<String, Session>>,
     counter: Mutex<u64>,
+    runtime: tokio::runtime::Handle,
+    pub(crate) running: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
 }
 
 impl DbPlane {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(runtime: tokio::runtime::Handle) -> Self {
         Self {
+            cursors: Default::default(),
+            runtime,
+            running: Mutex::default(),
             sessions: Mutex::new(HashMap::new()),
             counter: Mutex::new(0),
         }
@@ -52,12 +63,12 @@ impl DbPlane {
         format!("dbs-{counter}")
     }
 
-    pub(crate) fn insert(&self, resource: DbSessionResource) -> String {
+    pub(crate) fn insert(&self, resource: DbSessionResource, database: Option<String>) -> String {
         let handle = self.next_session_id();
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(handle.clone(), resource);
+            .insert(handle.clone(), Session { resource, database });
         handle
     }
 
@@ -67,15 +78,69 @@ impl DbPlane {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(handle)
-            .cloned()
+            .map(|session| session.resource.clone())
     }
 
-    /// 取出会话（closeSession 用，取出后从表里移除）。
-    pub(crate) fn take(&self, handle: &str) -> Option<DbSessionResource> {
+    pub(crate) fn connection_type(&self, handle: &str) -> Option<String> {
+        let resource = self.get(handle)?;
+        let state = current_db_state()?;
+        let config = state.get_config(resource.connection_id())?;
+        Some(super::native_api::driver_name(&config.database_type))
+    }
+
+    pub(crate) fn database(&self, handle: &str) -> Option<String> {
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(handle)
+            .get(handle)
+            .and_then(|session| session.database.clone())
+    }
+
+    /// 取出会话（closeSession 用，取出后从表里移除）。
+    pub(crate) fn close(
+        &self,
+        handle: &str,
+    ) -> Option<tokio::task::JoinHandle<Result<(), String>>> {
+        let resource = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(handle)?;
+        if let Some(token) = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(handle)
+        {
+            token.cancel();
+        }
+        self.cursors.remove_session(handle);
+        Some(self.runtime.spawn(close_resource(resource.resource)))
+    }
+}
+
+async fn close_resource(resource: DbSessionResource) -> Result<(), String> {
+    current_db_state()
+        .ok_or("RUNTIME_UNAVAILABLE: 数据库状态未初始化")?
+        .close_session_direct(resource.session_id())
+        .await
+        .map_err(|error| format!("DB_CLOSE_FAILED: {error}"))
+}
+
+impl Drop for DbPlane {
+    fn drop(&mut self) {
+        for (_, resource) in self
+            .sessions
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+        {
+            self.runtime.spawn(async move {
+                if let Err(error) = close_resource(resource.resource).await {
+                    tracing::warn!(%error, "关闭扩展数据库会话失败");
+                }
+            });
+        }
     }
 }
 /// 数据库网关：一次调用建一个（权限来自 HostAbi 里存的清单声明）。
@@ -92,7 +157,7 @@ pub(crate) fn gateway(
 }
 
 pub(crate) fn db_failure(error: DbError) -> String {
-    format!("{}: {}", error.code, error.message)
+    format!("{}: {}", error.code.to_ascii_uppercase(), error.message)
 }
 pub(crate) fn connections_json(connections: Vec<ConnectionInfo>) -> Value {
     json!({
@@ -130,6 +195,11 @@ pub(crate) fn batch_json(batch: extension_component::protocol::RowBatch) -> Valu
                     .map(|value| match value {
                         extension_component::protocol::DbValue::Null => Value::Null,
                         extension_component::protocol::DbValue::Bool(v) => Value::Bool(v),
+                        extension_component::protocol::DbValue::Integer(v)
+                            if v.unsigned_abs() > (1 << 53) - 1 =>
+                        {
+                            Value::String(v.to_string())
+                        }
                         extension_component::protocol::DbValue::Integer(v) => json!(v),
                         extension_component::protocol::DbValue::Float(v) => json!(v),
                         extension_component::protocol::DbValue::Text(v) => Value::String(v),

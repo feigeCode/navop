@@ -2290,6 +2290,7 @@ impl EditTableDelegate for EditorTableDelegate {
             }
         });
 
+        let menu = crate::extension_targets::result_menu(menu, data_grid.clone(), row_ix, cx);
         menu.item(
             PopupMenuItem::new(t!("TableData.set_empty_string").to_string())
                 .disabled(edit_disabled)

@@ -5,6 +5,7 @@ use crate::SqlAccess;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PermissionSet {
     db: BTreeSet<DbPermission>,
+    metadata: BTreeSet<String>,
     fs_read: BTreeSet<String>,
     secret_read: BTreeSet<(String, String)>,
     ui: BTreeSet<String>,
@@ -30,6 +31,13 @@ impl PermissionSet {
             .any(|permission| permission.matches(access, connection_id))
     }
 
+    /// Metadata is independent of SQL access. Existing schema/admin grants still work.
+    pub fn allows_metadata(&self, connection_id: &str) -> bool {
+        self.metadata.contains("*")
+            || self.metadata.contains(connection_id)
+            || self.allows_db(SqlAccess::Schema, connection_id)
+    }
+
     pub fn allows_ui(&self, permission: &str) -> bool {
         self.ui.contains(permission)
     }
@@ -53,6 +61,10 @@ impl PermissionSet {
     fn add(&mut self, permission: &str) {
         if permission == "db:connections:list" {
             self.connection_list = true;
+        } else if let Some(scope) = permission.strip_prefix("db:metadata:") {
+            if !scope.is_empty() && !scope.contains(':') {
+                self.metadata.insert(scope.to_owned());
+            }
         } else if let Some(db) = DbPermission::parse(permission) {
             self.db.insert(db);
         } else if let Some(path) = permission.strip_prefix("fs:read:") {
@@ -130,6 +142,25 @@ impl DbPermissionAccess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nsh_database_metadata_does_not_authorize_queries() {
+        let grant = PermissionSet::new(["db:metadata:42"]);
+        assert!(grant.allows_metadata("42"));
+        assert!(!grant.allows_metadata("43"));
+        assert!(!grant.allows_connection_list());
+        for op in [
+            SqlAccess::Read,
+            SqlAccess::Write,
+            SqlAccess::Schema,
+            SqlAccess::Admin,
+        ] {
+            assert!(!grant.allows_db(op, "42"));
+        }
+        for permission in ["db:metadata:*", "db:schema:*", "db:admin:42"] {
+            assert!(PermissionSet::new([permission]).allows_metadata("42"));
+        }
+    }
 
     #[test]
     fn db_permission_matches_access_and_connection_scope() {

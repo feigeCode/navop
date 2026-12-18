@@ -14,6 +14,8 @@ mod extension_action_handler;
 #[cfg(feature = "database")]
 pub mod extension_db_gateway;
 #[cfg(feature = "database")]
+pub use db_view::extension_targets;
+#[cfg(feature = "database")]
 mod extension_db_gateway_conversion;
 pub mod extension_downloader;
 mod extension_package_layout;

@@ -3915,6 +3915,10 @@ DbObjectSelector:
     zh-HK: "已載入 %{count} 項"
 
 ExtensionWidget:
+  commands:
+    en: Extension commands
+    zh-CN: 扩展命令
+    zh-HK: 擴充指令
   selected_options_count:
     en: "%{selected} / %{count} options"
     zh-CN: "%{selected} / %{count} 个选项"

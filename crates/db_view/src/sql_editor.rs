@@ -2622,7 +2622,7 @@ impl SqlEditor {
     }
 
     /// 当前宿主页签容器。
-    fn host_tab_container(&self) -> Option<Entity<TabContainer>> {
+    pub(crate) fn host_tab_container(&self) -> Option<Entity<TabContainer>> {
         self.tab_container.borrow().clone()
     }
 
@@ -3030,6 +3030,15 @@ impl Render for SqlEditor {
         // inside the callback panics — snapshot the capabilities here, where
         // the editor is quiescent, and reuse the copy at click time.
         let capabilities = self.editor.read(cx).context_menu_capabilities();
+        let commands = if self.host_tab_container().is_some() {
+            crate::extension_targets::editor_commands(
+                "db.editor.context",
+                capabilities.has_selection(),
+                cx,
+            )
+        } else {
+            Vec::new()
+        };
         // Mouse hover is opt-in (settings): install/uninstall the default
         // hover provider on render so flipping the setting takes effect
         // without recreating the editor. The provider itself debounces, so
@@ -3057,7 +3066,21 @@ impl Render for SqlEditor {
             .child(
                 ExtendedEditor::new(&self.extended_editor)
                     .context_menu(move |_, _, cx| {
-                        sql_editor_native_menu(capabilities, cx.read_from_clipboard().is_some())
+                        let mut menu = sql_editor_native_menu(
+                            capabilities,
+                            cx.read_from_clipboard().is_some(),
+                        );
+                        if !commands.is_empty() {
+                            menu = menu.separator();
+                        }
+                        for item in &commands {
+                            menu = menu.menu_with_disabled(
+                                item.label.clone(),
+                                false,
+                                Box::new(crate::extension_targets::EditorCommand::from(item)),
+                            );
+                        }
+                        menu
                     })
                     .font(font)
                     .text_size(gpui::px(font_size))
@@ -3316,10 +3339,8 @@ mod tests {
     fn isolate_test_app_paths() {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| {
-            let root = std::env::temp_dir().join(format!(
-                "navop-db-view-tests-{}",
-                std::process::id()
-            ));
+            let root =
+                std::env::temp_dir().join(format!("navop-db-view-tests-{}", std::process::id()));
             let Ok(context) = one_core::app_paths::process_context() else {
                 return;
             };
@@ -3542,7 +3563,11 @@ mod tests {
         visual.simulate_mouse_move(point, Option::<MouseButton>::None, secondary);
         settle(visual);
 
-        visual.simulate_mouse_down(point, MouseButton::Left, visual.read(|cx| Modifiers::secondary_key(cx)));
+        visual.simulate_mouse_down(
+            point,
+            MouseButton::Left,
+            visual.read(|cx| Modifiers::secondary_key(cx)),
+        );
         settle(visual);
         let tabs = visual.read(|cx| details_tabs(&fixture, cx));
         assert_eq!(1, tabs.len(), "Cmd/Ctrl+click opens the details tab");
@@ -3562,7 +3587,11 @@ mod tests {
         });
 
         // Re-resolving the same object must reuse its tab, not stack a copy.
-        visual.simulate_mouse_down(point, MouseButton::Left, visual.read(|cx| Modifiers::secondary_key(cx)));
+        visual.simulate_mouse_down(
+            point,
+            MouseButton::Left,
+            visual.read(|cx| Modifiers::secondary_key(cx)),
+        );
         settle(visual);
         visual.read(|cx| {
             assert_eq!(1, details_tabs(&fixture, cx).len(), "details tabs reuse");

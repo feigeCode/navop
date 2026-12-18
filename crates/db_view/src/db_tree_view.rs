@@ -295,7 +295,9 @@ fn extension_menu_items_for_node(
 fn menu_item_icon(path: &std::path::Path) -> Option<gpui_component::Icon> {
     path.is_file().then(|| {
         gpui_component::Icon::default()
-            .path(one_core::storage::connection_icon::local_icon_asset_path(path))
+            .path(one_core::storage::connection_icon::local_icon_asset_path(
+                path,
+            ))
             .color()
     })
 }
@@ -304,15 +306,7 @@ fn extension_action_context_for_item(
     node: &DbNode,
     item: &DbTreeExtensionMenuItem,
 ) -> DbTreeExtensionActionContext {
-    DbTreeExtensionActionContext {
-        extension_id: item.extension_id.clone(),
-        command_id: item.command_id.clone(),
-        node_id: node.id.clone(),
-        node_name: node.name.clone(),
-        node_type: node.node_type,
-        database_type: node.database_type.clone(),
-        connection_id: node.connection_id.clone(),
-    }
+    DbTreeExtensionActionContext::for_node(node, item)
 }
 
 // ============================================================================
@@ -879,22 +873,20 @@ impl DbTreeView {
             if let Some(icon) = item.icon.as_deref().and_then(menu_item_icon) {
                 entry = entry.icon(icon);
             }
-            result_menu = result_menu.item(entry.on_click(
-                move |_, window, cx| {
-                    match cx
-                        .try_global::<GlobalDbTreeExtensionActionHandler>()
-                        .cloned()
-                    {
-                        Some(handler) => {
-                            handler.run(context.clone(), tab_container.clone(), window, cx)
-                        }
-                        None => warn!(
-                            "db tree extension action handler is not registered for {}",
-                            context.command_id
-                        ),
+            result_menu = result_menu.item(entry.on_click(move |_, window, cx| {
+                match cx
+                    .try_global::<GlobalDbTreeExtensionActionHandler>()
+                    .cloned()
+                {
+                    Some(handler) => {
+                        handler.run(context.clone(), tab_container.clone(), window, cx)
                     }
-                },
-            ));
+                    None => warn!(
+                        "db tree extension action handler is not registered for {}",
+                        context.command_id
+                    ),
+                }
+            }));
         }
         result_menu
     }

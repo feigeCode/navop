@@ -28,6 +28,8 @@ pub enum ShellHostModule {
     /// SQL、列库/Schema、关会话、刷新 DB 树。权限沿用清单 `db:*` 声明，
     /// 复用 WASM 侧同一套 `ExtensionDbGateway` 校验。
     Db,
+    Editor,
+    Results,
     /// 界面能力面（`host.call("navop.ui.*")`）：弹通知
     /// （info/success/warning/error）。长任务进度走 `navop.job`。
     Ui,
@@ -53,7 +55,7 @@ pub enum ShellHostModule {
 
 impl ShellHostModule {
     pub fn requires_backend(self) -> bool {
-        matches!(self, Self::Resource | Self::Job | Self::Event | Self::Blob)
+        matches!(self, Self::Resource | Self::Job | Self::Blob)
     }
 
     /// 宿主当前支持的模块集合（ABI v2，spec §7）。
@@ -74,6 +76,8 @@ impl ShellHostModule {
                 | Self::Dev
                 | Self::App
                 | Self::Db
+                | Self::Editor
+                | Self::Results
                 | Self::Ui
                 | Self::Terminal
                 | Self::Ai
@@ -99,6 +103,8 @@ impl ShellHostModule {
             Self::Dev => "navop.dev",
             Self::App => "navop.app",
             Self::Db => "navop.db",
+            Self::Editor => "navop.editor",
+            Self::Results => "navop.results",
             Self::Ui => "navop.ui",
             Self::Terminal => "navop.terminal",
             Self::Ai => "navop.ai",
@@ -123,6 +129,8 @@ impl ShellHostModule {
         Self::Dev,
         Self::App,
         Self::Db,
+        Self::Editor,
+        Self::Results,
         Self::Ui,
         Self::Terminal,
         Self::Ai,
@@ -210,6 +218,8 @@ mod tests {
                 "navop.dev",
                 "navop.app",
                 "navop.db",
+                "navop.editor",
+                "navop.results",
                 "navop.ui",
                 "navop.terminal",
                 "navop.ai",

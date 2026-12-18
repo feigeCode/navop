@@ -20,6 +20,8 @@ use db_value::{
 };
 use one_core::storage::DbConnectionConfig;
 
+mod batches;
+
 pub struct SqliteDbConnection {
     config: DbConnectionConfig,
     connection: Arc<Mutex<Option<Connection>>>,
@@ -296,6 +298,23 @@ impl SqliteDbConnection {
 
 #[async_trait]
 impl DbConnection for SqliteDbConnection {
+    async fn query_batches(
+        &self,
+        query: crate::BoundQuery,
+        tx: mpsc::Sender<SqlResult>,
+    ) -> Result<(), DbError> {
+        let connection = Arc::clone(&self.connection);
+        spawn_blocking(move || {
+            let guard = connection
+                .lock()
+                .map_err(|e| DbError::Internal(e.to_string()))?;
+            let conn = guard.as_ref().ok_or(DbError::NotConnected)?;
+            batches::read(conn, query, tx).map_err(|e| DbError::query(e.to_string()))
+        })
+        .await
+        .map_err(|e| DbError::Internal(e.to_string()))?
+    }
+
     fn config(&self) -> &DbConnectionConfig {
         &self.config
     }

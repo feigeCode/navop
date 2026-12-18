@@ -29,10 +29,9 @@ use futures::stream::{self, StreamExt};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext, AsyncApp, Axis, Bounds, ClickEvent, Context,
-    Element, Entity,
-    EventEmitter, FocusHandle, Focusable, Hsla, IntoElement, KeyBinding, MouseMoveEvent,
-    MouseUpEvent, NoAction, ParentElement, Pixels, Point, Render, SharedString, Styled,
-    Subscription, Task, WeakEntity, Window, div, px,
+    Element, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement, KeyBinding,
+    MouseMoveEvent, MouseUpEvent, NoAction, ParentElement, Pixels, Point, Render, SharedString,
+    Styled, Subscription, Task, WeakEntity, Window, div, px,
 };
 use gpui_component::StyledExt;
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants};
@@ -241,7 +240,14 @@ fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
     );
     let mut keybindings = current_shortcuts
         .iter()
-        .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, RunCurrentQuery, Some(SQL_EDITOR_CONTEXT), cx))
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                RunCurrentQuery,
+                Some(SQL_EDITOR_CONTEXT),
+                cx,
+            )
+        })
         .collect::<Vec<_>>();
     keybindings.push(secondary_enter_binding(&current_shortcuts, cx));
     keybindings.extend(
@@ -251,13 +257,23 @@ fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             &RUN_ALL_QUERY_KEY_BINDINGS,
         )
         .into_iter()
-        .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, RunAllQuery, Some(SQL_EDITOR_CONTEXT), cx)),
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                RunAllQuery,
+                Some(SQL_EDITOR_CONTEXT),
+                cx,
+            )
+        }),
     );
-    keybindings.extend(
-        toggle_line_comment_shortcuts(cx)
-            .into_iter()
-            .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, ToggleLineComment, Some(SQL_EDITOR_INPUT_CONTEXT), cx)),
-    );
+    keybindings.extend(toggle_line_comment_shortcuts(cx).into_iter().map(|key| {
+        one_core::keybindings::load_dynamic_keybinding(
+            &key,
+            ToggleLineComment,
+            Some(SQL_EDITOR_INPUT_CONTEXT),
+            cx,
+        )
+    }));
     keybindings.extend(
         shortcuts_for(
             cx,
@@ -1138,9 +1154,7 @@ fn selected_line_block(text: &str, selection: Range<usize>) -> Option<Range<usiz
     }
     let start = clamp_to_char_boundary(text, selection.start.min(text.len()));
     let end = clamp_to_char_boundary(text, selection.end.min(text.len()).max(start));
-    let block_start = text[..start]
-        .rfind('\n')
-        .map_or(0, |newline| newline + 1);
+    let block_start = text[..start].rfind('\n').map_or(0, |newline| newline + 1);
     // 选区正好以换行结尾时不要把下一行算进来，否则删行会多删一行。
     let effective_end = if end > start && text.as_bytes().get(end - 1) == Some(&b'\n') {
         end - 1
@@ -1955,6 +1969,37 @@ struct SqlSchemaUpdateRequest {
 }
 
 impl SqlEditorTab {
+    pub(crate) fn run_extension_command(
+        &mut self,
+        command: &crate::extension_targets::EditorCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::extension_targets::{CommandRequest, EditorTarget, Target, launch};
+        let scope = self.current_execution_scope(cx).ok();
+        let editor = self.editor.read(cx);
+        let target = EditorTarget {
+            editor: self.editor.downgrade(),
+            window: window.window_handle(),
+            database_type: self.database_type.clone(),
+            selection: editor.selected_range(cx),
+            cursor: editor.cursor_offset(cx),
+            revision: editor.document_revision(cx),
+            scope: self.context_generation.clone(),
+            generation: self.context_generation.load(Ordering::SeqCst),
+        };
+        let request = CommandRequest {
+            extension_id: command.owner.clone(),
+            command_id: command.id.clone(),
+            container: editor.host_tab_container(),
+            context: serde_json::json!({"kind":"editor", "connectionId":self.connection_id,
+                "databaseType":crate::extension_menu::database_type_when_value(&self.database_type),
+                "database":scope.as_ref().and_then(|s| s.database.as_ref()),
+                "schema":scope.as_ref().and_then(|s| s.schema.as_ref()), "hasSelection":!target.selection.is_empty()}),
+        };
+        launch(request, Target::Editor(target), window, cx);
+    }
+
     pub fn new_with_config(
         config: SqlEditorTabConfig,
         window: &mut Window,
@@ -2047,13 +2092,17 @@ impl SqlEditorTab {
         let range_decorations = input.update(cx, |state, cx| {
             state.create_range_decorations_collection(Vec::new(), cx)
         });
+        let sql_result_tab_container =
+            cx.new(|cx| SqlResultTabContainer::new(execution_history.clone(), window, cx));
+        sql_result_tab_container.update(cx, |container, _| {
+            container.tab_container = Some(config.tab_container.clone());
+        });
         let mut instance = Self {
             title: config.title,
             editor: editor.clone(),
             connection_id,
             database_type: config.database_type,
-            sql_result_tab_container: cx
-                .new(|cx| SqlResultTabContainer::new(execution_history.clone(), window, cx)),
+            sql_result_tab_container,
             execution_history,
             connection_select: connection_select.clone(),
             database_select: database_select.clone(),
@@ -2113,24 +2162,22 @@ impl SqlEditorTab {
         instance.bind_app_settings_observe(cx);
         instance.bind_connection_data_event(window, cx);
         // 页签关闭时释放粘性会话：连接归还池中关闭，不再占用数据库连接。
-        instance._auto_session_release = Some(cx.on_release(
-            |this: &mut SqlEditorTab, cx: &mut App| {
+        instance._auto_session_release =
+            Some(cx.on_release(|this: &mut SqlEditorTab, cx: &mut App| {
                 this.auto_session_generation.fetch_add(1, Ordering::SeqCst);
                 this.auto_session_starting = false;
                 if let Some(session) = this.auto_session.take() {
                     let global_state = cx.global::<GlobalDbState>().clone();
                     let session_id = session.session_id().to_string();
                     cx.spawn(async move |cx: &mut AsyncApp| {
-                        if let Err(error) =
-                            global_state.close_session(cx, session_id.clone()).await
+                        if let Err(error) = global_state.close_session(cx, session_id.clone()).await
                         {
                             error!("Failed to close auto session on release: {:?}", error);
                         }
                     })
                     .detach();
                 }
-            },
-        ));
+            }));
         instance.refresh_statement_snapshot(cx);
         instance.run_diagnostics(cx);
         instance.load_databases_async(
@@ -4083,36 +4130,36 @@ impl SqlEditorTab {
         let transaction_generation = self.auto_session_generation.clone();
 
         cx.spawn(async move |entity: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let session_id =
-                match global_state.create_session(cx, connection_id.clone(), scope.database.clone())
-                    .await
-                {
-                    Ok(session_id) => session_id,
-                    Err(error) => {
-                        let is_current = entity
-                            .update(cx, |this, cx| {
-                                this.sql_result_tab_container.update(cx, |container, cx| {
-                                    container.end_run_pending(pending_run, cx);
-                                });
-                                if transaction_generation.load(Ordering::SeqCst) != generation {
-                                    return false;
-                                }
-                                this.auto_session_starting = false;
-                                this.finalize_execution_marker(SqlGutterMarkerState::Failed, cx);
-                                cx.notify();
-                                true
-                            })
-                            .unwrap_or(false);
-                        if is_current {
-                            Self::notify_async(
-                                cx,
-                                t!("Query.auto_session_start_failed", error = error.to_string())
-                                    .to_string(),
-                            );
-                        }
-                        return;
+            let session_id = match global_state
+                .create_session(cx, connection_id.clone(), scope.database.clone())
+                .await
+            {
+                Ok(session_id) => session_id,
+                Err(error) => {
+                    let is_current = entity
+                        .update(cx, |this, cx| {
+                            this.sql_result_tab_container.update(cx, |container, cx| {
+                                container.end_run_pending(pending_run, cx);
+                            });
+                            if transaction_generation.load(Ordering::SeqCst) != generation {
+                                return false;
+                            }
+                            this.auto_session_starting = false;
+                            this.finalize_execution_marker(SqlGutterMarkerState::Failed, cx);
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if is_current {
+                        Self::notify_async(
+                            cx,
+                            t!("Query.auto_session_start_failed", error = error.to_string())
+                                .to_string(),
+                        );
                     }
-                };
+                    return;
+                }
+            };
 
             if transaction_generation.load(Ordering::SeqCst) != generation
                 || context_generation_guard.load(Ordering::SeqCst) != context_generation
@@ -5548,7 +5595,8 @@ impl SqlEditorTab {
         let has_results = self.sql_result_tab_container.read(cx).has_results(cx);
         let results_visible = self.sql_result_tab_container.read(cx).is_visible(cx);
         let is_query_executing = self.sql_result_tab_container.read(cx).is_executing(cx);
-        let results_hidden = !result_panel_visible(has_results, results_visible, is_query_executing);
+        let results_hidden =
+            !result_panel_visible(has_results, results_visible, is_query_executing);
 
         v_flex()
             .size_full()
@@ -5586,7 +5634,9 @@ impl SqlEditorTab {
     ///
     /// 未标记、开发、测试都不显示，保证老连接的行为不变。
     fn production_environment_badge(&self, cx: &App) -> Option<AnyElement> {
-        let config = cx.global::<GlobalDbState>().get_config(&self.connection_id)?;
+        let config = cx
+            .global::<GlobalDbState>()
+            .get_config(&self.connection_id)?;
         if !DbEnvironment::from_params(&config.extra_params).is_production() {
             return None;
         }
@@ -5685,6 +5735,11 @@ impl SqlEditorTab {
             // issue #30 第 5 点：连接被标记为生产环境时，工具栏常驻红色提示，
             // 让「这条 SQL 要打在哪」始终可见。
             .children(self.production_environment_badge(cx))
+            .children(crate::extension_targets::editor_toolbar(
+                cx.entity().downgrade(),
+                has_selection,
+                cx,
+            ))
             // 运行中在工具栏上同步给出反馈：查询数据量大时面板可能被挤得很窄，
             // 仅靠面板内的加载态不足以说明“执行已提交”。这里刻意不读
             // `total_elapsed_ms`，避免编辑器（含 SQL 输入）被计时器每 100ms
@@ -5934,6 +5989,7 @@ impl Render for SqlEditorTab {
 
         let mut div = v_flex()
             .size_full()
+            .on_action(cx.listener(Self::run_extension_command))
             .on_action(cx.listener(Self::handle_run_current_query_action))
             .on_action(cx.listener(Self::handle_run_all_query_action))
             .on_action(cx.listener(Self::handle_run_selected_sql_action))
@@ -6187,17 +6243,16 @@ mod tests {
         insert_values_range, is_current_diagnostic_identity, is_current_manual_transaction_owner,
         is_current_manual_transaction_start, is_current_query_context_generation,
         leading_sql_keyword, lookup_table_columns, manual_sql_execution_action,
-        manual_transaction_control_sql,
-        manual_transaction_invalidation_mode, manual_transaction_stop_action,
-        match_sql_to_statement_marker, metadata_scope_selection, preferred_default_database,
-        query_connection_context_label, query_connection_ids, query_file_path_for_name,
-        query_toolbar_action, result_panel_visible, schema_changed_event_matches_scope,
-        should_render_schema_select, sql_file_path_with_extension,
-        sql_text_for_run_all, sql_text_for_toolbar_run, statement_for_gutter_marker,
-        statement_marker_id, suggested_save_as_file_name, supports_manual_transactions,
-        toggle_line_comment_defaults, toggle_sql_line_comments, transaction_action_loading,
-        transaction_liveness, unquote_sql_identifier, viewport_statement_scan_input,
-        write_new_sql_file, write_sql_file,
+        manual_transaction_control_sql, manual_transaction_invalidation_mode,
+        manual_transaction_stop_action, match_sql_to_statement_marker, metadata_scope_selection,
+        preferred_default_database, query_connection_context_label, query_connection_ids,
+        query_file_path_for_name, query_toolbar_action, result_panel_visible,
+        schema_changed_event_matches_scope, should_render_schema_select,
+        sql_file_path_with_extension, sql_text_for_run_all, sql_text_for_toolbar_run,
+        statement_for_gutter_marker, statement_marker_id, suggested_save_as_file_name,
+        supports_manual_transactions, toggle_line_comment_defaults, toggle_sql_line_comments,
+        transaction_action_loading, transaction_liveness, unquote_sql_identifier,
+        viewport_statement_scan_input, write_new_sql_file, write_sql_file,
     };
     use crate::sql_editor::SqlEditor;
     use db::DbManager;
@@ -6648,7 +6703,9 @@ mod tests {
 
         assert_eq!(
             2,
-            production.matches("container.begin_run_pending(cx)").count(),
+            production
+                .matches("container.begin_run_pending(cx)")
+                .count(),
             "Auto 与 Manual 两条建会话路径都要进入运行态"
         );
 
@@ -8422,10 +8479,7 @@ mod tests {
             Some("INSERT".to_string()),
             leading_sql_keyword("\n  insert INTO t VALUES (1);")
         );
-        assert_eq!(
-            Some("SELECT".to_string()),
-            leading_sql_keyword("select 1")
-        );
+        assert_eq!(Some("SELECT".to_string()), leading_sql_keyword("select 1"));
         // 开头不是字母时取不出来，调用方会保守走完整路径。
         assert_eq!(None, leading_sql_keyword("(select 1) union (select 2)"));
         assert_eq!(None, leading_sql_keyword("   "));

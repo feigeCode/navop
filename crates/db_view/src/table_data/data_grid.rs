@@ -957,7 +957,7 @@ pub struct DataGridConfig {
     /// 执行时间（SqlResult 场景使用）
     execution_time: u128,
     /// 数据行数（SqlResult 场景使用）
-    rows_count: usize,
+    pub(crate) rows_count: usize,
 }
 
 impl DataGridConfig {
@@ -1516,7 +1516,7 @@ struct VerticalFontCache {
 /// 数据表格组件
 pub struct DataGrid {
     /// 组件配置
-    config: DataGridConfig,
+    pub(crate) config: DataGridConfig,
     /// 内部表格状态
     pub(crate) table: Entity<EditTableState<EditorTableDelegate>>,
     /// 表格事件订阅
@@ -1565,6 +1565,7 @@ pub struct DataGrid {
     column_filter_where: Option<String>,
     /// Invalidates stale asynchronous data and metadata callbacks.
     data_generation: Arc<AtomicU64>,
+    pub(crate) tab_container: Option<Entity<TabContainer>>,
     /// 纵向「列：值」视图的滚动句柄
     vertical_scroll_handle: UniformListScrollHandle,
     /// 纵向视图值区的横向滚动句柄（标签列固定在滚动区外，值区整列同步横滚）
@@ -1644,6 +1645,7 @@ impl DataGrid {
             is_large_text_editor_sidebar_open: false,
             column_filter_where: None,
             data_generation: Arc::new(AtomicU64::new(0)),
+            tab_container: None,
             vertical_scroll_handle: UniformListScrollHandle::default(),
             vertical_horizontal_scroll_handle: ScrollHandle::default(),
             vertical_value_width: px(0.),
@@ -4906,6 +4908,11 @@ impl DataGrid {
                 )
             })
             .child(div().flex_1())
+            .children(crate::extension_targets::result_toolbar(
+                self,
+                data_grid.downgrade(),
+                cx,
+            ))
             .child(
                 Button::new("record-json")
                     .with_size(Size::Medium)
@@ -5334,6 +5341,7 @@ impl Clone for DataGrid {
             is_large_text_editor_sidebar_open: self.is_large_text_editor_sidebar_open,
             column_filter_where: self.column_filter_where.clone(),
             data_generation: self.data_generation.clone(),
+            tab_container: self.tab_container.clone(),
             vertical_scroll_handle: self.vertical_scroll_handle.clone(),
             // 句柄与已量到的宽度跟着走：clone 出来的副本指向同一张表，
             // 横向滚到一半时不应又从头开始量（见 `measure_visible_vertical_values`）。

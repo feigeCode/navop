@@ -21,6 +21,40 @@ pub fn register_db_tree_extension_action_handler(cx: &mut App) {
 struct MainDbTreeExtensionActionHandler;
 
 impl DbTreeExtensionActionHandler for MainDbTreeExtensionActionHandler {
+    fn open_command(
+        &self,
+        request: db_view::extension_targets::CommandRequest,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some((owner, route)) =
+            crate::global_catalog(cx).and_then(|catalog| catalog.nsh_command(&request.command_id))
+        else {
+            return;
+        };
+        if owner != request.extension_id {
+            return;
+        }
+        if let Some(tabs) = request.container {
+            extension_view::open_shell_app_in_container(
+                &owner,
+                route.as_deref(),
+                request.context,
+                tabs,
+                window,
+                cx,
+            );
+        } else {
+            extension_view::open_shell_app_with_context(
+                &owner,
+                route.as_deref(),
+                request.context,
+                window,
+                cx,
+            );
+        }
+    }
+
     fn run(
         &self,
         context: DbTreeExtensionActionContext,
@@ -35,9 +69,15 @@ impl DbTreeExtensionActionHandler for MainDbTreeExtensionActionHandler {
             .and_then(|global| global.get())
             .and_then(|catalog| catalog.nsh_command(&context.command_id))
         {
+            if extension_id != context.extension_id {
+                return;
+            }
             let ctx = serde_json::json!({
                 "commandId": context.command_id,
                 "connectionId": context.connection_id,
+                "database": context.database,
+                "schema": context.schema,
+                "table": context.table,
                 "databaseType": db_view::extension_menu::database_type_when_value(
                     &context.database_type
                 ),

@@ -157,6 +157,17 @@ pub trait CancelHandle: Sync + Send {
     async fn cancel_current_operation(&self) -> Result<(), DbError>;
 }
 
+/// One prepared read-only statement. A full batch is followed by another
+/// batch (possibly empty); the first short batch marks EOF.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoundQuery {
+    pub sql: String,
+    pub params: Vec<crate::SqlValue>,
+    pub batch_size: usize,
+    pub single_page: bool,
+}
+
 #[async_trait]
 pub trait DbConnection: Sync + Send {
     fn config(&self) -> &DbConnectionConfig;
@@ -186,6 +197,14 @@ pub trait DbConnection: Sync + Send {
         options: ExecOptions,
     ) -> Result<Vec<SqlResult>, DbError>;
     async fn query(&self, query: &str) -> Result<SqlResult, DbError>;
+
+    async fn query_batches(
+        &self,
+        _query: BoundQuery,
+        _tx: mpsc::Sender<SqlResult>,
+    ) -> Result<(), DbError> {
+        Err(DbError::NotSupported("prepared query batches".into()))
+    }
 
     /// 驱动本地已判定连接死亡（语句必然尚未发出）时返回 `Some(true)`。
     ///
