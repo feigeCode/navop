@@ -148,36 +148,6 @@ fn empty_tools_map_to_none() {
 }
 
 #[test]
-fn gpt6_tool_requests_turn_reasoning_off() {
-    // #487：gpt-6 系列在 /v1/chat/completions 上不接受「推理 + 函数工具」，
-    // 必须在带工具的请求里显式传 reasoning_effort: "none"，否则上游直接 400。
-    let client = LlmModelClient::new(sample_provider_named("openai"), "gpt-6.1-sol");
-    let request = ModelRequest::new(vec![Message::user("hi")]).with_tools(vec![Tool::function(
-        "echo",
-        None,
-        serde_json::json!({}),
-    )]);
-
-    let chat_request = client.to_chat_request(request);
-
-    assert_eq!(
-        Some(ReasoningEffort::None),
-        chat_request.reasoning_effort,
-        "带工具的 gpt-6 请求必须关掉推理"
-    );
-    let body = serde_json::to_value(&chat_request).expect("请求体应可序列化");
-    assert_eq!(
-        Some("none"),
-        body.get("reasoning_effort").and_then(|v| v.as_str()),
-        "序列化后必须是上游认识的字面量 none"
-    );
-    assert!(
-        body.get("tools").is_some_and(|v| !v.is_null()),
-        "工具仍要照常下发，只是关掉推理"
-    );
-}
-
-#[test]
 fn gpt6_plain_chat_keeps_upstream_default_reasoning() {
     let client = LlmModelClient::new(sample_provider_named("openai"), "gpt-6.1-sol");
     let request = ModelRequest::new(vec![Message::user("hi")]);
@@ -282,9 +252,9 @@ fn auto_effort_sends_no_parameter_even_when_supported() {
 }
 
 #[test]
-fn gpt6_tool_override_beats_user_reasoning_effort() {
-    // #487 的规避优先于用户设置：带工具的 gpt-6 只能 none。
-    let client = LlmModelClient::new(effort_provider(true), "gpt-6.1-sol")
+fn gpt6_tool_requests_keep_user_reasoning_effort() {
+    // 不再按模型名前缀强制 none：先按用户设置发，冲突由重试兜底。
+    let client = LlmModelClient::new(effort_provider(true), "gpt-6-sol")
         .with_reasoning_effort(ReasoningEffort::High);
     let request = ModelRequest::new(vec![Message::user("hi")]).with_tools(vec![Tool::function(
         "echo",
@@ -294,7 +264,454 @@ fn gpt6_tool_override_beats_user_reasoning_effort() {
 
     let chat_request = client.to_chat_request(request);
 
-    assert_eq!(Some(ReasoningEffort::None), chat_request.reasoning_effort);
+    assert_eq!(Some(ReasoningEffort::High), chat_request.reasoning_effort);
+}
+
+#[test]
+fn gpt6_3_astra_tool_requests_keep_user_reasoning_effort() {
+    // gpt-6.3-astra 不接受 reasoning_effort: "none"（只收 low/medium/high/xhigh/max），
+    // 带工具时不能沿用 #487 的强制 none，应把用户选的档位发下去。
+    let client = LlmModelClient::new(effort_provider(true), "gpt-6.3-astra")
+        .with_reasoning_effort(ReasoningEffort::Medium);
+    let request = ModelRequest::new(vec![Message::user("hi")]).with_tools(vec![Tool::function(
+        "echo",
+        None,
+        serde_json::json!({}),
+    )]);
+
+    let chat_request = client.to_chat_request(request);
+
+    assert_eq!(
+        Some(ReasoningEffort::Medium),
+        chat_request.reasoning_effort,
+        "带工具的 gpt-6.3-astra 要保留用户选的思考级别"
+    );
+    assert!(
+        chat_request.tools.as_ref().is_some_and(|t| !t.is_empty()),
+        "工具仍要照常下发"
+    );
+}
+
+#[test]
+fn gpt6_3_astra_auto_effort_omits_reasoning_parameter() {
+    // 「自动」不应被翻译成 none，直接不传该参数，让上游用默认档位。
+    let client = LlmModelClient::new(effort_provider(true), "gpt-6.3-astra");
+    let request = ModelRequest::new(vec![Message::user("hi")]).with_tools(vec![Tool::function(
+        "echo",
+        None,
+        serde_json::json!({}),
+    )]);
+
+    let chat_request = client.to_chat_request(request);
+
+    assert!(
+        chat_request.reasoning_effort.is_none(),
+        "gpt-6.3-astra 自动档不应注入 reasoning_effort"
+    );
+}
+
+const TOOL_REASONING_CONFLICT: &str = "Invalid request: OpenAI: Function tools with \
+reasoning_effort are not supported for gpt-6.1-sol in /v1/chat/completions. \
+To use function tools, use /v1/responses or set reasoning_effort to 'none'.";
+const RESPONSES_ONLY_CONFLICT: &str = "Invalid request: OpenAI: Function tools with \
+reasoning_effort are not supported for gpt-6-astra in /v1/chat/completions. \
+To use function tools, use /v1/responses.";
+const REASONING_NONE_REJECTED: &str = "Invalid request: OpenAI: Unsupported value: \
+'reasoning_effort' does not support 'none' with this model. Supported values are: \
+'low', 'medium', 'high', and 'xhigh'.";
+
+fn tool_request() -> ModelRequest {
+    ModelRequest::new(vec![Message::user("hi")]).with_tools(vec![Tool::function(
+        "echo",
+        None,
+        serde_json::json!({}),
+    )])
+}
+
+fn scripted_effort_provider(
+    error_message: &'static str,
+    failures: usize,
+    supports_reasoning_effort: bool,
+) -> (
+    Arc<dyn LlmProvider>,
+    Arc<std::sync::Mutex<Vec<Option<ReasoningEffort>>>>,
+) {
+    struct ScriptedEffortProvider {
+        error_message: &'static str,
+        failures_left: AtomicUsize,
+        supports_reasoning_effort: bool,
+        seen_efforts: Arc<std::sync::Mutex<Vec<Option<ReasoningEffort>>>>,
+    }
+
+    impl ScriptedEffortProvider {
+        fn record(&self, request: &ChatRequest) -> anyhow::Result<()> {
+            self.seen_efforts
+                .lock()
+                .expect("effort log poisoned")
+                .push(request.reasoning_effort);
+            if self.failures_left.load(Ordering::SeqCst) > 0 {
+                self.failures_left.fetch_sub(1, Ordering::SeqCst);
+                anyhow::bail!("{}", self.error_message);
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for ScriptedEffortProvider {
+        async fn chat(&self, request: &ChatRequest) -> anyhow::Result<String> {
+            Ok(self.chat_completion(request).await?.content)
+        }
+
+        async fn chat_completion(&self, request: &ChatRequest) -> anyhow::Result<ChatResponse> {
+            self.record(request)?;
+            Ok(ChatResponse {
+                content: "ok".to_string(),
+                ..Default::default()
+            })
+        }
+
+        async fn chat_stream(
+            &self,
+            request: &ChatRequest,
+        ) -> anyhow::Result<one_core::llm::ChatStream> {
+            self.record(request)?;
+            let chunks: Vec<Result<StreamingResponse, anyhow::Error>> =
+                vec![Ok(text_chunk("ok")), Ok(finish_chunk("stop"))];
+            Ok(Box::pin(stream::iter(chunks)))
+        }
+
+        async fn models(&self) -> anyhow::Result<Vec<String>> {
+            Ok(vec![])
+        }
+
+        fn provider_name(&self) -> &str {
+            "scripted"
+        }
+
+        fn supports_reasoning_effort(&self) -> bool {
+            self.supports_reasoning_effort
+        }
+    }
+
+    let seen_efforts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    (
+        Arc::new(ScriptedEffortProvider {
+            error_message,
+            failures_left: AtomicUsize::new(failures),
+            supports_reasoning_effort,
+            seen_efforts: seen_efforts.clone(),
+        }),
+        seen_efforts,
+    )
+}
+
+fn recovery_provider(
+    chat_errors: Vec<&'static str>,
+) -> (
+    Arc<dyn LlmProvider>,
+    Arc<std::sync::Mutex<Vec<(&'static str, Option<ReasoningEffort>)>>>,
+) {
+    struct RecoveryProvider {
+        chat_errors: std::sync::Mutex<std::collections::VecDeque<&'static str>>,
+        seen: Arc<std::sync::Mutex<Vec<(&'static str, Option<ReasoningEffort>)>>>,
+    }
+
+    impl RecoveryProvider {
+        fn record(&self, route: &'static str, request: &ChatRequest) -> anyhow::Result<()> {
+            self.seen
+                .lock()
+                .expect("route log poisoned")
+                .push((route, request.reasoning_effort));
+            if route == "chat"
+                && let Some(error) = self
+                    .chat_errors
+                    .lock()
+                    .expect("chat errors poisoned")
+                    .pop_front()
+            {
+                anyhow::bail!("{error}");
+            }
+            Ok(())
+        }
+
+        fn response() -> ChatResponse {
+            ChatResponse {
+                content: "ok".to_string(),
+                ..Default::default()
+            }
+        }
+
+        fn chunks() -> one_core::llm::ChatStream {
+            let chunks: Vec<Result<StreamingResponse, anyhow::Error>> =
+                vec![Ok(text_chunk("ok")), Ok(finish_chunk("stop"))];
+            Box::pin(stream::iter(chunks))
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for RecoveryProvider {
+        async fn chat(&self, request: &ChatRequest) -> anyhow::Result<String> {
+            Ok(self.chat_completion(request).await?.content)
+        }
+
+        async fn chat_completion(&self, request: &ChatRequest) -> anyhow::Result<ChatResponse> {
+            self.record("chat", request)?;
+            Ok(Self::response())
+        }
+
+        async fn chat_completion_via_responses(
+            &self,
+            request: &ChatRequest,
+        ) -> anyhow::Result<ChatResponse> {
+            self.record("responses", request)?;
+            Ok(Self::response())
+        }
+
+        async fn chat_stream(
+            &self,
+            request: &ChatRequest,
+        ) -> anyhow::Result<one_core::llm::ChatStream> {
+            self.record("chat", request)?;
+            Ok(Self::chunks())
+        }
+
+        async fn chat_stream_via_responses(
+            &self,
+            request: &ChatRequest,
+        ) -> anyhow::Result<one_core::llm::ChatStream> {
+            self.record("responses", request)?;
+            Ok(Self::chunks())
+        }
+
+        async fn models(&self) -> anyhow::Result<Vec<String>> {
+            Ok(vec![])
+        }
+
+        fn provider_name(&self) -> &str {
+            "recovery"
+        }
+
+        fn supports_reasoning_effort(&self) -> bool {
+            true
+        }
+
+        fn supports_responses_api(&self) -> bool {
+            true
+        }
+    }
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    (
+        Arc::new(RecoveryProvider {
+            chat_errors: std::sync::Mutex::new(chat_errors.into()),
+            seen: seen.clone(),
+        }),
+        seen,
+    )
+}
+
+#[tokio::test]
+async fn tool_reasoning_conflict_retries_completion_with_reasoning_none() {
+    let (provider, seen) = scripted_effort_provider(TOOL_REASONING_CONFLICT, 1, true);
+    let client = LlmModelClient::new(provider, "brand-new-model")
+        .with_reasoning_effort(ReasoningEffort::Medium);
+
+    let response = client
+        .complete(tool_request())
+        .await
+        .expect("改成 none 后重试应成功");
+
+    assert_eq!(response.text.as_deref(), Some("ok"));
+    assert_eq!(
+        *seen.lock().expect("effort log poisoned"),
+        vec![Some(ReasoningEffort::Medium), Some(ReasoningEffort::None)],
+        "第一次保留用户档位，冲突报错后只重试一次 none"
+    );
+}
+
+#[tokio::test]
+async fn tool_reasoning_conflict_retries_stream_with_reasoning_none() {
+    let (provider, seen) = scripted_effort_provider(TOOL_REASONING_CONFLICT, 1, true);
+    let client = LlmModelClient::new(provider, "brand-new-model")
+        .with_reasoning_effort(ReasoningEffort::Medium);
+
+    let stream = client
+        .complete_stream(tool_request())
+        .await
+        .expect("改成 none 后重试应拿到流");
+    let response = collect_model_stream(stream).await.expect("流应正常结束");
+
+    assert_eq!(response.text.as_deref(), Some("ok"));
+    assert_eq!(
+        *seen.lock().expect("effort log poisoned"),
+        vec![Some(ReasoningEffort::Medium), Some(ReasoningEffort::None)]
+    );
+}
+
+#[tokio::test]
+async fn auto_effort_retries_tool_conflict_with_reasoning_none() {
+    let (provider, seen) = scripted_effort_provider(TOOL_REASONING_CONFLICT, 1, true);
+    let client = LlmModelClient::new(provider, "brand-new-model");
+
+    client
+        .complete(tool_request())
+        .await
+        .expect("自动档冲突后应改为 none 重试");
+
+    assert_eq!(
+        *seen.lock().expect("effort log poisoned"),
+        vec![None, Some(ReasoningEffort::None)]
+    );
+}
+
+#[tokio::test]
+async fn none_rejection_falls_back_to_responses_preserving_user_effort() {
+    let (provider, seen) =
+        recovery_provider(vec![TOOL_REASONING_CONFLICT, REASONING_NONE_REJECTED]);
+    let client = LlmModelClient::new(provider, "astra-recovery")
+        .with_reasoning_effort(ReasoningEffort::Medium);
+
+    let response = client
+        .complete(tool_request())
+        .await
+        .expect("none 被拒绝后应切换 Responses");
+
+    assert_eq!(response.text.as_deref(), Some("ok"));
+    assert_eq!(
+        *seen.lock().expect("route log poisoned"),
+        vec![
+            ("chat", Some(ReasoningEffort::Medium)),
+            ("chat", Some(ReasoningEffort::None)),
+            ("responses", Some(ReasoningEffort::Medium)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn repeated_conflict_after_none_retry_switches_to_responses() {
+    let (provider, seen) =
+        recovery_provider(vec![TOOL_REASONING_CONFLICT, TOOL_REASONING_CONFLICT]);
+    let client = LlmModelClient::new(provider, "repeated-conflict")
+        .with_reasoning_effort(ReasoningEffort::Medium);
+
+    client
+        .complete(tool_request())
+        .await
+        .expect("none 重试仍冲突时应切换 Responses");
+
+    assert_eq!(
+        *seen.lock().expect("route log poisoned"),
+        vec![
+            ("chat", Some(ReasoningEffort::Medium)),
+            ("chat", Some(ReasoningEffort::None)),
+            ("responses", Some(ReasoningEffort::Medium)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn responses_only_conflict_skips_none_retry() {
+    let (provider, seen) = recovery_provider(vec![RESPONSES_ONLY_CONFLICT]);
+    let client = LlmModelClient::new(provider, "responses-only")
+        .with_reasoning_effort(ReasoningEffort::High);
+
+    client
+        .complete(tool_request())
+        .await
+        .expect("只建议 Responses 时不应再试 none");
+
+    assert_eq!(
+        *seen.lock().expect("route log poisoned"),
+        vec![
+            ("chat", Some(ReasoningEffort::High)),
+            ("responses", Some(ReasoningEffort::High)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn none_rejection_falls_back_to_responses_for_stream() {
+    let (provider, seen) =
+        recovery_provider(vec![TOOL_REASONING_CONFLICT, REASONING_NONE_REJECTED]);
+    let client = LlmModelClient::new(provider, "astra-stream-recovery")
+        .with_reasoning_effort(ReasoningEffort::Medium);
+
+    let stream = client
+        .complete_stream(tool_request())
+        .await
+        .expect("流式请求也应切换 Responses");
+    let response = collect_model_stream(stream).await.expect("流应正常结束");
+
+    assert_eq!(response.text.as_deref(), Some("ok"));
+    assert_eq!(
+        *seen.lock().expect("route log poisoned"),
+        vec![
+            ("chat", Some(ReasoningEffort::Medium)),
+            ("chat", Some(ReasoningEffort::None)),
+            ("responses", Some(ReasoningEffort::Medium)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn unrelated_model_errors_are_not_retried() {
+    let (provider, seen) =
+        scripted_effort_provider("Invalid request: context length exceeded", 1, true);
+    let client = LlmModelClient::new(provider, "brand-new-model")
+        .with_reasoning_effort(ReasoningEffort::Medium);
+
+    let error = client
+        .complete(tool_request())
+        .await
+        .expect_err("无关的 400 不应被重试");
+
+    assert!(error.to_string().contains("context length exceeded"));
+    assert_eq!(1, seen.lock().expect("effort log poisoned").len());
+}
+
+#[tokio::test]
+async fn unsupported_reasoning_protocol_does_not_retry() {
+    let (provider, seen) = scripted_effort_provider(TOOL_REASONING_CONFLICT, 1, false);
+    let client = LlmModelClient::new(provider, "brand-new-model")
+        .with_reasoning_effort(ReasoningEffort::Medium);
+
+    let result = client.complete(tool_request()).await;
+
+    assert!(result.is_err(), "协议不支持该参数时不能擅自降级");
+    assert_eq!(
+        *seen.lock().expect("effort log poisoned"),
+        vec![None],
+        "不支持该参数的协议会省略参数，且只调用一次"
+    );
+}
+
+#[tokio::test]
+async fn unavailable_responses_fallback_preserves_original_error() {
+    let (provider, seen) = scripted_effort_provider(RESPONSES_ONLY_CONFLICT, 1, true);
+    let client = LlmModelClient::new(provider, "no-responses-capability")
+        .with_reasoning_effort(ReasoningEffort::Medium);
+
+    let error = client
+        .complete(tool_request())
+        .await
+        .expect_err("不支持 Responses 时应保留原始冲突");
+
+    assert!(error.to_string().contains("Function tools"));
+    assert!(!error.to_string().contains("Responses API 兜底失败"));
+    assert_eq!(seen.lock().expect("effort log poisoned").len(), 1);
+}
+
+#[tokio::test]
+async fn explicit_none_effort_is_not_retried_again() {
+    let (provider, seen) = scripted_effort_provider(TOOL_REASONING_CONFLICT, 1, true);
+    let client = LlmModelClient::new(provider, "brand-new-model")
+        .with_reasoning_effort(ReasoningEffort::None);
+
+    let result = client.complete(tool_request()).await;
+
+    assert!(result.is_err(), "已经是 none 时再重试只会原地打转");
+    assert_eq!(1, seen.lock().expect("effort log poisoned").len());
 }
 
 #[test]

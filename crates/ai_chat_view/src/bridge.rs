@@ -15,8 +15,9 @@ use std::sync::Arc;
 
 use self::finish_reason::{FinishVerdict, evaluate as evaluate_finish_reason};
 use self::model_policy::{
-    reasoning_effort_for_request, should_disable_function_calling_for_model,
+    rejects_reasoning_none, should_disable_function_calling_for_model,
     should_disable_tool_choice_for_model, should_stream_tools_via_completion,
+    suggests_responses_api, tool_conflict_retry_request,
 };
 use self::stream_tools::merge_stream_tool_calls;
 use agent_runtime::model::{
@@ -116,22 +117,15 @@ impl LlmModelClient {
         } else {
             (!request.tools.is_empty()).then_some(request.tools)
         };
-        // #487: GPT-6 系列推理模型在 chat/completions 上不接受「推理 + 函数工具」，
-        // 必须在带工具的请求里显式关闭推理，否则上游直接 400。这条规避优先于用户设置。
-        let reasoning_effort =
-            match reasoning_effort_for_request(&self.model, tools.as_ref().is_some()) {
-                Some(forced) => Some(forced),
-                // 只有协议原生支持 `reasoning_effort` 才下发；Anthropic / 智谱这类走
-                // 自己的 thinking 字段，硬塞这个参数会被 llm-connector 校验拒绝。
-                None => {
-                    let supported = self.provider.supports_reasoning_effort();
-                    if supported {
-                        self.reasoning_effort
-                    } else {
-                        None
-                    }
-                }
-            };
+        // 先按用户设置发送；#487 的「工具 + 推理冲突」由调用层收到上游报错后
+        // 自己带 `none` 重试（见 `tool_conflict_retry_request`），不按模型名预判。
+        // 只有协议原生支持 `reasoning_effort` 才下发；Anthropic / 智谱这类走
+        // 自己的 thinking 字段，硬塞这个参数会被 llm-connector 校验拒绝。
+        let reasoning_effort = if self.provider.supports_reasoning_effort() {
+            self.reasoning_effort
+        } else {
+            None
+        };
 
         ChatRequest {
             model: self.model.clone(),
@@ -148,6 +142,161 @@ impl LlmModelClient {
             max_tokens: request.max_tokens.or(self.max_tokens),
             reasoning_effort,
             ..Default::default()
+        }
+    }
+}
+
+impl LlmModelClient {
+    /// 只在协议支持 `reasoning_effort`、且上游明确提示冲突时，返回带 `none` 的请求副本。
+    fn tool_conflict_retry(
+        &self,
+        chat_request: &ChatRequest,
+        error: &anyhow::Error,
+    ) -> Option<ChatRequest> {
+        self.provider
+            .supports_reasoning_effort()
+            .then(|| tool_conflict_retry_request(chat_request, &error.to_string()))
+            .flatten()
+    }
+
+    fn should_try_responses(&self, error: &anyhow::Error) -> bool {
+        self.provider.supports_reasoning_effort()
+            && self.provider.supports_responses_api()
+            && suggests_responses_api(&error.to_string())
+    }
+
+    fn should_try_responses_after_none(&self, error: &anyhow::Error) -> bool {
+        self.provider.supports_responses_api() && {
+            let message = error.to_string();
+            rejects_reasoning_none(&message) || suggests_responses_api(&message)
+        }
+    }
+
+    async fn complete_via_responses(
+        &self,
+        chat_request: &ChatRequest,
+    ) -> Result<llm_connector::types::ChatResponse, RuntimeError> {
+        log_chat_request(
+            self.provider.provider_name(),
+            &self.model,
+            "complete_responses_retry",
+            chat_request,
+        );
+        tracing::warn!(
+            model = %self.model,
+            "Chat Completions 无法完成带工具的推理请求，保留原档位切换 Responses API"
+        );
+        self.provider
+            .chat_completion_via_responses(chat_request)
+            .await
+            .map_err(|error| RuntimeError::model(format!("Responses API 兜底失败：{error}")))
+    }
+
+    async fn stream_via_responses(
+        &self,
+        chat_request: &ChatRequest,
+    ) -> Result<one_core::llm::ChatStream, RuntimeError> {
+        log_chat_request(
+            self.provider.provider_name(),
+            &self.model,
+            "stream_responses_retry",
+            chat_request,
+        );
+        tracing::warn!(
+            model = %self.model,
+            "Chat Completions 无法完成带工具的推理请求，保留原档位切换 Responses API"
+        );
+        self.provider
+            .chat_stream_via_responses(chat_request)
+            .await
+            .map_err(|error| RuntimeError::model(format!("Responses API 兜底失败：{error}")))
+    }
+
+    async fn complete_with_reasoning_off_retry(
+        &self,
+        chat_request: &ChatRequest,
+        retry: ChatRequest,
+    ) -> Result<llm_connector::types::ChatResponse, RuntimeError> {
+        log_chat_request(
+            self.provider.provider_name(),
+            &self.model,
+            "complete_retry",
+            &retry,
+        );
+        tracing::warn!(
+            model = %self.model,
+            "带工具请求与 reasoning_effort 冲突，改以 reasoning_effort=none 重试一次"
+        );
+        match self.provider.chat_completion(&retry).await {
+            Ok(response) => Ok(response),
+            Err(error) if self.should_try_responses_after_none(&error) => {
+                self.complete_via_responses(chat_request).await
+            }
+            Err(error) => Err(RuntimeError::model(error.to_string())),
+        }
+    }
+
+    async fn stream_with_reasoning_off_retry(
+        &self,
+        chat_request: &ChatRequest,
+        retry: ChatRequest,
+    ) -> Result<one_core::llm::ChatStream, RuntimeError> {
+        log_chat_request(
+            self.provider.provider_name(),
+            &self.model,
+            "complete_stream_retry",
+            &retry,
+        );
+        tracing::warn!(
+            model = %self.model,
+            "带工具请求与 reasoning_effort 冲突，改以 reasoning_effort=none 重试一次"
+        );
+        match self.provider.chat_stream(&retry).await {
+            Ok(stream) => Ok(stream),
+            Err(error) if self.should_try_responses_after_none(&error) => {
+                self.stream_via_responses(chat_request).await
+            }
+            Err(error) => Err(RuntimeError::model(error.to_string())),
+        }
+    }
+
+    async fn complete_with_tool_conflict_retry(
+        &self,
+        chat_request: &ChatRequest,
+    ) -> Result<llm_connector::types::ChatResponse, RuntimeError> {
+        match self.provider.chat_completion(chat_request).await {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                if let Some(retry) = self.tool_conflict_retry(chat_request, &error) {
+                    return self
+                        .complete_with_reasoning_off_retry(chat_request, retry)
+                        .await;
+                }
+                if self.should_try_responses(&error) {
+                    return self.complete_via_responses(chat_request).await;
+                }
+                Err(RuntimeError::model(error.to_string()))
+            }
+        }
+    }
+
+    async fn stream_with_tool_conflict_retry(
+        &self,
+        chat_request: &ChatRequest,
+    ) -> Result<one_core::llm::ChatStream, RuntimeError> {
+        match self.provider.chat_stream(chat_request).await {
+            Ok(stream) => Ok(stream),
+            Err(error) => {
+                if let Some(retry) = self.tool_conflict_retry(chat_request, &error) {
+                    return self
+                        .stream_with_reasoning_off_retry(chat_request, retry)
+                        .await;
+                }
+                if self.should_try_responses(&error) {
+                    return self.stream_via_responses(chat_request).await;
+                }
+                Err(RuntimeError::model(error.to_string()))
+            }
         }
     }
 }
@@ -169,10 +318,8 @@ impl ModelClient for LlmModelClient {
             "调用模型(complete)"
         );
         let response = self
-            .provider
-            .chat_completion(&chat_request)
-            .await
-            .map_err(|e| RuntimeError::model(e.to_string()))?;
+            .complete_with_tool_conflict_retry(&chat_request)
+            .await?;
         let tool_calls = response.tool_calls().to_vec();
         log_tool_calls(
             self.provider.provider_name(),
@@ -215,11 +362,7 @@ impl ModelClient for LlmModelClient {
             tools = chat_request.tools.as_ref().map(|t| t.len()).unwrap_or(0),
             "调用模型(complete_stream)"
         );
-        let inner = self
-            .provider
-            .chat_stream(&chat_request)
-            .await
-            .map_err(|e| RuntimeError::model(e.to_string()))?;
+        let inner = self.stream_with_tool_conflict_retry(&chat_request).await?;
 
         // 状态机:逐段读取底层流,把文本映射为 TextDelta、把分片的工具调用聚合起来;
         // 最终 chunk 上的 token 计量映射为 Usage(Completed 也会带同一份)。
