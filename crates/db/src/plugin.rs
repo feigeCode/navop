@@ -413,6 +413,11 @@ pub struct TableDdlExport {
 pub trait DatabasePlugin: Send + Sync {
     fn name(&self) -> DatabaseType;
 
+    /// True only for drivers implementing DbConnection::query_batches.
+    fn supports_bound_query(&self) -> bool {
+        false
+    }
+
     /// Quote an identifier (table name, column name, etc.) according to database syntax
     fn quote_identifier(&self, identifier: &str) -> String;
 

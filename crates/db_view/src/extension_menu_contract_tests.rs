@@ -6,6 +6,26 @@ use crate::extension_menu::{
 };
 
 #[test]
+fn nsh_database_tree_preserves_duplicate_table_identity() {
+    let mut node = db::DbNode::new(
+        "opaque",
+        "users",
+        DbNodeType::Table,
+        "42".into(),
+        DatabaseType::PostgreSQL,
+    );
+    node.metadata.insert("database".into(), "db2".into());
+    node.metadata.insert("schema".into(), "admin".into());
+    let context = crate::extension_menu::DbTreeExtensionActionContext::for_node(
+        &node,
+        &menu_item("describe", "ext"),
+    );
+    assert_eq!(context.database.as_deref(), Some("db2"));
+    assert_eq!(context.schema.as_deref(), Some("admin"));
+    assert_eq!(context.table.as_deref(), Some("users"));
+}
+
+#[test]
 fn extension_menu_filters_visible_items_by_node_and_when_clause() {
     let mut registry = DbTreeExtensionMenuRegistry::default();
     registry.add("db.tree.table", menu_item("visible", "extension@10"));

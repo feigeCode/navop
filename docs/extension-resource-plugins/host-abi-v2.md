@@ -303,8 +303,8 @@ Function { name, schema?, returnType?, parameters: string[], identityArguments?,
 `describeTable` 在宿主侧用**一个会话**把列、索引、外键一次取全（走
 `load_table_metadata_direct`），页面不用先 `openSession` 再逐项查。
 
-`RowBatch`：`{ columns: [{ name, typeName, nullable }], rows, nextCursor }`
-（`bytes` 列编码为 `number[]`）。SQL 按语句逐条分级（读/写/DDL/管理），
+`nextCursor` 仅用于 `Db.openCursor` / `fetchCursor`；旧的 `execute` 保持单批次，`query` 是单条绑定参数查询，`executeScript` 返回各语句结果。
+`Db` 还提供 `queryTable`、驱动能力/方言、DDL、存储过程与触发器；`App.open` 复用页面时通过 `navop.app.context` 推送新上下文，`mode` 支持 `reuse`（可带 `instanceKey`）、`new`、`singleton`。
 权限沿用清单 `db:*` 声明，与 WASM 侧同一套 `ExtensionDbGateway` 校验；
 `sessionId` 是宿主内会话句柄（`dbs-N`），页面卸载不保证清理，显式
 `closeSession` 是好习惯。`refreshTree` 会真的刷新宿主里已打开的树（`refreshed` 是刷新的连接根数量，`0` 表示这棵树没打开）；页面对应的树按连接根整体重载，不需要自己拼节点 id。

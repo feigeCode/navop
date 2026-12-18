@@ -453,7 +453,10 @@ impl ExtensionRuntimeCatalog {
                 extension_id: manifest.id.clone(),
                 extension_version: manifest.version.clone(),
                 id: panel.id.clone(),
-                title: panel.title.clone().unwrap_or_else(|| app.title.clone().unwrap_or_else(|| manifest.name.clone())),
+                title: panel
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| app.title.clone().unwrap_or_else(|| manifest.name.clone())),
                 // 面板没写 icon 就回落到 app 图标：一个扩展通常只有一张
                 // 品牌图标，没必要时每个面板都重复声明。
                 icon_path: panel
@@ -606,7 +609,7 @@ impl ExtensionRuntimeCatalog {
             // - "nsh"：打开扩展的 shell app tab（可带 route），要求扩展声明 shellApp；
             // - 其他（含默认 "builtin"）：暂不支持，静默跳过。
             if command.handler.kind == "nsh" {
-                if self.shell_apps.is_empty() {
+                if self.shell_app(&manifest.id).is_none() {
                     return Err(ExtensionRuntimeError::InvalidShellApp {
                         field: "commands.handler".to_string(),
                         reason: format!(
@@ -833,12 +836,51 @@ impl ExtensionRuntimeCatalog {
                 })
             })
             .collect();
+        for (position, toolbars) in &manifest.contributes.toolbars {
+            if !matches!(position.as_str(), "db.editor.toolbar" | "db.result.toolbar") {
+                continue;
+            }
+            for entry in toolbars {
+                let id = &entry.command.id;
+                if !self
+                    .nsh_command(id)
+                    .is_some_and(|(owner, _)| owner == manifest.id)
+                {
+                    continue;
+                }
+                self.db_tree_menus
+                    .push(crate::types::RegisteredDbTreeMenuContribution {
+                        position: position.clone(),
+                        item: DbTreeExtensionMenuItem {
+                            extension_id: manifest.id.clone(),
+                            command_id: id.clone(),
+                            label: entry
+                                .label
+                                .clone()
+                                .or_else(|| command_titles.get(id.as_str()).cloned())
+                                .unwrap_or_else(|| id.clone()),
+                            icon: command_icons.get(id.as_str()).cloned(),
+                            group: entry.group.clone(),
+                            when_clause: entry.when.clone(),
+                            requires_active: false,
+                        },
+                    });
+            }
+        }
         for (position, menus) in &manifest.contributes.menus {
-            if !position.starts_with("db.tree.") {
+            let workspace = matches!(position.as_str(), "db.editor.context" | "db.result.context");
+            if !position.starts_with("db.tree.") && !workspace {
                 continue;
             }
             for menu in menus {
                 let command_id = menu.command.id.clone();
+                if workspace
+                    && !self
+                        .nsh_command(&command_id)
+                        .is_some_and(|(owner, _)| owner == manifest.id)
+                {
+                    continue;
+                }
                 let label = menu
                     .label
                     .clone()

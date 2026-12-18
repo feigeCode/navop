@@ -632,6 +632,10 @@ fn sqlite_action_manifest() -> DatabaseActionManifest {
 
 #[async_trait]
 impl DatabasePlugin for SqlitePlugin {
+    fn supports_bound_query(&self) -> bool {
+        true
+    }
+
     fn import_atomicity(&self) -> ImportAtomicity {
         ImportAtomicity::Atomic
     }

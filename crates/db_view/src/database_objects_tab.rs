@@ -1243,15 +1243,7 @@ impl DatabaseObjects {
         node: &DbNode,
     ) -> PopupMenu {
         for item in items {
-            let context = DbTreeExtensionActionContext {
-                extension_id: item.extension_id.clone(),
-                command_id: item.command_id.clone(),
-                node_id: node.id.clone(),
-                node_name: node.name.clone(),
-                node_type: node.node_type,
-                database_type: node.database_type.clone(),
-                connection_id: node.connection_id.clone(),
-            };
+            let context = DbTreeExtensionActionContext::for_node(node, &item);
             let disabled = item.requires_active && !is_active;
             menu = menu.item(PopupMenuItem::new(item.label).disabled(disabled).on_click(
                 move |_, window, cx| {

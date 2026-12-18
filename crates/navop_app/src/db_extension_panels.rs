@@ -36,13 +36,22 @@ fn when_context(context: &DatabasePanelContext) -> WhenContext {
 fn launch_context(context: &DatabasePanelContext) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     if let Some(connection_id) = context.connection_id {
-        map.insert("connectionId".into(), connection_id.into());
+        map.insert("connectionId".into(), connection_id.to_string().into());
     }
     if let Some(connection_type) = &context.connection_type {
         map.insert("connectionType".into(), connection_type.clone().into());
     }
     if let Some(params) = &context.params {
-        map.insert("params".into(), params.clone());
+        let mut public = serde_json::Map::new();
+        for key in ["db_type", "database", "schema", "driver_id"] {
+            if let Some(value) = params.get(key).and_then(serde_json::Value::as_str) {
+                public.insert(key.into(), value.into());
+                if matches!(key, "database" | "schema") {
+                    map.insert(key.into(), value.into());
+                }
+            }
+        }
+        map.insert("params".into(), public.into());
     }
     serde_json::Value::Object(map)
 }

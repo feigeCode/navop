@@ -323,6 +323,8 @@ struct ConnectionSession {
 
 /// Mutable per-session bookkeeping kept separate from the connection lock.
 struct SessionState {
+    // A long-lived client handle owns this session between statements.
+    leased: bool,
     /// Statements currently holding this session.
     ///
     /// A bool would lose a claim: a release that finishes after the next statement
@@ -422,6 +424,7 @@ impl ConnectionSession {
             created_at: now,
             session_id,
             state: StdMutex::new(SessionState {
+                leased: false,
                 in_flight: 0,
                 reserved: false,
                 queued_claims: 0,
@@ -529,7 +532,7 @@ impl ConnectionSession {
 
     fn in_use(&self) -> bool {
         let state = self.state();
-        state.in_flight > 0 || state.reserved
+        state.leased || state.in_flight > 0 || state.reserved
     }
 
     fn last_active(&self) -> Instant {
@@ -958,6 +961,11 @@ impl ConnectionManager {
                         continue;
                     }
                     if session.in_use() {
+                        if session.close_on_release && session.state().leased {
+                            return Err(DbError::connection(
+                                "single connection is leased; close its session first",
+                            ));
+                        }
                         waiting_for_busy_session |= session.close_on_release;
                         continue;
                     }
@@ -1133,6 +1141,11 @@ impl ConnectionManager {
             )));
         };
 
+        // SessionConnectionGuard already settled this statement's claim. The
+        // owner, not an individual statement, controls disconnect and reuse.
+        if session.state().leased {
+            return Ok(());
+        }
         // 释放任务可能在「下一条语句已登记、尚未拿到连接锁」之后才拿到锁。此时
         // 占用属于那条排队中的语句，不能被本次释放结清。
         //
@@ -1188,6 +1201,14 @@ impl ConnectionManager {
             )));
         };
 
+        let cancel_lease = {
+            let state = session.state();
+            state.leased && state.in_flight > 0
+        };
+        if cancel_lease {
+            let _ =
+                tokio::time::timeout(DRIVER_CANCEL_GRACE, session.cancel_running_statement()).await;
+        }
         session.release();
         session.close().await;
         Ok(())
@@ -2508,6 +2529,23 @@ impl GlobalDbState {
             .create_session(config, &self.db_manager)
             .await
             .map_err(|e| anyhow::anyhow!("{}", e))
+    }
+
+    /// Keep a session out of the idle pool between calls until explicitly closed.
+    pub async fn create_leased_session(
+        &self,
+        connection_id: String,
+        database: Option<String>,
+    ) -> anyhow::Result<String> {
+        let id = self.create_session_direct(connection_id, database).await?;
+        // create_session_direct reserves the session until the first statement.
+        let session = self
+            .connection_manager
+            .find_session(&id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("session closed while acquiring lease"))?;
+        session.state().leased = true;
+        Ok(id)
     }
 
     /// Execute SQL  (simplified - creates session per execution)

@@ -2508,6 +2508,10 @@ impl PostgresPlugin {
 
 #[async_trait]
 impl DatabasePlugin for PostgresPlugin {
+    fn supports_bound_query(&self) -> bool {
+        true
+    }
+
     fn import_atomicity(&self) -> ImportAtomicity {
         ImportAtomicity::Atomic
     }

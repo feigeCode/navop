@@ -229,6 +229,16 @@ impl MysqlDbConnection {
 
         let columns_arc = columns_arc.unwrap();
 
+        Self::read_page(&mut query_result, &columns_arc, sql, elapsed_ms, usize::MAX).await
+    }
+
+    async fn read_page<P: Protocol>(
+        query_result: &mut mysql_async::QueryResult<'_, '_, P>,
+        columns_arc: &[mysql_async::Column],
+        sql: String,
+        elapsed_ms: u128,
+        limit: usize,
+    ) -> Result<SqlResult, DbError> {
         let encodings: Vec<codec::MysqlResultEncoding> = columns_arc
             .iter()
             .map(|col: &mysql_async::Column| codec::result_encoding(col.character_set()))
@@ -270,7 +280,7 @@ impl MysqlDbConnection {
 
         let mut batch_rows = Vec::new();
         let mut display_rows = Vec::new();
-        loop {
+        while batch_rows.len() < limit {
             let Some(row) = query_result
                 .next()
                 .await
@@ -404,6 +414,54 @@ impl CancelHandle for MysqlCancelHandle {
 
 #[async_trait]
 impl DbConnection for MysqlDbConnection {
+    async fn query_batches(
+        &self,
+        request: crate::BoundQuery,
+        tx: mpsc::Sender<SqlResult>,
+    ) -> Result<(), DbError> {
+        use crate::SqlValue;
+        use mysql_async::Value;
+        let params = request
+            .params
+            .into_iter()
+            .map(|value| match value {
+                SqlValue::Null => Value::NULL,
+                SqlValue::Bool(v) => Value::Int(i64::from(v)),
+                SqlValue::Int(v) => Value::Int(v),
+                SqlValue::Float(v) => Value::Double(v),
+                SqlValue::String(v) => Value::Bytes(v.into_bytes()),
+                SqlValue::Bytes(v) => Value::Bytes(v),
+                SqlValue::Json(v) => Value::Bytes(v.to_string().into_bytes()),
+            })
+            .collect::<Vec<_>>();
+        let mut guard = self.conn.lock().await;
+        let conn = guard.as_mut().ok_or(DbError::NotConnected)?;
+        let start = Instant::now();
+        let mut result = conn
+            .exec_iter(&request.sql, params)
+            .await
+            .map_err(|e| DbError::query(e.to_string()))?;
+        let columns = result
+            .columns()
+            .ok_or_else(|| DbError::query("expected a result set"))?;
+        while !tx.is_closed() {
+            let batch = Self::read_page(
+                &mut result,
+                &columns,
+                request.sql.clone(),
+                start.elapsed().as_millis(),
+                request.batch_size,
+            )
+            .await?;
+            let last = request.single_page
+                || !matches!(&batch, SqlResult::Query(q) if q.rows.len() == request.batch_size);
+            if tx.send(batch).await.is_err() || last {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn config(&self) -> &DbConnectionConfig {
         &self.config
     }
