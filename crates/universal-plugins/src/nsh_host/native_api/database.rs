@@ -222,7 +222,6 @@ pub(super) async fn execute(opts: Value, script: bool) -> Result<Value, String> 
             stream: false,
         },
     };
-    let access = request.access();
     let transactional = match opts.get("transactional") {
         None => false,
         Some(Value::Bool(value)) if script => *value,
@@ -232,8 +231,9 @@ pub(super) async fn execute(opts: Value, script: bool) -> Result<Value, String> 
             );
         }
     };
-    let guard = ActiveQuery::start(&api, &id)?;
     let gateway = gateway(&api)?;
+    let access = gateway.validate_access(&request).map_err(db_failure)?;
+    let guard = ActiveQuery::start(&api, &id)?;
     let response = if script {
         let batches = guard
             .run(&opts, gateway.execute_script(request, transactional))

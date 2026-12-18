@@ -85,13 +85,18 @@ impl ExtensionDbGateway {
         }
     }
 
+    pub fn validate_access(&self, request: &ExecuteSqlRequest) -> Result<SqlAccess, DbError> {
+        let access = self.request_access(request)?;
+        self.ensure_db_permission(access, &request.connection_id)?;
+        Ok(access)
+    }
+
     async fn run_sql(
         &self,
         request: ExecuteSqlRequest,
         transactional: bool,
     ) -> Result<Vec<db::SqlResult>, DbError> {
-        let access = self.request_access(&request)?;
-        self.ensure_db_permission(access, &request.connection_id)?;
+        self.validate_access(&request)?;
         let mut options = db_exec_options(request.options);
         options.transactional = transactional;
         self.db_state

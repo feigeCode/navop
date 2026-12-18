@@ -833,7 +833,7 @@ mod tests {
         // 等到页面把「启动期」的几项探针都报完（探针数量会随能力面增减，
         // 所以按 kind 等，不按条数等）。
         let wait_for = |context: &mut VisualTestContext, kinds: &[&str]| {
-            for _ in 0..100 {
+            for _ in 0..500 {
                 draw_probe(context);
                 context.run_until_parked();
                 let reported = probes.lock().unwrap();
@@ -912,6 +912,8 @@ mod tests {
             assert_eq!(result["writeDenied"], true, "{result}");
             assert_eq!(result["unchanged"], true, "{result}");
             assert_eq!(result["scriptError"], "error", "{result}");
+            assert_eq!(result["scriptDenied"], true, "{result}");
+            assert_eq!(result["openMissing"], true, "{result}");
         }
         assert_eq!(params["apiVersion"], 2, "探针页 params: {params}");
         assert_eq!(params["extensionId"], "dev.navop.nsh-host-test");
@@ -1097,7 +1099,6 @@ function probe() {
         step = "partial fetch";
         await api.Db.fetchCursor(partial);
         step = "partial close";
-        report({kind:"db-probe",step,pending:true});
         await api.Db.closeCursor(partial);
         step = "stream open";
         const query = await api.Db.openCursor({sessionId, sql:"SELECT name FROM orders ORDER BY name", batchSize:1});
@@ -1115,13 +1116,22 @@ function probe() {
         catch (error) { denied = String(error).includes("PERMISSION_DENIED"); }
         let invalidCursor = false;
         try { await api.Db.fetchCursor(partial); } catch (error) { invalidCursor = String(error).includes("INVALID_HANDLE"); }
-        await api.Db.closeSession({sessionId});
         let writeDenied = false;
         step = "write deny";
         try { await api.Db.query({sessionId, sql:"UPDATE orders SET name = 'unsafe'"}); } catch (error) { writeDenied = String(error).includes("INVALID_RESOURCE"); }
         const unchanged = await api.Db.query({sessionId, sql:"SELECT name FROM orders ORDER BY name"});
-        const failedScript = await api.Db.executeScript({sessionId, sql:"SELECT 1; invalid SQL; SELECT 2;"});
-        report({kind:"db-probe", ddl, rows:page.rows, count:page.totalCount, sets:script.results.length, denied, isolated:again.rows.length === 1, bound:bound.rows[0][0], stream, stale, omitted:omittedDatabase.tables[0]?.name, invalidCursor, writeDenied, unchanged:unchanged.rows.length === 2, scriptError:failedScript.results[1]?.rows?.[0]?.[1]});
+        step = "script";
+        const failedScript = await api.Db.executeScript({sessionId, sql:"SELECT 1; SELECT * FROM missing_table; SELECT 2;"});
+        let scriptDenied = false;
+        try { await api.Db.executeScript({sessionId, sql:"SELECT 1; invalid SQL; SELECT 2;"}); }
+        catch (error) { scriptDenied = String(error).includes("PERMISSION_DENIED"); }
+        let openMissing = false;
+        try { await api.Db.openSession({connectionId:"missing"}); }
+        catch (error) { openMissing = String(error).includes("PERMISSION_DENIED"); }
+        step = "close sessions";
+        await api.Db.closeSession({sessionId:leaked.sessionId});
+        await api.Db.closeSession({sessionId});
+        report({kind:"db-probe", ddl, rows:page.rows, count:page.totalCount, sets:script.results.length, denied, isolated:again.rows.length === 1, bound:bound.rows[0][0], stream, stale, omitted:omittedDatabase.tables[0]?.name, invalidCursor, writeDenied, unchanged:unchanged.rows.length === 2, scriptError:failedScript.results[1]?.rows?.[0]?.[1], scriptDenied, openMissing});
       })().catch(error => report({kind:"db-probe",step,error:String(error)}));
     }
     api.Ui
