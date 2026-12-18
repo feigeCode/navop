@@ -3302,6 +3302,7 @@ process:
             target: ssh::KeyboardInteractiveTarget::TargetServer,
             name: "Keyboard-interactive authentication".to_string(),
             instructions: String::new(),
+            after_password_accepted: false,
             prompts: vec![
                 ssh::KeyboardInteractivePrompt {
                     prompt: "Password:".to_string(),
@@ -3326,6 +3327,7 @@ process:
             target: ssh::KeyboardInteractiveTarget::TargetServer,
             name: "Keyboard-interactive authentication".to_string(),
             instructions: String::new(),
+            after_password_accepted: false,
             prompts: vec![ssh::KeyboardInteractivePrompt {
                 prompt: "Password: ".to_string(),
                 echo: false,
@@ -3340,6 +3342,7 @@ process:
             target: ssh::KeyboardInteractiveTarget::TargetServer,
             name: "Keyboard-interactive authentication".to_string(),
             instructions: String::new(),
+            after_password_accepted: false,
             prompts: Vec::new(),
         };
         assert_eq!(responder.auto_answers(&continuation), Some(Vec::new()));

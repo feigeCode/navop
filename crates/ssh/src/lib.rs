@@ -28,7 +28,8 @@ pub use host_key::{
 };
 pub use interactive::{note_user_input, user_input_idle, yield_to_user_input};
 pub use mfa::{
-    auto_answer_keyboard_interactive, is_otp_prompt, is_password_prompt, needs_manual_input,
+    answers_for_keyboard_interactive, auto_answer_keyboard_interactive, is_otp_prompt,
+    is_password_prompt, needs_manual_input, password_prompt_needs_manual_input,
 };
 pub use remote_forwarding::{
     RemotePortForwardConfig, RemotePortForwardTunnel, start_remote_port_forward_with_config,
