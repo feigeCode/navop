@@ -55,6 +55,16 @@ else
         "ONETCLI_TEST_POSTGRES_PASSWORD is not set"
 fi
 
+if [[ ${ONETCLI_TEST_ORACLE_PASSWORD+x} == x ]]; then
+    run_test \
+        "Oracle real database tests" \
+        cargo test -p db --test real_oracle -- --nocapture
+else
+    skip_test \
+        "Oracle real database tests" \
+        "ONETCLI_TEST_ORACLE_PASSWORD is not set"
+fi
+
 if (( failed )); then
     printf '\nReal database test suite FAILED.\n' >&2
     exit 1
