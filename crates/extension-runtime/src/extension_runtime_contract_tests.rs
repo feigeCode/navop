@@ -67,6 +67,36 @@ fn runtime_catalog_rejects_wasm_command_with_missing_runtime() {
 }
 
 #[test]
+fn nsh_database_editor_command_honors_selection_and_owner() {
+    let mut manifest = shell_manifest();
+    manifest.contributes.shell_app = Some(shell_app("ui/editor.js"));
+    manifest.contributes.commands.push(
+        serde_json::from_value(serde_json::json!({
+            "id": "example.format", "title": "Format", "handler": {"kind": "nsh", "route": "format"}
+        }))
+        .unwrap(),
+    );
+    manifest.contributes.menus.insert(
+        "db.editor.context".into(),
+        serde_json::from_value(serde_json::json!([
+            {"command": "example.format", "when": "editor.hasSelection"}, {"command": "missing"}
+        ]))
+        .unwrap(),
+    );
+    let catalog = ExtensionRuntimeCatalog::from_manifests(vec![manifest]).unwrap();
+    let registry = catalog.db_tree_menu_registry();
+    let items = |selected| {
+        registry.commands_at(
+            "db.editor.context",
+            serde_json::json!({"editor": {"hasSelection": selected}}),
+        )
+    };
+    assert!(items(false).is_empty());
+    assert_eq!(items(true).len(), 1);
+    assert_eq!(items(true)[0].label, "Format");
+}
+
+#[test]
 fn runtime_catalog_registers_nsh_command_with_shell_app() {
     // kind == "nsh" 的命令：注册进 CommandRegistry，handler 带 route，
     // `nsh_command` 能查出 (extension_id, route)。

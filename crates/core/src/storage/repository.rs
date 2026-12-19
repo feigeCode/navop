@@ -1,19 +1,21 @@
 use anyhow::Result;
-use gpui::{App, SharedString};
+use crate::storage::traits::SharedString;
+#[cfg(feature = "desktop")]
+use gpui::App;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::crypto;
 use crate::storage::connection::SqliteConnection;
 use crate::storage::credential_vault::CredentialRepository;
-use crate::storage::manager::{GlobalStorageState, now};
+use crate::storage::manager::now;
+#[cfg(feature = "desktop")]
+use crate::storage::manager::GlobalStorageState;
 use crate::storage::models::{ExtensionConnectionParams, has_connection_decrypt_failure};
+#[cfg(feature = "desktop")]
 use crate::storage::quick_command::QuickCommandRepository;
 use crate::storage::row_mapping::FromSqliteRow;
-use crate::storage::sftp_favorite_path::SftpFavoritePathRepository;
-use crate::storage::sql_execution_history::SqlExecutionHistoryRepository;
-use crate::storage::team_key_cache::TeamKeyCacheRepository;
-use crate::storage::team_membership_cache::TeamMembershipCacheRepository;
-use crate::storage::terminal_command_history::TerminalCommandHistoryRepository;
+#[cfg(feature = "desktop")]
+use crate::storage::{SftpFavoritePathRepository, SqlExecutionHistoryRepository, TeamKeyCacheRepository, TeamMembershipCacheRepository, TerminalCommandHistoryRepository};
 use crate::storage::traits::Repository;
 use crate::storage::{ConnectionType, PreferredOpenMode, StoredConnection, Workspace};
 
@@ -1070,6 +1072,46 @@ impl PendingCloudDeletionRepository {
         })
     }
 
+    /// 按实体类型列出待删除记录（新增同步类型的通用入口）
+    ///
+    /// 表结构自始支持任意 entity_type（init 迁移即有该列与索引），
+    /// 这里补上通用查询，无需结构迁移。
+    pub fn list_by_entity_type(&self, entity_type: &str) -> Result<Vec<PendingCloudDeletion>> {
+        self.conn.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, cloud_id, entity_type, created_at
+                 FROM pending_cloud_deletions
+                 WHERE entity_type = ?1
+                 ORDER BY created_at ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![entity_type], |row| {
+                Ok(PendingCloudDeletion {
+                    id: row.get(0)?,
+                    cloud_id: row.get(1)?,
+                    entity_type: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            })?;
+            let mut results = Vec::new();
+            for row in rows {
+                results.push(row?);
+            }
+            Ok(results)
+        })
+    }
+
+    /// 按实体类型删除一条待删除记录（防止误删其他类型的同 cloud_id 记录）
+    pub fn remove_by_entity_type(&self, entity_type: &str, cloud_id: &str) -> Result<()> {
+        self.conn.with_connection(|conn| {
+            conn.execute(
+                "DELETE FROM pending_cloud_deletions
+                 WHERE entity_type = ?1 AND cloud_id = ?2",
+                params![entity_type, cloud_id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// 删除记录（同步成功后调用）
     pub fn remove(&self, cloud_id: &str) -> Result<()> {
         self.conn.with_connection(|conn| {
@@ -2113,6 +2155,7 @@ mod tests {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub fn init(cx: &mut App) {
     let storage_state = cx.global::<GlobalStorageState>();
     let storage = storage_state.storage.clone();

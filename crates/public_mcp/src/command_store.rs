@@ -411,6 +411,24 @@ impl RemoteCommandStore {
         (command_id, entry)
     }
 
+    /// Resolve ownership before authorizing command follow-ups without requesting a new target.
+    pub fn session_id(&self, command_id: &str) -> Result<String> {
+        Ok(self.entry(command_id)?.session_id.clone())
+    }
+
+    /// Keep only a bounded number of recently finished jobs, never evict running jobs.
+    pub fn prune_finished(&self, keep: usize) {
+        let mut commands = self.commands.lock().expect("command store lock poisoned");
+        let mut finished: Vec<_> = commands.values().filter_map(|entry| {
+            let end = entry.state.lock().ok()?.finished?;
+            Some((end, entry.command_id.clone()))
+        }).collect();
+        finished.sort_unstable_by_key(|(end, _)| std::cmp::Reverse(*end));
+        for (_, id) in finished.into_iter().skip(keep) {
+            commands.remove(&id);
+        }
+    }
+
     pub fn poll_by_id(&self, command_id: &str) -> Result<RemoteCommandPollResult> {
         let entry = self.entry(command_id)?;
         let snap = entry.snapshot();

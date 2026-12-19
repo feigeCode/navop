@@ -41,6 +41,20 @@ use serde_json::Value;
 use super::dispatch::MainThread;
 use super::session::NshSession;
 
+#[cfg(feature = "nsh-db")]
+pub(super) mod cursor;
+#[cfg(feature = "nsh-db")]
+mod database;
+#[cfg(feature = "nsh-db")]
+mod workspace;
+
+#[cfg(feature = "nsh-db")]
+pub(super) fn driver_name(database_type: &one_core::storage::DatabaseType) -> String {
+    database_type.as_str().to_ascii_lowercase()
+}
+#[cfg(feature = "nsh-db")]
+use database::{connection_id, source};
+
 /// 能力面注册的 UI set 名字：页面写 `nativeModule("navop")`。
 pub(crate) const UI_SET: &str = "navop";
 
@@ -95,10 +109,10 @@ impl SurfaceApi {
             anchor: None,
             dispatcher,
             maximize: None,
+            #[cfg(feature = "nsh-db")]
+            db_plane: Arc::new(super::abi_db::DbPlane::new(session.tokio())),
             session,
             tabs: None,
-            #[cfg(feature = "nsh-db")]
-            db_plane: Arc::new(super::abi_db::DbPlane::new()),
         }
     }
 
@@ -135,6 +149,9 @@ impl SurfaceApi {
 
     /// 第一道闸门：清单声明了这个能力面没有（`modules: ["db"]` → `navop.db`）。
     pub(crate) fn require(&self, module: &str) -> Result<(), String> {
+        if self.cancelled() {
+            return Err("REQUEST_CANCELLED: 页面正在关闭".into());
+        }
         if self.abi.has_module(module) {
             return Ok(());
         }
@@ -155,6 +172,11 @@ pub(crate) fn registry() -> Registry {
     registry.module::<Ui>();
     #[cfg(feature = "nsh-db")]
     registry.module::<Db>();
+    #[cfg(feature = "nsh-db")]
+    {
+        registry.module::<workspace::Editor>();
+        registry.module::<workspace::Results>();
+    }
     #[cfg(feature = "nsh-terminal")]
     registry.module::<Terminal>();
     registry
@@ -173,10 +195,30 @@ pub(crate) struct App;
 
 #[nsh_core::element::module]
 impl App {
+    pub(crate) async fn get_capabilities() -> Result<Value, String> {
+        let api = SurfaceApi::current()?;
+        api.require("navop.app")?;
+        let modules: Vec<_> = [
+            "app", "ui", "db", "terminal", "editor", "results", "event", "resource", "job", "blob",
+            "runtime", "ai", "log",
+        ]
+        .into_iter()
+        .filter(|name| match *name {
+            "db" | "editor" | "results" => cfg!(feature = "nsh-db"),
+            "terminal" => cfg!(feature = "nsh-terminal"),
+            _ => true,
+        })
+        .filter(|name| api.abi.has_module(&format!("navop.{name}")))
+        .collect();
+        Ok(
+            serde_json::json!({"apiVersion": 2, "modules": modules, "permissions": api.abi.permissions}),
+        )
+    }
+
     /// 打开一个扩展页面（缺省是本扩展）。
     ///
     /// 与 `host.call("navop.app.open")` 同义：`(extensionId, route)` 相同则
-    /// 复用已开的 tab，`context` 只在新建时注入（`host.params.context`）。
+    /// 复用已开的 tab，`context` 通过 `navop.app.context` 再次投递。
     pub(crate) async fn open(opts: Option<Value>) -> Result<Value, String> {
         let api = SurfaceApi::current()?;
         api.require("navop.app")?;
@@ -195,22 +237,17 @@ impl App {
             .and_then(Value::as_str)
             .filter(|route| !route.is_empty())
             .map(str::to_string);
-        let context = opts.get("context").cloned().unwrap_or(Value::Null);
+        let request = super::navigation::OpenRequest {
+            extension_id,
+            route,
+            context: opts.get("context").filter(|v| !v.is_null()).cloned(),
+            mode: super::navigation::OpenMode::parse(&opts)?,
+        };
         // 页面在数据库标签页里时，跳转也留在同一个页签栏；容器已经关掉就退回主窗口。
         let tabs = api.tabs.as_ref().and_then(|tabs| tabs.upgrade());
         api.dispatcher
-            .run(move |cx| match tabs {
-                Some(tabs) => super::abi::open_app_in_container(
-                    tabs,
-                    &extension_id,
-                    route,
-                    context,
-                    cx,
-                ),
-                None => super::abi::open_app_on_main(&extension_id, route, context, cx),
-            })
-            .await?;
-        Ok(serde_json::json!({ "ok": true }))
+            .run(move |cx| super::navigation::open(request, tabs, cx))
+            .await
     }
 
     /// 原地放大当前面板：`App.maximize()`。
@@ -223,10 +260,7 @@ impl App {
         let Some(maximize) = api.maximize.clone() else {
             return Ok(serde_json::json!({ "ok": false, "maximized": false }));
         };
-        let maximized = api
-            .dispatcher
-            .run_with(move |cx| Ok(maximize(cx)))
-            .await?;
+        let maximized = api.dispatcher.run_with(move |cx| Ok(maximize(cx))).await?;
         Ok(serde_json::json!({ "ok": true, "maximized": maximized }))
     }
 }
@@ -284,8 +318,8 @@ impl Db {
     pub(crate) async fn list_connections() -> Result<Value, String> {
         let api = SurfaceApi::current()?;
         api.require("navop.db")?;
-        let db_state = super::abi_db::current_db_state()
-            .ok_or_else(|| "数据库状态未初始化".to_string())?;
+        let db_state =
+            super::abi_db::current_db_state().ok_or_else(|| "数据库状态未初始化".to_string())?;
         super::abi_db::gateway(&api.abi, db_state)
             .list_connections()
             .map(super::abi_db::connections_json)
@@ -296,74 +330,122 @@ impl Db {
     pub(crate) async fn open_session(opts: Value) -> Result<Value, String> {
         let api = SurfaceApi::current()?;
         api.require("navop.db")?;
-        let connection_id = required_str(&opts, "connectionId", "Db.openSession")?;
-        let database = opts
-            .get("database")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let db_state = super::abi_db::current_db_state()
-            .ok_or_else(|| "数据库状态未初始化".to_string())?;
+        let connection_id =
+            connection_id(&opts)?.ok_or("INVALID_ARGUMENT: Db.openSession 需要 connectionId")?;
+        let database = optional_str(&opts, "database");
+        let db_state =
+            super::abi_db::current_db_state().ok_or_else(|| "数据库状态未初始化".to_string())?;
         let resource = super::abi_db::gateway(&api.abi, db_state)
-            .open_session(extension_component::protocol::OpenSessionRequest {
+            .open_leased_session(extension_component::protocol::OpenSessionRequest {
                 connection_id,
-                database,
+                database: database.clone(),
             })
             .await
             .map_err(super::abi_db::db_failure)?;
-        let session_id = api.db_plane.insert(resource);
+        let session_id = api.db_plane.insert(resource, database);
+        if api.cancelled() {
+            drop(api.db_plane.close(&session_id));
+            return Err("REQUEST_CANCELLED: 页面正在关闭".into());
+        }
         Ok(serde_json::json!({ "sessionId": session_id }))
     }
 
     /// 执行一条 SQL（`{ sessionId, sql, maxRows? }`）；写/结构变更成功后向
     /// 宿主事件 `db.treeChanged` 推一条，订阅方自行决定要不要重载树。
     pub(crate) async fn execute(opts: Value) -> Result<Value, String> {
-        let api = SurfaceApi::current()?;
-        api.require("navop.db")?;
-        let session_id = required_str(&opts, "sessionId", "Db.execute")?;
-        let sql = required_str(&opts, "sql", "Db.execute")?;
-        let max_rows = opts
-            .get("maxRows")
-            .and_then(Value::as_u64)
-            .map(|rows| rows.min(u64::from(u32::MAX)) as u32);
-        let resource = api
-            .db_plane
-            .get(&session_id)
-            .ok_or_else(|| "会话不存在或已关闭".to_string())?;
-        let connection_id = resource.connection_id().to_string();
-        let session_id_for_event = resource.session_id().to_string();
-        let db_state = super::abi_db::current_db_state()
-            .ok_or_else(|| "数据库状态未初始化".to_string())?;
-        let request = extension_component::protocol::ExecuteSqlRequest {
-            session_id: resource.session_id().to_string(),
-            connection_id: resource.connection_id().to_string(),
-            sql,
-            options: extension_component::protocol::ExecOptions {
-                max_rows,
-                timeout_ms: None,
-                stream: false,
-            },
-        };
-        let access = request.access();
-        let batch = super::abi_db::gateway(&api.abi, db_state)
-            .execute(request)
+        database::execute(opts, false).await
+    }
+
+    pub(crate) async fn execute_script(opts: Value) -> Result<Value, String> {
+        database::execute(opts, true).await
+    }
+
+    pub(crate) async fn cancel_query(opts: Value) -> Result<Value, String> {
+        database::cancel(opts)
+    }
+
+    pub(crate) async fn query_table(opts: Value) -> Result<Value, String> {
+        database::query_table(opts).await
+    }
+
+    pub(crate) async fn query(opts: Value) -> Result<Value, String> {
+        cursor::query(opts).await
+    }
+
+    pub(crate) async fn open_cursor(opts: Value) -> Result<Value, String> {
+        cursor::open(opts)
+    }
+
+    pub(crate) async fn fetch_cursor(opts: Value) -> Result<Value, String> {
+        cursor::fetch(opts).await
+    }
+
+    pub(crate) async fn close_cursor(opts: Value) -> Result<Value, String> {
+        cursor::close(opts).await
+    }
+
+    pub(crate) async fn get_capabilities(opts: Value) -> Result<Value, String> {
+        let driver = source(&opts)?.driver()?;
+        let flags = driver.capabilities();
+        Ok(serde_json::json!({
+            "driver": driver.name().as_str(), "schemas": flags.supports_schema,
+            "queryCursor": driver.supports_bound_query(), "parameterBinding": driver.supports_bound_query(),
+            "usesSchemaAsDatabase": flags.uses_schema_as_database,
+            "views": flags.supports_views, "indexes": flags.supports_indexes,
+            "functions": flags.supports_functions, "procedures": flags.supports_procedures,
+            "triggers": flags.supports_triggers, "sequences": flags.supports_sequences,
+            "multiRowValues": flags.supports_multi_row_values,
+        }))
+    }
+
+    pub(crate) async fn quote_identifier(opts: Value) -> Result<Value, String> {
+        let name = required_str(&opts, "name", "Db.quoteIdentifier")?;
+        Ok(Value::String(
+            source(&opts)?.driver()?.quote_identifier(&name),
+        ))
+    }
+
+    pub(crate) async fn format_sql(opts: Value) -> Result<Value, String> {
+        let sql = required_str(&opts, "sql", "Db.formatSql")?;
+        Ok(Value::String(source(&opts)?.driver()?.format_sql(&sql)))
+    }
+
+    pub(crate) async fn build_explain_sql(opts: Value) -> Result<Value, String> {
+        let sql = required_str(&opts, "sql", "Db.buildExplainSql")?;
+        Ok(serde_json::json!(
+            source(&opts)?.driver()?.build_explain_sql(&sql)
+        ))
+    }
+
+    pub(crate) async fn get_table_ddl(opts: Value) -> Result<Value, String> {
+        source(&opts)?.ddl(&opts).await
+    }
+
+    pub(crate) async fn list_procedures(opts: Value) -> Result<Value, String> {
+        let src = source(&opts)?;
+        let rows = src
+            .gateway
+            .list_procedures(&src.id, src.database, src.schema)
             .await
             .map_err(super::abi_db::db_failure)?;
-        if matches!(
-            access,
-            extension_component::SqlAccess::Write
-                | extension_component::SqlAccess::Schema
-                | extension_component::SqlAccess::Admin
-        ) {
-            super::host_events::publish(
-                "db.treeChanged",
-                serde_json::json!({
-                    "connectionId": connection_id,
-                    "sessionId": session_id_for_event,
-                    "reason": "execute",
-                }),
-            );
-        }
-        Ok(super::abi_db::batch_json(batch))
+        Ok(
+            serde_json::json!({"procedures": rows.into_iter().map(function_json).collect::<Vec<_>>() }),
+        )
+    }
+
+    pub(crate) async fn list_triggers(opts: Value) -> Result<Value, String> {
+        let src = source(&opts)?;
+        let rows = src
+            .gateway
+            .list_triggers(&src.id, src.database, src.schema)
+            .await
+            .map_err(super::abi_db::db_failure)?;
+        Ok(
+            serde_json::json!({"triggers": rows.into_iter().map(|row| serde_json::json!({
+            "name": row.name, "tableName": row.table_name, "event": row.event,
+            "timing": row.timing, "definition": row.definition,
+        })).collect::<Vec<_>>() }),
+        )
     }
 
     /// 连接可见的数据库名（`{ sessionId? , connectionId? }`）。
@@ -372,8 +454,8 @@ impl Db {
         api.require("navop.db")?;
         let opts = opts.unwrap_or(Value::Null);
         let (connection_id, _) = metadata_source(&api, &opts, "Db.listDatabases")?;
-        let db_state = super::abi_db::current_db_state()
-            .ok_or_else(|| "数据库状态未初始化".to_string())?;
+        let db_state =
+            super::abi_db::current_db_state().ok_or_else(|| "数据库状态未初始化".to_string())?;
         let databases = super::abi_db::gateway(&api.abi, db_state)
             .list_databases(connection_id)
             .await
@@ -386,9 +468,10 @@ impl Db {
         let api = SurfaceApi::current()?;
         api.require("navop.db")?;
         let (connection_id, database) = metadata_source(&api, &opts, "Db.listSchemas")?;
-        let database = database.ok_or_else(|| "INVALID_ARGUMENT: Db.listSchemas 需要 database".to_string())?;
-        let db_state = super::abi_db::current_db_state()
-            .ok_or_else(|| "数据库状态未初始化".to_string())?;
+        let database =
+            database.ok_or_else(|| "INVALID_ARGUMENT: Db.listSchemas 需要 database".to_string())?;
+        let db_state =
+            super::abi_db::current_db_state().ok_or_else(|| "数据库状态未初始化".to_string())?;
         let schemas = super::abi_db::gateway(&api.abi, db_state)
             .list_schemas(connection_id, database)
             .await
@@ -403,8 +486,8 @@ impl Db {
         let opts = opts.unwrap_or(Value::Null);
         let (connection_id, database) = metadata_source(&api, &opts, "Db.listTables")?;
         let schema = optional_str(&opts, "schema");
-        let db_state = super::abi_db::current_db_state()
-            .ok_or_else(|| "数据库状态未初始化".to_string())?;
+        let db_state =
+            super::abi_db::current_db_state().ok_or_else(|| "数据库状态未初始化".to_string())?;
         let tables = super::abi_db::gateway(&api.abi, db_state)
             .list_tables(connection_id, database, schema)
             .await
@@ -422,8 +505,8 @@ impl Db {
         let (connection_id, database) = metadata_source(&api, &opts, "Db.describeTable")?;
         let schema = optional_str(&opts, "schema");
         let table = required_str(&opts, "table", "Db.describeTable")?;
-        let db_state = super::abi_db::current_db_state()
-            .ok_or_else(|| "数据库状态未初始化".to_string())?;
+        let db_state =
+            super::abi_db::current_db_state().ok_or_else(|| "数据库状态未初始化".to_string())?;
         let metadata = super::abi_db::gateway(&api.abi, db_state)
             .describe_table(connection_id, database, schema, table)
             .await
@@ -442,8 +525,8 @@ impl Db {
         let opts = opts.unwrap_or(Value::Null);
         let (connection_id, database) = metadata_source(&api, &opts, "Db.listFunctions")?;
         let schema = optional_str(&opts, "schema");
-        let db_state = super::abi_db::current_db_state()
-            .ok_or_else(|| "数据库状态未初始化".to_string())?;
+        let db_state =
+            super::abi_db::current_db_state().ok_or_else(|| "数据库状态未初始化".to_string())?;
         let functions = super::abi_db::gateway(&api.abi, db_state)
             .list_functions(connection_id, database, schema)
             .await
@@ -458,16 +541,9 @@ impl Db {
         let api = SurfaceApi::current()?;
         api.require("navop.db")?;
         let session_id = required_str(&opts, "sessionId", "Db.closeSession")?;
-        let mut resource = api
-            .db_plane
-            .take(&session_id)
-            .ok_or_else(|| "会话不存在或已关闭".to_string())?;
-        let db_state = super::abi_db::current_db_state()
-            .ok_or_else(|| "数据库状态未初始化".to_string())?;
-        super::abi_db::gateway(&api.abi, db_state)
-            .close_session(&mut resource)
-            .await
-            .map_err(super::abi_db::db_failure)?;
+        if let Some(task) = api.db_plane.close(&session_id) {
+            task.await.map_err(|e| format!("DB_CLOSE_FAILED: {e}"))??;
+        }
         Ok(serde_json::json!({ "ok": true }))
     }
 
@@ -477,11 +553,7 @@ impl Db {
     pub(crate) async fn refresh_tree(opts: Option<Value>) -> Result<Value, String> {
         let api = SurfaceApi::current()?;
         api.require("navop.db")?;
-        let connection_id = opts
-            .as_ref()
-            .and_then(|opts| opts.get("connectionId"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let connection_id = opts.as_ref().map(connection_id).transpose()?.flatten();
         let event_connection = connection_id.clone();
         let refreshed = api
             .dispatcher
@@ -655,16 +727,16 @@ impl Terminal {
         let registry = terminal_registry(&api).await?;
 
         // 不给会话时挑第一个已连接的：页面上最常见的是「往当前终端跑一条」。
-        let target = match optional_str(&opts, "sessionId").or_else(|| optional_str(&opts, "target"))
-        {
-            Some(target) => target,
-            None => registry
-                .list_sessions()
-                .into_iter()
-                .find(|session| session.connected)
-                .map(|session| session.session_id)
-                .ok_or_else(|| "没有已连接的终端会话".to_string())?,
-        };
+        let target =
+            match optional_str(&opts, "sessionId").or_else(|| optional_str(&opts, "target")) {
+                Some(target) => target,
+                None => registry
+                    .list_sessions()
+                    .into_iter()
+                    .find(|session| session.connected)
+                    .map(|session| session.session_id)
+                    .ok_or_else(|| "没有已连接的终端会话".to_string())?,
+            };
 
         let request = public_mcp::terminal_exec::TerminalExecRequest {
             target: target.clone(),
@@ -729,10 +801,12 @@ impl Terminal {
             None | Some(Value::Null) => std::collections::BTreeMap::new(),
             Some(Value::Object(map)) => map
                 .iter()
-                .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string())))
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_string()))
+                })
                 .collect(),
             Some(_) => {
-                return Err("INVALID_ARGUMENT: Terminal.sshExec 的 env 必须是字符串对象".to_string())
+                return Err("INVALID_ARGUMENT: Terminal.sshExec 的 env 必须是字符串对象".to_string());
             }
         };
         let mode = match opts.get("mode").and_then(Value::as_str) {
@@ -741,7 +815,7 @@ impl Terminal {
             Some(other) => {
                 return Err(format!(
                     "INVALID_ARGUMENT: Terminal.sshExec 的 mode 只能是 foreground/background（收到 {other}）"
-                ))
+                ));
             }
         };
         let request = public_mcp::remote_ops::RemoteExecRequest {
@@ -851,7 +925,7 @@ impl Terminal {
             Some(other) => {
                 return Err(format!(
                     "INVALID_ARGUMENT: Terminal.sshCancel 的 signal 只能是 sigint/sigterm（收到 {other}）"
-                ))
+                ));
             }
         };
         let registry = terminal_registry(&api).await?;
@@ -908,8 +982,14 @@ fn metadata_source(
     opts: &Value,
     method: &str,
 ) -> Result<(String, Option<String>), String> {
-    let database = optional_str(opts, "database");
-    if let Some(connection_id) = optional_str(opts, "connectionId") {
+    let mut database = optional_str(opts, "database");
+    if database.is_none()
+        && let Some(session_id) = optional_str(opts, "sessionId")
+        && api.db_plane.connection_type(&session_id).as_deref() == Some("sqlite")
+    {
+        database = api.db_plane.database(&session_id);
+    }
+    if let Some(connection_id) = connection_id(opts)? {
         return Ok((connection_id, database));
     }
     let Some(session_id) = optional_str(opts, "sessionId") else {
@@ -921,7 +1001,10 @@ fn metadata_source(
         .db_plane
         .get(&session_id)
         .ok_or_else(|| "会话不存在或已关闭".to_string())?;
-    Ok((resource.connection_id().to_string(), database))
+    Ok((
+        resource.connection_id().to_string(),
+        database.or_else(|| api.db_plane.database(&session_id)),
+    ))
 }
 
 /// 表/视图的元数据形状。

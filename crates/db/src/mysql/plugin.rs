@@ -362,6 +362,18 @@ fn mysql_quote_identifier(identifier: &str) -> String {
     format!("`{}`", identifier.replace('`', "``"))
 }
 
+fn mysql_show_create_view_sql(database: &str, view: &str) -> String {
+    let view = mysql_quote_identifier(view);
+    if database.trim().is_empty() {
+        format!("SHOW CREATE VIEW {view}")
+    } else {
+        format!(
+            "SHOW CREATE VIEW {}.{view}",
+            mysql_quote_identifier(database)
+        )
+    }
+}
+
 fn mysql_function_definition_query(database: &str, function: &str) -> String {
     format!(
         "SHOW CREATE FUNCTION {}.{}",
@@ -1195,6 +1207,10 @@ impl From<ManifestFieldBuilder> for DatabaseFormField {
 
 #[async_trait::async_trait]
 impl DatabasePlugin for MySqlPlugin {
+    fn supports_bound_query(&self) -> bool {
+        true
+    }
+
     fn import_atomicity(&self) -> ImportAtomicity {
         ImportAtomicity::Partial
     }
@@ -1934,6 +1950,44 @@ impl DatabasePlugin for MySqlPlugin {
         } else {
             Err(anyhow::anyhow!("Unexpected result type"))
         }
+    }
+
+    fn supports_view_definition(&self) -> bool {
+        true
+    }
+
+    async fn view_definition(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        _schema: Option<&str>,
+        view: &str,
+        _materialized: bool,
+    ) -> Result<String> {
+        let sql = mysql_show_create_view_sql(database, view);
+        let result = connection
+            .query(&sql)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to read view definition: {}", e))?;
+        let SqlResult::Query(query_result) = result else {
+            return Err(anyhow::anyhow!("Unexpected result type"));
+        };
+        let charset = mysql_metadata_charset(connection);
+        let definition = if query_result.rows.is_empty() {
+            None
+        } else {
+            crate::metadata_read::metadata_text(&query_result, 0, 1, charset)?
+        };
+        definition
+            .map(|definition| {
+                definition
+                    .trim()
+                    .trim_end_matches(';')
+                    .trim_end()
+                    .to_string()
+            })
+            .filter(|definition| !definition.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("view definition is unavailable for {view}"))
     }
 
     async fn list_views_view(
@@ -5533,5 +5587,18 @@ mod tests {
                 .any(|(f, _)| f.starts_with("GROUP_CONCAT"))
         );
         assert!(info.operators.iter().any(|(o, _)| *o == "REGEXP"));
+    }
+
+    #[test]
+    fn view_definition_uses_show_create_view_with_escaped_identifiers() {
+        assert_eq!(
+            "SHOW CREATE VIEW `app``db`.`v``1`",
+            mysql_show_create_view_sql("app`db", "v`1")
+        );
+        assert_eq!(
+            "SHOW CREATE VIEW `v``1`",
+            mysql_show_create_view_sql("", "v`1")
+        );
+        assert!(create_plugin().supports_view_definition());
     }
 }

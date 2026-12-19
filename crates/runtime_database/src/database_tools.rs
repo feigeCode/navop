@@ -68,14 +68,14 @@ impl DatabaseToolHandler {
         Self { repo, tool }
     }
 
-    async fn call_tool(&self, input: Value) -> Result<ToolResult, ToolError> {
+    async fn call_tool(&self, input: Value, context: ToolContext) -> Result<ToolResult, ToolError> {
         match self.tool {
             DatabaseTool::Schema => self.schema(input).await,
             DatabaseTool::Tables => metadata::tables(self, input).await,
             DatabaseTool::DescribeTable => metadata::describe_table(self, input).await,
             DatabaseTool::SampleRows => metadata::sample_rows(self, input).await,
-            DatabaseTool::Query => self.query(input).await,
-            DatabaseTool::Exec => self.exec(input).await,
+            DatabaseTool::Query => self.query(input, context).await,
+            DatabaseTool::Exec => self.exec(input, context).await,
         }
     }
 
@@ -102,9 +102,10 @@ impl DatabaseToolHandler {
         })))
     }
 
-    async fn query(&self, input: Value) -> Result<ToolResult, ToolError> {
+    async fn query(&self, input: Value, context: ToolContext) -> Result<ToolResult, ToolError> {
         let connection = required_str(&input, "connection")?;
         let sql = required_str(&input, "sql")?;
+        let options = db::ExecOptions { cancellation: Some(context.cancellation), ..Default::default() };
         let config = scoped_database_config(self.database_config(&connection)?, &input)?;
         let plugin = db::DbManager::new()
             .get_plugin(&config.database_type)
@@ -118,7 +119,7 @@ impl DatabaseToolHandler {
         }
         let database = config.database.clone();
         let schema = optional_str(&input, "schema")?;
-        let results = execute_sql(plugin, config, &sql, db::ExecOptions::default()).await?;
+        let results = execute_sql(plugin, config, &sql, options).await?;
         Ok(ToolResult::structured(json!({
             "connection": connection,
             "database": database,
@@ -128,16 +129,17 @@ impl DatabaseToolHandler {
         })))
     }
 
-    async fn exec(&self, input: Value) -> Result<ToolResult, ToolError> {
+    async fn exec(&self, input: Value, context: ToolContext) -> Result<ToolResult, ToolError> {
         let connection = required_str(&input, "connection")?;
         let sql = exec_sql(&input)?;
+        let options = db::ExecOptions { cancellation: Some(context.cancellation), ..Default::default() };
         let config = scoped_database_config(self.database_config(&connection)?, &input)?;
         let plugin = db::DbManager::new()
             .get_plugin(&config.database_type)
             .map_err(tool_error)?;
         let database = config.database.clone();
         let schema = optional_str(&input, "schema")?;
-        let results = execute_sql(plugin, config, &sql, db::ExecOptions::default()).await?;
+        let results = execute_sql(plugin, config, &sql, options).await?;
         Ok(ToolResult::structured(json!({
             "connection": connection,
             "database": database,
@@ -204,9 +206,9 @@ impl ToolHandler for DatabaseToolHandler {
         }
     }
 
-    fn call(&self, input: Value, _context: ToolContext) -> tool_runtime::ToolFuture {
+    fn call(&self, input: Value, context: ToolContext) -> tool_runtime::ToolFuture {
         let handler = self.clone();
-        Box::pin(async move { handler.call_tool(input).await })
+        Box::pin(async move { handler.call_tool(input, context).await })
     }
 
     fn target_spec(&self) -> ToolTargetSpec {

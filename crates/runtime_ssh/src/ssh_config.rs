@@ -1,12 +1,4 @@
-//! 已保存连接 → SSH 连接配置的解析。
-//!
-//! 终端侧边栏的远端文件面板需要在会话中途把浏览目标切到另一台已保存主机，
-//! 因此必须能在 `terminal_view` 侧独立构造 [`SshConnectConfig`]；SFTP 双栏视图
-//! 也需要同一套规则（SFTP 专用账号覆盖、跳板机、代理、初始目录）。
-//!
-//! 放在 `sftp_transfer` 而不是各自的视图 crate：`terminal_view` 与 `sftp_view`
-//! 都依赖本 crate，而 `ssh` 不应反向依赖 `one_core::storage`，`sftp_view`
-//! 对 `terminal_view` 也不可见。
+//! Shared saved-connection conversion for the desktop and headless SSH/SFTP hosts.
 
 use std::time::Duration;
 
@@ -38,6 +30,22 @@ pub fn resolve_ssh_target(connection: &StoredConnection) -> Result<ResolvedSshTa
     let params = connection
         .to_ssh_params()
         .context("connection does not contain valid SSH parameters")?;
+    build_target(params)
+}
+
+/// Shell execution uses the SSH account, never the optional SFTP-only account.
+pub fn shell_config(connection: &StoredConnection) -> Result<SshConnectConfig> {
+    let mut params = connection.to_ssh_params()?;
+    params.sftp_account = None;
+    params.forward_agent = Some(false);
+    anyhow::ensure!(
+        params.proxy_command.as_deref().unwrap_or("").is_empty(),
+        "local proxy commands are not supported by the server"
+    );
+    Ok(build_target(params)?.config)
+}
+
+fn build_target(params: SshParams) -> Result<ResolvedSshTarget> {
     let initial_directory = sftp_initial_directory(&params);
     let uses_sftp_account = params
         .sftp_account

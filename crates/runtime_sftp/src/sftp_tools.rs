@@ -8,7 +8,7 @@ use one_core::storage::{
 };
 use serde_json::{Value, json};
 use sftp::{DirectoryConflictPolicy, RemoteFileClient, RusshSftpClient, SftpClient};
-use sftp_transfer::{jump_connect_config, proxy_connect_config, ssh_auth};
+use runtime_ssh::ssh_config::{jump_connect_config, proxy_connect_config, ssh_auth};
 use ssh::{AgentIdentity, HostKeyVerifier, SshAuth, SshConnectConfig};
 use std::path::Path;
 use std::sync::Arc;
@@ -42,29 +42,52 @@ pub(crate) enum OverwritePolicy {
 struct SftpToolHandler {
     repo: Arc<ConnectionRepository>,
     tool: SftpTool,
+    files_only: bool,
+}
+
+pub async fn test_connection(params: &SshParams) -> Result<(), ToolError> {
+    let client = RusshSftpClient::connect(ssh_config_from_params(params))
+        .await
+        .map_err(tool_error)?;
+    client.close_owned().await;
+    Ok(())
 }
 
 pub fn sftp_tool_registry(repo: Arc<ConnectionRepository>) -> ToolRegistry {
-    ToolRegistry::new(vec![
-        Arc::new(SftpToolHandler::new(repo.clone(), SftpTool::List)),
-        Arc::new(SftpToolHandler::new(repo.clone(), SftpTool::Read)),
-        Arc::new(SftpToolHandler::new(repo.clone(), SftpTool::Write)),
-        Arc::new(SftpToolHandler::new(repo.clone(), SftpTool::Stat)),
-        Arc::new(SftpToolHandler::new(repo.clone(), SftpTool::Upload)),
-        Arc::new(SftpToolHandler::new(repo, SftpTool::Download)),
-    ])
+    transfer_registry(repo, false)
+}
+
+pub fn staged_file_registry(repo: Arc<ConnectionRepository>) -> ToolRegistry {
+    transfer_registry(repo, true)
+}
+
+fn transfer_registry(repo: Arc<ConnectionRepository>, files_only: bool) -> ToolRegistry {
+    use SftpTool::*;
+    ToolRegistry::new([List, Read, Write, Stat, Upload, Download].into_iter().map(|tool| {
+        let mut handler = SftpToolHandler::new(repo.clone(), tool);
+        handler.files_only = files_only;
+        Arc::new(handler) as Arc<dyn ToolHandler>
+    }).collect())
 }
 
 impl SftpToolHandler {
     fn new(repo: Arc<ConnectionRepository>, tool: SftpTool) -> Self {
-        Self { repo, tool }
+        Self { repo, tool, files_only: false }
     }
 
     async fn call_tool(&self, input: Value) -> Result<ToolResult, ToolError> {
-        let path = optional_str(&input, "path").unwrap_or(".").to_string();
         let config = self.ssh_config(&input)?;
         let mut client = RusshSftpClient::connect(config).await.map_err(tool_error)?;
+        if self.files_only {
+            client.disable_owner_lookup();
+        }
+        let result = self.perform(&mut client, input).await;
+        client.close_owned().await;
+        result
+    }
 
+    async fn perform(&self, client: &mut RusshSftpClient, input: Value) -> Result<ToolResult, ToolError> {
+        let path = optional_str(&input, "path").unwrap_or(".").to_string();
         match self.tool {
             SftpTool::List => {
                 let entries = client.list_dir(&path).await.map_err(tool_error)?;
@@ -90,7 +113,7 @@ impl SftpToolHandler {
                 let content = required_base64(&input, "content_base64")?;
                 let remote_stat = client.stat(&path).await.map_err(tool_error)?;
                 if prepare_remote_target(
-                    &mut client,
+                    client,
                     &path,
                     parse_overwrite_policy(&input)?,
                     remote_stat,
@@ -121,7 +144,7 @@ impl SftpToolHandler {
                 let local_path = required_str(&input, "local_path")?;
                 let remote_path = required_str(&input, "remote_path")?;
                 upload_path(
-                    &mut client,
+                    client,
                     local_path,
                     remote_path,
                     parse_overwrite_policy(&input)?,
@@ -132,10 +155,9 @@ impl SftpToolHandler {
                 let remote_path = required_str(&input, "remote_path")?;
                 let local_path = required_str(&input, "local_path")?;
                 download_path(
-                    &mut client,
-                    remote_path,
-                    local_path,
-                    parse_overwrite_policy(&input)?,
+                    client,
+                    (remote_path, local_path),
+                    (parse_overwrite_policy(&input)?, self.files_only),
                 )
                 .await
             }
@@ -425,15 +447,17 @@ fn remote_upload_directory_policy(
 
 async fn download_path(
     client: &mut RusshSftpClient,
-    remote_path: &str,
-    local_path: &str,
-    policy: OverwritePolicy,
+    (remote_path, local_path): (&str, &str),
+    (policy, files_only): (OverwritePolicy, bool),
 ) -> Result<ToolResult, ToolError> {
     let remote_stat = client
         .stat(remote_path)
         .await
         .map_err(tool_error)?
         .ok_or_else(|| remote_not_found(remote_path))?;
+    if files_only && remote_stat.is_dir {
+        return Err(tool_error("directory downloads are disabled for staged transfers"));
+    }
     if prepare_local_target(local_path, policy)? {
         return Ok(skipped_result("download", local_path, remote_path));
     }

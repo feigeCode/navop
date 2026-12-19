@@ -1297,6 +1297,8 @@ impl QuickCommandPanel {
                     .find(|command| command.id == Some(id))
                 {
                     command.pinned = pinned;
+                    // 置顶内置命令视为用户修改，后续按用户数据参与同步
+                    command.is_builtin = false;
                 }
                 self.sort_commands();
                 self.filter_commands();

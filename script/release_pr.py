@@ -29,6 +29,7 @@ APP_MANIFEST_PATHS = (
     "apps/navop/Cargo.toml",
     "apps/navop-shell/Cargo.toml",
     "apps/navop-data/Cargo.toml",
+    "apps/navop-server/Cargo.toml",
 )
 ALLOWED_FILES = ("CHANGELOG.md", "Cargo.lock", *APP_MANIFEST_PATHS)
 VERSION_PATHS = ("Cargo.lock", *APP_MANIFEST_PATHS)

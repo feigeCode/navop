@@ -83,6 +83,7 @@ pub fn chat_request_to_responses_request(
         api_key: request.api_key.clone(),
         base_url: request.base_url.clone(),
         extra_headers: request.extra_headers.clone(),
+        disable_chat_fallback: false,
         extra,
     })
 }

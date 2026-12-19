@@ -306,7 +306,7 @@ fn decrypt_secret(value: Option<String>) -> Result<Option<String>> {
 impl Repository for CredentialRepository {
     type Entity = CredentialEntry;
 
-    fn entity_type(&self) -> gpui::SharedString {
+    fn entity_type(&self) -> crate::storage::traits::SharedString {
         "CredentialEntry".into()
     }
 

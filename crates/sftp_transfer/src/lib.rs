@@ -12,7 +12,7 @@ mod provider;
 mod record;
 mod remote_file_client;
 mod scheduler;
-mod ssh_config;
+use runtime_ssh::ssh_config;
 
 pub use conflict::UploadConflictResolver;
 pub use executor::{SftpTransferExecutor, SftpTransferReservation};

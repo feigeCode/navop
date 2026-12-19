@@ -2506,8 +2506,62 @@ impl PostgresPlugin {
     }
 }
 
+fn postgres_quote_identifier(identifier: &str) -> String {
+    format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
+fn postgres_view_definition_query(schema: &str, view: &str) -> String {
+    format!(
+        "SELECT c.relkind::text, pg_get_viewdef(c.oid, true) \
+         FROM pg_class c \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = '{}' AND c.relname = '{}' AND c.relkind IN ('v', 'm')",
+        schema.replace('\'', "''"),
+        view.replace('\'', "''")
+    )
+}
+
+fn postgres_view_definition_ddl(
+    schema: &str,
+    view: &str,
+    relkind: &str,
+    definition: &str,
+    materialized: bool,
+) -> anyhow::Result<String> {
+    let definition = definition.trim().trim_end_matches(';').trim_end();
+    anyhow::ensure!(
+        !definition.is_empty(),
+        "PostgreSQL returned an empty definition for view {view}"
+    );
+    if definition
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("CREATE "))
+    {
+        return Ok(definition.to_string());
+    }
+    let view_ref = if schema.trim().is_empty() {
+        postgres_quote_identifier(view)
+    } else {
+        format!(
+            "{}.{}",
+            postgres_quote_identifier(schema),
+            postgres_quote_identifier(view)
+        )
+    };
+    let keyword = if materialized || relkind.trim().eq_ignore_ascii_case("m") {
+        "CREATE MATERIALIZED VIEW"
+    } else {
+        "CREATE OR REPLACE VIEW"
+    };
+    Ok(format!("{keyword} {view_ref} AS\n{definition}"))
+}
+
 #[async_trait]
 impl DatabasePlugin for PostgresPlugin {
+    fn supports_bound_query(&self) -> bool {
+        true
+    }
+
     fn import_atomicity(&self) -> ImportAtomicity {
         ImportAtomicity::Atomic
     }
@@ -2517,7 +2571,7 @@ impl DatabasePlugin for PostgresPlugin {
     }
 
     fn quote_identifier(&self, identifier: &str) -> String {
-        format!("\"{}\"", identifier.replace("\"", "\"\""))
+        postgres_quote_identifier(identifier)
     }
 
     fn capabilities(&self) -> DatabaseCapabilities {
@@ -3551,6 +3605,41 @@ impl DatabasePlugin for PostgresPlugin {
         } else {
             Err(anyhow::anyhow!("Unexpected result type"))
         }
+    }
+
+    fn supports_view_definition(&self) -> bool {
+        true
+    }
+
+    async fn view_definition(
+        &self,
+        connection: &dyn DbConnection,
+        _database: &str,
+        schema: Option<&str>,
+        view: &str,
+        materialized: bool,
+    ) -> Result<String> {
+        let schema = schema
+            .map(str::trim)
+            .filter(|schema| !schema.is_empty())
+            .unwrap_or("public");
+        let sql = postgres_view_definition_query(schema, view);
+        let result = connection
+            .query(&sql)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to read view definition: {}", e))?;
+        let SqlResult::Query(query_result) = result else {
+            return Err(anyhow::anyhow!("Unexpected result type"));
+        };
+        anyhow::ensure!(
+            !query_result.rows.is_empty(),
+            "view {schema}.{view} was not found"
+        );
+        let relkind = crate::metadata_read::metadata_text(&query_result, 0, 0, "utf8mb4")?
+            .unwrap_or_default();
+        let definition = crate::metadata_read::metadata_text(&query_result, 0, 1, "utf8mb4")?
+            .unwrap_or_default();
+        postgres_view_definition_ddl(schema, view, &relkind, &definition, materialized)
     }
 
     async fn list_views_view(
@@ -8007,5 +8096,36 @@ mod tests {
                 .iter()
                 .any(|(f, _)| f.starts_with("ARRAY_AGG"))
         );
+    }
+
+    #[test]
+    fn view_definition_ddl_wraps_pg_viewdef_and_handles_materialized_views() {
+        assert_eq!(
+            "CREATE OR REPLACE VIEW \"public\".\"active_users\" AS\nSELECT * FROM users",
+            postgres_view_definition_ddl(
+                "public",
+                "active_users",
+                "v",
+                " SELECT * FROM users; ",
+                false
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            "CREATE MATERIALIZED VIEW \"public\".\"active_users\" AS\nSELECT * FROM users",
+            postgres_view_definition_ddl(
+                "public",
+                "active_users",
+                "m",
+                "SELECT * FROM users",
+                false
+            )
+            .unwrap()
+        );
+        assert!(
+            postgres_view_definition_query("public'x", "v'1").contains("n.nspname = 'public''x'")
+        );
+        assert!(postgres_view_definition_query("public", "v'1").contains("c.relname = 'v''1'"));
+        assert!(create_plugin().supports_view_definition());
     }
 }

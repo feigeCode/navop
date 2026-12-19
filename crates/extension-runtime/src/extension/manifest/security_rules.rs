@@ -184,10 +184,20 @@ fn validate_db_permission(permission: &str) -> Result<ValidatedPermission, Permi
         ));
     }
     let parts = permission.split(':').collect::<Vec<_>>();
-    if parts.len() != 3 || !matches!(parts[1], "read" | "write" | "schema" | "admin") {
+    if matches!(
+        permission,
+        "db:editor:read" | "db:editor:write" | "db:results:read"
+    ) {
+        return Ok(valid(
+            permission,
+            PermissionKind::Database,
+            PermissionRisk::High,
+        ));
+    }
+    if parts.len() != 3 || !matches!(parts[1], "metadata" | "read" | "write" | "schema" | "admin") {
         return invalid(
             permission,
-            "数据库权限必须是 db:connections:list 或 db:<read|write|schema|admin>:<connection-id|*>",
+            "未知数据库权限；请使用 db:connections:list、db:<metadata|read|write|schema|admin>:<连接|*>、db:editor:read/write 或 db:results:read",
         );
     }
     let scope = parts[2];

@@ -6,8 +6,8 @@ publish = false
 
 [dependencies]
 base64.workspace = true
-one-core.workspace = true
-sftp_transfer.workspace = true
+one-core = { path = "../core", default-features = false }
+runtime_ssh = { path = "../runtime_ssh" }
 serde_json.workspace = true
 sftp.workspace = true
 ssh.workspace = true

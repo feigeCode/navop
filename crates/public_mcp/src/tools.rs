@@ -1,3 +1,4 @@
+#[cfg(feature = "agent-runtime")]
 mod agent_runtime_adapter;
 mod internal;
 mod mongo;
@@ -13,6 +14,7 @@ mod terminal_write_command;
 mod terminal_write_keys;
 mod tool_runtime_adapter;
 
+#[cfg(feature = "agent-runtime")]
 pub use agent_runtime_adapter::agent_runtime_tool_registry;
 pub use internal::{
     InternalFunctionDefinition, InternalFunctionFuture, internal_function_tool_registry,

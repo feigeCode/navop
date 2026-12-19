@@ -4,17 +4,31 @@ version = "0.15.2"
 edition = "2021"
 
 [features]
-default = []
+default = ["desktop"]
+desktop = ["dep:gpui", "dep:gpui-component", "dep:one-assets", "dep:connection-form", "one-core/desktop"]
 builtin-duckdb = ["dep:duckdb"]
+
+[[test]]
+name = "real_compare"
+required-features = ["desktop"]
+
+[[test]]
+name = "real_mysql"
+required-features = ["desktop"]
+
+[[test]]
+name = "real_postgres"
+required-features = ["desktop"]
 
 [dependencies]
 db-value.workspace = true
-one-assets = { workspace = true }
+one-assets = { workspace = true, optional = true }
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
+bytes.workspace = true
 connection_tunnel.workspace = true
-connection-form.workspace = true
+connection-form = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
@@ -23,8 +37,8 @@ duckdb = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["process", "io-util"] }
 tracing.workspace = true
 hex.workspace = true
-gpui.workspace = true
-gpui-component.workspace = true
+gpui = { workspace = true, optional = true }
+gpui-component = { workspace = true, optional = true }
 chrono.workspace = true
 mysql_async.workspace = true
 mysql_common.workspace = true
@@ -36,7 +50,7 @@ rustls-pemfile.workspace = true
 tiberius.workspace = true
 tokio-util = { workspace = true, features = ["compat"] }
 oracle.workspace = true
-one-core.workspace = true
+one-core = { path = "../core", default-features = false }
 ssh.workspace = true
 sqlformat.workspace = true
 sqlparser.workspace = true

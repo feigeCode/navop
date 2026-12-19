@@ -18,7 +18,7 @@ use gpui_component::{
 use one_assets::IconName;
 use one_core::llm::{
     GlobalProviderState,
-    notifier::emit_provider_config_changed,
+    notifier::{ProviderConfigEvent, emit_provider_config_changed, get_notifier},
     storage::ProviderRepository,
     types::{ProviderConfig, ProviderType},
 };
@@ -108,6 +108,8 @@ pub struct LlmProvidersView {
     selected_id: Option<i64>,
     detail: Option<Entity<ProviderDetail>>,
     detail_subscription: Option<Subscription>,
+    /// 提供商变更通知（手动增删改、后台同步落库）→ 重载列表。
+    provider_subscription: Option<Subscription>,
     /// 左栏列表的滚动句柄（给列表挂可见滚动条）。
     list_scroll: ScrollHandle,
 }
@@ -140,7 +142,7 @@ impl LlmProvidersView {
             },
         );
 
-        let instance = Self {
+        let mut instance = Self {
             focus_handle,
             storage_manager,
             providers: vec![],
@@ -150,8 +152,17 @@ impl LlmProvidersView {
             selected_id: None,
             detail: None,
             detail_subscription: Some(search_subscription),
+            provider_subscription: None,
             list_scroll: ScrollHandle::new(),
         };
+        // 后台同步直接写数据库，不经过本页的保存入口；订阅通知才能即时刷新列表。
+        if let Some(notifier) = get_notifier(cx) {
+            instance.provider_subscription = Some(
+                cx.subscribe(&notifier, |this, _, _: &ProviderConfigEvent, cx| {
+                    this.reload_providers(cx)
+                }),
+            );
+        }
         cx.spawn(async move |entity: WeakEntity<Self>, cx: &mut AsyncApp| {
             let _ = entity.update(cx, |this, cx| {
                 this.load_providers(cx);

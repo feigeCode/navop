@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -14,6 +14,7 @@ use llm_connector::responses_chat::{
 };
 use llm_connector::types::{ChatRequest, ChatResponse, Message, Role, StreamingResponse};
 use llm_connector::{GenericProvider, HttpClient, LlmClient, OpenAIProtocol};
+use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 
 use super::types::{ApiMode, ProviderConfig, ProviderType};
@@ -62,8 +63,23 @@ pub trait LlmProvider: Send + Sync {
         })
     }
 
+    /// 强制通过 Responses API 完成请求；不支持的 provider 保持默认报错。
+    async fn chat_completion_via_responses(&self, _request: &ChatRequest) -> Result<ChatResponse> {
+        anyhow::bail!("{} does not support Responses API", self.provider_name())
+    }
+
+    /// 强制通过 Responses API 创建流；不支持的 provider 保持默认报错。
+    async fn chat_stream_via_responses(&self, _request: &ChatRequest) -> Result<ChatStream> {
+        anyhow::bail!("{} does not support Responses API", self.provider_name())
+    }
+
     async fn models(&self) -> Result<Vec<String>>;
     fn provider_name(&self) -> &str;
+
+    /// 当前 provider 是否能直接调用 Responses API。
+    fn supports_responses_api(&self) -> bool {
+        false
+    }
 
     /// 当前协议是否通过 `reasoning_effort` 参数表达思考级别。
     ///
@@ -93,6 +109,9 @@ pub struct LlmConnector {
     /// 上层仍然只构造 `ChatRequest` 并消费 `ChatResponse` / `ChatStream`；选择
     /// `Responses` 时由本类型做请求与响应的互转。
     api_mode: ApiMode,
+    /// 本 provider 实例在运行中确认需要 Responses 的模型。ProviderManager 按包含
+    /// base_url 的配置签名缓存实例，配置变化时该学习结果随之失效。
+    responses_required_models: RwLock<HashSet<String>>,
 }
 
 impl LlmConnector {
@@ -126,6 +145,7 @@ impl LlmConnector {
             provider_type: config.provider_type,
             extra_headers: config.extra_headers.clone(),
             api_mode: config.api_mode,
+            responses_required_models: RwLock::new(HashSet::new()),
         })
     }
 
@@ -489,6 +509,10 @@ impl LlmConnector {
     fn uses_responses_api(&self) -> bool {
         self.api_mode == ApiMode::Responses && self.client.capabilities().supports_responses_api
     }
+
+    fn uses_responses_api_for(&self, model: &str) -> bool {
+        self.uses_responses_api() || self.responses_required_models.read().contains(model)
+    }
 }
 
 #[async_trait]
@@ -498,33 +522,59 @@ impl LlmProvider for LlmConnector {
     }
 
     async fn chat_completion(&self, request: &ChatRequest) -> Result<ChatResponse> {
-        let request = self.request_with_config_headers(request);
-        if !self.uses_responses_api() {
-            return Ok(self.client.chat(&request).await?);
+        if self.uses_responses_api_for(&request.model) {
+            return self.chat_completion_via_responses(request).await;
         }
+        let request = self.request_with_config_headers(request);
+        Ok(self.client.chat(&request).await?)
+    }
 
+    async fn chat_completion_via_responses(&self, request: &ChatRequest) -> Result<ChatResponse> {
+        if !self.client.capabilities().supports_responses_api {
+            anyhow::bail!("{} does not support Responses API", self.provider_name());
+        }
+        let request = self.request_with_config_headers(request);
         let mut responses_request = chat_request_to_responses_request(&request)?;
+        responses_request.disable_chat_fallback = !self.uses_responses_api();
         // 非流式调用不应该被请求里残留的 stream 标记带进 SSE 分支。
         responses_request.stream = None;
         let response = self.client.invoke_responses(&responses_request).await?;
+        if !self.uses_responses_api() {
+            self.responses_required_models
+                .write()
+                .insert(request.model.clone());
+        }
         Ok(responses_response_to_chat_response(&response))
     }
 
     async fn chat_stream(&self, request: &ChatRequest) -> Result<ChatStream> {
-        let request = self.request_with_config_headers(request);
-        if !self.uses_responses_api() {
-            let stream = self.client.chat_stream(&request).await?;
-            return Ok(Box::pin(futures::stream::StreamExt::map(
-                stream,
-                |result| result.map_err(|e| anyhow::anyhow!("{}", e)),
-            )));
+        if self.uses_responses_api_for(&request.model) {
+            return self.chat_stream_via_responses(request).await;
         }
+        let request = self.request_with_config_headers(request);
+        let stream = self.client.chat_stream(&request).await?;
+        Ok(Box::pin(futures::stream::StreamExt::map(
+            stream,
+            |result| result.map_err(|e| anyhow::anyhow!("{}", e)),
+        )))
+    }
 
-        let responses_request = chat_request_to_responses_request(&request)?;
+    async fn chat_stream_via_responses(&self, request: &ChatRequest) -> Result<ChatStream> {
+        if !self.client.capabilities().supports_responses_api {
+            anyhow::bail!("{} does not support Responses API", self.provider_name());
+        }
+        let request = self.request_with_config_headers(request);
+        let mut responses_request = chat_request_to_responses_request(&request)?;
+        responses_request.disable_chat_fallback = !self.uses_responses_api();
         let stream = self
             .client
             .invoke_responses_stream(&responses_request)
             .await?;
+        if !self.uses_responses_api() {
+            self.responses_required_models
+                .write()
+                .insert(request.model.clone());
+        }
         let stream = responses_stream_to_chat_stream(stream);
         Ok(Box::pin(futures::stream::StreamExt::map(
             stream,
@@ -539,6 +589,10 @@ impl LlmProvider for LlmConnector {
 
     fn provider_name(&self) -> &str {
         self.provider_type.as_str()
+    }
+
+    fn supports_responses_api(&self) -> bool {
+        self.client.capabilities().supports_responses_api
     }
 
     fn supports_reasoning_effort(&self) -> bool {
@@ -963,6 +1017,208 @@ mod tests {
             &config,
             Some("http://"),
         ));
+    }
+
+    #[tokio::test]
+    async fn successful_responses_fallback_is_reused_for_later_chat_calls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let address = listener.local_addr().expect("local address");
+        let server = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept request");
+                let mut request = vec![0u8; 8192];
+                let bytes_read = socket.read(&mut request).await.expect("read request");
+                let request = String::from_utf8_lossy(&request[..bytes_read]).to_string();
+                paths.push(request.lines().next().unwrap_or_default().to_string());
+                let body = r#"{"id":"resp_1","object":"response","created_at":7,"model":"gpt-6-astra","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}"#;
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .expect("write response");
+            }
+            paths
+        });
+
+        let config = ProviderConfig {
+            name: "learned-responses".to_string(),
+            provider_type: ProviderType::OpenAICompatible,
+            api_key: Some("sk-test".to_string()),
+            api_base: Some(format!("http://{address}/v1")),
+            model: "gpt-6-astra".to_string(),
+            ..Default::default()
+        };
+        let connector = LlmConnector::from_config(&config).expect("build connector");
+        let request = ChatRequest {
+            model: "gpt-6-astra".to_string(),
+            messages: vec![Message::text(Role::User, "hi")],
+            ..Default::default()
+        };
+
+        connector
+            .chat_completion_via_responses(&request)
+            .await
+            .expect("explicit Responses fallback");
+        connector
+            .chat_completion(&request)
+            .await
+            .expect("learned route should handle the next normal call");
+
+        let paths = server.await.expect("server task");
+        assert_eq!(paths.len(), 2);
+        assert!(
+            paths
+                .iter()
+                .all(|line| line.starts_with("POST /v1/responses ")),
+            "后续普通调用应复用已学习的 Responses 路由: {paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_responses_mode_keeps_legacy_chat_fallback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let address = listener.local_addr().expect("local address");
+        let server = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept request");
+                let mut buffer = vec![0u8; 8192];
+                let bytes_read = socket.read(&mut buffer).await.expect("read request");
+                let request = String::from_utf8_lossy(&buffer[..bytes_read]).to_string();
+                let is_responses = request.starts_with("POST /v1/responses ");
+                paths.push(request.lines().next().unwrap_or_default().to_string());
+                let (status, body) = if is_responses {
+                    ("404 Not Found", r#"{"error":{"message":"not found"}}"#)
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"id":"chat_1","object":"chat.completion","created":7,"model":"gpt-4.1","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                    )
+                };
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len(),
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .expect("write response");
+            }
+            paths
+        });
+
+        let config = ProviderConfig {
+            name: "configured-responses-fallback".to_string(),
+            provider_type: ProviderType::OpenAICompatible,
+            api_key: Some("sk-test".to_string()),
+            api_base: Some(format!("http://{address}/v1")),
+            model: "gpt-4.1".to_string(),
+            api_mode: ApiMode::Responses,
+            ..Default::default()
+        };
+        let connector = LlmConnector::from_config(&config).expect("build connector");
+        let request = ChatRequest {
+            model: "gpt-4.1".to_string(),
+            messages: vec![Message::text(Role::User, "hi")],
+            ..Default::default()
+        };
+
+        let response = connector
+            .chat_completion(&request)
+            .await
+            .expect("显式 Responses 配置应保留旧 Chat 回退");
+
+        assert_eq!(response.content, "ok");
+        let paths = server.await.expect("server task");
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].starts_with("POST /v1/responses "));
+        assert!(paths[1].starts_with("POST /v1/chat/completions "));
+    }
+
+    #[tokio::test]
+    async fn failed_direct_responses_request_is_not_learned() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let address = listener.local_addr().expect("local address");
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept request");
+                let mut buffer = vec![0u8; 8192];
+                let bytes_read = socket.read(&mut buffer).await.expect("read request");
+                let request = String::from_utf8_lossy(&buffer[..bytes_read]).to_string();
+                let is_responses = request.starts_with("POST /v1/responses ");
+                let (status, body) = if is_responses {
+                    ("404 Not Found", r#"{"error":{"message":"not found"}}"#)
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"id":"chat_1","object":"chat.completion","created":7,"model":"gpt-6-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                    )
+                };
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len(),
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .expect("write response");
+                requests.push(request);
+            }
+            requests
+        });
+
+        let config = ProviderConfig {
+            name: "responses-404".to_string(),
+            provider_type: ProviderType::OpenAICompatible,
+            api_key: Some("sk-test".to_string()),
+            api_base: Some(format!("http://{address}/v1")),
+            model: "gpt-6-astra".to_string(),
+            ..Default::default()
+        };
+        let connector = LlmConnector::from_config(&config).expect("build connector");
+        let request = ChatRequest {
+            model: "gpt-6-astra".to_string(),
+            messages: vec![Message::text(Role::User, "hi")],
+            reasoning_effort: Some(llm_connector::types::ReasoningEffort::Medium),
+            ..Default::default()
+        };
+
+        connector
+            .chat_completion_via_responses(&request)
+            .await
+            .expect_err("直接 Responses 404 不应被当成成功");
+        connector
+            .chat_completion(&request)
+            .await
+            .expect("未学习失败路由，下一次应直接走 Chat");
+
+        let requests = server.await.expect("server task");
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("POST /v1/responses "));
+        assert!(requests[1].starts_with("POST /v1/chat/completions "));
+        assert!(
+            requests[1].contains("\"reasoning_effort\":\"medium\""),
+            "回退 Chat 不应丢失原推理档位: {}",
+            requests[1]
+        );
     }
 
     /// 选择 Responses 接口后，chat 请求必须发到 `/responses`，响应也要还原成

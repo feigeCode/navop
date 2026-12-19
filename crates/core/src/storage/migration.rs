@@ -1,7 +1,8 @@
 use anyhow::Result;
 use rusqlite::Connection;
 
-const MIGRATIONS: &[(&str, &str)] = &[
+// 测试需要逐条标记迁移版本以构造「未跑过目标迁移」的旧库，因此对 crate 内可见。
+pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     (
         "20260225000001",
         include_str!("../../migrations/20260225000001_init.sql"),
@@ -131,6 +132,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../../migrations/20261013000001_remove_builtin_navop_ai_provider.sql"),
     ),
     (
+        "20261014000001",
+        include_str!("../../migrations/20261014000001_quick_command_is_builtin.sql"),
+    ),
+    (
+        "20261016000001",
+        include_str!("../../migrations/20261016000001_sync_scope_state.sql"),
+    ),
+    (
         "20261022000001",
         include_str!("../../migrations/20261022000001_connection_ai_access.sql"),
     ),
@@ -152,6 +161,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The server never migrates a desktop profile implicitly, in either direction.
+pub fn check_schema(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT version FROM _migrations")?;
+    let applied = stmt.query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    anyhow::ensure!(
+        applied.len() == MIGRATIONS.len() && MIGRATIONS.iter().all(|(v, _)| applied.contains(*v)),
+        "profile schema differs from this Navop version; use a matching server"
+    );
+    Ok(())
+}
+
 pub fn run_migrations(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS _migrations (
@@ -172,10 +193,17 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
                 let err_msg = e.to_string();
                 if err_msg.contains("duplicate column name") {
                     tracing::warn!(
-                        "Migration {} skipped (column already exists): {}",
-                        version,
-                        err_msg
+                        "Migration {} column already exists; completing its idempotent remainder",
+                        version
                     );
+                    // 该迁移历史上把 ALTER 和 backfill 放在同一批；ALTER 后崩溃或
+                    // 旧库已有列时，仍必须执行后续 backfill 才能登记版本。
+                    if *version == "20261014000001" {
+                        let (_, remainder) = sql.split_once(';').ok_or_else(|| {
+                            anyhow::anyhow!("migration {version} has no post-ALTER remainder")
+                        })?;
+                        conn.execute_batch(remainder)?;
+                    }
                 } else {
                     return Err(e.into());
                 }
@@ -696,5 +724,48 @@ mod tests {
         );
 
         run_migrations(&conn).expect("rerun migrations");
+    }
+
+    #[test]
+    fn quick_command_builtin_migration_backfills_when_column_already_exists() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE _migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE quick_commands (
+                 id INTEGER PRIMARY KEY,
+                 name TEXT, command TEXT NOT NULL, description TEXT,
+                 group_name TEXT, group_color TEXT, sort_order INTEGER NOT NULL DEFAULT 0,
+                 connection_id INTEGER, pinned INTEGER NOT NULL DEFAULT 0,
+                 shortcut TEXT, is_builtin INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO quick_commands
+                 (name, command, description, group_name, group_color, sort_order)
+             VALUES
+                 ('Disk Usage', 'df -h', 'Show mounted filesystem usage.', 'System', 'blue', 10),
+                 ('Disk Usage', 'df -i', 'Show mounted filesystem usage.', 'System', 'blue', 10);",
+        )
+        .expect("schema after ALTER but before backfill");
+        mark_all_migrations_except(&conn, "20261014000001");
+
+        run_migrations(&conn).expect("retry migration after partial ALTER");
+        run_migrations(&conn).expect("migration is reentrant");
+
+        let flags: Vec<i64> = conn
+            .prepare("SELECT is_builtin FROM quick_commands ORDER BY id")
+            .expect("prepare")
+            .query_map([], |row| row.get(0))
+            .expect("query")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("flags");
+        assert_eq!(vec![1, 0], flags, "只回填完全匹配的未修改内置命令");
+        assert_eq!(
+            1,
+            conn.query_row(
+                "SELECT COUNT(*) FROM _migrations WHERE version = '20261014000001'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("version recorded")
+        );
     }
 }

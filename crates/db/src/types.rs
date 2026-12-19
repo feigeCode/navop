@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 /// SQL value type for parameter binding
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum SqlValue {
     Null,
     Bool(bool),

@@ -22,10 +22,11 @@ mod dev;
 mod dispatch;
 mod grant;
 mod host_events;
-mod native_ai;
-mod native_api;
 mod monitor;
 mod native;
+mod native_ai;
+mod native_api;
+mod navigation;
 mod opener;
 mod panel;
 mod plugin_ai_panel;
@@ -33,16 +34,16 @@ mod session;
 mod tab;
 mod theme;
 
-pub(crate) use extension_runtime::nsh_permissions as permissions;
-pub use dev::{DevOps, set_dev_ops};
-pub use native::{NativeFactory, NativeViewContext, register_native_component};
-pub use panel::NshPanel;
-pub use tab::NshTab;
 #[cfg(feature = "nsh-db")]
 pub use abi_db::{set_db_state, set_tree_refresh_hook};
-pub use native_api::install as install_native_api;
+pub use dev::{DevOps, set_dev_ops};
+pub(crate) use extension_runtime::nsh_permissions as permissions;
+pub use native::{NativeFactory, NativeViewContext, register_native_component};
 /// 面板放大的宿主回调（页面 `App.maximize()` 触发）。
 pub use native_api::PanelMaximizeHandler;
+pub use native_api::install as install_native_api;
+pub use panel::NshPanel;
+pub use tab::NshTab;
 /// 由终端色板派生一份 nsh 主题（终端侧栏的扩展面板用）。
 #[cfg(feature = "nsh-terminal")]
 pub fn nsh_terminal_theme(
@@ -52,7 +53,6 @@ pub fn nsh_terminal_theme(
     use gpui_component::ActiveTheme as _;
     theme::nsh_theme_from_terminal(cx.theme(), colors)
 }
-
 
 /// 打开一条扩展连接的页面（provider 资源由页面自己开）。
 pub struct ConnectionPageOpen {
@@ -210,6 +210,8 @@ impl NshHost {
 /// 调用点保证与 gpui-shell 宿主互斥：两个宿主都往 `GlobalShellAppOpener`
 /// 里放实现，后注册的覆盖先注册的。
 pub fn init(service: UniversalPluginService, cx: &mut App) {
+    #[cfg(feature = "nsh-db")]
+    host_events::install(cx);
     // `navop.ai` 组件：页面用 `nativeComponent("navop.ai")` 自己摆位置。
     native_ai::install(service.clone(), cx);
     let host = NshHost::new(
@@ -415,8 +417,7 @@ pub fn refresh_views(cx: &mut App) {
 /// [`NshHost::open_connection`]，id 是 `extension-connection:{connection_id}`。
 ///
 /// `launch_context`（可选）是宿主侧触发上下文（如 DB 树右键菜单），
-/// 注入 `host.params.context`；仅在 tab 新建时生效，复用已有 tab 时丢弃
-/// （同一 (extension, route) 视为同一页面场景）。
+/// 注入 `host.params.context`；复用已有页面时推送 `navop.app.context`。
 fn open_view(
     host: NshHost,
     contribution: extension_runtime::RegisteredShellAppContribution,
@@ -461,7 +462,7 @@ fn open_view_new_tab(
         route,
         None,
         tabs.primary_pane(),
-        true,
+        navigation::OpenMode::New,
         window,
         cx,
     );
@@ -483,7 +484,7 @@ fn open_view_in(
         route,
         launch_context,
         tabs,
-        false,
+        navigation::OpenMode::Reuse,
         window,
         cx,
     );
@@ -496,20 +497,17 @@ fn open_view_in_impl(
     route: Option<&str>,
     launch_context: Option<serde_json::Value>,
     tabs: gpui::Entity<one_core::tab_container::TabContainer>,
-    force_new_tab: bool,
+    mode: navigation::OpenMode,
     window: &mut gpui::Window,
     cx: &mut App,
 ) {
-    let tab_id = match route {
-        Some(route) => format!("nsh:app:{}#{route}", contribution.extension_id),
-        None => format!("nsh:app:{}", contribution.extension_id),
-    };
+    let tab_id = mode.tab_id(&contribution.extension_id, route);
     let route = route.map(str::to_string);
     // 页面继承自己所在的页签容器：从这里 `App.open` 打开的页面也留在同一个
     // 数据库标签页里，而不是跳到主窗口的页签栏。
     let launch_tabs = tabs.downgrade();
     tabs.update(cx, |tabs, cx| {
-        if force_new_tab {
+        if mode == navigation::OpenMode::New {
             let tab_id = one_core::tab_actions::duplicate_tab_id(&tab_id, |candidate| {
                 tabs.tabs().iter().any(|tab| tab.id() == candidate)
             });
@@ -524,6 +522,13 @@ fn open_view_in_impl(
             );
             tabs.add_and_activate_tab_with_focus(tab, window, cx);
         } else {
+            if let Some(context) = launch_context.as_ref()
+                && !context.is_null()
+                && let Some(item) = tabs.tabs().iter().find(|tab| tab.id() == tab_id)
+                && let Ok(page) = item.content().view().downcast::<NshTab>()
+            {
+                page.update(cx, |page, _| page.receive_context(context.clone()));
+            }
             let host_for_tab = host.clone();
             tabs.activate_or_add_tab_lazy(
                 tab_id.clone(),
@@ -787,6 +792,8 @@ mod tests {
         // ②③④：另一个页面只用手写 JS，验结构化错误、dev 门禁与 `navop.event` 推送。
         let probe_dir = tempfile::tempdir().expect("建临时扩展目录");
         std::fs::write(probe_dir.path().join("view.js"), PROBE_PAGE).expect("写探针页");
+        #[cfg(feature = "nsh-db")]
+        setup_probe_db(probe_dir.path());
         // 能力面是 UI set（进程级）：测试要在建引擎之前装一次。
         crate::nsh_host::native_api::install();
         let probes = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
@@ -826,7 +833,7 @@ mod tests {
         // 等到页面把「启动期」的几项探针都报完（探针数量会随能力面增减，
         // 所以按 kind 等，不按条数等）。
         let wait_for = |context: &mut VisualTestContext, kinds: &[&str]| {
-            for _ in 0..100 {
+            for _ in 0..500 {
                 draw_probe(context);
                 context.run_until_parked();
                 let reported = probes.lock().unwrap();
@@ -841,8 +848,19 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         };
-        wait_for(&mut context, &["params", "invoke", "dev", "native", "native-notify"]);
+        wait_for(
+            &mut context,
+            &["params", "invoke", "dev", "native", "native-notify"],
+        );
 
+        context.update(|_, cx| {
+            tab2.update(cx, |tab, _| {
+                tab.receive_context(serde_json::json!({"table":"orders"}))
+            })
+        });
+        wait_for(&mut context, &["reopen"]);
+        #[cfg(feature = "nsh-db")]
+        wait_for(&mut context, &["db-probe"]);
         // 宿主的推送：`send("navop.event", …)` 之后页面 `host.on` 要收到。
         context.update(|_window, cx| {
             tab2.read(cx)
@@ -866,10 +884,37 @@ mod tests {
         let probe = |kind: &str| {
             probes
                 .iter()
+                .rev()
                 .find(|payload| payload["kind"] == kind)
                 .unwrap_or_else(|| panic!("探针页没有回报 {kind}: {probes:?}"))
         };
         let params = probe("params");
+        assert_eq!(probe("reopen")["table"], "orders");
+        #[cfg(feature = "nsh-db")]
+        {
+            let result = probe("db-probe");
+            assert!(
+                result["ddl"]
+                    .as_str()
+                    .is_some_and(|ddl| ddl.contains("orders")),
+                "{result}"
+            );
+            assert_eq!(result["rows"], serde_json::json!([["second"]]), "{result}");
+            assert_eq!(result["count"], 2);
+            assert_eq!(result["sets"], 2);
+            assert_eq!(result["isolated"], true, "{result}");
+            assert_eq!(result["bound"], "O'Brien", "{result}");
+            assert_eq!(result["stream"], serde_json::json!(["first", "second"]));
+            assert_eq!(result["stale"], true);
+            assert_eq!(result["denied"], true);
+            assert_eq!(result["omitted"], "orders", "{result}");
+            assert_eq!(result["invalidCursor"], true, "{result}");
+            assert_eq!(result["writeDenied"], true, "{result}");
+            assert_eq!(result["unchanged"], true, "{result}");
+            assert_eq!(result["scriptError"], "error", "{result}");
+            assert_eq!(result["scriptDenied"], true, "{result}");
+            assert_eq!(result["openMissing"], true, "{result}");
+        }
         assert_eq!(params["apiVersion"], 2, "探针页 params: {params}");
         assert_eq!(params["extensionId"], "dev.navop.nsh-host-test");
         assert_eq!(params["route"], "probe");
@@ -899,6 +944,10 @@ mod tests {
         // nativeModule：同一套 UI set 里的模块，页面按 nsh 标准解析出对象。
         let native = probe("native");
         let modules = native["modules"].as_str().unwrap_or_default();
+        #[cfg(feature = "nsh-db")]
+        for name in ["Editor", "Results", "Db"] {
+            assert!(modules.split(',').any(|actual| actual == name), "{native}");
+        }
         assert!(
             modules.split(',').any(|module| module == "App"),
             "nativeModule 缺 App: {native}"
@@ -908,7 +957,11 @@ mod tests {
             "nativeModule 缺 Ui: {native}"
         );
         let notify = probe("native-notify");
-        assert_eq!(notify["ok"], serde_json::json!(true), "nativeModule 调用: {notify}");
+        assert_eq!(
+            notify["ok"],
+            serde_json::json!(true),
+            "nativeModule 调用: {notify}"
+        );
         // `probe` 是按引用捕获 `probes` 的 Copy 闭包；这一行只是显式标出它的
         // 最后一次使用，让 NLL 在下面的 `drop(probes)` 之前结束对 guard 的借用。
         #[allow(dropping_copy_types)]
@@ -941,6 +994,42 @@ mod tests {
         let received = received.unwrap_or_else(|| panic!("宿主事件没有被推送: {probes_arc:?}"));
         assert_eq!(received["frame"]["events"][0]["data"]["n"], 7, "{received}");
         assert_eq!(received["frame"]["events"][0]["data"]["kind"], "host-ping");
+    }
+
+    #[cfg(feature = "nsh-db")]
+    fn setup_probe_db(root: &std::path::Path) {
+        use one_core::storage::{DatabaseType, DbConnectionConfig};
+        let path = root.join("probe.sqlite");
+        let conn = one_core::storage::connection::SqliteConnection::open_with_pool_size(
+            path.to_str().unwrap(),
+            1,
+        )
+        .unwrap();
+        conn.with_connection(|db| {
+            db.execute_batch(
+                "CREATE TABLE orders(name TEXT); INSERT INTO orders VALUES ('first'), ('second');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let mut state = db::GlobalDbState::new();
+        state.register_connection(DbConnectionConfig {
+            id: "42".into(),
+            name: "test".into(),
+            database_type: DatabaseType::SQLite,
+            database: Some("main".into()),
+            host: path.to_str().unwrap().into(),
+            port: 0,
+            username: String::new(),
+            password: String::new(),
+            credential_reference: None,
+            service_name: None,
+            sid: None,
+            workspace_id: None,
+            proxy: None,
+            extra_params: Default::default(),
+        });
+        set_db_state(state);
     }
 
     /// 手写的探针页：不依赖构建工具，直接跑在 nsh 引擎里。
@@ -981,10 +1070,70 @@ function probe() {
       }),
     );
   host.on("navop.event", (frame) => report({ kind: "event", frame: frame }));
+  host.on("navop.app.context", (ctx) => report({ kind: "reopen", table: ctx.table }));
   // nativeModule：nsh 标准的强类型宿主能力面（与 host.call 并行）。
   try {
     const api = nativeModule("navop");
     report({ kind: "native", modules: Object.keys(api).sort().join(",") });
+    if (api.Db) {
+      (async () => {
+        let step = "begin";
+        step = "ddl";
+        const ddl = await api.Db.getTableDdl({ connectionId: 42, database: "main", table: "orders" });
+        const {sessionId} = await api.Db.openSession({connectionId:"42"});
+        const page = await api.Db.queryTable({sessionId, database:"main", table:"orders", offset:1, limit:1});
+        const script = await api.Db.executeScript({sessionId, sql:"SELECT 1; SELECT 2;"});
+        const other = await api.Db.openSession({connectionId:42});
+        await api.Db.closeSession(other);
+        const again = await api.Db.execute({sessionId, sql:"SELECT 1"});
+        step = "bind";
+        const bound = await api.Db.query({sessionId, sql:"SELECT ? AS name", params:["O'Brien"]});
+        step = "open leaked";
+        const leaked = await api.Db.openSession({connectionId:"42"});
+        step = "list default";
+        const defaultTable = await api.Db.listTables({sessionId:leaked.sessionId, database:"main"});
+        step = "list implicit";
+        const omittedDatabase = await api.Db.listTables({sessionId:leaked.sessionId});
+        step = "partial open";
+        const partial = await api.Db.openCursor({sessionId, sql:"SELECT name FROM orders ORDER BY name", batchSize:1});
+        step = "partial fetch";
+        await api.Db.fetchCursor(partial);
+        step = "partial close";
+        await api.Db.closeCursor(partial);
+        step = "stream open";
+        const query = await api.Db.openCursor({sessionId, sql:"SELECT name FROM orders ORDER BY name", batchSize:1});
+        const stream = [];
+        for (let n = 0; n < 3; n++) {
+          const page = await api.Db.fetchCursor(query);
+          stream.push(...page.rows.map(row => row[0]));
+          if (!page.nextCursor) break;
+        }
+        await api.Db.closeCursor(query);
+        let stale = false;
+        try { await api.Db.fetchCursor(query); } catch (error) { stale = String(error).includes("INVALID_HANDLE"); }
+        let denied = false;
+        try { await api.Editor.getSelectedText({handle:"other"}); }
+        catch (error) { denied = String(error).includes("PERMISSION_DENIED"); }
+        let invalidCursor = false;
+        try { await api.Db.fetchCursor(partial); } catch (error) { invalidCursor = String(error).includes("INVALID_HANDLE"); }
+        let writeDenied = false;
+        step = "write deny";
+        try { await api.Db.query({sessionId, sql:"UPDATE orders SET name = 'unsafe'"}); } catch (error) { writeDenied = String(error).includes("INVALID_RESOURCE"); }
+        const unchanged = await api.Db.query({sessionId, sql:"SELECT name FROM orders ORDER BY name"});
+        step = "script";
+        const failedScript = await api.Db.executeScript({sessionId, sql:"SELECT 1; SELECT * FROM missing_table; SELECT 2;"});
+        let scriptDenied = false;
+        try { await api.Db.executeScript({sessionId, sql:"SELECT 1; invalid SQL; SELECT 2;"}); }
+        catch (error) { scriptDenied = String(error).includes("PERMISSION_DENIED"); }
+        let openMissing = false;
+        try { await api.Db.openSession({connectionId:"missing"}); }
+        catch (error) { openMissing = String(error).includes("PERMISSION_DENIED"); }
+        step = "close sessions";
+        await api.Db.closeSession({sessionId:leaked.sessionId});
+        await api.Db.closeSession({sessionId});
+        report({kind:"db-probe", ddl, rows:page.rows, count:page.totalCount, sets:script.results.length, denied, isolated:again.rows.length === 1, bound:bound.rows[0][0], stream, stale, omitted:omittedDatabase.tables[0]?.name, invalidCursor, writeDenied, unchanged:unchanged.rows.length === 2, scriptError:failedScript.results[1]?.rows?.[0]?.[1], scriptDenied, openMissing});
+      })().catch(error => report({kind:"db-probe",step,error:String(error)}));
+    }
     api.Ui
       .notify({ level: "info", title: "探针通知" })
       .then((answer) => report({ kind: "native-notify", ok: answer?.ok === true }))
@@ -1025,10 +1174,12 @@ mount(App);
                 // nativeModule 的鉴权走同一份清单：探针要调 App/Ui 就得声明。
                 ShellHostModule::App,
                 ShellHostModule::Ui,
+                ShellHostModule::Db,
+                ShellHostModule::Editor,
             ]
             .into_iter()
             .collect(),
-            permissions: Vec::new(),
+            permissions: vec!["db:read:42".into(), "db:metadata:42".into()],
             shell_api_version: "2".into(),
             required_nsh_version: Some("0.3.0".into()),
         }

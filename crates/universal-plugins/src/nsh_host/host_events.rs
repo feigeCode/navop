@@ -29,6 +29,44 @@ const TOPIC_CAPACITY: usize = 64;
 /// 订阅宿主事件时 `handle` 字段的固定取值。
 pub(crate) const HOST_HANDLE: &str = "host";
 
+pub(crate) fn supported(topic: &str) -> bool {
+    (cfg!(feature = "nsh-db") && matches!(topic, "db.treeChanged" | "db.tableDataCleared"))
+        || (cfg!(test) && topic == "probe.ping")
+}
+
+pub(crate) fn visible(
+    permissions: &extension_component::PermissionSet,
+    topic: &str,
+    data: &Value,
+) -> bool {
+    if !topic.starts_with("db.") {
+        return true;
+    }
+    data.get("connectionId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| {
+            permissions.allows_metadata(id)
+                || permissions.allows_db(extension_component::SqlAccess::Read, id)
+        })
+}
+
+#[cfg(feature = "nsh-db")]
+pub(super) fn install(cx: &mut gpui::App) {
+    use one_core::connection_notifier::{ConnectionDataEvent, get_notifier};
+    let Some(notifier) = get_notifier(cx) else {
+        return;
+    };
+    cx.subscribe(&notifier, |_, event: &ConnectionDataEvent, _| match event {
+        ConnectionDataEvent::SchemaChanged { connection_id, database, schema } => {
+            publish("db.treeChanged", serde_json::json!({"connectionId":connection_id,"database":database,"schema":schema,"reason":"schema"}));
+        }
+        ConnectionDataEvent::TableDataCleared { connection_id, database, schema, table } => {
+            publish("db.tableDataCleared", serde_json::json!({"connectionId":connection_id,"database":database,"schema":schema,"table":table}));
+        }
+        _ => {}
+    }).detach();
+}
+
 /// 宿主事件 topic 前缀（订阅句柄用）。
 const HANDLE_PREFIX: &str = "host:";
 
@@ -94,6 +132,23 @@ pub(crate) fn subscribe(topic: &str) -> HostSubscription {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn nsh_database_event_delivery_is_scoped() {
+        let permissions = extension_component::PermissionSet::new(["db:metadata:42"]);
+        assert!(visible(
+            &permissions,
+            "db.treeChanged",
+            &json!({"connectionId":"42"})
+        ));
+        assert!(!visible(
+            &permissions,
+            "db.treeChanged",
+            &json!({"connectionId":"43"})
+        ));
+        assert!(!visible(&permissions, "db.treeChanged", &json!({})));
+        assert!(!supported("db.unknown"));
+    }
 
     #[test]
     fn published_events_reach_existing_subscribers() {

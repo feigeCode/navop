@@ -9,7 +9,9 @@ use super::{Manifest, ShellAppContrib, ShellHostModule};
 const SHELL_EXEC_PERMISSION: &str = "shell:exec";
 const RESERVED_BACKEND_ALIASES: &[&str] = &["host", "navop", "default"];
 /// navop 内置的 nsh 运行时版本（`nsh-platform-gpui` 的 minor）。
-const NSH_VERSION: &str = "0.3.0";
+const NSH_VERSION: &str = "0.5.1";
+// Already published ABI v2 manifests use this exact compatibility marker.
+const LEGACY_NSH_MARKER: &str = "0.3.0";
 
 pub(crate) fn validate_shell_app(manifest: &Manifest) -> Result<(), ShellAppValidationError> {
     let Some(app) = manifest.contributes.shell_app.as_ref() else {
@@ -98,6 +100,9 @@ fn validate_engine_versions(manifest: &Manifest) -> Result<(), ShellAppValidatio
     let nsh = manifest.engines.nsh.trim();
     if nsh.is_empty() {
         return Err(error("/engines/nsh", "shellApp requires `engines.nsh`"));
+    }
+    if nsh == LEGACY_NSH_MARKER {
+        return Ok(());
     }
     validate_engine_version(nsh, NSH_VERSION, "/engines/nsh", "nsh")
 }
@@ -207,7 +212,7 @@ fn validate_modules(
     {
         return Err(error(
             app_field("backends"),
-            "resource/job/event/blob modules require at least one backend",
+            "resource/job/blob modules require at least one backend",
         ));
     }
     Ok(())
@@ -388,6 +393,55 @@ mod tests {
             error.reason
         );
         assert!(error.reason.contains("去掉"), "{}", error.reason);
+    }
+
+    #[test]
+    fn nsh_database_workspace_modules_and_permissions_validate() {
+    for module in ["db", "editor", "results"] {
+        let valid = manifest("com.example.database", json!([module]), json!({}));
+        validate_shell_app(&valid).unwrap();
+    }
+
+    for permission in ["db:metadata:42", "db:metadata:*", "db:editor:read", "db:editor:write", "db:results:read"] {
+        let mut app = manifest("com.example.database", json!(["db"]), json!({}));
+        app.permissions.push(permission.into());
+        validate_shell_app(&app).unwrap();
+    }
+    }
+
+    #[test]
+    fn nsh_database_manifest_versions_track_the_embedded_engine() {
+        let lock = include_str!("../../../../../Cargo.lock");
+        assert!(lock.contains(&format!(
+            "name = \"nsh-platform-gpui\"\nversion = \"{NSH_VERSION}\""
+        )));
+        let mut app = manifest(
+            "com.example.editor",
+            json!(["editor", "results"]),
+            json!({}),
+        );
+        for version in ["0.3.0", "0.5.0", "0.5.1"] {
+            app.engines.nsh = version.into();
+            validate_shell_app(&app).unwrap();
+        }
+        for version in ["0.2.0", "0.5.2", "0.8.1"] {
+            app.engines.nsh = version.into();
+            assert_eq!(validate_error(&app).field, "/engines/nsh");
+        }
+    }
+
+    #[test]
+    fn nsh_database_host_events_without_provider() {
+        let mut app = manifest("com.example.dictionary", json!(["db", "event"]), json!({}));
+        app.runtime.ipc.clear();
+        validate_shell_app(&app).unwrap();
+        for module in ["resource", "job", "blob"] {
+            let invalid = manifest("com.example.dictionary", json!([module]), json!({}));
+            assert_eq!(
+                validate_error(&invalid).field,
+                "/contributes/shellApp/backends"
+            );
+        }
     }
 
     #[test]

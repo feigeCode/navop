@@ -13,6 +13,7 @@ scp = { workspace = true }
 sftp = { workspace = true }
 ftp = { workspace = true }
 ssh = { workspace = true }
+runtime_ssh = { path = "../runtime_ssh" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

@@ -1,24 +1,17 @@
+use super::*;
 use crate::cache::CacheContext;
 use crate::cache_manager::{
     GlobalNodeCache, SchemaInvalidationPlan, SchemaInvalidationScope, SqlInvalidationContext,
 };
-use crate::connection::{CancelHandle, DbConnection, DbError, StreamingProgress};
+use crate::connection::{CancelHandle, DbConnection, StreamingProgress};
 use crate::connection_config_resolver::ConnectionConfigResolver;
-#[cfg(feature = "builtin-duckdb")]
-use crate::duckdb::DuckDbPlugin;
 use crate::import_export::{
     ExportConfig, ExportProgressRequest, ExportResult, ImportConfig, ImportProgressRequest,
     ImportResult,
 };
-use crate::ipc::{ExternalDatabasePlugin, IpcDriverRegistry};
-use crate::mssql::MsSqlPlugin;
-use crate::mysql::MySqlPlugin;
-use crate::oracle::OraclePlugin;
-use crate::plugin::{ConnectionLifecycle, DatabasePlugin};
+use crate::plugin::ConnectionLifecycle;
 use crate::plugin_manifest::DatabaseCapabilities;
-use crate::postgresql::PostgresPlugin;
 use crate::runtime_contract::require_tokio_runtime;
-use crate::sqlite::SqlitePlugin;
 use crate::{
     DbNode, DbNodeType, ExecOptions, SqlErrorInfo, SqlResult, SqlSource, TableDesign,
     TableObjectType, TableSaveResponse,
@@ -30,15 +23,13 @@ use one_core::connection_notifier::{
 };
 use one_core::gpui_tokio::Tokio;
 use one_core::storage::{
-    ConnectionRepository, DatabaseType, DbConnectionConfig, DbCredentialPrompt,
+    ConnectionRepository, DbConnectionConfig, DbCredentialPrompt,
     DbSessionCredentials,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex as StdMutex};
-
-type ExternalRegistryReloader = dyn Fn() -> IpcDriverRegistry + Send + Sync;
+use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, RwLock, mpsc};
 use tokio::time::sleep;
@@ -165,135 +156,10 @@ async fn cached_foreign_keys(
     .await
 }
 
-/// TDengine 经外部 IPC 驱动(driver_id "tdengine")提供实现,
-/// 主仓不再内置原生插件;历史连接的 `DatabaseType::TDengine` 在
-/// `get_plugin` 中路由到同一外部驱动解析路径。
-const TDENGINE_IPC_DRIVER_ID: &str = "tdengine";
-
-/// ClickHouse 同样经外部 IPC 驱动(driver_id "clickhouse")提供实现,
-/// 历史内置连接在 `get_plugin` 中按同一路径解析。
-const CLICKHOUSE_IPC_DRIVER_ID: &str = "clickhouse";
-
-/// Database manager - creates database plugins
-/// 例程列表要取哪一类对象；用于把函数/过程两条路径收敛到同一段会话管理代码。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RoutineListKind {
     Function,
     Procedure,
-}
-
-pub struct DbManager {
-    mysql: Arc<dyn DatabasePlugin>,
-    postgresql: Arc<dyn DatabasePlugin>,
-    sqlite: Arc<dyn DatabasePlugin>,
-    duckdb: Arc<dyn DatabasePlugin>,
-    mssql: Arc<dyn DatabasePlugin>,
-    oracle: Arc<dyn DatabasePlugin>,
-    external_drivers: HashMap<String, Arc<dyn DatabasePlugin>>,
-    external_registry_reloader: Arc<ExternalRegistryReloader>,
-}
-
-impl DbManager {
-    pub fn new() -> Self {
-        Self::with_external_registry(IpcDriverRegistry::load_default())
-    }
-
-    fn with_external_registry(registry: IpcDriverRegistry) -> Self {
-        Self::with_external_registry_reloader(registry, Arc::new(IpcDriverRegistry::load_default))
-    }
-
-    fn with_external_registry_reloader(
-        registry: IpcDriverRegistry,
-        external_registry_reloader: Arc<ExternalRegistryReloader>,
-    ) -> Self {
-        let external_drivers = registry
-            .drivers()
-            .iter()
-            .map(|driver| {
-                (
-                    driver.id.clone(),
-                    Arc::new(ExternalDatabasePlugin::for_driver(driver.clone()))
-                        as Arc<dyn DatabasePlugin>,
-                )
-            })
-            .collect();
-
-        Self {
-            mysql: Arc::new(MySqlPlugin::new()),
-            postgresql: Arc::new(PostgresPlugin::new()),
-            sqlite: Arc::new(SqlitePlugin::new()),
-            duckdb: default_duckdb_plugin(&registry),
-            mssql: Arc::new(MsSqlPlugin::new()),
-            oracle: Arc::new(OraclePlugin::new()),
-            external_drivers,
-            external_registry_reloader,
-        }
-    }
-
-    pub fn get_plugin(&self, db_type: &DatabaseType) -> Result<Arc<dyn DatabasePlugin>, DbError> {
-        match db_type {
-            DatabaseType::MySQL => Ok(Arc::clone(&self.mysql)),
-            DatabaseType::PostgreSQL => Ok(Arc::clone(&self.postgresql)),
-            DatabaseType::SQLite => Ok(Arc::clone(&self.sqlite)),
-            DatabaseType::DuckDB => Ok(Arc::clone(&self.duckdb)),
-            // ClickHouse 无原生插件,与 External 一致按 driver_id 解析 IPC 外部驱动。
-            DatabaseType::ClickHouse => self.resolve_external_plugin(CLICKHOUSE_IPC_DRIVER_ID),
-            // TDengine 无原生插件,与 External 一致按 driver_id 解析 IPC 外部驱动。
-            DatabaseType::TDengine => self.resolve_external_plugin(TDENGINE_IPC_DRIVER_ID),
-            DatabaseType::MSSQL => Ok(Arc::clone(&self.mssql)),
-            DatabaseType::Oracle => Ok(Arc::clone(&self.oracle)),
-            DatabaseType::External { driver_id } => self.resolve_external_plugin(driver_id),
-        }
-    }
-
-    /// 按 driver_id 解析外部 IPC 驱动插件:优先实时重载注册表,回退构造时快照。
-    fn resolve_external_plugin(&self, driver_id: &str) -> Result<Arc<dyn DatabasePlugin>, DbError> {
-        if let Some(driver) = (self.external_registry_reloader)().find(driver_id) {
-            return Ok(
-                Arc::new(ExternalDatabasePlugin::for_driver(driver)) as Arc<dyn DatabasePlugin>
-            );
-        }
-        if let Some(plugin) = self.external_drivers.get(driver_id).cloned() {
-            return Ok(plugin);
-        }
-        Err(DbError::connection(format!(
-            "external driver '{driver_id}' not found"
-        )))
-    }
-}
-
-#[cfg(feature = "builtin-duckdb")]
-fn default_duckdb_plugin(_registry: &IpcDriverRegistry) -> Arc<dyn DatabasePlugin> {
-    Arc::new(DuckDbPlugin::new())
-}
-
-#[cfg(not(feature = "builtin-duckdb"))]
-fn default_duckdb_plugin(registry: &IpcDriverRegistry) -> Arc<dyn DatabasePlugin> {
-    Arc::new(ExternalDatabasePlugin::with_registry_reloader(
-        registry.clone(),
-        Arc::new(IpcDriverRegistry::load_default),
-    ))
-}
-
-impl Default for DbManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Clone for DbManager {
-    fn clone(&self) -> Self {
-        Self {
-            mysql: Arc::clone(&self.mysql),
-            postgresql: Arc::clone(&self.postgresql),
-            sqlite: Arc::clone(&self.sqlite),
-            duckdb: Arc::clone(&self.duckdb),
-            mssql: Arc::clone(&self.mssql),
-            oracle: Arc::clone(&self.oracle),
-            external_drivers: self.external_drivers.clone(),
-            external_registry_reloader: Arc::clone(&self.external_registry_reloader),
-        }
-    }
 }
 
 /// Connection session - represents a single database connection
@@ -323,6 +189,8 @@ struct ConnectionSession {
 
 /// Mutable per-session bookkeeping kept separate from the connection lock.
 struct SessionState {
+    // A long-lived client handle owns this session between statements.
+    leased: bool,
     /// Statements currently holding this session.
     ///
     /// A bool would lose a claim: a release that finishes after the next statement
@@ -422,6 +290,7 @@ impl ConnectionSession {
             created_at: now,
             session_id,
             state: StdMutex::new(SessionState {
+                leased: false,
                 in_flight: 0,
                 reserved: false,
                 queued_claims: 0,
@@ -529,7 +398,7 @@ impl ConnectionSession {
 
     fn in_use(&self) -> bool {
         let state = self.state();
-        state.in_flight > 0 || state.reserved
+        state.leased || state.in_flight > 0 || state.reserved
     }
 
     fn last_active(&self) -> Instant {
@@ -958,6 +827,11 @@ impl ConnectionManager {
                         continue;
                     }
                     if session.in_use() {
+                        if session.close_on_release && session.state().leased {
+                            return Err(DbError::connection(
+                                "single connection is leased; close its session first",
+                            ));
+                        }
                         waiting_for_busy_session |= session.close_on_release;
                         continue;
                     }
@@ -1133,6 +1007,11 @@ impl ConnectionManager {
             )));
         };
 
+        // SessionConnectionGuard already settled this statement's claim. The
+        // owner, not an individual statement, controls disconnect and reuse.
+        if session.state().leased {
+            return Ok(());
+        }
         // 释放任务可能在「下一条语句已登记、尚未拿到连接锁」之后才拿到锁。此时
         // 占用属于那条排队中的语句，不能被本次释放结清。
         //
@@ -1188,6 +1067,14 @@ impl ConnectionManager {
             )));
         };
 
+        let cancel_lease = {
+            let state = session.state();
+            state.leased && state.in_flight > 0
+        };
+        if cancel_lease {
+            let _ =
+                tokio::time::timeout(DRIVER_CANCEL_GRACE, session.cancel_running_statement()).await;
+        }
         session.release();
         session.close().await;
         Ok(())
@@ -2508,6 +2395,23 @@ impl GlobalDbState {
             .create_session(config, &self.db_manager)
             .await
             .map_err(|e| anyhow::anyhow!("{}", e))
+    }
+
+    /// Keep a session out of the idle pool between calls until explicitly closed.
+    pub async fn create_leased_session(
+        &self,
+        connection_id: String,
+        database: Option<String>,
+    ) -> anyhow::Result<String> {
+        let id = self.create_session_direct(connection_id, database).await?;
+        // create_session_direct reserves the session until the first statement.
+        let session = self
+            .connection_manager
+            .find_session(&id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("session closed while acquiring lease"))?;
+        session.state().leased = true;
+        Ok(id)
     }
 
     /// Execute SQL  (simplified - creates session per execution)
@@ -4686,6 +4590,52 @@ impl GlobalDbState {
                 .ok_or_else(|| anyhow::anyhow!("Session connection not found"))?;
             plugin
                 .export_table_create_sql(conn, database, schema.as_deref(), table)
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e))
+        }
+        .await;
+
+        self.finish_direct_metadata_session(&session_id, result)
+            .await
+    }
+
+    /// 读取视图定义 DDL——与 [`Self::export_table_ddl_direct`] 同构的直连入口。
+    ///
+    /// 不从已加载的对象树里取缓存文本，因为 SQL Server / Oracle 等列表接口并不
+    /// 返回定义，且用户可能在对象树未展开时直接操作对象列表里的视图。
+    pub async fn view_definition_direct(
+        &self,
+        connection_id: &str,
+        database: &str,
+        schema: Option<String>,
+        view: &str,
+        materialized: bool,
+    ) -> anyhow::Result<String> {
+        require_tokio_runtime("database metadata query")?;
+        let config = self
+            .get_config(connection_id)
+            .ok_or_else(|| anyhow::anyhow!("Connection not found: {}", connection_id))?;
+        let mut config = config.clone();
+        if config.database_type != DatabaseType::Oracle {
+            config.database = Some(database.to_string());
+        }
+
+        let plugin = self.get_plugin(&config.database_type)?;
+        let session_id = self
+            .connection_manager
+            .create_session(config, &self.db_manager)
+            .await?;
+
+        let result = async {
+            let mut guard = self
+                .connection_manager
+                .get_session_connection(&session_id)
+                .await?;
+            let conn = guard
+                .connection()
+                .ok_or_else(|| anyhow::anyhow!("Session connection not found"))?;
+            plugin
+                .view_definition(conn, database, schema.as_deref(), view, materialized)
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))
         }

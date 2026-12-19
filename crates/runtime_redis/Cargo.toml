@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 base64.workspace = true
-one-core.workspace = true
+one-core = { path = "../core", default-features = false }
 redis-runtime.workspace = true
 serde_json.workspace = true
 tool_runtime.workspace = true

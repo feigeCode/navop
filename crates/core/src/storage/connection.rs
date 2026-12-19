@@ -9,6 +9,7 @@ const DEFAULT_POOL_SIZE: usize = 4;
 struct PoolInner {
     connections: Vec<Connection>,
     path: PathBuf,
+    read_only: bool,
 }
 
 pub struct SqliteConnection {
@@ -52,7 +53,15 @@ impl Drop for PooledConnection<'_> {
     }
 }
 
-fn create_connection(path: &Path) -> Result<Connection> {
+fn create_connection(path: &Path, read_only: bool) -> Result<Connection> {
+    if read_only {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")?;
+        return Ok(conn);
+    }
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -82,15 +91,22 @@ impl SqliteConnection {
     }
 
     pub fn open_with_pool_size(path: impl AsRef<Path>, pool_size: usize) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        Self::pool(path.as_ref().to_path_buf(), pool_size, false)
+    }
+
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        Self::pool(path.as_ref().to_path_buf(), DEFAULT_POOL_SIZE, true)
+    }
+
+    fn pool(path: PathBuf, pool_size: usize, read_only: bool) -> Result<Self> {
         let mut connections = Vec::with_capacity(pool_size);
 
         for _ in 0..pool_size {
-            connections.push(create_connection(&path)?);
+            connections.push(create_connection(&path, read_only)?);
         }
 
         Ok(Self {
-            inner: Arc::new(Mutex::new(PoolInner { connections, path })),
+            inner: Arc::new(Mutex::new(PoolInner { connections, path, read_only })),
         })
     }
 
@@ -102,7 +118,7 @@ impl SqliteConnection {
         let conn = if let Some(conn) = guard.connections.pop() {
             conn
         } else {
-            create_connection(&guard.path)?
+            create_connection(&guard.path, guard.read_only)?
         };
         drop(guard);
 

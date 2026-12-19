@@ -61,7 +61,8 @@ fn build_database(input: &Value) -> Result<StoredConnection, ToolError> {
 fn build_ssh(input: &Value) -> Result<StoredConnection, ToolError> {
     let values = required_object(input, "values")?;
     let password = optional_value_str(values, "password").map(str::to_string);
-    let params = SshParams { otp: None,
+    let params = SshParams {
+        otp: None,
         isolate_session: None,
         remote_file: None,
         sftp_default_directory: None,
@@ -310,8 +311,20 @@ pub(super) fn redacted_values(value: &Value) -> Value {
 }
 
 fn secret_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    key.contains("password") || key.contains("passphrase") || key.contains("secret")
+    let normalized = key.to_ascii_lowercase().replace(['_', '-'], "");
+    [
+        "password",
+        "passphrase",
+        "secret",
+        "token",
+        "privatekey",
+        "apikey",
+        "otp",
+        "accountexpect",
+        "connectionstring",
+    ]
+    .iter()
+    .any(|field| normalized.contains(field))
 }
 
 fn parse_database_type(value: &str) -> Result<DatabaseType, ToolError> {
