@@ -17,6 +17,7 @@ use crate::settings::notes_shortcuts::{
     render_group as render_notes_shortcuts_group, search_texts as notes_shortcut_search_texts,
 };
 use crate::settings::remote_file_editor_settings::remote_file_editor_setting_group;
+use crate::settings::sync_scope_settings::sync_scope_group;
 use crate::settings::tool_exposure_settings::{
     agent_tool_exposure_setting_group, mcp_tool_exposure_setting_group,
 };
@@ -1393,12 +1394,18 @@ impl SettingsPanel {
         rest.push(
             SettingPage::new(t!("Settings.Sync.title"))
                 .resettable(true)
-                .group(sync_setting_group(
-                    default_settings.sync_enabled,
-                    default_settings.sync_provider,
-                    &default_settings.personal_sync,
-                    AppSettings::global(cx).personal_sync.backend,
-                )),
+                .groups(vec![
+                    sync_setting_group(
+                        default_settings.sync_enabled,
+                        default_settings.sync_provider,
+                        &default_settings.personal_sync,
+                        AppSettings::global(cx).personal_sync.backend,
+                    ),
+                    sync_scope_group(
+                        &default_settings.sync_scope,
+                        AppSettings::global(cx).sync_provider,
+                    ),
+                ]),
         );
 
         // 账户页：登录状态、许可与主密钥管理，独立成一页。
@@ -1676,6 +1683,8 @@ fn sync_provider_item(default: SyncProvider) -> SettingItem {
             |val: SharedString, cx: &mut App| {
                 AppSettings::update_and_save(cx, |settings| {
                     settings.sync_provider = SyncProvider::from_str(&val);
+                    // 历史：切到 NavopCloud 曾强制取消 personal_only 项（钥匙串 /
+                    // LLM 提供商）。两类数据已放开双通道同步，这里不再动勾选。
                 });
             },
         )
@@ -1687,8 +1696,8 @@ fn sync_provider_item(default: SyncProvider) -> SettingItem {
 fn sync_provider_options() -> Vec<(SharedString, SharedString)> {
     vec![
         (
-            SharedString::from(SyncProvider::OnetCloud.as_str()),
-            SharedString::from(t!("Settings.Sync.Provider.onet_cloud").to_string()),
+            SharedString::from(SyncProvider::NavopCloud.as_str()),
+            SharedString::from(t!("Settings.Sync.Provider.navop_cloud").to_string()),
         ),
         (
             SharedString::from(SyncProvider::Personal.as_str()),

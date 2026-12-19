@@ -43,6 +43,8 @@ pub enum SyncStoreError {
         found: u32,
     },
     Conflict(String),
+    /// 依赖尚未落地；本轮保留远端记录，下一轮或 finalize 阶段重试。
+    Deferred(String),
     LockTimeout,
     GitAuthRequired,
     GitMergeConflict,
@@ -68,6 +70,7 @@ impl fmt::Display for SyncStoreError {
                 write!(f, "unsupported personal sync schema: {found}")
             }
             Self::Conflict(message) => write!(f, "personal sync conflict: {message}"),
+            Self::Deferred(message) => write!(f, "personal sync deferred: {message}"),
             Self::LockTimeout => write!(
                 f,
                 "another instance is syncing this profile right now; it will retry automatically"

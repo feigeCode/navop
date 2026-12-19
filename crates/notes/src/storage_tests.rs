@@ -1,6 +1,6 @@
 use crate::document_index::{DOCUMENT_INDEX_FILE, DocumentIndex, PendingDocumentOperation};
 use crate::path_policy::document_file_name;
-use crate::{DocumentFormat, NotesStorage, validate_node_name};
+use crate::{DocumentFormat, NoteDocument, NotesStorage, validate_node_name};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -41,6 +41,97 @@ fn configured_root_defaults_and_persists_custom_location() -> Result<()> {
         custom.canonicalize()?,
         NotesStorage::configured_root_from(&config, &default)?
     );
+    Ok(())
+}
+
+// ---------- 同步身份：以稳定 document_id 为键 ----------
+
+#[test]
+fn sync_documents_keep_a_stable_id_across_enumerations() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let storage = NotesStorage::open(temp.path().join("notes"))?;
+    let document = storage.create_document(Path::new(""), "草稿")?;
+
+    let first = storage.sync_documents()?;
+    assert_eq!(1, first.len());
+    assert_eq!(document.document_id, first[0].document_id);
+
+    // 再次枚举必须还是同一个 id，否则每次同步都会当成新笔记
+    let second = storage.sync_documents()?;
+    assert_eq!(first[0].document_id, second[0].document_id);
+    Ok(())
+}
+
+#[test]
+fn renaming_a_document_keeps_its_sync_identity() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let storage = NotesStorage::open(temp.path().join("notes"))?;
+    let document = storage.create_document(Path::new(""), "草稿")?;
+    let before = storage.sync_documents()?;
+
+    let renamed = storage.rename_node(&document.relative_path, "定稿")?;
+    let after = storage.sync_documents()?;
+
+    assert_eq!(Path::new("定稿.md"), renamed);
+    // 路径变了、稳定身份没变 ⇒ 同步时是「同一条记录改路径」，不会分裂成两条
+    assert_eq!(1, after.len());
+    assert_eq!("定稿.md", after[0].relative_path);
+    assert_eq!(before[0].document_id, after[0].document_id);
+    Ok(())
+}
+
+#[test]
+fn sync_write_moves_the_document_when_its_id_is_registered_elsewhere() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let storage = NotesStorage::open(temp.path().join("notes"))?;
+    let document = storage.create_document(Path::new(""), "旧路径")?;
+
+    // 对端把同一篇笔记改名后同步过来：id 相同、路径不同
+    storage.sync_write_document(&NoteDocument {
+        document_id: document.document_id.clone(),
+        relative_path: "新路径.md".to_string(),
+        modified_at: 0,
+        content: "正文".to_string(),
+    })?;
+
+    // 只剩一篇 ⇒ 旧路径没有留下重复副本
+    let documents = storage.sync_documents()?;
+    assert_eq!(1, documents.len());
+    assert_eq!("新路径.md", documents[0].relative_path);
+    assert_eq!("正文", documents[0].content);
+    assert_eq!(document.document_id, documents[0].document_id);
+    Ok(())
+}
+
+#[test]
+fn sync_write_preserves_plain_text_document_format() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let storage = NotesStorage::open(temp.path().join("notes"))?;
+
+    storage.sync_write_document(&NoteDocument {
+        document_id: uuid::Uuid::new_v4().to_string(),
+        relative_path: "纯文本.txt".to_string(),
+        modified_at: 0,
+        content: "plain text".to_string(),
+    })?;
+
+    let descriptor = storage.descriptor(Path::new("纯文本.txt"))?;
+    assert_eq!(DocumentFormat::Text, descriptor.format);
+    let (_, content) = storage.read_document(&descriptor.relative_path)?;
+    assert_eq!("plain text", content);
+    Ok(())
+}
+
+#[test]
+fn sync_delete_removes_the_document_by_identity() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let storage = NotesStorage::open(temp.path().join("notes"))?;
+    let document = storage.create_document(Path::new(""), "待删除")?;
+
+    assert!(storage.sync_delete_document(&document.document_id)?);
+    assert!(storage.sync_documents()?.is_empty());
+    // 重复删除是幂等的
+    assert!(!storage.sync_delete_document(&document.document_id)?);
     Ok(())
 }
 
@@ -236,6 +327,65 @@ fn legacy_location_config_without_flag_keeps_files_layout() -> Result<()> {
     let (root, use_files_subdir) = NotesStorage::configured_location_from(&config, &default)?;
     assert_eq!(custom, root);
     assert!(use_files_subdir);
+    Ok(())
+}
+
+#[test]
+fn sync_write_rejects_path_collision_without_overwriting_content() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let storage = NotesStorage::open(temp.path().join("notes"))?;
+    storage.sync_write_document(&NoteDocument {
+        document_id: uuid::Uuid::new_v4().to_string(),
+        relative_path: "shared.md".into(),
+        modified_at: 0,
+        content: "original".into(),
+    })?;
+    let result = storage.sync_write_document(&NoteDocument {
+        document_id: uuid::Uuid::new_v4().to_string(),
+        relative_path: "shared.md".into(),
+        modified_at: 0,
+        content: "replacement".into(),
+    });
+    assert!(result.is_err());
+    assert_eq!("original", storage.sync_documents()?[0].content);
+    Ok(())
+}
+
+#[test]
+fn sync_write_rejects_invalid_uuid_without_identity_split() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let storage = NotesStorage::open(temp.path().join("notes"))?;
+    let result = storage.sync_write_document(&NoteDocument {
+        document_id: "not-a-uuid".into(),
+        relative_path: "bad.md".into(),
+        modified_at: 0,
+        content: "bad".into(),
+    });
+    assert!(result.is_err());
+    assert!(storage.sync_documents()?.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_read_and_write_reject_symlink_escape() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("notes");
+    let storage = NotesStorage::open(root.clone())?;
+    std::fs::create_dir_all(root.join("files"))?;
+    let outside = temp.path().join("outside.md");
+    std::fs::write(&outside, "outside")?;
+    symlink(&outside, root.join("files/link.md"))?;
+    assert!(storage.sync_documents().is_err());
+    let result = storage.sync_write_document(&NoteDocument {
+        document_id: uuid::Uuid::new_v4().to_string(),
+        relative_path: "link.md".into(),
+        modified_at: 0,
+        content: "replacement".into(),
+    });
+    assert!(result.is_err());
+    assert_eq!("outside", std::fs::read_to_string(outside)?);
     Ok(())
 }
 

@@ -15,7 +15,7 @@ use gpui::{App, AsyncApp};
 use notes::NotesStorage;
 use one_core::cloud_sync::{
     CloudApiClient, CloudReencryptStats, CloudSyncService, GlobalCloudUser, SyncEngine, SyncError,
-    new_user_config, reencrypt_onet_cloud,
+    new_user_config, reencrypt_navop_cloud,
 };
 use one_core::gpui_tokio::Tokio;
 use one_core::master_key_meta;
@@ -74,14 +74,14 @@ fn start_cloud_reencrypt(
         SyncProvider::Personal => {
             personal_sync_runtime::reencrypt_cloud_data(old_key, new_key, key_version, notifier, cx)
         }
-        SyncProvider::OnetCloud => {
-            start_onet_cloud_reencrypt(old_key, new_key, key_version, notifier, cx)
+        SyncProvider::NavopCloud => {
+            start_navop_cloud_reencrypt(old_key, new_key, key_version, notifier, cx)
         }
     }
 }
 
 /// 一次 Navop Cloud 重加密任务需要的全部东西（避免 `Tokio::spawn` 闭包参数过长）
-struct OnetReencryptJob {
+struct NavopReencryptJob {
     client: Arc<dyn CloudApiClient>,
     service: Arc<RwLock<CloudSyncService>>,
     storage: one_core::storage::StorageManager,
@@ -92,7 +92,7 @@ struct OnetReencryptJob {
 }
 
 /// Navop Cloud 侧重加密：先把新密钥塞进同步服务，再异步重加密并全量同步一次
-fn start_onet_cloud_reencrypt(
+fn start_navop_cloud_reencrypt(
     old_key: &str,
     new_key: &str,
     key_version: u32,
@@ -103,7 +103,7 @@ fn start_onet_cloud_reencrypt(
         tracing::info!("未登录 Navop Cloud，跳过云端重加密");
         return false;
     };
-    let job = OnetReencryptJob {
+    let job = NavopReencryptJob {
         client: crate::auth::get_auth_service(cx).cloud_client(),
         service: sync_service(&user.id, new_key),
         storage: cx.global::<GlobalStorageState>().storage.clone(),
@@ -128,8 +128,8 @@ fn sync_service(user_id: &str, new_key: &str) -> Arc<RwLock<CloudSyncService>> {
 }
 
 /// 重加密云端数据，顺带触发一次全量同步
-async fn reencrypt_and_sync(job: OnetReencryptJob) -> Result<CloudReencryptStats, SyncError> {
-    let stats = reencrypt_onet_cloud(
+async fn reencrypt_and_sync(job: NavopReencryptJob) -> Result<CloudReencryptStats, SyncError> {
+    let stats = reencrypt_navop_cloud(
         &job.client,
         &job.service,
         &job.old_key,
@@ -204,7 +204,7 @@ fn wipe_cloud_data(scope: CloudWipeScope, cx: &mut App) {
         personal_sync_runtime::wipe_cloud_data(cx);
     }
     if scope.personal_sync || scope.team_data {
-        wipe_onet_cloud(scope.team_data, cx);
+        wipe_navop_cloud(scope.team_data, cx);
     }
 }
 
@@ -216,7 +216,7 @@ fn report_key_version_to_cloud_inner(cx: &mut App) {
     let Some(raw_key) = one_core::crypto::get_raw_master_key() else {
         return;
     };
-    if AppSettings::global(cx).sync_provider != SyncProvider::OnetCloud {
+    if AppSettings::global(cx).sync_provider != SyncProvider::NavopCloud {
         return;
     }
 
@@ -240,11 +240,11 @@ fn report_key_version_to_cloud_inner(cx: &mut App) {
 }
 
 /// 清空 Navop Cloud 侧数据：个人记录按 `cloud_sync` 勾选，团队记录按 `team_data` 勾选
-fn wipe_onet_cloud(include_team: bool, cx: &mut App) {
+fn wipe_navop_cloud(include_team: bool, cx: &mut App) {
     let Some(user) = GlobalCloudUser::get_user(cx) else {
         return;
     };
-    if AppSettings::global(cx).sync_provider != SyncProvider::OnetCloud {
+    if AppSettings::global(cx).sync_provider != SyncProvider::NavopCloud {
         return;
     }
     let client: Arc<dyn CloudApiClient> = crate::auth::get_auth_service(cx).cloud_client();
