@@ -45,7 +45,7 @@ impl TerminalView {
         )
     }
 
-    /// `title` 为 `Some` 表示扩展声明的终端型连接:固定标题且可重启。
+    /// `title` 为 `Some` 表示扩展声明的终端型连接:固定标题。
     fn new_local_view(
         config: LocalConfig,
         tab_index: Option<usize>,
@@ -71,11 +71,7 @@ impl TerminalView {
         // Connecting 的空终端，创建结果（含失败）稍后经 TerminalModelEvent::Wakeup
         // 落到界面上，不再需要同步收集 init_error。
         let terminal = cx.new(move |cx| {
-            let mut terminal = if title.is_some() {
-                Terminal::new_local_restartable_or_disconnected(config, cx)
-            } else {
-                Terminal::new_local_or_disconnected(config, cx)
-            };
+            let mut terminal = Terminal::new_local_or_disconnected(config, cx);
             terminal.set_connection_name(title);
             terminal
         });

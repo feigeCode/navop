@@ -145,6 +145,7 @@ pub enum ConnectionManagementView {
     Card,
     List,
     Tree,
+    Column,
 }
 
 fn legacy_management_view() -> ConnectionManagementView {
@@ -3453,7 +3454,7 @@ fn migrate_layout_settings(
         object
             .get("connection_management_view")
             .and_then(serde_json::Value::as_str),
-        Some("card" | "list" | "tree")
+        Some("card" | "list" | "tree" | "column")
     ) {
         let management = match legacy.as_str() {
             Some("list") => "list",
@@ -6167,6 +6168,36 @@ mod tests {
 
         let legacy: AppSettings = serde_json::from_str("{}").expect("空对象也应可解析");
         assert_eq!(None, legacy.update_mirror);
+    }
+
+    #[test]
+    fn column_management_view_round_trips_and_survives_layout_migration() {
+        let migrated = migrate_layout_settings(serde_json::json!({
+            "home_connection_layout": "navigation",
+            "app_layout": "home_navigation",
+            "connection_management_view": "column"
+        }))
+        .expect("迁移失败");
+        assert_eq!(migrated["connection_management_view"], "column");
+
+        let settings: AppSettings = serde_json::from_value(migrated).expect("解析失败");
+        assert_eq!(
+            ConnectionManagementView::Column,
+            settings.connection_management_view
+        );
+        assert_eq!(AppLayout::HomeNavigation, settings.app_layout);
+        assert_eq!(
+            HomeConnectionLayout::Navigation,
+            settings.home_connection_layout
+        );
+        assert_eq!(
+            "column",
+            serde_json::to_value(&settings).expect("序列化失败")["connection_management_view"]
+        );
+        assert_eq!(
+            ConnectionManagementView::Card,
+            ConnectionManagementView::default()
+        );
     }
 
     #[test]

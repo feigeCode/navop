@@ -1,5 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::connection_sort::{connection_name_cmp, lru_sort_key, manual_order_name_cmp};
+use one_core::settings::ConnectionSortOrder;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkspaceNodeInput {
     pub id: i64,
@@ -78,6 +81,38 @@ impl Default for TreeSectionOptions {
             show_groups_header: true,
             show_unassigned_header: true,
             unassigned_expanded: true,
+        }
+    }
+}
+
+pub(crate) fn sort_connection_tree_inputs(
+    connections: &mut [ConnectionNodeInput],
+    order: ConnectionSortOrder,
+) {
+    match order {
+        ConnectionSortOrder::Natural => {
+            connections.sort_by(|left, right| connection_name_cmp(&left.name, &right.name));
+        }
+        ConnectionSortOrder::Lru => {
+            connections.sort_by(|left, right| {
+                lru_sort_key(
+                    right.last_used_at,
+                    right.updated_at,
+                    right.created_at,
+                    Some(right.id),
+                )
+                .cmp(&lru_sort_key(
+                    left.last_used_at,
+                    left.updated_at,
+                    left.created_at,
+                    Some(left.id),
+                ))
+            });
+        }
+        ConnectionSortOrder::Manual => {
+            connections.sort_by(|left, right| {
+                manual_order_name_cmp(left.sort_order, &left.name, right.sort_order, &right.name)
+            });
         }
     }
 }

@@ -458,7 +458,7 @@ impl LocalPtyBackend {
         let performance_metrics = event_proxy.performance_metrics();
         let stopped = Arc::new(AtomicBool::new(false));
         let shutdown_requested = Arc::new(AtomicBool::new(false));
-        let child_exit_reported = event_proxy.child_exit_reported_handle();
+
         #[cfg(target_os = "windows")]
         let pty = crate::windows_conpty::spawn(&pty_options, window_size)?;
         #[cfg(not(target_os = "windows"))]
@@ -473,6 +473,7 @@ impl LocalPtyBackend {
         );
         let event_loop = EventLoop::new(term, event_proxy.clone(), pty, true, false)?;
         let event_loop_sender = event_loop.channel();
+        let child_exit_reported = event_proxy.begin_local_session();
 
         // 设置 PtyWrite 回写通道，使 DA 等终端响应能写回 PTY
         event_proxy.set_write_back(PtyWriteBack::Local(command_tx.clone()));
@@ -790,6 +791,13 @@ enum GpuiEventPolicy {
     PlaybackSafe,
 }
 
+// Each monitor keeps its own completion flag across restarts of the shared grid.
+#[derive(Default)]
+struct LocalExit {
+    code: Option<i32>,
+    reported: Arc<AtomicBool>,
+}
+
 #[derive(Clone)]
 pub struct GpuiEventProxy {
     event_tx: UnboundedSender<TerminalEvent>,
@@ -800,8 +808,7 @@ pub struct GpuiEventProxy {
     window_size: Arc<Mutex<WindowSize>>,
     /// Wakeup 去重标记：true 表示完整事件链路中已有尚未被 GPUI 消费的 Wakeup
     wakeup_pending: Arc<AtomicBool>,
-    /// 是否已上报过子进程退出；用于把“子进程退出”与“后端异常停止”区分开
-    child_exit_reported: Arc<AtomicBool>,
+    local_exit: Arc<Mutex<LocalExit>>,
     metrics: Arc<TerminalPerformanceMetrics>,
 }
 
@@ -840,7 +847,7 @@ impl GpuiEventProxy {
                 cell_height: 18,
             })),
             wakeup_pending: Arc::new(AtomicBool::new(false)),
-            child_exit_reported: Arc::new(AtomicBool::new(false)),
+            local_exit: Default::default(),
             metrics,
         }
     }
@@ -887,8 +894,10 @@ impl GpuiEventProxy {
     ///
     /// 本地 PTY 后端用它区分正常结束（子进程退出、主动关闭）与异常停止，
     /// 避免子进程正常退出后又补发一次后端停止。
-    fn child_exit_reported_handle(&self) -> Arc<AtomicBool> {
-        self.child_exit_reported.clone()
+    fn begin_local_session(&self) -> Arc<AtomicBool> {
+        let mut exit = self.local_exit.lock().unwrap();
+        *exit = LocalExit::default();
+        exit.reported.clone()
     }
 
     fn current_window_size(&self) -> WindowSize {
@@ -969,12 +978,20 @@ impl EventListener for GpuiEventProxy {
             AlacTermEvent::Bell => TerminalEvent::Bell,
             AlacTermEvent::ClipboardStore(ty, data) => TerminalEvent::ClipboardStore(ty, data),
             AlacTermEvent::ClipboardLoad(ty, _) => TerminalEvent::ClipboardLoad(ty),
+            AlacTermEvent::ChildExit(status) => {
+                // Alacritty drains the remaining PTY output before emitting Exit.
+                self.local_exit.lock().unwrap().code = status.code();
+                return;
+            }
             AlacTermEvent::Exit => {
-                // 子进程退出是正常结束：记录后，后端读取线程随之结束时不再补发
-                // `BackendStopped`，以免把退出码覆盖成“无退出码”的哨兵值。
-                self.child_exit_reported.store(true, Ordering::Release);
+                let mut exit = self.local_exit.lock().unwrap();
+                if exit.reported.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let code = exit.code.take();
+                drop(exit);
                 self.disconnect_local_backend();
-                TerminalEvent::ChildExit(0)
+                code.map_or(TerminalEvent::BackendStopped, TerminalEvent::ChildExit)
             }
             _ => return,
         };
@@ -1331,7 +1348,9 @@ mod tests {
         assert!(matches!(got[0], TerminalEvent::Wakeup));
         assert!(matches!(got[1], TerminalEvent::TitleChanged(ref t) if t == "shell"));
         assert!(matches!(got[2], TerminalEvent::Bell));
-        assert!(matches!(got[3], TerminalEvent::ChildExit(0)));
+        assert!(matches!(got[3], TerminalEvent::BackendStopped));
+        proxy.send_event(AlacTermEvent::Exit);
+        assert!(rx.try_recv().is_err(), "report each exit only once");
     }
 
     #[test]

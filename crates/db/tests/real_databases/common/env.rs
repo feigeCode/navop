@@ -39,6 +39,28 @@ pub fn mssql_config() -> Option<DbConnectionConfig> {
     Some(config)
 }
 
+pub fn oracle_config() -> Option<DbConnectionConfig> {
+    let password = std::env::var("ONETCLI_TEST_ORACLE_PASSWORD").ok()?;
+    let mut config = base_config(
+        "navop-real-oracle",
+        DatabaseType::Oracle,
+        env_or("ONETCLI_TEST_ORACLE_HOST", "127.0.0.1"),
+        env_port("ONETCLI_TEST_ORACLE_PORT", 1521),
+        env_or("ONETCLI_TEST_ORACLE_USER", "system"),
+        password,
+    );
+    match std::env::var("ONETCLI_TEST_ORACLE_SID")
+        .ok()
+        .filter(|sid| !sid.is_empty())
+    {
+        Some(sid) => config.sid = Some(sid),
+        None => {
+            config.service_name = Some(env_or("ONETCLI_TEST_ORACLE_SERVICE_NAME", "FREEPDB1"));
+        }
+    }
+    Some(config)
+}
+
 pub fn optional_database(config: &DbConnectionConfig, fallback: &str) -> DbConnectionConfig {
     let mut config = config.clone();
     if config.database.as_deref().unwrap_or("").is_empty() {

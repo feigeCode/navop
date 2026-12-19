@@ -1214,6 +1214,26 @@ Home:
     en: Global Navigation
     zh-CN: 全局导航
     zh-HK: 全局導覽
+  column_view:
+    en: Column view
+    zh-CN: 分栏视图
+    zh-HK: 分欄視圖
+  column_preview_title:
+    en: Connection preview
+    zh-CN: 连接预览
+    zh-HK: 連線預覽
+  column_preview_empty:
+    en: Select a connection to preview.
+    zh-CN: 选择连接以预览。
+    zh-HK: 選擇連線以預覽。
+  column_open_hint:
+    en: Double-click a connection to open it.
+    zh-CN: 双击连接即可打开。
+    zh-HK: 雙擊連線即可開啟。
+  column_empty_group:
+    en: This group is empty.
+    zh-CN: 此分组为空。
+    zh-HK: 此分組為空。
   search_results:
     en: Search Results
     zh-CN: 搜索结果
