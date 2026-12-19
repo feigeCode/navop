@@ -25,7 +25,7 @@ mod rows;
 mod selection;
 mod state;
 mod tree;
-mod tree_model;
+pub(crate) mod tree_model;
 mod workspace_context_menu;
 
 pub(crate) use connection_context_menu::build_connection_context_menu;

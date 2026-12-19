@@ -5,8 +5,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     Anchor, AnyElement, App, AppContext, AsyncApp, ClipboardItem, Context, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyBinding, ParentElement,
-    Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity,
-    Window, actions, div, px,
+    Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    WeakEntity, Window, actions, div, px,
 };
 use gpui_component::{
     ActiveTheme, Icon, InteractiveElementExt, Sizable, Size, WindowExt,
@@ -84,7 +84,7 @@ pub(crate) const GLOBAL_NAV_TREE_WIDTH: Pixels = px(248.0);
 // HomePage Entity - 管理 home 页面的所有状态
 
 /// 连接列表布局模式
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionLayout {
     /// 卡片网格视图
     Card,
@@ -92,6 +92,8 @@ pub enum ConnectionLayout {
     List,
     /// 分组树视图（复用常驻侧栏连接树）
     Tree,
+    /// 类似访达的 Miller Columns 分栏视图。
+    Column,
     /// 全局导航视图：左侧连接树，右侧主页功能入口。
     Navigation,
 }
@@ -102,6 +104,7 @@ impl From<ConnectionManagementView> for ConnectionLayout {
             ConnectionManagementView::Card => Self::Card,
             ConnectionManagementView::List => Self::List,
             ConnectionManagementView::Tree => Self::Tree,
+            ConnectionManagementView::Column => Self::Column,
         }
     }
 }
@@ -112,6 +115,7 @@ impl From<ConnectionLayout> for ConnectionManagementView {
             ConnectionLayout::Card | ConnectionLayout::Navigation => Self::Card,
             ConnectionLayout::List => Self::List,
             ConnectionLayout::Tree => Self::Tree,
+            ConnectionLayout::Column => Self::Column,
         }
     }
 }
@@ -123,17 +127,6 @@ impl From<HomeConnectionLayout> for ConnectionLayout {
             HomeConnectionLayout::List => Self::List,
             HomeConnectionLayout::Tree => Self::Tree,
             HomeConnectionLayout::Navigation => Self::Navigation,
-        }
-    }
-}
-
-impl From<ConnectionLayout> for HomeConnectionLayout {
-    fn from(layout: ConnectionLayout) -> Self {
-        match layout {
-            ConnectionLayout::Card => Self::Card,
-            ConnectionLayout::List => Self::List,
-            ConnectionLayout::Tree => Self::Tree,
-            ConnectionLayout::Navigation => Self::Navigation,
         }
     }
 }
@@ -206,6 +199,9 @@ pub struct HomePage {
     /// 连接类型筛选条的动态布局状态（可见类型数量按容器宽度实测决定）。
     connection_type_filter: connection_type_filter_bar::ConnectionTypeFilterBar,
     connection_layout: ConnectionLayout,
+    pub(crate) column_path: column_model::ColumnPath,
+    column_scroll_handle: ScrollHandle,
+    pending_column_reveal: Option<usize>,
     /// 全局导航布局中，主页与完整连接管理页共用同一份数据与标签状态。
     pub(crate) navigation_connection_manager_open: bool,
     search_placeholder: SharedString,
@@ -290,6 +286,12 @@ mod auth;
 mod batch_bar;
 mod batch_connection_actions;
 mod cloud_sync;
+mod column_group_rows;
+mod column_hierarchy;
+mod column_model;
+mod column_preview;
+mod column_rows;
+mod column_view;
 mod connection_actions;
 mod connection_badge;
 mod connection_card;

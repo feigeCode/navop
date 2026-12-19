@@ -27,18 +27,16 @@ const RECENT_ROW_FALLBACK: usize = 4;
 impl HomePage {
     pub(crate) fn set_connection_layout(
         &mut self,
-        layout: HomeConnectionLayout,
+        view: ConnectionManagementView,
         cx: &mut Context<Self>,
     ) {
-        let view = match layout {
-            HomeConnectionLayout::Card => ConnectionManagementView::Card,
-            HomeConnectionLayout::List => ConnectionManagementView::List,
-            HomeConnectionLayout::Tree => ConnectionManagementView::Tree,
-            HomeConnectionLayout::Navigation => ConnectionManagementView::Card,
-        };
-        self.connection_layout = view.into();
+        let next = ConnectionLayout::from(view);
+        self.pending_column_reveal = None;
+        if next == ConnectionLayout::Column && self.connection_layout != next {
+            self.sync_column_path_to_selection();
+        }
+        self.connection_layout = next;
 
-        self.navigation_connection_manager_open = false;
         self.sync_sidebar_home_embedded(cx);
         #[cfg(feature = "shell")]
         if self.connection_layout == ConnectionLayout::List {
@@ -103,7 +101,7 @@ impl HomePage {
     }
 
     pub(super) fn render_navigation_home_content(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -620,10 +618,13 @@ impl HomePage {
     }
 
     fn render_navigation_connection_manager(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.connection_layout == ConnectionLayout::Column {
+            return self.render_navigation_column_view(window, cx);
+        }
         let query = self.search_query.read(cx).trim().to_lowercase();
         let groups = self.home_groups(&query, cx);
         let count: usize = groups
@@ -632,48 +633,11 @@ impl HomePage {
             .sum();
         let right_width = window.bounds().size.width - GLOBAL_NAV_TREE_WIDTH;
         let (_, card_width) = grid::card_grid_metrics(right_width, window.rem_size());
-        let mut body = v_flex().w_full().min_w_0().gap_5().child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .debug_selector(|| "home-navigation-manager-back".to_owned())
-                        .child(
-                            IconButton::new(
-                                "home-navigation-manager-back",
-                                Icon::new(IconName::ArrowLeft).with_size(IconSize::Small),
-                            )
-                            .ghost()
-                            .tooltip(t!("Home.back_to_home"))
-                            .on_click(cx.listener(|home, _, _, cx| {
-                                home.navigation_connection_manager_open = false;
-                                cx.notify();
-                                if let Some(app) = cx
-                                    .try_global::<crate::navop_app::GlobalNavopApp>()
-                                    .map(|global| global.app.clone())
-                                {
-                                    app.update(cx, |_, cx| cx.notify());
-                                }
-                            })),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(t!("Home.manage_all_connections").to_string()),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(t!("Home.connection_count", count = count).to_string()),
-                )
-                .child(self.render_connection_type_filter_bar(window, cx))
-                .children(self.render_group_filter_chip(cx)),
-        );
+        let mut body = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_5()
+            .child(self.render_navigation_connection_manager_heading(count, window, cx));
         if count == 0 {
             body = body.child(self.render_empty_home(cx));
         } else {
@@ -698,6 +662,55 @@ impl HomePage {
             .overflow_y_scroll()
             .p_5()
             .child(body)
+            .into_any_element()
+    }
+
+    pub(super) fn render_navigation_connection_manager_heading(
+        &self,
+        count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .debug_selector(|| "home-navigation-manager-back".to_owned())
+                    .child(
+                        IconButton::new(
+                            "home-navigation-manager-back",
+                            Icon::new(IconName::ArrowLeft).with_size(IconSize::Small),
+                        )
+                        .ghost()
+                        .tooltip(t!("Home.back_to_home"))
+                        .on_click(cx.listener(|home, _, _, cx| {
+                            home.navigation_connection_manager_open = false;
+                            cx.notify();
+                            if let Some(app) = cx
+                                .try_global::<crate::navop_app::GlobalNavopApp>()
+                                .map(|global| global.app.clone())
+                            {
+                                app.update(cx, |_, cx| cx.notify());
+                            }
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t!("Home.manage_all_connections").to_string()),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("Home.connection_count", count = count).to_string()),
+            )
+            .child(self.render_connection_type_filter_bar(window, cx))
+            .children(self.render_group_filter_chip(cx))
             .into_any_element()
     }
 
@@ -780,13 +793,16 @@ impl HomePage {
     }
 
     pub(super) fn render_workspace_view(
-        &self,
+        &mut self,
         query: &str,
         selected: Option<i64>,
         layout: ConnectionLayout,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if layout == ConnectionLayout::Column {
+            return self.render_home_column_view(window, cx);
+        }
         // 共享网格几何由内容区统一计算，所有分组使用同一组列边界（redesign §4.1）。
         let (columns, card_width) = match layout {
             ConnectionLayout::Card => grid::card_grid_metrics(
@@ -880,7 +896,7 @@ impl HomePage {
     }
 
     /// Tree 布局的页面标题行：内容区顶部，与树列表共用同一标题、计数与筛选条。
-    fn render_tree_content_heading(
+    pub(super) fn render_tree_content_heading(
         &self,
         count: usize,
         window: &Window,
@@ -1187,6 +1203,8 @@ impl HomePage {
                 ConnectionLayout::List | ConnectionLayout::Tree | ConnectionLayout::Navigation => {
                     self.render_connection_list_item(conn, selected, index, recent, cx)
                 }
+                // Column 在两个连接管理入口提前接管；此分支只用于保持穷尽匹配。
+                ConnectionLayout::Column => gpui::Empty.into_any_element(),
                 // 固定共享列宽：单项组与末行不拉宽（redesign §4.1）。
                 ConnectionLayout::Card => div()
                     .w(card_width)
@@ -1224,7 +1242,7 @@ pub(super) fn keep_group_row(id: Option<i64>, has_connections: bool, filtered: b
 }
 
 /// 分组头数量徽标（demo：11px、muted、--hover 底、圆角 8px、tabular-nums）。
-fn render_group_count_badge(count: usize, cx: &App) -> AnyElement {
+pub(super) fn render_group_count_badge(count: usize, cx: &App) -> AnyElement {
     div()
         .px_1p5()
         .py_0p5()

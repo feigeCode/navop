@@ -15,6 +15,28 @@ use std::path::{Path, PathBuf};
 use serde_yaml::Value;
 
 #[test]
+fn miller_column_keys_have_all_release_locales() {
+    let path = workspace_root().join("crates/navop_app/locales/main.yml");
+    let document: Value = serde_yaml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    for key in [
+        "Home.column_view",
+        "Home.column_preview_title",
+        "Home.column_preview_empty",
+        "Home.column_open_hint",
+        "Home.column_empty_group",
+    ] {
+        let node = yaml_lookup(&document, key).unwrap_or_else(|| panic!("缺少 {key}"));
+        for locale in ["en", "zh-CN", "zh-HK"] {
+            let text = node
+                .get(locale)
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{key} 缺少 {locale}"));
+            assert!(!text.trim().is_empty(), "{key} 的 {locale} 文案为空");
+        }
+    }
+}
+
+#[test]
 fn every_t_key_exists_in_its_crate_locales() {
     let workspace = workspace_root();
     // navop_app 自己就在 `crates/` 下，会被下面的遍历自动收录。

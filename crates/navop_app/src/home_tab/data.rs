@@ -17,6 +17,7 @@ impl HomePage {
                 sort_workspaces(&mut workspaces);
                 _ = this.update(cx, |this, cx| {
                     this.workspaces = workspaces;
+                    this.reconcile_column_path();
                     cx.notify();
                 });
             }
@@ -51,6 +52,7 @@ impl HomePage {
                 Ok((connections, ())) => {
                     _ = this.update(cx, |this, cx| {
                         this.connections = connections;
+                        this.reconcile_column_path();
                         this.prune_connection_selection();
                         #[cfg(feature = "shell")]
                         this.refresh_host_metrics(cx);
