@@ -257,7 +257,9 @@ impl TerminalView {
         }
 
         // 获取光标可见性
-        let cursor_visible = if self.cursor_blink_enabled {
+        let cursor_visible = if is_local && self.terminal.read(cx).child_exited().is_some() {
+            false
+        } else if self.cursor_blink_enabled {
             self.blink_manager.read(cx).visible()
         } else {
             true

@@ -50,6 +50,14 @@ pub(super) fn should_emit_connecting_notice(
     previous == Some(one_core::tab_container::TabConnectionStatus::Disconnected)
 }
 
+pub(super) fn local_exit_notice(state: &ConnectionState) -> String {
+    let ConnectionState::Disconnected { error } = state else {
+        return String::new();
+    };
+    let reason = sanitize_notice_text(error.as_deref().unwrap_or("Local session ended"));
+    format!("\r\n\x1b[0m{reason}\r\n\x1b[2mPress Enter to restart or Ctrl+D to close.\x1b[0m\r\n")
+}
+
 /// Connecting/Disconnected 状态写入终端网格的内联提示文本。
 ///
 /// 终端内联提示固定英文（MobaXterm 风格），不跟随 UI 语言。
@@ -490,6 +498,17 @@ mod tests {
         );
         let mfa = CredentialCapture::for_request(mfa_request(&[true]));
         assert_eq!("Verification code: ", mfa.prompt_line());
+    }
+
+    #[test]
+    fn local_exit_shows_status_and_restart_shortcuts() {
+        let text = super::local_exit_notice(&ConnectionState::Disconnected {
+            error: Some("Process exited with code 123".into()),
+        });
+        assert!(text.contains("123"));
+        assert!(text.contains("Enter to restart"));
+        assert!(text.contains("Ctrl+D to close"));
+        assert!(!text.contains("Connection lost"));
     }
 
     #[test]

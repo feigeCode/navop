@@ -262,6 +262,17 @@ impl TerminalView {
     }
 
     pub fn reconnect(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let terminal = self.terminal.read(cx);
+        if terminal.live_connection_kind() == Some(TerminalConnectionKind::Local) {
+            if !terminal.is_locked()
+                && matches!(terminal.connection_state(), ConnectionState::Disconnected { .. })
+                && terminal.can_reconnect()
+            {
+                self.focus_terminal_after_connect =
+                    self.terminal.update(cx, |terminal, cx| terminal.reconnect(cx));
+            }
+            return;
+        }
         if !self.accepts_live_terminal_input(cx) {
             return;
         }

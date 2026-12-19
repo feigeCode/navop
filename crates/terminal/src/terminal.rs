@@ -1082,14 +1082,16 @@ pub fn resolve_local_working_dir(working_dir: Option<String>) -> Option<PathBuf>
     }
 }
 
-/// 本地会话子进程结束后应进入的连接状态。
-///
-/// 只有「可重启」的本地会话才转入 `Disconnected`(由此显示提示并允许按 Enter 重启);
-/// 普通本地终端保持原有退出语义,返回 `None`。
-fn local_session_end_state(restartable: bool, exit_code: i32) -> Option<ConnectionState> {
-    restartable.then(|| ConnectionState::Disconnected {
-        error: Some(format!("Process exited with code {exit_code}")),
-    })
+/// 普通本地终端与嵌入终端共用退出状态，未知退出码不能当成正常退出。
+fn local_session_end_state(code: Option<i32>) -> ConnectionState {
+    let message = match code {
+        Some(code) if cfg!(windows) && code < 0 => {
+            format!("Process exited with code 0x{:08X}", code as u32)
+        }
+        Some(code) => format!("Process exited with code {code}"),
+        None => "Local terminal stopped (exit code unknown)".to_string(),
+    };
+    ConnectionState::Disconnected { error: Some(message) }
 }
 
 /// 可重启本地会话的启动参数快照。
@@ -1554,7 +1556,7 @@ pub struct Terminal {
     event_tx: Option<UnboundedSender<TerminalEvent>>,
     /// 事件代理（用于设置 PtyWrite 回写通道）
     event_proxy: Option<GpuiEventProxy>,
-    /// 可重启的本地会话(仅嵌入场景启用):子进程退出后可按原参数重新拉起。
+    /// 本地会话启动参数:子进程退出后可按原参数重新拉起。
     local_restart: Option<LocalRestart>,
     /// 连接 ID
     connection_id: Option<i64>,
@@ -2103,28 +2105,17 @@ impl Terminal {
     /// `Connected`；创建失败或超时会落到 `Disconnected{error}`，与原来的失败表现一致
     /// （可重启终端按 Enter 重试）。
     pub fn new_local_or_disconnected(config: LocalConfig, cx: &mut Context<Self>) -> Self {
-        Self::new_local_with_restart(config, false, cx)
+        Self::new_local_restartable_or_disconnected(config, cx)
     }
 
     /// 创建本地终端
     pub fn new_local(config: LocalConfig, cx: &mut Context<Self>) -> Self {
-        Self::new_local_with_restart(config, false, cx)
+        Self::new_local_restartable_or_disconnected(config, cx)
     }
 
-    /// 创建「子进程退出后可按原参数重启」的本地终端。
-    ///
-    /// 仅供嵌入场景(如资源工作台的 terminal 页面)使用:普通本地终端的
-    /// 退出语义保持不变。进程退出后会话进入 `Disconnected`,按 Enter 重启。
+    /// 本地终端保留启动参数，子进程结束后可在同一网格中重启。
     pub fn new_local_restartable_or_disconnected(
         config: LocalConfig,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::new_local_with_restart(config, true, cx)
-    }
-
-    fn new_local_with_restart(
-        config: LocalConfig,
-        restartable: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let (event_tx, event_rx) = unbounded_channel::<TerminalEvent>();
@@ -2159,7 +2150,7 @@ impl Terminal {
             });
         let recording_tap =
             Self::recording_tap_for_runtimes(&recording_runtime, &session_log_runtime);
-        let restart_config = restartable.then(|| config.clone());
+        let restart_config = config.clone();
         let (pty_options, history_shell) = build_local_pty_options(config);
 
         // 事件循环必须先起来：PTY 创建线程拿到后端后就会往里灌输出。
@@ -2216,8 +2207,8 @@ impl Terminal {
             command_record_gate: CommandRecordGate::default(),
             connection_generation: 0,
             connection_kind: TerminalConnectionKind::Local,
-            local_restart: restart_config.map(|config| LocalRestart {
-                config,
+            local_restart: Some(LocalRestart {
+                config: restart_config,
                 event_proxy: event_proxy.clone(),
             }),
             scrollback_lines,
@@ -4116,8 +4107,7 @@ impl Terminal {
                 cx.emit(TerminalModelEvent::Notification(notification));
             }
             TerminalEvent::ChildExit(code) => {
-                self.child_exited = Some(code);
-                self.mark_local_session_ended(code);
+                self.mark_local_session_ended(Some(code));
                 cx.emit(TerminalModelEvent::ChildExit(code));
             }
             TerminalEvent::BackendStopped => {
@@ -4125,9 +4115,7 @@ impl Terminal {
                 // 必须显式结束会话，否则终端会停留在“看起来还在运行”的永久卡死状态，
                 // 用户既看不到错误也无法通过关闭/重连恢复。
                 tracing::warn!("本地终端后端已停止，标记会话结束");
-                self.backend = None;
-                self.child_exited = Some(LOCAL_BACKEND_STOPPED_EXIT_CODE);
-                self.mark_local_session_ended(LOCAL_BACKEND_STOPPED_EXIT_CODE);
+                self.mark_local_session_ended(None);
                 cx.emit(TerminalModelEvent::ChildExit(
                     LOCAL_BACKEND_STOPPED_EXIT_CODE,
                 ));
@@ -5157,11 +5145,13 @@ impl Terminal {
                 || self.local_restart.is_some())
     }
 
-    /// 可重启本地会话的子进程已结束:转入 `Disconnected`,
-    /// 让视图写入提示并允许按 Enter 重启。普通本地会话不受影响。
-    fn mark_local_session_ended(&mut self, exit_code: i32) {
-        if let Some(state) = local_session_end_state(self.local_restart.is_some(), exit_code) {
-            self.connection_state = state;
+    fn mark_local_session_ended(&mut self, code: Option<i32>) {
+        self.child_exited = Some(code.unwrap_or(LOCAL_BACKEND_STOPPED_EXIT_CODE));
+        if self.local_restart.is_some() {
+            if let Some(backend) = self.backend.take() {
+                backend.shutdown();
+            }
+            self.connection_state = local_session_end_state(code);
         }
     }
 
@@ -5475,9 +5465,10 @@ impl Terminal {
             if let Some(backend) = self.backend.take() {
                 backend.shutdown();
             }
-            self.prepare_surface_for_reconnect(false);
+            self.prepare_local_restart();
             self.connection_state = ConnectionState::Connecting;
             self.set_connection_active(false, cx);
+            cx.emit(TerminalModelEvent::Wakeup);
             let generation = self.next_connection_generation();
             self.record_connection_generation_marker(generation);
             let (pty_options, _history_shell) = build_local_pty_options(restart.config);
@@ -5537,6 +5528,17 @@ impl Terminal {
         let mut processor: Processor<StdSyncHandler> = Processor::new();
         processor.advance(term, b"\x1b[2J\x1b[3J\x1b[H");
         term.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+    }
+
+    fn prepare_local_restart(&mut self) {
+        let ended = self.child_exited.is_some();
+        self.prepare_surface_for_reconnect(false);
+        if ended {
+            // ConPTY can clear the visible grid at startup. Save the previous
+            // session in scrollback before the new process writes its first frame.
+            let rows = self.term.lock().screen_lines();
+            self.inject_system_text(&format!("\x1b[0m\x1b[r\x1b[{rows}S\x1b[H\x1b[?25h"));
+        }
     }
 
     fn prepare_surface_for_reconnect(&mut self, reset_screen: bool) {
@@ -7689,19 +7691,71 @@ mod tests {
         assert_eq!(Some("UTF-8"), env_value(&env, "LC_CTYPE"));
     }
 
+    #[cfg(windows)]
     #[test]
-    fn restartable_local_session_disconnects_with_exit_code_when_child_exits() {
-        assert_eq!(
-            Some(ConnectionState::Disconnected {
-                error: Some("Process exited with code 255".to_string()),
-            }),
-            local_session_end_state(true, 255)
-        );
+    fn local_conpty_reports_real_exit_codes_across_restarts() {
+        let (tx, mut rx) = unbounded_channel();
+        let (term, proxy, _, _) = Terminal::create_term(80, 24, 100, tx);
+        for code in [123, 0] {
+            let (options, _) = build_local_pty_options(LocalConfig {
+                shell: Some("cmd.exe".into()),
+                args: vec!["/D".into(), "/Q".into()],
+                ..LocalConfig::default()
+            });
+            let backend = super::LocalPtyBackend::new(term.clone(), proxy.clone(), options)
+                .expect("start Windows ConPTY");
+            backend.write(format!("exit {code}\r").into_bytes());
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match rx.try_recv() {
+                    Ok(TerminalEvent::ChildExit(actual)) => {
+                        assert_eq!(actual, code);
+                        break;
+                    }
+                    Ok(TerminalEvent::BackendStopped) => panic!("lost child exit status"),
+                    _ => {
+                        assert!(std::time::Instant::now() < deadline, "missing child exit");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
-    fn plain_local_session_keeps_its_state_when_child_exits() {
-        assert_eq!(None, local_session_end_state(false, 0));
+    fn local_restart_keeps_history_when_the_next_shell_clears_the_screen() {
+        let mut terminal = test_terminal_with_recording_runtime(
+            RecordingRuntime::new(RecordingRuntimeConfig::default()),
+        );
+        terminal.connection_kind = TerminalConnectionKind::Local;
+        terminal.local_restart = Some(super::LocalRestart {
+            config: LocalConfig::default(),
+            event_proxy: terminal.event_proxy.clone().unwrap(),
+        });
+        terminal.inject_system_text("previous output\r\n");
+        terminal.mark_local_session_ended(Some(123));
+        assert_eq!(terminal.child_exited(), Some(123));
+        assert_eq!(terminal.connection_state(), &local_session_end_state(Some(123)));
+        assert!(terminal.can_reconnect());
+        terminal.prepare_local_restart();
+        terminal.inject_system_text("\x1b[2J\x1b[Hnext shell");
+        let snapshot = terminal.scroll_proxy().recent_text(60);
+        assert!(snapshot.text.contains("previous output"));
+        assert!(snapshot.text.contains("next shell"));
+        assert_eq!(terminal.child_exited(), None);
+    }
+
+    #[test]
+    fn local_sessions_disconnect_on_normal_and_abnormal_exit() {
+        for code in [0, 123] {
+            assert_eq!(
+                local_session_end_state(Some(code)),
+                ConnectionState::Disconnected {
+                    error: Some(format!("Process exited with code {code}")),
+                }
+            );
+        }
+        assert_ne!(local_session_end_state(None), local_session_end_state(Some(0)));
     }
 
     /// 回归守卫：本地 PTY 的 `fork` 只能发生在 `local-pty-spawn` 线程里。
