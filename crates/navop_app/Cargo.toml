@@ -1,6 +1,6 @@
 [package]
 name = "navop_app"
-version = "0.28.2"
+version = "0.29.0-beta.1"
 publish.workspace = true
 edition.workspace = true
 
