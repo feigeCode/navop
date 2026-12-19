@@ -2,7 +2,6 @@
 
 use crate::risk::RiskLevel;
 use llm_connector::types::Tool as LlmTool;
-use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub use tool_runtime::{ToolName, ToolNameAllocator};
