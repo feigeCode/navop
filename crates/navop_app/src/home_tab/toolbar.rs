@@ -156,6 +156,7 @@ impl HomePage {
             ConnectionLayout::Card => IconName::LayoutDashboard,
             ConnectionLayout::List => IconName::Menu,
             ConnectionLayout::Tree => IconName::Network,
+            ConnectionLayout::Column => IconName::Column,
             ConnectionLayout::Navigation => IconName::PanelLeft,
         };
         IconButton::new(
@@ -170,6 +171,7 @@ impl HomePage {
                 (ConnectionLayout::Card, t!("Home.card_view")),
                 (ConnectionLayout::List, t!("Home.list_view")),
                 (ConnectionLayout::Tree, t!("Home.tree_view")),
+                (ConnectionLayout::Column, t!("Home.column_view")),
             ]
             .into_iter()
             .fold(menu, |menu, (layout, label)| {
@@ -178,13 +180,14 @@ impl HomePage {
                     PopupMenuItem::new(label.to_string())
                         .checked(layout == current)
                         .on_click(move |_, _, cx| {
+                            let management_view = ConnectionManagementView::from(layout);
                             if AppSettings::try_update_and_save(cx, |settings| {
-                                settings.connection_management_view = layout.into();
+                                settings.connection_management_view = management_view;
                             })
                             .is_ok()
                             {
                                 view.update(cx, |home, cx| {
-                                    home.set_connection_layout(layout.into(), cx);
+                                    home.set_connection_layout(management_view, cx);
                                 });
                             }
                         }),
