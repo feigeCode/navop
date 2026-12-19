@@ -5,6 +5,11 @@ RemoteFileEditor:
     en: "Edit %{name}"
     zh-CN: "编辑 %{name}"
     zh-HK: "編輯 %{name}"
+  tab:
+    terminal:
+      en: Terminal
+      zh-CN: 终端
+      zh-HK: 終端
   action:
     save:
       en: Save

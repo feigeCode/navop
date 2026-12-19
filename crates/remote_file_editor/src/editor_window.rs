@@ -459,12 +459,15 @@ fn write_markdown_temp_file(tab_id: u64, remote_path: &str, text: &str) -> anyho
 
 #[derive(Clone, Debug)]
 pub enum RemoteFileEditorEvent {
+    /// 文件编辑内容是否可见；嵌入式终端页签激活时为 `false`，文件仍可保持打开。
     VisibilityChanged(bool),
 }
 
 pub struct RemoteFileEditorWindow {
     tabs: Vec<RemoteEditorTab>,
     active_tab: usize,
+    /// 仅嵌入式实例使用：显示终端页签，但保留 `active_tab` 指向的文件及全部编辑状态。
+    terminal_active: bool,
     close_prompt_open: bool,
     pending_close_action: Option<PendingCloseAction>,
     close_window_after_saves: bool,
@@ -493,6 +496,7 @@ impl RemoteFileEditorWindow {
         Self {
             tabs: Vec::new(),
             active_tab: 0,
+            terminal_active: false,
             close_prompt_open: false,
             pending_close_action: None,
             close_window_after_saves: false,
@@ -506,6 +510,21 @@ impl RemoteFileEditorWindow {
         !self.tabs.is_empty()
     }
 
+    pub fn is_terminal_active(&self) -> bool {
+        self.embedded && self.terminal_active
+    }
+
+    fn selected_tab_index(&self) -> usize {
+        if !self.embedded {
+            return self.active_tab;
+        }
+        if self.terminal_active {
+            0
+        } else {
+            self.active_tab + 1
+        }
+    }
+
     /// 嵌入式切换文件：若当前激活标签正是该文件则关闭它（脏文件弹出未保存提示），
     /// 否则打开或聚焦该文件。返回 `true` 表示打开/聚焦，`false` 表示发起了关闭。
     pub fn toggle_file(
@@ -516,16 +535,18 @@ impl RemoteFileEditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self
-            .active_tab()
-            .is_some_and(|tab| tab.remote_path == remote_path && Arc::ptr_eq(&tab.client, &client))
+        if !self.is_terminal_active()
+            && self.active_tab().is_some_and(|tab| {
+                tab.remote_path == remote_path && Arc::ptr_eq(&tab.client, &client)
+            })
         {
             self.request_close_tab(self.active_tab, window, cx);
             return false;
         }
         let was_empty = self.tabs.is_empty();
+        let was_terminal_active = self.is_terminal_active();
         self.open_or_focus_tab(remote_path, client, on_remote_changed, window, cx);
-        if was_empty && !self.tabs.is_empty() {
+        if (was_empty || was_terminal_active) && !self.tabs.is_empty() {
             cx.emit(RemoteFileEditorEvent::VisibilityChanged(true));
         }
         true
@@ -541,6 +562,7 @@ impl RemoteFileEditorWindow {
         let mut this = Self {
             tabs: Vec::new(),
             active_tab: 0,
+            terminal_active: false,
             close_prompt_open: false,
             pending_close_action: None,
             close_window_after_saves: false,
@@ -575,6 +597,7 @@ impl RemoteFileEditorWindow {
             .iter()
             .position(|tab| tab.remote_path == remote_path && Arc::ptr_eq(&tab.client, &client))
             .unwrap_or(self.tabs.len());
+        self.terminal_active = false;
         if active_index == self.tabs.len() {
             let tab_id = self.next_tab_id;
             self.next_tab_id += 1;
@@ -778,7 +801,7 @@ impl RemoteFileEditorWindow {
                     );
                     tab.subscriptions.push(observe);
                     tab.subscriptions.push(saved_sub);
-                    if index == self.active_tab {
+                    if index == self.active_tab && !self.terminal_active {
                         markdown.update(cx, |view, cx| view.focus_active_editor(window, cx));
                     }
                     tab.editor = None;
@@ -820,7 +843,7 @@ impl RemoteFileEditorWindow {
             }),
         );
 
-        if index == self.active_tab {
+        if index == self.active_tab && !self.terminal_active {
             editor.update(cx, |state: &mut EditorState, cx| {
                 state.focus(window, cx);
             });
@@ -1190,6 +1213,7 @@ impl RemoteFileEditorWindow {
     fn finish_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.embedded {
             self.active_tab = 0;
+            self.terminal_active = false;
             cx.emit(RemoteFileEditorEvent::VisibilityChanged(false));
             cx.notify();
             return;
@@ -1205,6 +1229,7 @@ impl RemoteFileEditorWindow {
         }
         self.tabs.clear();
         self.active_tab = 0;
+        self.terminal_active = false;
         self.close_prompt_open = false;
         self.pending_close_action = None;
         self.close_window_after_saves = false;
@@ -1489,6 +1514,9 @@ impl RemoteFileEditorWindow {
     }
 
     fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_terminal_active() {
+            return;
+        }
         if let Some(markdown) = self.active_tab().and_then(|tab| tab.markdown.as_ref()) {
             markdown.update(cx, |view, cx| view.focus_active_editor(window, cx));
             return;
@@ -1516,13 +1544,25 @@ impl RemoteFileEditorWindow {
     }
 
     fn switch_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() || index == self.active_tab {
+        let tab_count = self.tabs.len() + usize::from(self.embedded);
+        if index >= tab_count || index == self.selected_tab_index() {
+            return;
+        }
+        if self.embedded && index == 0 {
+            self.terminal_active = true;
+            cx.emit(RemoteFileEditorEvent::VisibilityChanged(false));
+            cx.notify();
             return;
         }
 
-        self.active_tab = index;
+        let was_terminal_active = self.is_terminal_active();
+        self.active_tab = if self.embedded { index - 1 } else { index };
+        self.terminal_active = false;
         self.update_window_title(window);
         self.focus_editor(window, cx);
+        if was_terminal_active {
+            cx.emit(RemoteFileEditorEvent::VisibilityChanged(true));
+        }
         cx.notify();
     }
 
@@ -1545,7 +1585,7 @@ impl RemoteFileEditorWindow {
         let mut tab_bar = TabBar::new("remote-file-editor-tabs")
             .menu(true)
             .with_size(Size::Small)
-            .selected_index(self.active_tab)
+            .selected_index(self.selected_tab_index())
             .on_click({
                 let view = cx.entity().clone();
                 move |index, window, cx| {
@@ -1555,6 +1595,9 @@ impl RemoteFileEditorWindow {
                 }
             });
 
+        if self.embedded {
+            tab_bar = tab_bar.child(Tab::new().label(t!("RemoteFileEditor.tab.terminal")));
+        }
         for (index, tab) in self.tabs.iter().enumerate() {
             let label = if tab.is_dirty(cx) {
                 format!("* {}", tab.display_name)
@@ -1791,7 +1834,18 @@ impl RemoteFileEditorWindow {
 
 impl Render for RemoteFileEditorWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.is_terminal_active() {
+            return v_flex()
+                .debug_selector(|| "remote-file-editor-terminal-tabs".to_string())
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .child(self.render_tabs(cx))
+                .into_any_element();
+        }
+
         v_flex()
+            .debug_selector(|| "remote-file-editor-content".to_string())
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -1811,6 +1865,7 @@ impl Render for RemoteFileEditorWindow {
                     .child(self.render_body(window, cx)),
             )
             .child(self.render_status_bar(cx))
+            .into_any_element()
     }
 }
 
@@ -1837,6 +1892,10 @@ fn format_size(size: usize) -> String {
 #[cfg(test)]
 #[path = "editor_window_reuse_tests.rs"]
 mod reuse_tests;
+
+#[cfg(test)]
+#[path = "editor_window_embedded_tests.rs"]
+mod embedded_tests;
 
 #[cfg(test)]
 mod tests {

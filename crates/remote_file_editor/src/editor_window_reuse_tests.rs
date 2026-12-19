@@ -38,15 +38,16 @@ no_io_client! {
     realpath(_path: &str) -> String;
 }
 
-fn client() -> SharedRemoteFileClient {
+pub(super) fn client() -> SharedRemoteFileClient {
     Arc::new(tokio::sync::Mutex::new(Box::new(NoIoClient)))
 }
 
-fn empty_editor() -> RemoteFileEditorWindow {
+pub(super) fn empty_editor() -> RemoteFileEditorWindow {
     diagnostics::record_editor_view_created();
     RemoteFileEditorWindow {
         tabs: Vec::new(),
         active_tab: 0,
+        terminal_active: false,
         close_prompt_open: false,
         pending_close_action: None,
         close_window_after_saves: false,
@@ -57,11 +58,19 @@ fn empty_editor() -> RemoteFileEditorWindow {
 }
 
 fn add_tab(view: &mut RemoteFileEditorWindow, client: SharedRemoteFileClient) -> u64 {
+    add_named_tab(view, "/same/path.txt", client)
+}
+
+pub(super) fn add_named_tab(
+    view: &mut RemoteFileEditorWindow,
+    remote_path: &str,
+    client: SharedRemoteFileClient,
+) -> u64 {
     let id = view.next_tab_id;
     view.next_tab_id += 1;
     view.tabs.push(RemoteEditorTab::new(
         id,
-        "/same/path.txt".into(),
+        remote_path.into(),
         client,
         RemoteMutationCallback::new(|_| panic!("stale save notified the remote browser")),
     ));
