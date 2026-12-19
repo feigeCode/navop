@@ -6,6 +6,8 @@ pub mod find;
 pub(crate) mod loading;
 #[cfg(test)]
 mod resize_handle_tests;
+#[cfg(test)]
+mod row_selection_tests;
 pub mod selection;
 mod state;
 pub mod tsv;
