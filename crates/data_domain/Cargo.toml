@@ -24,6 +24,7 @@ navop_runtime = { path = "../navop_runtime", default-features = false, features 
 mongodb_view.workspace = true
 mongodb-runtime.workspace = true
 runtime_database.workspace = true
+runtime_mongo.workspace = true
 runtime_redis.workspace = true
 one-core.workspace = true
 one-ui.workspace = true

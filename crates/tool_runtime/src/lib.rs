@@ -8,6 +8,7 @@ pub mod permission;
 pub mod registry;
 pub mod resource;
 pub mod result;
+mod tool_name;
 
 pub use access::*;
 pub use audit::*;
@@ -19,3 +20,4 @@ pub use permission::*;
 pub use registry::*;
 pub use resource::*;
 pub use result::*;
+pub use tool_name::{ToolName, ToolNameAllocator};

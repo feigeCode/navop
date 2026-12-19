@@ -55,7 +55,7 @@ async fn eof_does_not_hide_exit_status() {
         ChannelEvent::ExitStatus(7),
         ChannelEvent::Close,
     ]);
-    let output = collect(&mut channel, "test", 6)
+    let output = collect(&mut channel, "test", 6, None)
         .await
         .unwrap()
         .structured_content;
@@ -67,9 +67,9 @@ async fn eof_does_not_hide_exit_status() {
 #[tokio::test]
 async fn missing_exit_status_and_oversized_output_fail() {
     let mut channel = Channel::default();
-    assert!(collect(&mut channel, "test", 2).await.is_err());
+    assert!(collect(&mut channel, "test", 2, None).await.is_err());
     channel
         .events
         .extend([ChannelEvent::Data(vec![0; 3]), ChannelEvent::ExitStatus(0)]);
-    assert!(collect(&mut channel, "test", 2).await.is_err());
+    assert!(collect(&mut channel, "test", 2, None).await.is_err());
 }

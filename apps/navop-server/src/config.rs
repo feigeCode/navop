@@ -10,6 +10,8 @@ pub struct Config {
     pub permissions: Permissions,
     pub limits: Limits,
     pub transfer_dir: Option<PathBuf>,
+    pub http: Http,
+    pub driver_catalog: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -17,6 +19,7 @@ pub struct Config {
 pub struct Tools {
     pub database: bool,
     pub redis: bool,
+    pub mongo: bool,
     pub sftp: bool,
     pub ssh: bool,
 }
@@ -26,6 +29,7 @@ impl Default for Tools {
         Self {
             database: true,
             redis: true,
+            mongo: false,
             sftp: true,
             ssh: false,
         }
@@ -64,6 +68,13 @@ impl Default for Limits {
             max_concurrent_requests: 8,
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Http {
+    pub bind: Option<std::net::IpAddr>,
+    pub token_file: Option<PathBuf>,
 }
 
 impl Config {

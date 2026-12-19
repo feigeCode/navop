@@ -2214,8 +2214,27 @@ version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
 dependencies = [
+ "percent-encoding",
  "time",
  "version_check",
+]
+
+[[package]]
+name = "cookie_store"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b2c103cf610ec6cae3da84a766285b42fd16aad564758459e6ecf128c75206"
+dependencies = [
+ "cookie",
+ "document-features",
+ "idna",
+ "indexmap 2.14.2",
+ "log",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "time",
+ "url",
 ]
 
 [[package]]
@@ -3040,6 +3059,7 @@ dependencies = [
  "public_mcp",
  "redis_view",
  "runtime_database",
+ "runtime_mongo",
  "runtime_redis",
  "serde_json",
  "tool_runtime",
@@ -8182,6 +8202,7 @@ dependencies = [
  "one-core",
  "one-ui",
  "percent-encoding",
+ "runtime_mongo",
  "rust-i18n",
  "serde_json",
  "thiserror 2.0.21",
@@ -8381,12 +8402,18 @@ version = "0.28.1"
 dependencies = [
  "anyhow",
  "db",
+ "extension-host",
  "flate2",
  "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "navop_runtime",
  "one-core",
  "public_mcp",
  "rmcp",
+ "runtime_mongo",
  "runtime_ssh",
  "serde",
  "serde_json",
@@ -8397,7 +8424,10 @@ dependencies = [
  "tokio-util",
  "toml 0.8.23",
  "tool_runtime",
+ "tower",
  "tracing-subscriber",
+ "ureq",
+ "uuid",
  "zeroize",
 ]
 
@@ -8502,6 +8532,7 @@ dependencies = [
  "one-core",
  "runtime_core",
  "runtime_database",
+ "runtime_mongo",
  "runtime_redis",
  "runtime_sftp",
  "rusqlite",
@@ -12042,18 +12073,27 @@ checksum = "1d1f571c72940a19d9532fe52dbea8bc9912bf1d766c2970bb824056b86f3f59"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "futures",
+ "http",
+ "http-body",
+ "http-body-util",
  "pastey 0.2.3",
  "pin-project-lite",
+ "rand 0.10.3",
  "rmcp-macros",
  "schemars 1.2.2",
  "serde",
  "serde_json",
+ "sse-stream",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tokio-util",
+ "tower-service",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -12197,6 +12237,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "runtime_mongo"
+version = "0.1.0"
+dependencies = [
+ "bson",
+ "mongodb-runtime",
+ "one-core",
+ "percent-encoding",
+ "public_mcp",
+ "rust-i18n",
+ "serde_json",
+ "tool_runtime",
+ "url",
+]
+
+[[package]]
 name = "runtime_redis"
 version = "0.1.0"
 dependencies = [
@@ -12237,6 +12292,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "one-core",
+ "public_mcp",
  "serde",
  "serde_json",
  "ssh",
@@ -13734,6 +13790,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sse-stream"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3962b63f038885f15bce2c6e02c0e7925c072f1ac86bb60fd44c5c6b762fb72"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http-body",
+ "http-body-util",
+ "pin-project-lite",
+]
+
+[[package]]
 name = "ssh"
 version = "0.15.2"
 dependencies = [
@@ -14733,6 +14802,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-stream"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
 name = "tokio-tungstenite"
 version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -15387,12 +15467,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a7ac20be9b7726e0bbdbf974c059676d9acb1cd414961f570a4e8231cacd7fc"
 dependencies = [
  "base64 0.23.1",
+ "cookie_store",
  "flate2",
  "log",
  "percent-encoding",
  "rustls 0.23.45",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "ureq-proto",
  "utf8-zero",
  "webpki-roots 1.0.9",

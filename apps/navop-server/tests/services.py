@@ -30,7 +30,10 @@ class LocalSSH(asyncssh.SSHServer):
 
 async def respond(process):
     # No shell: only a fixed test operation is handled.
-    if process.command == 'fixture' and await process.stdin.read() == '':
+    if process.command == 'wait':
+        process.stdout.write('ready')
+        await process.wait_closed()
+    elif process.command == 'fixture' and await process.stdin.read() == '':
         process.stdout.write('stdout-729')
         process.stderr.write('stderr-729')
         process.exit(7)
@@ -77,6 +80,44 @@ def check_redis(client):
     assert 'test:729' in str(call(client, 'redis_keys', 'cache', db=1, pattern='test:*'))
 
 
+def job(client, op, cid, **args):
+    response = client.tool('ssh_command_' + op, command_id=cid, **args)
+    assert 'error' not in response and not response['result'].get('isError'), response
+    return response['result']['structuredContent']
+
+
+def wait_status(client, cid, status):
+    for _ in range(150):
+        result = job(client, 'poll', cid)
+        if result['status'] == status:
+            return result
+        time.sleep(0.03)
+    raise AssertionError(result)
+
+
+def check_background(client):
+    def launch(command, timeout_ms=5000):
+        return call(client, 'ssh_exec', 'remote', command=command, mode='background',
+                    timeout_ms=timeout_ms)['command_id']
+    cid = launch('fixture')
+    assert wait_status(client, cid, 'exited')['exit_code'] == 7
+    page = job(client, 'output', cid, limit_bytes=3)
+    assert page['stdout'] == 'std' and page['truncated']
+    rest = job(client, 'output', cid, stdout_offset=page['next_stdout_offset'])
+    assert rest['stdout'] == 'out-729' and rest['stderr'] == 'stderr-729'
+    cid = launch('wait')
+    for _ in range(100):
+        if job(client, 'output', cid)['stdout'] == 'ready':
+            break
+        time.sleep(0.03)
+    else:
+        raise AssertionError('no live output')
+    job(client, 'cancel', cid)
+    wait_status(client, cid, 'cancelled')
+    wait_status(client, launch('wait', 300), 'timed_out')
+    assert 'error' in client.tool('ssh_command_poll', command_id='unknown')
+
+
 def check_ssh(client, staging):
     assert call(client, 'connections_test', 'remote')['ok']
     result = call(client, 'ssh_exec', 'remote', command='fixture', timeout_ms=5000)
@@ -118,6 +159,7 @@ def exercise(binary, root, ssh_port):
             assert PASSWORD not in str(call(client, 'connections_show', 'remote'))
             check_redis(client)
             check_ssh(client, staging)
+            check_background(client)
         finally:
             client.close()
 

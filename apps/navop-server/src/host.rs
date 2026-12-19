@@ -28,6 +28,10 @@ pub fn registry(
     repo: Arc<ConnectionRepository>,
     config: Arc<Config>,
 ) -> Result<PublicMcpToolRegistry> {
+    let ssh = config
+        .tools
+        .ssh
+        .then(|| runtime_ssh::Jobs::new(config.limits.max_concurrent_requests));
     let mut tools = vec![connections::saved_connection_registry(repo.clone())];
     if config.tools.database {
         tools.push(database_tools::database_tool_registry(repo.clone()));
@@ -35,18 +39,27 @@ pub fn registry(
     if config.tools.redis {
         tools.push(redis_tools::redis_tool_registry(repo.clone()));
     }
+    if config.tools.mongo {
+        tools.push(runtime_mongo::registry(repo.clone()));
+    }
     if config.tools.sftp {
         tools.push(sftp_tools::staged_file_registry(repo.clone()));
     }
-    if config.tools.ssh {
-        tools.push(runtime_ssh::registry(
+    if let Some(jobs) = &ssh {
+        tools.push(runtime_ssh::registry_with_limits_and_jobs(
             repo.clone(),
-            config.limits.max_output_bytes,
+            (
+                config.limits.max_output_bytes,
+                config.limits.max_concurrent_requests,
+                Duration::from_secs(config.limits.timeout_seconds),
+            ),
+            jobs.clone(),
         ));
     }
     let guard = Arc::new(Guard {
         repo: repo.clone(),
         config: config.clone(),
+        ssh: ssh.clone(),
     });
     let tools = ToolRegistry::merge(tools)?.with_access_guard(guard);
     let pool_config = config.clone();
@@ -94,6 +107,9 @@ fn capabilities(connection: &StoredConnection, config: &Config) -> Option<(Kind,
             };
             Some((kind, vec![Cap::DatabaseQuery, Cap::DatabaseExecute]))
         }
+        ConnectionType::MongoDB if tools.mongo => {
+            Some((Kind::Mongo, vec![Cap::Query, Cap::Execute]))
+        }
         ConnectionType::Redis if tools.redis => Some((Kind::Redis, vec![Cap::Query, Cap::Execute])),
         ConnectionType::SshSftp if tools.sftp || tools.ssh => {
             let mut caps = Vec::new();
@@ -112,18 +128,50 @@ fn capabilities(connection: &StoredConnection, config: &Config) -> Option<(Kind,
 struct Guard {
     repo: Arc<ConnectionRepository>,
     config: Arc<Config>,
+    ssh: Option<runtime_ssh::Jobs>,
 }
 
 impl ToolAccessGuard for Guard {
     fn authorize(&self, tool: &RuntimeToolDescriptor, input: &Value) -> Result<(), ToolError> {
         let name = tool.id.as_str();
-        if name == "connections.list" {
+        if name.starts_with("ssh.command.") {
+            let id = input["command_id"]
+                .as_str()
+                .ok_or_else(|| ToolError::Failed {
+                    message: "missing command_id".into(),
+                })?;
+            let owner = self
+                .ssh
+                .as_ref()
+                .and_then(|jobs| jobs.connection_id(id))
+                .ok_or_else(|| ToolError::Failed {
+                    message: "unknown command".into(),
+                })?;
+            let level = self
+                .repo
+                .ai_access_level(owner)
+                .map_err(|_| ToolError::Failed {
+                    message: "permission denied".into(),
+                })?;
+            if level == AiAccessLevel::Denied {
+                return Err(ToolError::Failed {
+                    message: "permission denied".into(),
+                });
+            }
+            return Ok(());
+        }
+        if matches!(name, "connections.list" | "mongo.list_connections") {
             return Ok(());
         }
         let denied = || ToolError::Failed {
             message: "permission denied by server or connection policy".into(),
         };
-        let id = input["connection"]
+        let field = if name.starts_with("mongo.") {
+            "connection_id"
+        } else {
+            "connection"
+        };
+        let id = input[field]
             .as_str()
             .and_then(|s| s.parse().ok())
             .ok_or_else(denied)?;

@@ -5,7 +5,7 @@ use super::{
     terminal_write_command_tool_registry, terminal_write_keys_tool_registry,
 };
 use crate::registry::PublicMcpRegistry;
-use agent_runtime::tools::{ToolName, ToolNameAllocator};
+use tool_runtime::{ToolName, ToolNameAllocator};
 use rmcp::{
     ErrorData as McpError,
     model::{CallToolResult, JsonObject, Tool},

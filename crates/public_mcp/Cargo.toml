@@ -4,7 +4,7 @@ version = "0.15.2"
 edition = "2021"
 
 [dependencies]
-agent_runtime = { workspace = true }
+agent_runtime = { workspace = true, optional = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
@@ -20,7 +20,17 @@ tool_runtime = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 
+[features]
+# Desktop/ACP keeps this default; headless servers can disable it.
+default = ["agent-runtime"]
+agent-runtime = ["dep:agent_runtime"]
+
+[[test]]
+name = "agent_runtime_adapter"
+required-features = ["agent-runtime"]
+
 [dev-dependencies]
+agent_runtime = { workspace = true }
 futures = { workspace = true }
 tempfile = "3"
 

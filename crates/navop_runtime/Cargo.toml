@@ -11,6 +11,7 @@ one-core = { path = "../core", default-features = false }
 runtime_core = { workspace = true }
 runtime_database = { workspace = true, optional = true }
 runtime_redis = { workspace = true, optional = true }
+runtime_mongo = { workspace = true, optional = true }
 runtime_sftp = { workspace = true, optional = true }
 serde_json = { workspace = true }
 tool_runtime = { workspace = true }
@@ -19,6 +20,7 @@ tool_runtime = { workspace = true }
 default = ["database", "redis", "sftp"]
 database = ["dep:db", "dep:runtime_database"]
 redis = ["dep:runtime_redis"]
+mongo = ["dep:runtime_mongo"]
 sftp = ["dep:runtime_sftp"]
 builtin-duckdb = ["database", "db/builtin-duckdb"]
 

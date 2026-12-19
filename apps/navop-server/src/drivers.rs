@@ -1,24 +1,23 @@
 use anyhow::{Context, Result, ensure};
-use db::ipc::{
-    IpcDriverManifest, IpcDriverRegistry, client::JsonRpcClient, registry::default_driver_dir,
-};
+mod catalog;
+pub mod remote;
+use catalog::Package;
+use db::ipc::registry::default_driver_dir;
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek},
     path::{Component, Path},
-    time::Duration,
 };
 
-const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
+pub const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
 const MAX_EXPANDED: u64 = 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8192;
 const MAX_MANIFEST: u64 = 4 * 1024 * 1024;
 
 pub fn list() -> Result<()> {
-    let registry = IpcDriverRegistry::load_from_dir(&default_driver_dir())?;
-    for driver in registry.drivers_for_api("database") {
+    for driver in catalog::scan(&default_driver_dir())?.0 {
         println!("{}", driver.id);
     }
     Ok(())
@@ -47,8 +46,7 @@ pub fn install(file: &str, expected: Option<&str>) -> Result<()> {
         archive.rewind()?;
     }
     extract(archive, stage.path())?;
-    let driver = IpcDriverRegistry::load_driver_from_dir(stage.path())?
-        .context("expected driver.json at the root or inside one directory")?;
+    let driver = Package::load(&catalog::manifest_dir(stage.path())?)?;
     validate(&driver)?;
     ensure!(
         !root.is_symlink(),
@@ -63,9 +61,13 @@ pub fn install(file: &str, expected: Option<&str>) -> Result<()> {
     lock.try_lock()
         .context("another driver installation is running")?;
     let target = root.join(&driver.id);
-    let registry = IpcDriverRegistry::load_from_dir(&root)?;
     ensure!(
-        registry.find(&driver.id).is_none() && !target.try_exists()? && !target.is_symlink(),
+        !catalog::scan(&root)?
+            .0
+            .iter()
+            .any(|other| other.id == driver.id)
+            && !target.try_exists()?
+            && !target.is_symlink(),
         "driver {} already installed",
         driver.id
     );
@@ -130,8 +132,7 @@ fn relative(path: &Path) -> bool {
         .all(|part| matches!(part, Component::CurDir | Component::Normal(_)))
 }
 
-fn validate(driver: &IpcDriverManifest) -> Result<()> {
-    ensure!(driver.api == "database", "expected database API");
+fn validate(driver: &Package) -> Result<()> {
     ensure!(
         !driver.id.starts_with('.')
             && driver
@@ -142,14 +143,13 @@ fn validate(driver: &IpcDriverManifest) -> Result<()> {
     );
     ensure!(
         driver
-            .entry
             .working_dir
             .as_deref()
             .is_none_or(|dir| relative(Path::new(dir))),
         "invalid driver working directory"
     );
     let cwd = driver
-        .command_working_dir()
+        .cwd
         .canonicalize()
         .context("missing working directory")?;
     let root = driver.manifest_dir.canonicalize()?;
@@ -157,7 +157,7 @@ fn validate(driver: &IpcDriverManifest) -> Result<()> {
         cwd.is_dir() && cwd.starts_with(&root),
         "invalid driver working directory"
     );
-    let program = driver.current_platform_command();
+    let program = &driver.command;
     ensure!(
         relative(Path::new(program)) && program.contains(std::path::is_separator),
         "expected a packaged executable such as ./driver"
@@ -183,28 +183,18 @@ fn validate(driver: &IpcDriverManifest) -> Result<()> {
 
 pub async fn doctor(probe: Option<&str>) -> Result<()> {
     let root = default_driver_dir();
-    let report = IpcDriverRegistry::load_from_dir_with_report(&root)?;
+    let (drivers, mut issues) = catalog::scan(&root)?;
     if let Some(id) = probe {
-        let matches = report
-            .registry
-            .drivers()
-            .iter()
-            .filter(|d| d.id == id)
-            .collect::<Vec<_>>();
+        let matches = drivers.iter().filter(|d| d.id == id).collect::<Vec<_>>();
         ensure!(
             matches.len() == 1,
             "expected one installed driver named {id}"
         );
-        validate(matches[0])?;
-        return tokio::time::timeout(Duration::from_secs(30), handshake(matches[0])).await?;
+        return matches[0].probe().await;
     }
     println!("Driver directory: {}", root.display());
-    let mut issues = report.skipped.len();
-    for skipped in report.skipped {
-        eprintln!("{}: {}", skipped.dir.display(), skipped.error);
-    }
     let mut seen = std::collections::HashSet::new();
-    for driver in report.registry.drivers() {
+    for driver in &drivers {
         if !seen.insert(&driver.id) {
             issues += 1;
             eprintln!("duplicate driver ID: {}", driver.id);
@@ -218,29 +208,5 @@ pub async fn doctor(probe: Option<&str>) -> Result<()> {
         }
     }
     ensure!(issues == 0, "{issues} driver issue(s)");
-    Ok(())
-}
-
-async fn handshake(driver: &IpcDriverManifest) -> Result<()> {
-    let client = JsonRpcClient::start(driver).await?;
-    let session = client.session().clone();
-    client.shutdown().await;
-    ensure!(
-        session
-            .api_used
-            .iter()
-            .any(|(api, version)| api == "database" && version == "1.0"),
-        "driver did not negotiate database 1.0"
-    );
-    ensure!(
-        session.drivers_ready.is_empty() || session.drivers_ready.contains(&driver.id),
-        "driver did not report ready"
-    );
-    println!(
-        "OK {} IPC {} ({} methods)",
-        driver.id,
-        session.extension_version,
-        session.methods.len()
-    );
     Ok(())
 }

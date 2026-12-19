@@ -106,7 +106,14 @@ pub(super) async fn test_connection(
         .resolve_runtime_connection(&connection)
         .map_err(input::tool_error)?;
     match connection.connection_type {
-        ConnectionType::Database => test_database_connection(&connection, resolved, workspace_repo).await,
+        ConnectionType::Database => {
+            test_database_connection(&connection, resolved, workspace_repo).await
+        }
+        #[cfg(feature = "mongo")]
+        ConnectionType::MongoDB => {
+            let result = runtime_mongo::test_connection(&resolved).await;
+            probe_result(&connection, workspace_repo, result)
+        }
         #[cfg(feature = "redis")]
         ConnectionType::Redis => {
             let params = resolved.to_redis_params().map_err(input::tool_error)?;
@@ -120,12 +127,18 @@ pub(super) async fn test_connection(
             probe_result(&connection, workspace_repo, result)
         }
         _ => Ok(ToolResult::structured(test_failure(
-            &connection, workspace_repo, "unsupported_kind", "connection type does not support testing",
+            &connection,
+            workspace_repo,
+            "unsupported_kind",
+            "connection type does not support testing",
         )?)),
     }
 }
 
-#[cfg(all(feature = "database", any(feature = "redis", feature = "sftp")))]
+#[cfg(all(
+    feature = "database",
+    any(feature = "redis", feature = "sftp", feature = "mongo")
+))]
 fn probe_result(
     connection: &StoredConnection,
     workspaces: Option<&Arc<WorkspaceRepository>>,
@@ -137,7 +150,12 @@ fn probe_result(
             "kind": build::mcp_kind(connection.connection_type),
             "connection": summarize(connection, workspaces, false)?
         }),
-        Err(error) => test_failure(connection, workspaces, classify_db_error(&error.to_string()), "connection test failed")?,
+        Err(error) => test_failure(
+            connection,
+            workspaces,
+            classify_db_error(&error.to_string()),
+            "connection test failed",
+        )?,
     };
     Ok(ToolResult::structured(value))
 }

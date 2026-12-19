@@ -73,9 +73,34 @@ def check(binary, root):
         assert 'ipc-row-729' in str(result), result
     finally:
         client.close()
+    check_mongo(run, archive, root, source, binary, env)
     (root / 'config/extensions/database_drivers/probe/probe').chmod(0o600)
     run('driver', 'doctor', success=False)
     print('Driver archive, validation, IPC handshake, MCP connection and cursor query passed')
+
+
+def check_mongo(run, archive, root, source, binary, env):
+    package(archive, {**MANIFEST, 'id': 'mongodb-modern', 'api': 'mongodb', 'capabilities': [],
+                     'methods': ['conn/open', 'conn/close', 'mongodb/find', 'mongodb/command', 'shutdown']})
+    run('driver', 'install', archive)
+    assert 'mongodb-modern' in run('driver', 'doctor', '--probe', 'mongodb-modern')
+    source.write_text(json.dumps({'kind': 'mongodb', 'values': {'name': 'docs', 'host': 'localhost'}}))
+    run('connections', 'import', source)
+    (root / 'config/server.toml').write_text('[tools]\nmongo=true\n[permissions]\nmode="allowlist"\nallow=["connections.test"]\n')
+    client = Client(binary, env)
+    try:
+        names = [t['name'] for t in client.call('tools/list', {})['result']['tools']]
+        assert len([n for n in names if n.startswith('mongo_')]) == 18
+        args = {'target': 'docs', 'database': 'example', 'collection': 'items'}
+        assert client.tool('connections_test', target='docs')['result']['structuredContent']['ok']
+        result = client.tool('mongo_find', **args)['result']['structuredContent']
+        assert result['documents'] == [{'n': 729}], result
+        assert client.tool('mongo_count', **args)['result']['structuredContent']['count'] == 3
+        for name, payload in [('mongo_insert', {'document': {}}), ('mongo_aggregate', {'pipeline': [{'$out': 'other'}]})]:
+            response = client.tool(name, **args, **payload)
+            assert 'error' in response or response['result']['isError'], response
+    finally:
+        client.close()
 
 
 if __name__ == '__main__':

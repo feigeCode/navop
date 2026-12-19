@@ -52,6 +52,12 @@ def test(binary, root):
     source.write_text(json.dumps({'kind': 'database', 'database_type': 'SQLite',
                                   'values': {'name': 'demo', 'host': str(db)}}))
     subprocess.run([binary, 'connections', 'import', source], env=env, check=True)
+    cli = subprocess.run([binary, 'db', 'query', '--target', 'demo', '--sql', 'select id from sample'],
+                         env=env, capture_output=True, text=True, check=True)
+    assert '729' in str(json.loads(cli.stdout)['structuredContent'])
+    denied_cli = subprocess.run([binary, 'db', 'exec', '--target', 'demo', '--sql', 'delete from sample'],
+                                env=env, capture_output=True, text=True)
+    assert denied_cli.returncode and json.loads(denied_cli.stdout)['isError']
     stored_key = root / 'state/key_storage'
     stored_key.write_bytes(b'keep-desktop-key')
     driver = root / 'config/extensions/database_drivers/demo'
