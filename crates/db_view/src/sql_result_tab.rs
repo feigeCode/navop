@@ -22,6 +22,7 @@ use gpui_component::{
     v_flex,
 };
 use one_assets::IconName;
+use one_core::tab_container::TabContainer;
 use one_ui::edit_table::Column;
 use smol::Timer;
 use tracing::log::error;
@@ -263,6 +264,7 @@ pub struct SqlResultTabContainer {
     execution_cancellation: Arc<Mutex<Option<CancellationToken>>>,
     /// 执行代次，用于阻止已取消任务覆盖后续查询状态
     execution_generation: Arc<AtomicU64>,
+    pub(crate) tab_container: Option<Entity<TabContainer>>,
 }
 
 impl SqlResultTabContainer {
@@ -301,6 +303,7 @@ impl SqlResultTabContainer {
             timer_stop_flag,
             execution_cancellation,
             execution_generation,
+            tab_container: None,
         }
     }
 }
@@ -771,7 +774,12 @@ impl SqlResultTabContainer {
                                 plan,
                             )
                             .await;
-                        emit_invalidation_events(cx, notifier.as_ref(), &request.connection_id, scopes);
+                        emit_invalidation_events(
+                            cx,
+                            notifier.as_ref(),
+                            &request.connection_id,
+                            scopes,
+                        );
                     }
                     SessionSchemaInvalidation::Deferred(pending) => {
                         pending.lock().merge(plan);
@@ -953,6 +961,9 @@ impl SqlResultTabContainer {
                 }
 
                 let data_grid = cx.new(|cx| DataGrid::new(config, None, _window, cx));
+                data_grid.update(cx, |grid, _| {
+                    grid.tab_container = self.tab_container.clone()
+                });
                 let content = cx.new(|cx| CellPreviewHost::new(data_grid.clone(), _window, cx));
 
                 let columns = query_result

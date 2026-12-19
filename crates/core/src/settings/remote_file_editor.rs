@@ -8,6 +8,17 @@ pub enum RemoteFileOpenMode {
     External,
 }
 
+/// 内置文件编辑器的展示方式：嵌入终端标签页（全屏覆盖终端）或独立浮窗。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltInEditorPresentation {
+    /// 嵌入当前终端标签页中心区域（全屏覆盖终端，再点一次文件可关闭）。
+    #[default]
+    Embedded,
+    /// 在独立浮窗中打开编辑器。
+    FloatingWindow,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteFileEditorOverride {
     pub editor_key: String,
@@ -22,6 +33,9 @@ pub struct RemoteFileEditorUserSettings {
     pub max_file_size_mib: u32,
     #[serde(default)]
     pub open_mode: RemoteFileOpenMode,
+    /// 内置编辑器展示方式（嵌入终端全屏 / 独立浮窗），统一作用于终端侧栏的本地与远程文件。
+    #[serde(default)]
+    pub built_in_presentation: BuiltInEditorPresentation,
     #[serde(default)]
     pub default_external_editor: Option<String>,
     #[serde(default = "default_auto_upload_external_changes")]
@@ -37,6 +51,7 @@ impl Default for RemoteFileEditorUserSettings {
         Self {
             max_file_size_mib: default_max_file_size_mib(),
             open_mode: RemoteFileOpenMode::BuiltIn,
+            built_in_presentation: BuiltInEditorPresentation::Embedded,
             default_external_editor: None,
             auto_upload_external_changes: true,
             check_remote_modified_before_upload: true,

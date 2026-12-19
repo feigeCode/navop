@@ -29,9 +29,11 @@ mod tests {
                 jump_server: None,
                 proxy: None,
             }),
+            telnet: None,
             port_forwarding: None,
             quick_command: None,
             workspace: None,
+            keybinding: None,
             password_status: PasswordImportStatus::Unsupported,
             warnings: Vec::new(),
         };
@@ -62,9 +64,11 @@ mod tests {
                 extra_params: BTreeMap::new(),
             }),
             ssh: None,
+            telnet: None,
             port_forwarding: None,
             quick_command: None,
             workspace: None,
+            keybinding: None,
             password_status: PasswordImportStatus::Unsupported,
             warnings: Vec::new(),
         };

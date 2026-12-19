@@ -9,6 +9,7 @@ use one_core::gpui_tokio::Tokio;
 use one_core::storage::ActiveConnections;
 use rust_i18n::t;
 use sftp::{RemoteFileClient, RusshSftpClient, SftpClient, SharedRemoteFileClient};
+use ssh::SshSessionManager;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -97,21 +98,51 @@ impl SftpView {
             return;
         }
         let generation = self.next_left_connection_generation();
-        let Some(endpoint) = self.left_remote.as_mut() else {
+        self.clear_sftp_mfa_for_left();
+        let Some((connection_id, connection, mut config, ftp_config, initial_directory)) =
+            self.left_remote.as_ref().map(|endpoint| {
+                (
+                    endpoint.connection.id,
+                    endpoint.connection.clone(),
+                    endpoint.config.clone(),
+                    endpoint.remote_file_ftp.clone(),
+                    endpoint.sftp_initial_directory.clone(),
+                )
+            })
+        else {
             return;
         };
-        endpoint.state = LeftRemoteConnectionState::Connecting;
-        endpoint.loading = false;
-        let config = endpoint.config.clone();
-        let ftp_config = endpoint.remote_file_ftp.clone();
-        let initial_directory = endpoint.sftp_initial_directory.clone();
-        let connection_id = endpoint.connection.id;
+        if let Some(connection_id) = connection_id {
+            config.keyboard_interactive_responder = self
+                .sftp_mfa_responder_for(
+                    &connection,
+                    &config,
+                    ftp_config.is_some(),
+                    crate::mfa::SftpMfaTarget::Left {
+                        connection_id,
+                        generation,
+                    },
+                )
+                .map(|responder| Arc::new(responder) as Arc<dyn ssh::KeyboardInteractiveResponder>);
+        }
+        if let Some(endpoint) = self.left_remote.as_mut() {
+            endpoint.config = config.clone();
+            endpoint.state = LeftRemoteConnectionState::Connecting;
+            endpoint.loading = false;
+        }
+        let is_scp = crate::ssh_config::remote_file_is_scp(&connection);
         let window_handle = self.window_handle.clone();
         let task = Tokio::spawn(cx, async move {
-            let mut client: Box<dyn RemoteFileClient> = match ftp_config {
-                Some(ftp_config) => Box::new(FtpClient::connect(ftp_config).await?),
-                None => Box::new(RusshSftpClient::connect(config).await?),
-            };
+            let (mut client, sftp_fallback_reason): (Box<dyn RemoteFileClient>, Option<String>) =
+                match ftp_config {
+                    Some(ftp_config) => (Box::new(FtpClient::connect(ftp_config).await?), None),
+                    None if is_scp => {
+                        sftp_transfer::connect_scp_session(SshSessionManager::new(config))
+                            .await?
+                            .into_parts()
+                    }
+                    None => (Box::new(RusshSftpClient::connect(config).await?), None),
+                };
             // 优先使用配置的初始目录，解析失败时回退到服务器登录目录
             let path = match initial_directory {
                 Some(dir) => match client.realpath(&dir).await.ok() {
@@ -131,12 +162,23 @@ impl SftpView {
                     .await
                     .unwrap_or_else(|_| ".".to_string()),
             };
-            Ok::<_, anyhow::Error>((client, path))
+            Ok::<_, anyhow::Error>((client, path, sftp_fallback_reason))
         });
 
         cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| match task.await {
-                Ok(Ok((client, path))) => {
+                Ok(Ok((client, path, sftp_fallback_reason))) => {
+                    if let Some(reason) = sftp_fallback_reason {
+                        let _ = cx.update_window(window_handle, |_, window, cx| {
+                            window.push_notification(
+                                Notification::warning(
+                                    t!("Connection.scp_fallback_to_sftp", reason = reason)
+                                        .to_string(),
+                                ),
+                                cx,
+                            );
+                        });
+                    }
                     let client: SharedRemoteFileClient = Arc::new(Mutex::new(client));
                     let installed = this.update(cx, |this, cx| {
                         if this.close_state.is_closing()
@@ -425,6 +467,7 @@ impl SftpView {
     ) -> Option<SharedRemoteFileClient> {
         self.left_connection_generation.advance();
         self.left_credential_inputs = None;
+        self.clear_sftp_mfa_for_left();
         let mut endpoint = self.left_remote.take()?;
         self.set_left_connection_active_for(endpoint.connection.id, false, cx);
         endpoint.client.take()

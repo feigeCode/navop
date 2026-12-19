@@ -1,3 +1,4 @@
+mod credential_prompt;
 pub mod encoding;
 pub(crate) mod exec_capture;
 pub(crate) mod exec_supervisor;
@@ -13,6 +14,7 @@ mod selection_text;
 pub mod serial_backend;
 mod serial_ingress;
 mod session_logging;
+mod session_password;
 pub mod shell_integration;
 pub mod ssh_backend;
 mod ssh_expect;
@@ -23,7 +25,10 @@ pub mod telnet_backend;
 mod telnet_expect;
 mod telnet_ingress;
 pub mod terminal;
+pub mod tmux;
 pub mod types;
+#[cfg(target_os = "windows")]
+mod windows_conpty;
 #[cfg(any(test, target_os = "windows"))]
 mod windows_environment;
 #[cfg(any(test, target_os = "windows"))]
@@ -32,13 +37,14 @@ mod workspace_source;
 mod wsl_distributions;
 pub mod zmodem;
 
+pub use credential_prompt::normalize_controlled_credential_prompt;
 pub use exec_supervisor::TerminalExecError;
 pub use line_timeline::{LineTimelineSample, SharedLineTimeline};
 pub use local_shell::{
     local_config_from_custom_profile, local_config_from_settings,
     local_config_from_settings_with_profile,
 };
-pub use osc::ReportedWorkingDir;
+pub use osc::{ReportedWorkingDir, TerminalNotification};
 pub use performance_metrics::{
     TERMINAL_PERFORMANCE_METRICS_ENV, TerminalActivity, TerminalInputMetricSource,
     TerminalPerformanceMetrics, TerminalPerformanceSnapshot, TerminalPerformanceWindow,

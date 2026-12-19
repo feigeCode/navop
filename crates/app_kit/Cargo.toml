@@ -1,0 +1,78 @@
+[package]
+name = "app_kit"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+# 由主产品转发：启用 GitHub Releases 作为更新源（历史行为），独立产品默认只用自建 feed。
+github-updates = []
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+domain_api.workspace = true
+flate2 = "1"
+futures.workspace = true
+gpui-component.workspace = true
+gpui.workspace = true
+image.workspace = true
+mcp_host.workspace = true
+one-assets.workspace = true
+one-core.workspace = true
+public_mcp.workspace = true
+rusqlite.workspace = true
+rust-i18n.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+smol.workspace = true
+tar = "0.4"
+tokio = { workspace = true, features = ["io-util", "net"] }
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile = "3"
+
+# 系统托盘：macOS/Windows 用原生后端，Linux 只启用 ksni（freedesktop StatusNotifierItem），
+# 避免把 GTK 事件循环和 libappindicator/libxdo 带进 Linux 构建。
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+tray-icon = { version = "0.25", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.25", default-features = false, features = ["ksni"] }
+x11rb = "0.13"
+# 系统通知：freedesktop 通知走 D-Bus，notify-rust 的 `z`（zbus）特性是默认后端。
+notify-rust = "4.18"
+
+# 系统通知：macOS 走 notify-rust 的 `preview-macos-un` 后端，即现代
+# `UNUserNotificationCenter` 通道（需要系统授权，并且能在应用前台时弹 banner）。
+# 默认的 NSUserNotification 后端已被 macOS 废弃，而且当同一个 bundle id 曾被
+# 现代客户端注册过时，usernoted 会直接拒绝 legacy 连接（`You can't mix modern
+# clients with legacy clients`），表现为通知静默丢失。
+[target.'cfg(target_os = "macos")'.dependencies]
+notify-rust = { version = "4.18", default-features = false, features = ["preview-macos-un"] }
+# `jms://` 等 URL scheme 的默认处理程序只能通过 LaunchServices 的 C API 读写，
+# 没有命令行等价物（`lsregister -f` 只是登记 bundle，不指定默认处理器）。
+core-foundation = "0.10"
+# 读取 `UNAuthorizationStatus`，用于在设置页区分「未授权 / 已拒绝」，给用户可见提示。
+mac-usernotifications = "0.3"
+
+# Windows 单实例、桌面通知与自更新安装：沿用全量产品的实现（tokio 异步 I/O、zip 解包、Shell / WinRT Toast 通知）。
+[target.'cfg(target_os = "windows")'.dependencies]
+tokio = { workspace = true, features = ["io-util", "net"] }
+windows = { version = "0.62", features = [
+    "Data_Xml_Dom",
+    "Foundation",
+    "UI_Notifications",
+    "Win32_Foundation",
+    "Win32_Security_Credentials",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

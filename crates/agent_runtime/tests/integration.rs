@@ -748,7 +748,7 @@ async fn interrupt_cancels_turn_while_model_stream_is_starting() {
 
 #[tokio::test]
 async fn agent_uses_update_plan_checklist() {
-    // 模型先调用 update_plan 维护清单,再给出最终回答。
+    // 模型通过 update_plan 维护清单，实际完成后将全部步骤收束为 completed。
     let runtime = build_runtime(
         vec![
             ModelResponse::tool_call(function_tool_call(
@@ -762,7 +762,18 @@ async fn agent_uses_update_plan_checklist() {
                 })
                 .to_string(),
             )),
-            ModelResponse::text("已开始排查。"),
+            ModelResponse::tool_call(function_tool_call(
+                "c_plan_completed",
+                "update_plan",
+                json!({
+                    "plan": [
+                        {"step": "查看连接数", "status": "completed"},
+                        {"step": "分析慢查询", "status": "completed"}
+                    ]
+                })
+                .to_string(),
+            )),
+            ModelResponse::text("排查完成。"),
         ],
         ToolRegistry::new(),
     );
@@ -786,7 +797,7 @@ async fn agent_uses_update_plan_checklist() {
         .expect("update_plan 应产生 PlanUpdated");
     assert_eq!(plan.steps.len(), 2);
     assert_eq!(plan.steps[0].status, StepStatus::Completed);
-    assert_eq!(plan.steps[1].status, StepStatus::Running);
+    assert_eq!(plan.steps[1].status, StepStatus::Completed);
 }
 
 #[tokio::test]
@@ -954,6 +965,181 @@ async fn agent_delegate_task_allows_read_only_subagent_tools() {
 }
 
 #[tokio::test]
+async fn internal_continuation_is_recorded_without_fake_user_event() {
+    let runtime = build_runtime(
+        vec![ModelResponse::text("仅记录内部指令")],
+        ToolRegistry::new(),
+    );
+    let session = runtime.create_session(ResourceContext::new());
+    let mut rx = runtime.subscribe();
+
+    session.record_system_message("内部调度：继续原计划");
+
+    assert!(
+        session.history_snapshot().items().iter().any(
+            |item| matches!(item, HistoryItem::System(text) if text == "内部调度：继续原计划")
+        )
+    );
+    assert!(rx.try_recv().is_err(), "内部调度不得发送用户消息事件");
+}
+
+#[tokio::test]
+async fn unfinished_plan_continues_after_premature_text_response() {
+    // 模拟截图中的失败模式：模型只预告下一步却没发工具调用，此时不能结束任务。
+    let model = Arc::new(MockModelClient::new([
+        ModelResponse::tool_call(function_tool_call(
+            "call-plan",
+            "update_plan",
+            json!({
+                "plan": [
+                    {"step": "先记录计划", "status": "completed"},
+                    {"step": "再执行 echo", "status": "pending"}
+                ]
+            })
+            .to_string(),
+        )),
+        ModelResponse::text("接下来执行 echo"),
+        ModelResponse::tool_call(function_tool_call(
+            "call-echo",
+            "echo",
+            json!({"text": "实际执行"}).to_string(),
+        )),
+        ModelResponse::tool_call(function_tool_call(
+            "call-complete",
+            "update_plan",
+            json!({
+                "plan": [
+                    {"step": "先记录计划", "status": "completed"},
+                    {"step": "再执行 echo", "status": "completed"}
+                ]
+            })
+            .to_string(),
+        )),
+        ModelResponse::text("两步任务已完成"),
+    ]));
+    let runtime = Runtime::new(RuntimeServices::new(
+        model.clone(),
+        Arc::new(ToolRouter::new(
+            ToolRegistry::new().with_tool(Arc::new(EchoTool)),
+        )),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+
+    let outcome = runtime
+        .run_turn_blocking(session.id(), "完成两步任务".into(), TaskKind::Agent)
+        .await
+        .expect("run agent turn");
+
+    assert!(
+        matches!(&outcome, TaskOutcome::Completed { answer } if answer.as_deref() == Some("两步任务已完成")),
+        "应返回真实工具执行后的最终答复: {outcome:?}"
+    );
+    assert_eq!(
+        model.request_count(),
+        5,
+        "未完成计划时应继续采样，并在真实执行和计划收尾后结束"
+    );
+    let requests = model.received_requests();
+    let continuation = requests[2]
+        .messages
+        .iter()
+        .find(|message| {
+            message.role == Role::User && message.content_as_text().contains("自动继续")
+        })
+        .expect("续跑请求应携带内部继续指令");
+    let continuation = continuation.content_as_text();
+    assert!(continuation.contains("再执行 echo"));
+    assert!(continuation.contains("必须直接调用工具"));
+    assert!(
+        !requests[0]
+            .messages
+            .iter()
+            .any(|message| { message.content_as_text().contains("自动继续") })
+    );
+}
+
+#[tokio::test]
+async fn stalled_plan_continuation_is_bounded_and_reports_incomplete() {
+    let model = Arc::new(MockModelClient::new([
+        ModelResponse::tool_call(function_tool_call(
+            "call-plan-stalled",
+            "update_plan",
+            json!({
+                "plan": [{"step": "尚未实际执行", "status": "in_progress"}]
+            })
+            .to_string(),
+        )),
+        ModelResponse::text("接下来执行"),
+        ModelResponse::text("接下来再执行"),
+        ModelResponse::text("还需要执行"),
+    ]));
+    let runtime = Runtime::new(RuntimeServices::new(
+        model.clone(),
+        Arc::new(ToolRouter::new(ToolRegistry::new())),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+
+    let outcome = runtime
+        .run_turn_blocking(session.id(), "执行一步任务".into(), TaskKind::Agent)
+        .await
+        .expect("bounded agent turn");
+
+    let TaskOutcome::Completed { answer } = outcome else {
+        panic!("连续空转应诚实结束，不应无限续跑");
+    };
+    let answer = answer.expect("incomplete answer");
+    assert!(answer.contains("计划仍未完成"));
+    assert!(answer.contains("尚未实际执行"));
+    assert_eq!(model.request_count(), 4, "最多自动续跑两次");
+    assert_eq!(
+        session
+            .history_snapshot()
+            .items()
+            .iter()
+            .filter(|item| {
+                matches!(item, HistoryItem::System(text) if text.contains("运行时自动继续"))
+            })
+            .count(),
+        2,
+        "自动续跑只进入内部上下文，不伪造用户消息"
+    );
+    assert!(
+        session.history_snapshot().items().iter().any(|item| {
+            matches!(item, HistoryItem::Assistant(text) if text.contains("计划仍未完成"))
+        }),
+        "暂停说明必须落入助手消息，才能实时展示并在恢复会话后保留"
+    );
+}
+
+#[tokio::test]
+async fn completed_plan_allows_final_text_without_extra_request() {
+    let model = Arc::new(MockModelClient::new([
+        ModelResponse::tool_call(function_tool_call(
+            "call-plan-completed",
+            "update_plan",
+            json!({
+                "plan": [{"step": "已完成检查", "status": "completed"}]
+            })
+            .to_string(),
+        )),
+        ModelResponse::text("检查完成"),
+    ]));
+    let runtime = Runtime::new(RuntimeServices::new(
+        model.clone(),
+        Arc::new(ToolRouter::new(ToolRegistry::new())),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+
+    let outcome = runtime
+        .run_turn_blocking(session.id(), "给出检查结论".into(), TaskKind::Agent)
+        .await
+        .expect("run agent turn");
+
+    assert!(matches!(outcome, TaskOutcome::Completed { .. }));
+    assert_eq!(model.request_count(), 2, "完成计划后的总结不应触发续跑");
+}
+
+#[tokio::test]
 async fn current_plan_is_included_in_next_turn_prompt() {
     let model = Arc::new(MockModelClient::new([
         ModelResponse::tool_call(function_tool_call(
@@ -969,7 +1155,12 @@ async fn current_plan_is_included_in_next_turn_prompt() {
             .to_string(),
         )),
         ModelResponse::text("计划已记录。"),
-        ModelResponse::text("继续做晚饭。"),
+        ModelResponse::text("接下来做晚饭。"),
+        ModelResponse::text("还需要打游戏。"),
+        ModelResponse::text("请继续做饭。"),
+        ModelResponse::text("请继续。"),
+        ModelResponse::text("请继续。"),
+        ModelResponse::text("下一轮继续执行。"),
     ]));
     let runtime = Runtime::new(RuntimeServices::new(
         model.clone(),
@@ -987,8 +1178,12 @@ async fn current_plan_is_included_in_next_turn_prompt() {
         .expect("run follow-up turn");
 
     let requests = model.received_requests();
-    assert_eq!(3, requests.len());
-    let system = requests[2].messages[0].content_as_text();
+    assert_eq!(
+        7,
+        requests.len(),
+        "两轮各自的空转都有界，且不会吃掉用户输入"
+    );
+    let system = requests[6].messages[0].content_as_text();
     assert!(system.contains("<plan_context>"));
     assert!(system.contains("安排今天晚上"));
     assert!(system.contains("写作业"));
@@ -1636,6 +1831,17 @@ async fn agent_retries_after_unknown_pseudo_tool_call() {
             })
             .to_string(),
         )),
+        ModelResponse::tool_call(function_tool_call(
+            "c_plan_completed",
+            "update_plan",
+            json!({
+                "plan": [
+                    {"step": "改用 update_plan 记录计划", "status": "completed"},
+                    {"step": "给出结论", "status": "completed"}
+                ]
+            })
+            .to_string(),
+        )),
         ModelResponse::text("已纠正工具调用。"),
     ]));
     let runtime = Runtime::new(RuntimeServices::new(
@@ -1653,7 +1859,11 @@ async fn agent_retries_after_unknown_pseudo_tool_call() {
         .expect("run agent turn");
 
     assert!(matches!(outcome, TaskOutcome::Completed { .. }));
-    assert_eq!(3, model.request_count(), "伪工具调用应反馈给模型并重试");
+    assert_eq!(
+        4,
+        model.request_count(),
+        "伪工具调用应反馈给模型并重试，计划完成后正常收尾"
+    );
     let events = drain_events(&mut rx);
     assert!(events.iter().any(|event| {
         matches!(
@@ -1668,6 +1878,100 @@ async fn agent_retries_after_unknown_pseudo_tool_call() {
             .any(|event| matches!(event, RuntimeEvent::PlanUpdated { .. })),
         "模型重试后应能使用真实 update_plan"
     );
+}
+
+#[tokio::test]
+async fn agent_reports_empty_function_name_as_provider_protocol_error() {
+    let model = Arc::new(MockModelClient::new([ModelResponse::tool_call(
+        function_tool_call("c_empty", "", "{}"),
+    )]));
+    let runtime = Runtime::new(RuntimeServices::new(
+        model.clone(),
+        Arc::new(ToolRouter::new(
+            ToolRegistry::new().with_tool(Arc::new(EchoTool)),
+        )),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+
+    let outcome = runtime
+        .run_turn_blocking(session.id(), "查询连接".into(), TaskKind::Agent)
+        .await
+        .expect("run agent turn");
+
+    assert!(
+        matches!(
+            outcome,
+            TaskOutcome::Failed { reason }
+                if reason.contains("<empty>") && reason.contains("protocol error")
+        ),
+        "空 function name 必须明确报告 Provider 协议错误"
+    );
+    assert_eq!(1, model.request_count(), "协议错误不应被重复回喂");
+}
+
+#[tokio::test]
+async fn unavailable_tool_preserves_raw_invalid_function_name() {
+    let model = Arc::new(MockModelClient::new([
+        ModelResponse::tool_call(function_tool_call("c_invalid", "___", "{}")),
+        ModelResponse::text("已改用可用工具。"),
+    ]));
+    let runtime = Runtime::new(RuntimeServices::new(
+        model.clone(),
+        Arc::new(ToolRouter::new(
+            ToolRegistry::new().with_tool(Arc::new(EchoTool)),
+        )),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+    let mut rx = runtime.subscribe();
+
+    let outcome = runtime
+        .run_turn_blocking(session.id(), "查询连接".into(), TaskKind::Agent)
+        .await
+        .expect("run agent turn");
+
+    assert!(matches!(outcome, TaskOutcome::Completed { .. }));
+    let events = drain_events(&mut rx);
+    assert!(events.iter().any(|event| {
+        matches!(
+            event,
+            RuntimeEvent::ObservationAdded { observation, .. }
+                if !observation.success
+                    && observation.tool_name.as_str() == "invalid_tool_name"
+                    && observation.summary.contains("`___`")
+                    && !observation.summary.contains("`invalid_tool_name`")
+        )
+    }));
+}
+
+#[tokio::test]
+async fn agent_stops_when_same_unknown_tool_is_repeated_consecutively() {
+    let model = Arc::new(MockModelClient::new([
+        ModelResponse::tool_call(function_tool_call("c_missing_1", "missing_tool", "{}")),
+        ModelResponse::tool_call(function_tool_call("c_missing_2", "missing_tool", "{}")),
+        ModelResponse::text("不应走到这里。"),
+    ]));
+    let runtime = Runtime::new(RuntimeServices::new(
+        model.clone(),
+        Arc::new(ToolRouter::new(
+            ToolRegistry::new().with_tool(Arc::new(EchoTool)),
+        )),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+
+    let outcome = runtime
+        .run_turn_blocking(session.id(), "查询连接".into(), TaskKind::Agent)
+        .await
+        .expect("run agent turn");
+
+    assert!(
+        matches!(
+            outcome,
+            TaskOutcome::Failed { reason }
+                if reason.contains("missing_tool") && reason.contains("consecutive")
+        ),
+        "连续重复同一未知工具应 fail fast"
+    );
+    assert_eq!(2, model.request_count(), "第二次重复后不应继续重试");
 }
 
 #[tokio::test]
@@ -1692,7 +1996,8 @@ async fn system_prompt_lists_available_tools_and_json_rule() {
     assert!(system.contains("update_plan"));
     assert!(system.contains("delegate_task"));
     assert!(system.contains("JSON object"));
-    assert!(system.contains("`tool`"));
+    assert!(!system.contains("`tool`"));
+    assert!(!system.contains("generic pseudo-tool"));
 }
 
 #[tokio::test]
@@ -1715,6 +2020,11 @@ async fn system_prompt_guides_visible_terminal_requests_to_terminal_exec() {
                 .with_tool(Arc::new(PromptOnlyTool::new(
                     "terminal.control",
                     "Control a visible terminal.",
+                    RiskLevel::High,
+                )))
+                .with_tool(Arc::new(PromptOnlyTool::new(
+                    "terminal.write_command",
+                    "Write a command directly to a visible terminal.",
                     RiskLevel::High,
                 )))
                 .with_tool(Arc::new(PromptOnlyTool::new(
@@ -1748,6 +2058,7 @@ async fn system_prompt_guides_visible_terminal_requests_to_terminal_exec() {
     let system = requests[0].messages[0].content_as_text();
     assert!(system.contains("terminal_exec"));
     assert!(system.contains("terminal_control"));
+    assert!(system.contains("terminal_write_command"));
     assert!(system.contains("terminal_write_keys"));
     assert!(system.contains("[58,119,113,13]"));
     assert!(system.contains("PTY"));
@@ -1833,4 +2144,178 @@ async fn system_prompt_includes_current_resource_context() {
     assert!(system.contains("database=ai_app"));
     assert!(system.contains("schema=public"));
     assert!(!system.contains("connection、connection_id、session_id"));
+}
+
+#[tokio::test]
+async fn reported_token_usage_updates_session_context_tokens() {
+    let mut response = ModelResponse::text("回答完毕。");
+    response.usage = Some(agent_runtime::model::TokenUsage {
+        prompt_tokens: 1200,
+        completion_tokens: 300,
+        total_tokens: 1500,
+    });
+    let model = Arc::new(MockModelClient::new([response]));
+    let runtime = Runtime::new(RuntimeServices::new(
+        model,
+        Arc::new(ToolRouter::new(ToolRegistry::new())),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+
+    runtime
+        .run_turn_blocking(session.id(), "随便问点什么".into(), TaskKind::Ask)
+        .await
+        .expect("run ask turn");
+
+    assert_eq!(
+        session.context_tokens(),
+        Some(1500),
+        "模型报告的计量应写入会话的上下文占用"
+    );
+}
+
+#[tokio::test]
+async fn absent_token_usage_leaves_session_context_tokens_unset() {
+    let model = Arc::new(MockModelClient::new([ModelResponse::text(
+        "没有计量的回答。",
+    )]));
+    let runtime = Runtime::new(RuntimeServices::new(
+        model,
+        Arc::new(ToolRouter::new(ToolRegistry::new())),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+
+    runtime
+        .run_turn_blocking(session.id(), "随便问点什么".into(), TaskKind::Ask)
+        .await
+        .expect("run ask turn");
+
+    assert_eq!(
+        session.context_tokens(),
+        None,
+        "provider 不报告计量时不能装作测过(不是 Some(0))"
+    );
+}
+
+/// 记录执行次数的工具:用于断言被截断的调用没有真正执行。
+struct CountingTool {
+    executed: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for CountingTool {
+    fn name(&self) -> ToolName {
+        ToolName::new("count_tool")
+    }
+
+    fn spec(&self, _resources: &ResourceContext) -> ToolSpec {
+        ToolSpec::new(
+            "count_tool",
+            "计数工具。",
+            json!({
+                "type": "object",
+                "properties": {"value": {"type": "string"}},
+                "required": ["value"]
+            }),
+        )
+        .with_risk(RiskLevel::Low)
+    }
+
+    async fn execute(&self, invocation: ToolInvocation) -> Result<ToolObservation, ToolError> {
+        self.executed.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolObservation::success(
+            invocation.call_id,
+            invocation.tool_name,
+            "executed",
+            ObservationData::Text("executed".into()),
+        ))
+    }
+}
+
+fn truncated_counting_response() -> ModelResponse {
+    ModelResponse {
+        text: Some("我马上查：".into()),
+        tool_calls: vec![function_tool_call(
+            "c_trunc",
+            "count_tool",
+            "{\"value\":\"x\"}",
+        )],
+        truncated: true,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn truncated_tool_call_is_reported_back_without_execution() {
+    let executed = Arc::new(AtomicUsize::new(0));
+    let model = Arc::new(MockModelClient::new(vec![
+        truncated_counting_response(),
+        ModelResponse::text("改用完整参数重新发起。"),
+    ]));
+    let registry = ToolRegistry::new().with_tool(Arc::new(CountingTool {
+        executed: executed.clone(),
+    }));
+    let runtime = Runtime::new(RuntimeServices::new(
+        Arc::clone(&model) as Arc<dyn ModelClient>,
+        Arc::new(ToolRouter::new(registry)),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+
+    let outcome = runtime
+        .run_turn_blocking(session.id(), "查一下".into(), TaskKind::Agent)
+        .await
+        .expect("run agent turn");
+
+    assert!(
+        matches!(&outcome, TaskOutcome::Completed { answer } if answer.as_deref() == Some("改用完整参数重新发起。")),
+        "截断后应继续一轮让模型重发,而不是结束: {outcome:?}"
+    );
+    assert_eq!(
+        0,
+        executed.load(Ordering::SeqCst),
+        "被截断的工具调用绝不能真正执行"
+    );
+    let requests = model.received_requests();
+    assert_eq!(2, requests.len(), "应把错误结果写回后再请求一次模型");
+    let saw_truncated_observation = requests[1].messages.iter().any(|message| {
+        let text = message.content_as_text();
+        message.tool_call_id.as_deref() == Some("c_trunc")
+            && (text.contains("output token limit") || text.contains("输出上限"))
+    });
+    assert!(
+        saw_truncated_observation,
+        "第二次请求里应带上「参数可能不完整、请重发」的错误观测"
+    );
+}
+
+#[tokio::test]
+async fn repeated_truncated_tool_calls_eventually_fail() {
+    let executed = Arc::new(AtomicUsize::new(0));
+    let model = Arc::new(MockModelClient::new(vec![
+        truncated_counting_response(),
+        truncated_counting_response(),
+        truncated_counting_response(),
+    ]));
+    let registry = ToolRegistry::new().with_tool(Arc::new(CountingTool {
+        executed: executed.clone(),
+    }));
+    let runtime = Runtime::new(RuntimeServices::new(
+        Arc::clone(&model) as Arc<dyn ModelClient>,
+        Arc::new(ToolRouter::new(registry)),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+
+    let outcome = runtime
+        .run_turn_blocking(session.id(), "查一下".into(), TaskKind::Agent)
+        .await
+        .expect("run agent turn");
+
+    let reason = match outcome {
+        TaskOutcome::Failed { reason } => reason,
+        other => panic!("连续截断应失败而不是 {other:?}"),
+    };
+    assert!(
+        reason.contains("truncated") || reason.contains("输出上限"),
+        "失败原因应说明连续被截断: {reason}"
+    );
+    assert_eq!(0, executed.load(Ordering::SeqCst));
 }

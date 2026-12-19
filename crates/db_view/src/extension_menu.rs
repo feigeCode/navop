@@ -8,6 +8,9 @@ pub struct DbTreeExtensionMenuItem {
     pub extension_id: String,
     pub command_id: String,
     pub label: String,
+    /// 命令声明的图标（已解析成扩展目录里的绝对路径）。
+    /// `None` 时菜单项不画图标——不猜、不塞默认图标。
+    pub icon: Option<std::path::PathBuf>,
     pub group: Option<String>,
     pub when_clause: Option<String>,
     pub requires_active: bool,
@@ -22,6 +25,26 @@ pub struct DbTreeExtensionActionContext {
     pub node_type: DbNodeType,
     pub database_type: DatabaseType,
     pub connection_id: String,
+    pub database: Option<String>,
+    pub schema: Option<String>,
+    pub table: Option<String>,
+}
+
+impl DbTreeExtensionActionContext {
+    pub fn for_node(node: &db::DbNode, item: &DbTreeExtensionMenuItem) -> Self {
+        Self {
+            extension_id: item.extension_id.clone(),
+            command_id: item.command_id.clone(),
+            node_id: node.id.clone(),
+            node_name: node.name.clone(),
+            node_type: node.node_type,
+            database_type: node.database_type.clone(),
+            connection_id: node.connection_id.clone(),
+            database: node.get_database_name(),
+            schema: node.get_schema_name(),
+            table: node.get_table_name(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +56,22 @@ pub struct DbTreeExtensionMenuContext {
 }
 
 pub trait DbTreeExtensionActionHandler: Send + Sync {
-    fn run(&self, context: DbTreeExtensionActionContext, window: &mut Window, cx: &mut App);
+    fn open_command(
+        &self,
+        request: crate::extension_targets::CommandRequest,
+        window: &mut Window,
+        cx: &mut App,
+    );
+
+    /// `container` 是触发菜单的数据库标签页自己的页签容器：`kind: "nsh"`
+    /// 的命令要把扩展页开在这个容器里，而不是主窗口的页签栏。
+    fn run(
+        &self,
+        context: DbTreeExtensionActionContext,
+        container: Option<gpui::WeakEntity<one_core::tab_container::TabContainer>>,
+        window: &mut Window,
+        cx: &mut App,
+    );
 }
 
 #[derive(Clone)]
@@ -44,12 +82,27 @@ pub struct GlobalDbTreeExtensionActionHandler {
 impl Global for GlobalDbTreeExtensionActionHandler {}
 
 impl GlobalDbTreeExtensionActionHandler {
+    pub(crate) fn open_command(
+        &self,
+        request: crate::extension_targets::CommandRequest,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.handler.open_command(request, window, cx);
+    }
+
     pub fn new(handler: Arc<dyn DbTreeExtensionActionHandler>) -> Self {
         Self { handler }
     }
 
-    pub fn run(&self, context: DbTreeExtensionActionContext, window: &mut Window, cx: &mut App) {
-        self.handler.run(context, window, cx);
+    pub fn run(
+        &self,
+        context: DbTreeExtensionActionContext,
+        container: Option<gpui::WeakEntity<one_core::tab_container::TabContainer>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.handler.run(context, container, window, cx);
     }
 }
 
@@ -89,7 +142,25 @@ impl DbTreeExtensionMenuRegistry {
         let Some(position) = db_tree_menu_position(context.node_type) else {
             return Vec::new();
         };
-        let when_context = when_context_for_menu(context);
+        self.filtered(position, when_context_for_menu(context))
+    }
+
+    pub fn commands_at(
+        &self,
+        position: &str,
+        context: serde_json::Value,
+    ) -> Vec<DbTreeExtensionMenuItem> {
+        self.filtered(
+            position,
+            one_core::when_clause::WhenContext::from_json(context),
+        )
+    }
+
+    fn filtered(
+        &self,
+        position: &str,
+        when_context: one_core::when_clause::WhenContext,
+    ) -> Vec<DbTreeExtensionMenuItem> {
         let mut items = self
             .items
             .iter()
@@ -113,7 +184,7 @@ fn db_tree_menu_position(node_type: DbNodeType) -> Option<&'static str> {
         DbNodeType::Connection => Some("db.tree.connection"),
         DbNodeType::Database => Some("db.tree.database"),
         DbNodeType::Schema => Some("db.tree.schema"),
-        DbNodeType::Table => Some("db.tree.table"),
+        DbNodeType::Table | DbNodeType::ForeignTable => Some("db.tree.table"),
         DbNodeType::View => Some("db.tree.view"),
         DbNodeType::Column => Some("db.tree.column"),
         DbNodeType::Index => Some("db.tree.index"),
@@ -151,12 +222,14 @@ fn menu_item_visible(
     }
 }
 
-fn db_node_type_when_value(node_type: DbNodeType) -> &'static str {
+/// 节点类型的稳定字符串值（when 子句与 `host.params.context.node.type` 共用）。
+pub fn db_node_type_when_value(node_type: DbNodeType) -> &'static str {
     match node_type {
         DbNodeType::Connection => "connection",
         DbNodeType::Database => "database",
         DbNodeType::Schema => "schema",
         DbNodeType::Table => "table",
+        DbNodeType::ForeignTable => "foreign_table",
         DbNodeType::View => "view",
         DbNodeType::Column => "column",
         DbNodeType::Index => "index",
@@ -170,7 +243,8 @@ fn db_node_type_when_value(node_type: DbNodeType) -> &'static str {
     }
 }
 
-fn database_type_when_value(database_type: &DatabaseType) -> &'static str {
+/// 数据库类型驱动的稳定字符串值（when 子句与 `host.params.context` 共用）。
+pub fn database_type_when_value(database_type: &DatabaseType) -> &'static str {
     match database_type {
         DatabaseType::MySQL => "mysql",
         DatabaseType::PostgreSQL => "postgresql",
@@ -202,6 +276,7 @@ mod tests {
 
     fn item(command_id: &str, label: &str, group: &str) -> DbTreeExtensionMenuItem {
         DbTreeExtensionMenuItem {
+            icon: None,
             extension_id: "com.example.tools".to_string(),
             command_id: command_id.to_string(),
             label: label.to_string(),

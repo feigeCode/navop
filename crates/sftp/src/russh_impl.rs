@@ -1,10 +1,11 @@
 use crate::server_copy::CopyFileRequest;
 use crate::upload_batch::{
-    MAX_CONCURRENT_SMALL_FILE_UPLOADS, ProgressHighWater, job_weight, run_bounded,
+    MAX_CONCURRENT_SMALL_FILE_TRANSFERS, ProgressHighWater, job_weight, run_bounded,
 };
 use crate::{
     DirectoryConflictPolicy, FileEntry, PathMetadata, ProgressCallback, RemoteFileClient,
-    SftpClient, TransferCancelled, TransferProgress, validate_read_size,
+    RemoteReplaceError, SftpClient, TransferCancelled, TransferProgress, is_valid_local_file_name,
+    is_valid_remote_entry_name, validate_read_size,
 };
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -21,12 +22,13 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use rust_i18n::t;
 use ssh::{
     AuthFailureMessages, HostKeyAcceptance, HostKeyDetails, HostKeyIdentity, HostKeyVerifier,
-    ProxyConnectConfig, ProxyType, RusshClient, SshConnectConfig, add_legacy_algorithm_hint,
-    authenticate_with_strategy, build_client_preferred_algorithms_with_legacy, defaults,
+    KeyboardInteractiveTarget, ProxyConnectConfig, ProxyType, RusshClient, SshConnectConfig,
+    add_jump_channel_rejected_hint, add_legacy_algorithm_hint,
+    authenticate_with_strategy_for_target, build_client_preferred_algorithms_with_legacy, defaults,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -63,15 +65,90 @@ const SFTP_MAX_WRITE_PACKET_LEN: u32 = SFTP_MAX_PACKET_LEN;
 /// 所以不能太长；但 fsync（flush 阶段）在慢速网络存储上合法耗时可能到几十秒，
 /// 满载服务器也可能延迟应答，所以保留 60s 余量而不用更激进的 30s。
 const SFTP_REQUEST_TIMEOUT_SECS: u64 = 60;
+/// 借用交互会话的连接上允许的在飞写字节：2 × 128 KiB = 256 KiB。
+///
+/// `russh-sftp` 的写窗口就是"最多有多少字节已交给传输层、还没等来服务端确认"，
+/// 也就是用户按键最多要排多少数据。侧边栏文件管理器与终端共用同一条 TCP，
+/// 独占连接那套 16 MiB 窗口在上行 1 MB/s 的链路上等于十几秒的按键延迟，
+/// 所以共享连接压到 256 KiB，独占连接继续用大窗口换吞吐。
+const SHARED_MAX_CONCURRENT_WRITES: usize = 2;
+const SHARED_MAX_WRITE_PACKET_LEN: u32 = 128 * 1024;
+/// 共享连接上的读取窗口同样收窄：SFTP 通道把终端连接的 SSH 窗口占满时，
+/// 服务端连回声都塞不进来。
+const SHARED_MAX_CONCURRENT_READS: usize = 8;
 const OWNER_LOOKUP_BATCH_SIZE: usize = 128;
 const OWNER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
-fn sftp_session_config() -> SftpConfig {
+/// 目录枚举的超时上限。
+///
+/// 堡垒机和限流网络下 `read_dir` 可能长时间不返回：没有上限时文件面板会一直转圈，
+/// MCP 那条连接还会因为被拖住而整条关掉（表现为「Navop MCP connection closed」）。
+const DIRECTORY_LIST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 给目录枚举套一层超时，超时后给出可读的提示而不是静默挂死。
+async fn with_directory_list_timeout<T, F>(path: &str, future: F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    match tokio::time::timeout(DIRECTORY_LIST_TIMEOUT, future).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow!("{}", directory_list_timeout_message(path))),
+    }
+}
+
+fn directory_list_timeout_message(path: &str) -> String {
+    format!(
+        "列出目录 {path} 超时：{} 秒内没有收到服务器响应（堡垒机限流或目录过大），请稍后重试",
+        DIRECTORY_LIST_TIMEOUT.as_secs()
+    )
+}
+
+/// 把 SFTP 列目录失败翻译成用户能采取动作的话。
+///
+/// 堡垒机直连时 JumpServer 会把 SFTP 会话的根目录限制在资产的「文件管理根目录」，
+/// 根目录之外的路径会被服务端回 `No such file`（不是 permission denied），直接
+/// 透传会让用户以为文件真的不存在。
+fn describe_list_dir_error(path: &str, bastion_direct: bool, error: &str) -> String {
+    if !error.contains("No such file") {
+        return format!("Failed to read directory {path}: {error}");
+    }
+    if bastion_direct {
+        format!(
+            "堡垒机只开放了受限的 SFTP 根目录，{path} 不在其中：JumpServer 把会话限制在资产的「文件管理根目录」（常见为 /tmp），会话里能列出的根目录 / 就是它。请在根目录 / 内操作，或请管理员把「文件管理根目录」改成你要浏览的路径"
+        )
+    } else {
+        format!("Failed to read directory {path}: 目录不存在或没有访问权限")
+    }
+}
+
+/// SFTP 会话独占这条 SSH 连接，还是与交互终端共用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SftpTransport {
+    /// 整条连接只跑 SFTP（独立 SFTP 标签页、服务器间复制）。
+    Owned,
+    /// 借用交互会话的连接（侧边栏文件管理器的上传/下载）。
+    Shared,
+}
+
+fn sftp_session_config(transport: SftpTransport) -> SftpConfig {
+    let (max_concurrent_reads, max_concurrent_writes, max_write_packet_len) = match transport {
+        SftpTransport::Owned => (
+            SFTP_MAX_CONCURRENT_READS,
+            MAX_INFLIGHT_REQUESTS,
+            SFTP_MAX_WRITE_PACKET_LEN,
+        ),
+        SftpTransport::Shared => (
+            SHARED_MAX_CONCURRENT_READS,
+            SHARED_MAX_CONCURRENT_WRITES,
+            SHARED_MAX_WRITE_PACKET_LEN,
+        ),
+    };
+
     SftpConfig {
         max_packet_len: SFTP_MAX_PACKET_LEN,
-        max_concurrent_reads: SFTP_MAX_CONCURRENT_READS,
-        max_concurrent_writes: MAX_INFLIGHT_REQUESTS,
-        max_write_packet_len: SFTP_MAX_WRITE_PACKET_LEN,
+        max_concurrent_reads,
+        max_concurrent_writes,
+        max_write_packet_len,
         request_timeout_secs: SFTP_REQUEST_TIMEOUT_SECS,
     }
 }
@@ -148,6 +225,149 @@ impl Drop for LocalDownloadTemp {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+}
+
+fn remote_download_root(remote_path: &str) -> &str {
+    let trimmed = remote_path.trim_end_matches('/');
+    if trimmed.is_empty() && remote_path.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+/// 把 SFTP 条目路径转换成「只由合法单层名字组成」的本机相对路径。
+///
+/// `strip_prefix` 是纯词法操作、不解析 `..`，所以切割后还要逐分量复核；
+/// 这里用 [`is_valid_local_file_name`] 而不是远程名字校验，因为 Windows 上
+/// `join("c:")` 会解析成盘符相对路径，落盘前必须拒绝这种形态。
+fn remote_download_relative_path(base_remote: &str, entry_path: &str) -> Result<PathBuf> {
+    let relative = strip_remote_download_root(base_remote, entry_path)?;
+    if relative.is_empty() {
+        return Ok(PathBuf::new());
+    }
+
+    let mut safe_path = PathBuf::new();
+    for component in relative.split('/') {
+        if !is_valid_local_file_name(component) {
+            return Err(anyhow!(
+                "Refusing unsafe remote entry path: {:?}",
+                entry_path
+            ));
+        }
+        safe_path.push(component);
+    }
+    Ok(safe_path)
+}
+
+fn strip_remote_download_root<'a>(base_remote: &str, entry_path: &'a str) -> Result<&'a str> {
+    let relative = if base_remote == "/" {
+        entry_path.strip_prefix('/').ok_or_else(|| {
+            anyhow!(
+                "Refusing remote path outside the download root: {:?}",
+                entry_path
+            )
+        })?
+    } else if base_remote.is_empty() {
+        entry_path
+    } else {
+        let relative = entry_path.strip_prefix(base_remote).ok_or_else(|| {
+            anyhow!(
+                "Refusing remote path outside the download root: {:?}",
+                entry_path
+            )
+        })?;
+        if !relative.is_empty() && !relative.starts_with('/') {
+            return Err(anyhow!(
+                "Refusing remote path outside the download root: {:?}",
+                entry_path
+            ));
+        }
+        relative
+    };
+
+    Ok(relative.trim_start_matches('/'))
+}
+
+/// Create the requested relative directory below `root` without following
+/// symlinks (or Windows junctions) that resolve outside the chosen root.
+async fn ensure_safe_local_directory(root: &Path, relative: &Path) -> Result<PathBuf> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(anyhow!(
+                "Refusing unsafe local download path component: {:?}",
+                relative
+            ));
+        };
+        current.push(name);
+        let metadata = local_download_directory_metadata(&current).await?;
+        validate_local_download_directory(&current, &metadata)?;
+        current = canonical_local_download_directory(&current, root).await?;
+    }
+    Ok(current)
+}
+
+async fn local_download_directory_metadata(path: &Path) -> Result<std::fs::Metadata> {
+    match fs::symlink_metadata(path).await {
+        Ok(metadata) => Ok(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            create_local_download_directory(path).await?;
+            fs::symlink_metadata(path)
+                .await
+                .map_err(|error| anyhow!("Failed to inspect local directory {:?}: {}", path, error))
+        }
+        Err(error) => Err(anyhow!(
+            "Failed to inspect local directory {:?}: {}",
+            path,
+            error
+        )),
+    }
+}
+
+async fn create_local_download_directory(path: &Path) -> Result<()> {
+    match fs::create_dir(path).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(anyhow!(
+            "Failed to create local directory {:?}: {}",
+            path,
+            error
+        )),
+    }
+}
+
+fn validate_local_download_directory(path: &Path, metadata: &std::fs::Metadata) -> Result<()> {
+    if metadata.file_type().is_symlink() {
+        return Err(anyhow!(
+            "Refusing to traverse local symlink: {}",
+            path.display()
+        ));
+    }
+    if !metadata.is_dir() {
+        return Err(anyhow!(
+            "Local download path is not a directory: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+async fn canonical_local_download_directory(path: &Path, root: &Path) -> Result<PathBuf> {
+    let canonical = fs::canonicalize(path).await.map_err(|error| {
+        anyhow!(
+            "Failed to resolve local download directory {:?}: {}",
+            path,
+            error
+        )
+    })?;
+    if !canonical.starts_with(root) {
+        return Err(anyhow!(
+            "Refusing local directory outside download root: {}",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
 }
 
 /// A remote upload is staged beside its destination and published with one
@@ -385,6 +605,11 @@ impl RemoteReplaceTemp {
         Ok(())
     }
 
+    /// 暂存文件未能清理时返回其路径，供结构化错误记录残留位置。
+    fn uncleaned_staged_path(&self, cleanup_failed: bool) -> Option<String> {
+        cleanup_failed.then(|| self.path.clone())
+    }
+
     fn include_cleanup_failure(
         &self,
         primary_error: anyhow::Error,
@@ -416,32 +641,37 @@ impl RemoteReplaceTemp {
         match sftp.path_kind(target).await {
             Ok(Some(RemotePathKind::Other)) => {}
             Ok(Some(RemotePathKind::Directory)) => {
-                let primary_error = anyhow!(
-                    "Failed to replace remote file {} because the existing target is a directory: {}",
-                    target,
-                    initial_error
-                );
                 let cleanup_result = self.cleanup(sftp).await;
-                return Err(self.include_cleanup_failure(primary_error, cleanup_result));
+                let staged_path = self.uncleaned_staged_path(cleanup_result.is_err());
+                return Err(RemoteReplaceError::publish_failed(
+                    format!(
+                        "Failed to replace remote file {target} because the existing target is a directory: {initial_error}"
+                    ),
+                    staged_path,
+                )
+                .into());
             }
             Ok(None) => {
-                let primary_error = anyhow!(
-                    "Failed to publish remote file {} and no existing target was found: {}",
-                    target,
-                    initial_error
-                );
                 let cleanup_result = self.cleanup(sftp).await;
-                return Err(self.include_cleanup_failure(primary_error, cleanup_result));
+                let staged_path = self.uncleaned_staged_path(cleanup_result.is_err());
+                return Err(RemoteReplaceError::publish_failed(
+                    format!(
+                        "Failed to publish remote file {target} and no existing target was found: {initial_error}"
+                    ),
+                    staged_path,
+                )
+                .into());
             }
             Err(inspect_error) => {
-                let primary_error = anyhow!(
-                    "Failed to inspect remote target {} after rename failed ({}): {}",
-                    target,
-                    initial_error,
-                    inspect_error
-                );
                 let cleanup_result = self.cleanup(sftp).await;
-                return Err(self.include_cleanup_failure(primary_error, cleanup_result));
+                let staged_path = self.uncleaned_staged_path(cleanup_result.is_err());
+                return Err(RemoteReplaceError::publish_failed(
+                    format!(
+                        "Failed to inspect remote target {target} after rename failed ({initial_error}): {inspect_error}"
+                    ),
+                    staged_path,
+                )
+                .into());
             }
         }
 
@@ -454,14 +684,16 @@ impl RemoteReplaceTemp {
         };
 
         if let Err(backup_error) = sftp.rename_path(target, &backup_path).await {
-            let primary_error = anyhow!(
-                "Failed to replace remote file {}: the server rejected direct replacement ({}), and the original could not be moved to a backup: {}",
-                target,
-                initial_error,
-                backup_error
-            );
+            // 目标未被移动，原内容仍在原位：不是「目标缺失」。
             let cleanup_result = self.cleanup(sftp).await;
-            return Err(self.include_cleanup_failure(primary_error, cleanup_result));
+            let staged_path = self.uncleaned_staged_path(cleanup_result.is_err());
+            return Err(RemoteReplaceError::publish_failed(
+                format!(
+                    "Failed to replace remote file {target}: the server rejected direct replacement ({initial_error}), and the original could not be moved to a backup: {backup_error}"
+                ),
+                staged_path,
+            )
+            .into());
         }
 
         match sftp.rename_path(&self.path, target).await {
@@ -483,36 +715,40 @@ impl RemoteReplaceTemp {
                 let restore_result = sftp.rename_path(&backup_path, target).await;
                 let cleanup_result = self.cleanup(sftp).await;
 
-                match (restore_result, cleanup_result) {
-                    (Ok(()), Ok(())) => Err(anyhow!(
-                        "Failed to publish replacement for remote file {}; the original file was restored: {}",
-                        target,
-                        publish_error
-                    )),
-                    (Ok(()), Err(cleanup_error)) => Err(anyhow!(
-                        "Failed to publish replacement for remote file {}; the original file was restored, but staged file {} could not be removed: {}; publish failed: {}",
-                        target,
-                        self.path,
-                        cleanup_error,
-                        publish_error
-                    )),
-                    (Err(restore_error), Ok(())) => Err(anyhow!(
-                        "Failed to publish replacement for remote file {}, and the original could not be restored to its original path. The original remains at {}: {}; restore failed: {}",
-                        target,
-                        backup_path,
-                        publish_error,
-                        restore_error
-                    )),
-                    (Err(restore_error), Err(cleanup_error)) => Err(anyhow!(
-                        "Failed to publish replacement for remote file {}, and the original could not be restored to its original path. The original remains at {}, and staged file {} could not be removed: {}; publish failed: {}; restore failed: {}",
-                        target,
-                        backup_path,
-                        self.path,
-                        cleanup_error,
-                        publish_error,
-                        restore_error
-                    )),
-                }
+                return match (restore_result, cleanup_result) {
+                    (Ok(()), Ok(())) => Err(RemoteReplaceError::publish_failed(
+                        format!(
+                            "Failed to publish replacement for remote file {target}; the original file was restored: {publish_error}"
+                        ),
+                        None,
+                    )
+                    .into()),
+                    (Ok(()), Err(cleanup_error)) => Err(RemoteReplaceError::publish_failed(
+                        format!(
+                            "Failed to publish replacement for remote file {target}; the original file was restored, but staged file {} could not be removed: {cleanup_error}; publish failed: {publish_error}",
+                            self.path
+                        ),
+                        Some(self.path.clone()),
+                    )
+                    .into()),
+                    (Err(restore_error), Ok(())) => Err(RemoteReplaceError::recovery_failure(
+                        format!(
+                            "Failed to publish replacement for remote file {target}, and the original could not be restored to its original path. The original remains at {backup_path}: {publish_error}; restore failed: {restore_error}"
+                        ),
+                        backup_path.clone(),
+                        self.path.clone(),
+                    )
+                    .into()),
+                    (Err(restore_error), Err(cleanup_error)) => Err(RemoteReplaceError::recovery_failure(
+                        format!(
+                            "Failed to publish replacement for remote file {target}, and the original could not be restored to its original path. The original remains at {backup_path}, and staged file {} could not be removed: {cleanup_error}; publish failed: {publish_error}; restore failed: {restore_error}",
+                            self.path
+                        ),
+                        backup_path.clone(),
+                        self.path.clone(),
+                    )
+                    .into()),
+                };
             }
         }
     }
@@ -602,6 +838,18 @@ impl RemoteDirectoryReplace {
         Ok(())
     }
 
+    /// 发布失败且原目录仍完好的错误；暂存目录清理失败时记录其路径。
+    fn publish_error(&self, message: String, cleanup_failed: bool) -> anyhow::Error {
+        RemoteReplaceError::publish_failed(message, cleanup_failed.then(|| self.path.clone()))
+            .into()
+    }
+
+    /// 发布失败且原目录被移走的错误：原内容只保留在 `backup_path`。
+    fn recovery_error(&self, message: String, backup_path: &str) -> anyhow::Error {
+        RemoteReplaceError::recovery_failure(message, backup_path.to_string(), self.path.clone())
+            .into()
+    }
+
     async fn commit<O>(mut self, operations: &O, target: &str) -> Result<()>
     where
         O: RemoteReplaceOps + Sync + ?Sized,
@@ -609,21 +857,13 @@ impl RemoteDirectoryReplace {
         let target_kind = match operations.path_kind(target).await {
             Ok(kind) => kind,
             Err(inspect_error) => {
-                let cleanup_result = self.cleanup(operations).await;
-                return match cleanup_result {
-                    Ok(()) => Err(anyhow!(
-                        "Failed to inspect remote directory target {} before replacement: {}",
-                        target,
-                        inspect_error
-                    )),
-                    Err(cleanup_error) => Err(anyhow!(
-                        "Failed to inspect remote directory target {} before replacement: {}; additionally failed to remove staged directory {}: {}",
-                        target,
-                        inspect_error,
-                        self.path,
-                        cleanup_error
-                    )),
-                };
+                let cleanup_failed = self.cleanup(operations).await.is_err();
+                return Err(self.publish_error(
+                    format!(
+                        "Failed to inspect remote directory target {target} before replacement: {inspect_error}"
+                    ),
+                    cleanup_failed,
+                ));
             }
         };
 
@@ -635,39 +875,22 @@ impl RemoteDirectoryReplace {
                         Ok(())
                     }
                     Err(publish_error) => {
-                        let cleanup_result = self.cleanup(operations).await;
-                        match cleanup_result {
-                            Ok(()) => Err(anyhow!(
-                                "Failed to publish staged remote directory {}: {}",
-                                target,
-                                publish_error
-                            )),
-                            Err(cleanup_error) => Err(anyhow!(
-                                "Failed to publish staged remote directory {}: {}; additionally failed to remove staged directory {}: {}",
-                                target,
-                                publish_error,
-                                self.path,
-                                cleanup_error
-                            )),
-                        }
+                        let cleanup_failed = self.cleanup(operations).await.is_err();
+                        Err(self.publish_error(
+                            format!("Failed to publish staged remote directory {target}: {publish_error}"),
+                            cleanup_failed,
+                        ))
                     }
                 };
             }
             Some(RemotePathKind::Other) => {
-                let cleanup_result = self.cleanup(operations).await;
-                let message = format!(
-                    "Cannot replace remote directory {} because the existing target is not a real directory; choose Keep Both or Skip instead",
-                    target
-                );
-                return match cleanup_result {
-                    Ok(()) => Err(anyhow!(message)),
-                    Err(cleanup_error) => Err(anyhow!(
-                        "{}; additionally failed to remove staged directory {}: {}",
-                        message,
-                        self.path,
-                        cleanup_error
-                    )),
-                };
+                let cleanup_failed = self.cleanup(operations).await.is_err();
+                return Err(self.publish_error(
+                    format!(
+                        "Cannot replace remote directory {target} because the existing target is not a real directory; choose Keep Both or Skip instead"
+                    ),
+                    cleanup_failed,
+                ));
             }
             Some(RemotePathKind::Directory) => {}
         }
@@ -675,42 +898,26 @@ impl RemoteDirectoryReplace {
         let backup_path = match RemoteReplaceTemp::backup_path_for(target) {
             Ok(path) => path,
             Err(path_error) => {
-                let cleanup_result = self.cleanup(operations).await;
-                return match cleanup_result {
-                    Ok(()) => Err(path_error),
-                    Err(cleanup_error) => Err(anyhow!(
-                        "{}; additionally failed to remove staged directory {}: {}",
-                        path_error,
-                        self.path,
-                        cleanup_error
-                    )),
-                };
+                let cleanup_failed = self.cleanup(operations).await.is_err();
+                return Err(self.publish_error(path_error.to_string(), cleanup_failed));
             }
         };
         if let Err(backup_error) = operations.rename_path(target, &backup_path).await {
-            let cleanup_result = self.cleanup(operations).await;
-            return match cleanup_result {
-                Ok(()) => Err(anyhow!(
-                    "Failed to move existing remote directory {} to a backup before replacement: {}",
-                    target,
-                    backup_error
-                )),
-                Err(cleanup_error) => Err(anyhow!(
-                    "Failed to move existing remote directory {} to a backup before replacement: {}; additionally failed to remove staged directory {}: {}",
-                    target,
-                    backup_error,
-                    self.path,
-                    cleanup_error
-                )),
-            };
+            // 原目录未被移走，仍在其原路径：不是「目标缺失」。
+            let cleanup_failed = self.cleanup(operations).await.is_err();
+            return Err(self.publish_error(
+                format!(
+                    "Failed to move existing remote directory {target} to a backup before replacement: {backup_error}"
+                ),
+                cleanup_failed,
+            ));
         }
 
         match operations.rename_path(&self.path, target).await {
             Ok(()) => {
                 self.committed = true;
-                // The replacement is already live. Do not convert backup cleanup into a
-                // transfer failure because callers may retry an operation that succeeded.
-                // Keep the published target and log the exact retained backup path instead.
+                // 替换已经生效。备份清理失败不能变成传输失败：调用方可能重试一次
+                // 已成功的操作。保留备份并记录确切路径。
                 if let Err(error) = operations.remove_tree_if_exists(&backup_path).await {
                     tracing::warn!(
                         path = %backup_path,
@@ -722,38 +929,34 @@ impl RemoteDirectoryReplace {
             }
             Err(publish_error) => {
                 let restore_result = operations.rename_path(&backup_path, target).await;
-                let cleanup_result = self.cleanup(operations).await;
-
-                match (restore_result, cleanup_result) {
-                    (Ok(()), Ok(())) => Err(anyhow!(
-                        "Failed to publish replacement for remote directory {}; the original directory was restored: {}",
-                        target,
-                        publish_error
-                    )),
-                    (Ok(()), Err(cleanup_error)) => Err(anyhow!(
-                        "Failed to publish replacement for remote directory {}; the original directory was restored, but staged directory {} could not be removed: {}; publish failed: {}",
-                        target,
-                        self.path,
-                        cleanup_error,
-                        publish_error
-                    )),
-                    (Err(restore_error), Ok(())) => Err(anyhow!(
-                        "Failed to publish replacement for remote directory {}, and the original could not be restored to its original path. The original remains at {}: {}; restore failed: {}",
-                        target,
-                        backup_path,
-                        publish_error,
-                        restore_error
-                    )),
-                    (Err(restore_error), Err(cleanup_error)) => Err(anyhow!(
-                        "Failed to publish replacement for remote directory {}, and the original could not be restored to its original path. The original remains at {}, and staged directory {} could not be removed: {}; publish failed: {}; restore failed: {}",
-                        target,
-                        backup_path,
-                        self.path,
-                        cleanup_error,
-                        publish_error,
-                        restore_error
-                    )),
-                }
+                let cleanup_failed = self.cleanup(operations).await.is_err();
+                let staged = self.path.as_str();
+                Err(match (restore_result, cleanup_failed) {
+                    (Ok(()), false) => self.publish_error(
+                        format!(
+                            "Failed to publish replacement for remote directory {target}; the original directory was restored: {publish_error}"
+                        ),
+                        false,
+                    ),
+                    (Ok(()), true) => self.publish_error(
+                        format!(
+                            "Failed to publish replacement for remote directory {target}; the original directory was restored, but staged directory {staged} could not be removed: publish failed: {publish_error}"
+                        ),
+                        true,
+                    ),
+                    (Err(restore_error), false) => self.recovery_error(
+                        format!(
+                            "Failed to publish replacement for remote directory {target}, and the original could not be restored to its original path. The original remains at {backup_path}: publish failed: {publish_error}; restore failed: {restore_error}"
+                        ),
+                        &backup_path,
+                    ),
+                    (Err(restore_error), true) => self.recovery_error(
+                        format!(
+                            "Failed to publish replacement for remote directory {target}, and the original could not be restored to its original path. The original remains at {backup_path}, and staged directory {staged} could not be removed: publish failed: {publish_error}; restore failed: {restore_error}"
+                        ),
+                        &backup_path,
+                    ),
+                })
             }
         }
     }
@@ -770,9 +973,11 @@ impl Drop for RemoteDirectoryReplace {
     }
 }
 
-/// Run a complete remote replace transaction. The closure owns the temporary
-/// handle and returns it after writing so this helper can flush, verify the
-/// exact byte count, close the handle, and only then publish the new name.
+/// 完整的远端替换流程：协作式取消的数据阶段 + 不可取消的校验与发布。
+///
+/// 需要在途请求也能被取消的调用方（上传）用 [`begin_remote_replace`] +
+/// `race_with_cancel` + [`publish_remote_replace`] 自行组合，发布阶段一律
+/// 不在取消竞速范围内。
 async fn with_remote_replace<F, Fut>(
     sftp: &SftpSession,
     target: &str,
@@ -783,22 +988,53 @@ where
     F: FnOnce(SftpFile) -> Fut,
     Fut: Future<Output = Result<(SftpFile, u64)>>,
 {
-    // Preserve the existing target's ownership and permissions across the
-    // replace. The staged file is created fresh and would otherwise inherit the
-    // login user's uid/gid, silently changing ownership when overwriting a file
-    // owned by another account (e.g. root overwriting a user's file). Only root
-    // can chown to an arbitrary uid, which is exactly the problematic scenario.
-    let preserved_attributes = preserve_target_attributes(sftp, target).await;
-
-    let (mut temporary, file) = RemoteReplaceTemp::create(sftp, target).await?;
-    let (mut file, written) = match operation(file).await {
+    let (mut temporary, file, preserved_attributes) = begin_remote_replace(sftp, target).await?;
+    let (file, written) = match operation(file).await {
         Ok(result) => result,
         Err(error) => {
             let cleanup_result = temporary.cleanup(sftp).await;
             return Err(temporary.include_cleanup_failure(error, cleanup_result));
         }
     };
+    publish_remote_replace(
+        sftp,
+        target,
+        temporary,
+        file,
+        written,
+        expected_size,
+        preserved_attributes,
+    )
+    .await
+}
 
+/// 建立远端替换的暂存文件；数据阶段由调用方自行用 `race_with_cancel` 包裹，
+/// 之后必须调用 [`publish_remote_replace`] 完成校验与发布。
+///
+/// 这样拆分是为了让发布临界区（flush → 校验大小 → rename）不受取消影响：
+/// 取消只能在数据阶段生效，一旦数据写完，发布要么完整执行，要么按
+/// `RemoteReplaceError` 的恢复合同收尾。
+async fn begin_remote_replace(
+    sftp: &SftpSession,
+    target: &str,
+) -> Result<(RemoteReplaceTemp, SftpFile, Option<FileAttributes>)> {
+    let preserved_attributes = preserve_target_attributes(sftp, target).await;
+    let (temporary, file) = RemoteReplaceTemp::create(sftp, target).await?;
+    Ok((temporary, file, preserved_attributes))
+}
+
+/// 数据阶段成功后的收尾：校验写入字节数、flush、校验远端大小、发布、恢复属性。
+///
+/// 失败时清理暂存文件；发布失败按 [`RemoteReplaceError`] 返回恢复所需信息。
+async fn publish_remote_replace(
+    sftp: &SftpSession,
+    target: &str,
+    mut temporary: RemoteReplaceTemp,
+    mut file: SftpFile,
+    written: u64,
+    expected_size: u64,
+    preserved_attributes: Option<FileAttributes>,
+) -> Result<u64> {
     let validation = async {
         if written != expected_size {
             return Err(anyhow!(
@@ -1107,6 +1343,8 @@ struct SftpHandler {
     identity: HostKeyIdentity,
     host_key_verifier: HostKeyVerifier,
     accepted_server_public_key: Option<Arc<StdMutex<Option<String>>>>,
+    /// 最近一次 CHANNEL_OPEN_FAILURE 的服务器侧描述（russh 错误链只保留原因码枚举）。
+    last_open_failure: Option<Arc<StdMutex<Option<(russh::ChannelOpenFailure, String)>>>>,
 }
 
 impl SftpHandler {
@@ -1115,6 +1353,7 @@ impl SftpHandler {
             identity,
             host_key_verifier,
             accepted_server_public_key: None,
+            last_open_failure: None,
         }
     }
 
@@ -1127,7 +1366,17 @@ impl SftpHandler {
             identity,
             host_key_verifier,
             accepted_server_public_key: Some(accepted_server_public_key),
+            last_open_failure: None,
         }
+    }
+
+    /// 附带共享槽位，捕获服务器拒绝通道时回传的描述文本。
+    fn with_open_failure_capture(
+        mut self,
+        slot: Arc<StdMutex<Option<(russh::ChannelOpenFailure, String)>>>,
+    ) -> Self {
+        self.last_open_failure = Some(slot);
+        self
     }
 }
 
@@ -1192,6 +1441,31 @@ impl client::Handler for SftpHandler {
         }
         Ok(true)
     }
+
+    /// 服务器拒绝通道打开请求时的回调：把被 russh 丢弃的描述文本记录到共享槽位。
+    async fn channel_open_failure(
+        &mut self,
+        channel: russh::ChannelId,
+        reason: russh::ChannelOpenFailure,
+        description: &str,
+        _language: &str,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        tracing::warn!(
+            target: "ssh.channel",
+            identity = %self.identity,
+            channel = ?channel,
+            reason = ?reason,
+            description = %description,
+            "SFTP: SSH 服务器拒绝打开通道"
+        );
+        if let Some(slot) = &self.last_open_failure {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some((reason, description.to_string()));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn sftp_auth_failure_messages() -> AuthFailureMessages {
@@ -1203,10 +1477,12 @@ fn sftp_auth_failure_messages() -> AuthFailureMessages {
         agent_no_identities: t!("Sftp.auth_agent_no_identities").to_string(),
         agent_auth_failed: t!("Sftp.auth_agent_failed").to_string(),
         auto_publickey_failed: t!("Sftp.auth_auto_publickey_failed").to_string(),
+        none_failed: t!("Sftp.auth_none_failed").to_string(),
         no_local_identity: t!("Sftp.auth_no_local_identity").to_string(),
         auto_publickey_next_step: t!("Sftp.auth_auto_publickey_next_step").to_string(),
         keyboard_interactive_required: t!("Sftp.auth_keyboard_interactive_required").to_string(),
         keyboard_interactive_failed: t!("Sftp.auth_keyboard_interactive_failed").to_string(),
+        keyboard_interactive_no_prompt: t!("Sftp.auth_keyboard_interactive_no_prompt").to_string(),
         keyboard_interactive_cancelled: t!("Sftp.auth_keyboard_interactive_cancelled").to_string(),
         chain_failed: t!("Sftp.auth_chain_failed").to_string(),
         chain_incomplete: t!("Sftp.auth_chain_incomplete").to_string(),
@@ -1342,6 +1618,8 @@ enum SessionOwner {
     Shared {
         client: Arc<Mutex<RusshClient>>,
     },
+    #[cfg(test)]
+    Test,
 }
 
 struct OwnerLookupChannel(Option<russh::Channel<client::Msg>>);
@@ -1384,17 +1662,37 @@ pub struct RusshSftpClient {
     raw_sftp: Option<Arc<RawSftpSession>>,
     owner_names: BTreeMap<u32, Option<String>>,
     owner_lookup_disabled: bool,
+    /// 会话是否走「堡垒机直连」（会话即堡垒机，SFTP 根目录由 JumpServer 的
+    /// 「文件管理根目录」决定）。用于把「路径不存在」翻译成用户能行动的话。
+    bastion_direct: bool,
 }
 
 impl RusshSftpClient {
+    #[cfg(test)]
+    fn for_test(sftp: SftpSession, raw_sftp: Option<Arc<RawSftpSession>>) -> Self {
+        Self {
+            sftp,
+            owner: SessionOwner::Test,
+            accepted_server_public_key: None,
+            raw_sftp,
+            owner_names: BTreeMap::new(),
+            owner_lookup_disabled: false,
+            bastion_direct: false,
+        }
+    }
+
     pub async fn connect_with_client(client: Arc<Mutex<RusshClient>>) -> Result<Self> {
-        let channel = {
+        let (channel, bastion_direct) = {
             let mut guard = client.lock().await;
-            guard.open_raw_channel().await?
+            let bastion_direct = guard.is_bastion_direct();
+            (guard.open_raw_channel().await?, bastion_direct)
         };
         channel.request_subsystem(true, "sftp").await?;
-        let sftp =
-            SftpSession::new_with_config(channel.into_stream(), sftp_session_config()).await?;
+        let sftp = SftpSession::new_with_config(
+            channel.into_stream(),
+            sftp_session_config(SftpTransport::Shared),
+        )
+        .await?;
 
         Ok(Self {
             sftp,
@@ -1403,11 +1701,37 @@ impl RusshSftpClient {
             raw_sftp: None,
             owner_names: BTreeMap::new(),
             owner_lookup_disabled: false,
+            bastion_direct,
         })
     }
 
     pub(crate) fn accepted_server_public_key(&self) -> Option<&str> {
         self.accepted_server_public_key.as_deref()
+    }
+
+    /// 这条客户端是否借用交互会话的连接（终端所在会话）。
+    ///
+    /// 共享连接上的批量写入要给用户按键让路：SFTP 不怕慢几十毫秒，
+    /// 终端输入怕。
+    fn shares_interactive_transport(&self) -> bool {
+        matches!(self.owner, SessionOwner::Shared { .. })
+    }
+
+    /// 共享连接写下一块前的让路点；独占连接没有交互流量，直接返回。
+    async fn wait_for_interactive_input(&self) {
+        if self.shares_interactive_transport() {
+            ssh::yield_to_user_input().await;
+        }
+    }
+
+    /// 流水线下载的并发读上限：独占连接用满预算，共享连接收窄到与写窗口
+    /// 同量级，避免 SFTP 通道把终端连接的 SSH 窗口占满。
+    fn pipeline_read_limit(&self) -> usize {
+        if self.shares_interactive_transport() {
+            SHARED_MAX_CONCURRENT_READS
+        } else {
+            MAX_INFLIGHT_REQUESTS
+        }
     }
 
     pub(crate) async fn ensure_copy_directory(&mut self, path: &str) -> Result<()> {
@@ -1548,6 +1872,10 @@ impl RusshSftpClient {
                     let mut guard = client.lock().await;
                     guard.open_raw_channel().await?
                 }
+                #[cfg(test)]
+                SessionOwner::Test => {
+                    anyhow::bail!("test SFTP client does not own an SSH transport")
+                }
             };
             let mut channel = OwnerLookupChannel::new(channel);
 
@@ -1616,6 +1944,10 @@ impl RusshSftpClient {
                 channel.request_subsystem(true, "sftp").await?;
                 channel
             }
+            #[cfg(test)]
+            SessionOwner::Test => {
+                anyhow::bail!("test SFTP client does not own an SSH transport")
+            }
         };
 
         let mut raw = RawSftpSession::new(channel.into_stream());
@@ -1642,6 +1974,7 @@ impl RusshSftpClient {
         raw_session: Arc<RawSftpSession>,
         remote_path: &str,
         total_size: u64,
+        max_in_flight: usize,
         cancelled: &AtomicBool,
         writer: &mut BufWriter<File>,
         mut on_progress: F,
@@ -1669,7 +2002,7 @@ impl RusshSftpClient {
                 break;
             }
 
-            while next_request < total_chunks && reads.len() < MAX_INFLIGHT_REQUESTS {
+            while next_request < total_chunks && reads.len() < max_in_flight {
                 let offset = next_request * chunk_size;
                 let expected_len = expected_chunk_len(offset, total_size)?;
                 let raw = Arc::clone(&raw_session);
@@ -1772,6 +2105,7 @@ impl RusshSftpClient {
         remote_path: &str,
         local_path: &str,
         total_size: u64,
+        max_in_flight: usize,
         cancelled: &AtomicBool,
         progress: &(dyn Fn(TransferProgress) + Send + Sync),
     ) -> Result<()> {
@@ -1785,6 +2119,7 @@ impl RusshSftpClient {
             raw_session,
             remote_path,
             total_size,
+            max_in_flight,
             cancelled,
             &mut writer,
             |transferred| {
@@ -1839,33 +2174,40 @@ impl RusshSftpClient {
         total_size: u64,
         file_name: &str,
         file_total: u64,
-        dir_transferred: &mut u64,
         dir_total: u64,
         start_time: Instant,
+        max_in_flight: usize,
+        transferred_total: &AtomicU64,
+        published: &ProgressHighWater,
         cancelled: &AtomicBool,
         progress: &(dyn Fn(TransferProgress) + Send + Sync),
     ) -> Result<()> {
         let target = Path::new(local_path);
         let (temporary, local_file) = LocalDownloadTemp::create(target).await?;
         let mut writer = BufWriter::with_capacity(BUFFER_SIZE, local_file);
-        let base_transferred = *dir_transferred;
         let mut current_file_transferred = 0u64;
+        let mut reported_file_transferred = 0u64;
 
         let result = Self::pipelined_read_into_writer(
             raw_session,
             remote_path,
             total_size,
+            max_in_flight,
             cancelled,
             &mut writer,
             |transferred| {
                 current_file_transferred = transferred;
-                let total_transferred = base_transferred + transferred;
+                let delta = transferred.saturating_sub(reported_file_transferred);
+                reported_file_transferred = transferred;
+                let total_transferred =
+                    transferred_total.fetch_add(delta, Ordering::Relaxed) + delta;
+                let displayed_transferred = published.publish(total_transferred);
                 let elapsed = start_time.elapsed().as_secs_f64();
                 progress(TransferProgress {
-                    transferred: total_transferred,
+                    transferred: displayed_transferred,
                     total: dir_total,
                     speed: if elapsed > 0.0 {
-                        total_transferred as f64 / elapsed
+                        displayed_transferred as f64 / elapsed
                     } else {
                         0.0
                     },
@@ -1877,7 +2219,7 @@ impl RusshSftpClient {
         )
         .await;
 
-        let transferred = result?;
+        result?;
         writer
             .flush()
             .await
@@ -1888,7 +2230,6 @@ impl RusshSftpClient {
             .await
             .map_err(|error| anyhow!("Failed to sync local file: {}", error))?;
         temporary.commit(target).await?;
-        *dir_transferred = base_transferred + transferred;
         Ok(())
     }
 
@@ -2028,6 +2369,8 @@ impl RusshSftpClient {
             .unwrap_or(request.source_path)
             .to_string();
         let started_at = Instant::now();
+        // 服务器间复制的目标连接同样可能是侧边栏借用的交互连接。
+        let target_shares_interactive = target.shares_interactive_transport();
         let result = with_remote_replace(
             &target.sftp,
             &target_path,
@@ -2044,6 +2387,9 @@ impl RusshSftpClient {
                         .map_err(|error| anyhow!("Failed to read {}: {}", source_path, error))?;
                     if read == 0 {
                         break;
+                    }
+                    if target_shares_interactive {
+                        ssh::yield_to_user_input().await;
                     }
                     target_file
                         .write_all(&buffer[..read])
@@ -2110,153 +2456,18 @@ fn build_sftp_russh_config(
     }))
 }
 
-#[async_trait]
-impl SftpClient for RusshSftpClient {
-    async fn connect(ssh_config: SshConnectConfig) -> Result<Self> {
-        let target_host_key_identity = ssh_config.target_host_key_identity();
-        let jump_host_key_identity = ssh_config.jump_host_key_identity();
-        let target_russh_config = build_sftp_russh_config(&ssh_config, &target_host_key_identity)?;
-        let jump_russh_config = jump_host_key_identity
-            .as_ref()
-            .map(|identity| build_sftp_russh_config(&ssh_config, identity))
-            .transpose()?;
-        let host_key_verifier = ssh_config.host_key_verifier.clone();
-        let accepted_server_public_key = Arc::new(StdMutex::new(None));
-
-        let (mut session, jump_session) = if let Some(ref jump) = ssh_config.jump_server {
-            tracing::info!("SFTP: 通过跳板机 {}:{} 连接", jump.host, jump.port);
-            let jump_identity = jump_host_key_identity
-                .clone()
-                .expect("jump identity must exist when jump server is configured");
-            let jump_russh_config = jump_russh_config
-                .clone()
-                .expect("jump config must exist when jump server is configured");
-
-            // 连接跳板机
-            let mut jump_session = if let Some(ref proxy) = ssh_config.proxy {
-                tracing::info!("SFTP: 通过代理 {}:{} 连接跳板机", proxy.host, proxy.port);
-                let stream = sftp_connect_via_proxy(proxy, &jump.host, jump.port).await?;
-                let handler = SftpHandler::new(jump_identity, host_key_verifier.clone());
-                client::connect_stream(jump_russh_config, stream, handler)
-                    .await
-                    .map_err(|error| {
-                        add_legacy_algorithm_hint(error, ssh_config.allow_legacy_algorithms)
-                    })?
-            } else {
-                let handler = SftpHandler::new(jump_identity, host_key_verifier.clone());
-                client::connect(jump_russh_config, (jump.host.as_str(), jump.port), handler)
-                    .await
-                    .map_err(|error| {
-                        add_legacy_algorithm_hint(error, ssh_config.allow_legacy_algorithms)
-                    })?
-            };
-
-            // 认证跳板机
-            authenticate_with_strategy(
-                &mut jump_session,
-                &jump.username,
-                &jump.auth,
-                sftp_auth_failure_messages(),
+impl RusshSftpClient {
+    async fn list_dir_untimed(
+        &mut self,
+        path: &str,
+        bastion_direct: bool,
+    ) -> Result<Vec<FileEntry>> {
+        let dir_entries = self.sftp.read_dir(path).await.map_err(|e| {
+            anyhow!(
+                "{}",
+                describe_list_dir_error(path, bastion_direct, &e.to_string())
             )
-            .await?;
-
-            // 通过跳板机转发到目标服务器
-            let forwarded_channel = jump_session
-                .channel_open_direct_tcpip(&ssh_config.host, ssh_config.port as u32, "127.0.0.1", 0)
-                .await?;
-
-            let handler = SftpHandler::with_server_public_key_capture(
-                target_host_key_identity.clone(),
-                host_key_verifier.clone(),
-                accepted_server_public_key.clone(),
-            );
-            let session = client::connect_stream(
-                target_russh_config,
-                forwarded_channel.into_stream(),
-                handler,
-            )
-            .await
-            .map_err(|error| {
-                add_legacy_algorithm_hint(error, ssh_config.allow_legacy_algorithms)
-            })?;
-
-            (session, Some(jump_session))
-        } else if let Some(ref proxy) = ssh_config.proxy {
-            tracing::info!("SFTP: 通过代理 {}:{} 连接", proxy.host, proxy.port);
-            let stream = sftp_connect_via_proxy(proxy, &ssh_config.host, ssh_config.port).await?;
-            let handler = SftpHandler::with_server_public_key_capture(
-                target_host_key_identity.clone(),
-                host_key_verifier.clone(),
-                accepted_server_public_key.clone(),
-            );
-            let session = client::connect_stream(target_russh_config, stream, handler)
-                .await
-                .map_err(|error| {
-                    add_legacy_algorithm_hint(error, ssh_config.allow_legacy_algorithms)
-                })?;
-            (session, None)
-        } else {
-            let handler = SftpHandler::with_server_public_key_capture(
-                target_host_key_identity.clone(),
-                host_key_verifier.clone(),
-                accepted_server_public_key.clone(),
-            );
-            let session = client::connect(
-                target_russh_config,
-                (ssh_config.host.as_str(), ssh_config.port),
-                handler,
-            )
-            .await
-            .map_err(|error| {
-                add_legacy_algorithm_hint(error, ssh_config.allow_legacy_algorithms)
-            })?;
-            (session, None)
-        };
-
-        // 认证目标服务器
-        authenticate_with_strategy(
-            &mut session,
-            &ssh_config.username,
-            &ssh_config.auth,
-            sftp_auth_failure_messages(),
-        )
-        .await?;
-
-        let channel = session.channel_open_session().await?;
-        channel.request_subsystem(true, "sftp").await?;
-
-        let sftp =
-            SftpSession::new_with_config(channel.into_stream(), sftp_session_config()).await?;
-        let accepted_server_public_key = accepted_server_public_key
-            .lock()
-            .map_err(|_| anyhow!("SFTP server host key capture lock was poisoned"))?
-            .clone()
-            .ok_or_else(|| {
-                anyhow!("SFTP connection completed without a verified server host key")
-            })?;
-
-        Ok(Self {
-            sftp,
-            owner: SessionOwner::Owned {
-                session,
-                _jump_session: jump_session,
-            },
-            accepted_server_public_key: Some(accepted_server_public_key),
-            raw_sftp: None,
-            owner_names: BTreeMap::new(),
-            owner_lookup_disabled: false,
-        })
-    }
-}
-
-#[async_trait]
-impl RemoteFileClient for RusshSftpClient {
-    async fn list_dir(&mut self, path: &str) -> Result<Vec<FileEntry>> {
-        let dir_entries = self
-            .sftp
-            .read_dir(path)
-            .await
-            .map_err(|e| anyhow!("Failed to read directory {}: {}", path, e))?;
+        })?;
 
         let mut entries = Vec::new();
 
@@ -2264,6 +2475,17 @@ impl RemoteFileClient for RusshSftpClient {
             let file_name = entry.file_name();
 
             if file_name == "." || file_name == ".." {
+                continue;
+            }
+            if !is_valid_remote_entry_name(&file_name) {
+                // 服务端可以返回 `../outside.txt`、`a/b` 这类非单层名字。
+                // 跳过该条目即可，不能让一个坏条目毁掉整个目录浏览
+                // （真正落盘前 `remote_download_relative_path` 会再校验）。
+                tracing::warn!(
+                    directory = path,
+                    entry = %file_name,
+                    "跳过无法作为单层远程路径的 SFTP 目录项"
+                );
                 continue;
             }
 
@@ -2308,6 +2530,230 @@ impl RemoteFileClient for RusshSftpClient {
         });
 
         Ok(entries)
+    }
+}
+
+#[async_trait]
+impl SftpClient for RusshSftpClient {
+    async fn connect(ssh_config: SshConnectConfig) -> Result<Self> {
+        let target_host_key_identity = ssh_config.target_host_key_identity();
+        let jump_host_key_identity = ssh_config.jump_host_key_identity();
+        let target_russh_config = build_sftp_russh_config(&ssh_config, &target_host_key_identity)?;
+        let jump_russh_config = jump_host_key_identity
+            .as_ref()
+            .map(|identity| build_sftp_russh_config(&ssh_config, identity))
+            .transpose()?;
+        let host_key_verifier = ssh_config.host_key_verifier.clone();
+        let accepted_server_public_key = Arc::new(StdMutex::new(None));
+
+        let (mut session, jump_session) = if let Some(ref jump) = ssh_config.jump_server {
+            tracing::info!("SFTP: 通过跳板机 {}:{} 连接", jump.host, jump.port);
+            let jump_identity = jump_host_key_identity
+                .clone()
+                .expect("jump identity must exist when jump server is configured");
+            let jump_russh_config = jump_russh_config
+                .clone()
+                .expect("jump config must exist when jump server is configured");
+            // 捕获跳板机在 CHANNEL_OPEN_FAILURE 里回传的描述文本。
+            let open_failure_slot = Arc::new(StdMutex::new(None));
+
+            // 堡垒机直连（BastionDirect）：目标会话就是堡垒机会话本身，
+            // 用户名按预设格式渲染（如 JumpServer 的 user#account#asset），
+            // 不开 direct-tcpip——直连型堡垒机按策略禁用端口转发，
+            // SFTP 子系统由堡垒机代理到资产（Koko DirectConnectSftpMode）。
+            if let Some(bastion_username) = jump.bastion_login_username() {
+                tracing::info!(
+                    "SFTP: 堡垒机直连模式，以渲染用户名登录 {}:{}",
+                    jump.host,
+                    jump.port
+                );
+                let handler = SftpHandler::with_server_public_key_capture(
+                    jump_identity,
+                    host_key_verifier.clone(),
+                    accepted_server_public_key.clone(),
+                );
+                let mut session = if let Some(ref proxy) = ssh_config.proxy {
+                    let stream = sftp_connect_via_proxy(proxy, &jump.host, jump.port).await?;
+                    client::connect_stream(jump_russh_config, stream, handler)
+                        .await
+                        .map_err(|error| {
+                            add_legacy_algorithm_hint(error, ssh_config.allow_legacy_algorithms)
+                        })?
+                } else {
+                    client::connect(jump_russh_config, (jump.host.as_str(), jump.port), handler)
+                        .await
+                        .map_err(|error| {
+                            add_legacy_algorithm_hint(error, ssh_config.allow_legacy_algorithms)
+                        })?
+                };
+
+                // 认证堡垒机（会话即目标：SFTP 子系统跑在这条会话上）
+                authenticate_with_strategy_for_target(
+                    &mut session,
+                    &bastion_username,
+                    &jump.auth,
+                    sftp_auth_failure_messages(),
+                    KeyboardInteractiveTarget::JumpServer,
+                    ssh_config.keyboard_interactive_responder.clone(),
+                )
+                .await?;
+
+                (session, None)
+            } else {
+                // 连接跳板机
+                let mut jump_session = if let Some(ref proxy) = ssh_config.proxy {
+                    tracing::info!("SFTP: 通过代理 {}:{} 连接跳板机", proxy.host, proxy.port);
+                    let stream = sftp_connect_via_proxy(proxy, &jump.host, jump.port).await?;
+                    let handler = SftpHandler::new(jump_identity, host_key_verifier.clone())
+                        .with_open_failure_capture(Arc::clone(&open_failure_slot));
+                    client::connect_stream(jump_russh_config, stream, handler)
+                        .await
+                        .map_err(|error| {
+                            add_legacy_algorithm_hint(error, ssh_config.allow_legacy_algorithms)
+                        })?
+                } else {
+                    let handler = SftpHandler::new(jump_identity, host_key_verifier.clone())
+                        .with_open_failure_capture(Arc::clone(&open_failure_slot));
+                    client::connect(jump_russh_config, (jump.host.as_str(), jump.port), handler)
+                        .await
+                        .map_err(|error| {
+                            add_legacy_algorithm_hint(error, ssh_config.allow_legacy_algorithms)
+                        })?
+                };
+
+                // 认证跳板机（与 ssh.rs 终端路径一致：携带 keyboard-interactive 响应器，
+                // 支持跳板机 MFA/OTP，并按跳板机目标归类认证失败提示）
+                authenticate_with_strategy_for_target(
+                    &mut jump_session,
+                    &jump.username,
+                    &jump.auth,
+                    sftp_auth_failure_messages(),
+                    KeyboardInteractiveTarget::JumpServer,
+                    ssh_config.keyboard_interactive_responder.clone(),
+                )
+                .await?;
+
+                // 通过跳板机转发到目标服务器
+                let forwarded_channel = jump_session
+                    .channel_open_direct_tcpip(
+                        &ssh_config.host,
+                        ssh_config.port as u32,
+                        "127.0.0.1",
+                        0,
+                    )
+                    .await
+                    .map_err(|error| {
+                        let description = open_failure_slot
+                            .lock()
+                            .ok()
+                            .and_then(|guard| guard.clone())
+                            .map(|(_, description)| description)
+                            .unwrap_or_default();
+                        add_jump_channel_rejected_hint(anyhow::Error::new(error), &description)
+                    })?;
+
+                let handler = SftpHandler::with_server_public_key_capture(
+                    target_host_key_identity.clone(),
+                    host_key_verifier.clone(),
+                    accepted_server_public_key.clone(),
+                );
+                let session = client::connect_stream(
+                    target_russh_config,
+                    forwarded_channel.into_stream(),
+                    handler,
+                )
+                .await
+                .map_err(|error| {
+                    add_legacy_algorithm_hint(error, ssh_config.allow_legacy_algorithms)
+                })?;
+
+                (session, Some(jump_session))
+            }
+        } else if let Some(ref proxy) = ssh_config.proxy {
+            tracing::info!("SFTP: 通过代理 {}:{} 连接", proxy.host, proxy.port);
+            let stream = sftp_connect_via_proxy(proxy, &ssh_config.host, ssh_config.port).await?;
+            let handler = SftpHandler::with_server_public_key_capture(
+                target_host_key_identity.clone(),
+                host_key_verifier.clone(),
+                accepted_server_public_key.clone(),
+            );
+            let session = client::connect_stream(target_russh_config, stream, handler)
+                .await
+                .map_err(|error| {
+                    add_legacy_algorithm_hint(error, ssh_config.allow_legacy_algorithms)
+                })?;
+            (session, None)
+        } else {
+            let handler = SftpHandler::with_server_public_key_capture(
+                target_host_key_identity.clone(),
+                host_key_verifier.clone(),
+                accepted_server_public_key.clone(),
+            );
+            let session = client::connect(
+                target_russh_config,
+                (ssh_config.host.as_str(), ssh_config.port),
+                handler,
+            )
+            .await
+            .map_err(|error| {
+                add_legacy_algorithm_hint(error, ssh_config.allow_legacy_algorithms)
+            })?;
+            (session, None)
+        };
+
+        // 认证目标服务器（堡垒机直连模式下会话已在上面认证过，跳过）
+        let bastion_direct = ssh_config
+            .jump_server
+            .as_ref()
+            .is_some_and(|jump| jump.bastion_login_username().is_some());
+        if !bastion_direct {
+            authenticate_with_strategy_for_target(
+                &mut session,
+                &ssh_config.username,
+                &ssh_config.auth,
+                sftp_auth_failure_messages(),
+                KeyboardInteractiveTarget::TargetServer,
+                ssh_config.keyboard_interactive_responder.clone(),
+            )
+            .await?;
+        }
+
+        let channel = session.channel_open_session().await?;
+        channel.request_subsystem(true, "sftp").await?;
+
+        let sftp = SftpSession::new_with_config(
+            channel.into_stream(),
+            sftp_session_config(SftpTransport::Owned),
+        )
+        .await?;
+        let accepted_server_public_key = accepted_server_public_key
+            .lock()
+            .map_err(|_| anyhow!("SFTP server host key capture lock was poisoned"))?
+            .clone()
+            .ok_or_else(|| {
+                anyhow!("SFTP connection completed without a verified server host key")
+            })?;
+
+        Ok(Self {
+            sftp,
+            owner: SessionOwner::Owned {
+                session,
+                _jump_session: jump_session,
+            },
+            accepted_server_public_key: Some(accepted_server_public_key),
+            raw_sftp: None,
+            owner_names: BTreeMap::new(),
+            owner_lookup_disabled: false,
+            bastion_direct,
+        })
+    }
+}
+
+#[async_trait]
+impl RemoteFileClient for RusshSftpClient {
+    async fn list_dir(&mut self, path: &str) -> Result<Vec<FileEntry>> {
+        let bastion_direct = self.bastion_direct;
+        with_directory_list_timeout(path, self.list_dir_untimed(path, bastion_direct)).await
     }
 
     async fn stat(&mut self, path: &str) -> Result<Option<PathMetadata>> {
@@ -2369,11 +2815,13 @@ impl RemoteFileClient for RusshSftpClient {
                 }
             };
 
+            let max_in_flight = self.pipeline_read_limit();
             let result = Self::pipelined_download(
                 raw_session,
                 remote_path,
                 local_path,
                 total_size,
+                max_in_flight,
                 &cancelled,
                 &progress,
             )
@@ -2410,10 +2858,14 @@ impl RemoteFileClient for RusshSftpClient {
         let total_size = metadata.len();
 
         let mut local_file = BufReader::with_capacity(BUFFER_SIZE, local_file);
+        // 共享连接（侧边栏与终端同一条 SSH）要在每块写入前给用户按键让路。
+        let shares_interactive = self.shares_interactive_transport();
 
-        let result = race_with_cancel(
-            &cancelled,
-            with_remote_replace(&self.sftp, remote_path, total_size, |mut remote_file| async {
+        // 数据阶段与取消竞速；校验与发布在竞速之外执行，取消不会打断 rename。
+        let (mut temporary, mut remote_file, preserved_attributes) =
+            begin_remote_replace(&self.sftp, remote_path).await?;
+        let result = race_with_cancel(&cancelled, async {
+            let write = async {
                 let mut buffer = vec![0u8; BUFFER_SIZE];
                 let mut transferred = 0u64;
                 let started_at = Instant::now();
@@ -2428,6 +2880,10 @@ impl RemoteFileClient for RusshSftpClient {
 
                     if bytes_read == 0 {
                         break;
+                    }
+
+                    if shares_interactive {
+                        ssh::yield_to_user_input().await;
                     }
 
                     remote_file
@@ -2463,17 +2919,28 @@ impl RemoteFileClient for RusshSftpClient {
 
                 ensure_not_cancelled(&cancelled)?;
                 Ok((remote_file, transferred))
-            }),
-        )
+            };
+            write.await
+        })
         .await;
 
-        let transferred = result.map_err(|error| {
-            anyhow!(
-                "Failed to upload {} without replacing the original: {}",
-                remote_path,
-                error
-            )
-        })?;
+        let (remote_file, transferred) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                let cleanup_result = temporary.cleanup(&self.sftp).await;
+                return Err(temporary.include_cleanup_failure(error, cleanup_result));
+            }
+        };
+        publish_remote_replace(
+            &self.sftp,
+            remote_path,
+            temporary,
+            remote_file,
+            transferred,
+            total_size,
+            preserved_attributes,
+        )
+        .await?;
 
         progress(TransferProgress {
             transferred,
@@ -2673,6 +3140,7 @@ impl RemoteFileClient for RusshSftpClient {
     }
 
     async fn write_file(&mut self, path: &str, content: &[u8]) -> Result<()> {
+        self.wait_for_interactive_input().await;
         with_remote_replace(
             &self.sftp,
             path,
@@ -2713,6 +3181,16 @@ impl RemoteFileClient for RusshSftpClient {
 
             for entry in entries {
                 ensure_not_cancelled(&cancelled)?;
+                if !is_valid_remote_entry_name(&entry.name) {
+                    // `list_dir` 已经过滤过一遍，这里只是防御性复核：
+                    // 同样跳过而不是让整棵目录树的下载失败。
+                    tracing::warn!(
+                        directory = current_dir,
+                        entry = %entry.name,
+                        "跳过无法作为单层远程路径的 SFTP 目录项"
+                    );
+                    continue;
+                }
                 let full_path = if current_dir == "/" {
                     format!("/{}", entry.name)
                 } else {
@@ -2753,176 +3231,221 @@ impl RemoteFileClient for RusshSftpClient {
             .await?;
 
         let total_size: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
-        let mut transferred: u64 = 0;
 
-        let base_remote = remote_path.trim_end_matches('/');
+        let base_remote = remote_download_root(remote_path);
         let base_local = std::path::Path::new(local_path);
 
-        std::fs::create_dir_all(base_local)
+        fs::create_dir_all(base_local)
+            .await
             .map_err(|e| anyhow!("Failed to create local directory {}: {}", local_path, e))?;
+        let base_local = fs::canonicalize(base_local)
+            .await
+            .map_err(|e| anyhow!("Failed to resolve local directory {}: {}", local_path, e))?;
 
         let mut dirs: Vec<&FileEntry> = entries.iter().filter(|e| e.is_dir).collect();
         dirs.sort_by_key(|dir| dir.path.len());
         for dir_entry in dirs {
             ensure_not_cancelled(&cancelled)?;
-            let relative = dir_entry
-                .path
-                .strip_prefix(base_remote)
-                .unwrap_or(&dir_entry.path);
-            let relative = relative.trim_start_matches('/');
-            if relative.is_empty() {
+            let relative = remote_download_relative_path(base_remote, &dir_entry.path)?;
+            if relative.as_os_str().is_empty() {
                 continue;
             }
-            let local_dir = base_local.join(relative);
-            std::fs::create_dir_all(&local_dir)
-                .map_err(|e| anyhow!("Failed to create directory {:?}: {}", local_dir, e))?;
+            ensure_safe_local_directory(&base_local, &relative).await?;
         }
 
         let files: Vec<&FileEntry> = entries.iter().filter(|e| !e.is_dir).collect();
         let start_time = Instant::now();
+        // 共享连接上流水线下载要收窄并发，别把终端连接的 SSH 窗口占满。
+        let max_in_flight = self.pipeline_read_limit();
+        let directory_concurrency = files.len().clamp(1, MAX_CONCURRENT_SMALL_FILE_TRANSFERS);
+        let small_file_in_flight = (max_in_flight / directory_concurrency).max(1);
+        let transferred = AtomicU64::new(0);
+        let published = ProgressHighWater::new();
 
-        // 检查是否有大文件需要流水线下载
-        let has_large_files = files.iter().any(|f| f.size > PIPELINE_THRESHOLD);
-        let raw_session = if has_large_files {
+        // 目录下载统一复用一个 raw session：小文件按目录并发数分摊读窗口，
+        // 大文件独占窗口。这样不会让每个小文件各自填满 64 个请求。
+        let raw_session = if files.is_empty() {
+            None
+        } else {
             match self.get_or_create_raw_session().await {
                 Ok(raw) => Some(raw),
                 Err(e) => {
                     tracing::warn!(
-                        "Failed to create raw SFTP session, falling back to serial: {}",
+                        "Failed to create raw SFTP session, falling back to high-level reads: {}",
                         e
                     );
                     self.raw_sftp = None;
                     None
                 }
             }
-        } else {
-            None
         };
+        let raw_session_failed = AtomicBool::new(false);
+        let sftp = &self.sftp;
+        let cancelled_ref = &cancelled;
+        let progress_ref = &progress;
+        let transferred_ref = &transferred;
+        let published_ref = &published;
+        let raw_session_ref = &raw_session;
+        let raw_session_failed_ref = &raw_session_failed;
+        let base_local_ref = &base_local;
 
-        for file_entry in files {
-            ensure_not_cancelled(&cancelled)?;
-            let relative = file_entry
-                .path
-                .strip_prefix(base_remote)
-                .unwrap_or(&file_entry.path);
-            let relative = relative.trim_start_matches('/');
-            let local_file = base_local.join(relative);
+        let result: Result<(), anyhow::Error> = run_bounded(
+            files,
+            MAX_CONCURRENT_SMALL_FILE_TRANSFERS,
+            |file_entry| job_weight(file_entry.size, MAX_CONCURRENT_SMALL_FILE_TRANSFERS),
+            |file_entry| {
+                let raw_session = raw_session_ref.clone();
+                async move {
+                    ensure_not_cancelled(cancelled_ref)?;
+                    let relative =
+                        remote_download_relative_path(base_remote, &file_entry.path)?;
+                    let parent_relative = relative.parent().unwrap_or_else(|| Path::new(""));
+                    let local_parent =
+                        ensure_safe_local_directory(base_local_ref, parent_relative).await?;
+                    let file_name = relative.file_name().ok_or_else(|| {
+                        anyhow!(
+                            "Refusing empty remote file path for {:?}",
+                            file_entry.path
+                        )
+                    })?;
+                    let local_file = local_parent.join(file_name);
 
-            let current_file_name = file_entry.name.clone();
-            let current_file_total = file_entry.size;
+                    let local_file_str = local_file.to_string_lossy().to_string();
+                    let current_file_name = file_entry.name.clone();
+                    let current_file_total = file_entry.size;
 
-            if let Some(parent) = local_file.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    anyhow!("Failed to create parent directory {:?}: {}", parent, e)
-                })?;
-            }
-
-            let local_file_str = local_file.to_string_lossy().to_string();
-
-            // 大文件走流水线
-            if file_entry.size > PIPELINE_THRESHOLD {
-                if let Some(ref raw) = raw_session {
-                    let result = Self::pipelined_download_with_file_progress(
-                        Arc::clone(raw),
-                        &file_entry.path,
-                        &local_file_str,
-                        file_entry.size,
-                        &current_file_name,
-                        current_file_total,
-                        &mut transferred,
-                        total_size,
-                        start_time,
-                        &cancelled,
-                        &progress,
-                    )
-                    .await;
-
-                    if result.is_err() {
-                        self.raw_sftp = None;
+                    // raw session 可用时统一走流水线；小文件按目录并发数分摊
+                    // 读窗口，raw session 不可用时才回退到高层 File。
+                    if let Some(raw) = raw_session {
+                        let file_in_flight = if file_entry.size > PIPELINE_THRESHOLD {
+                            max_in_flight
+                        } else {
+                            small_file_in_flight
+                        };
+                        let result = Self::pipelined_download_with_file_progress(
+                            raw,
+                            &file_entry.path,
+                            &local_file_str,
+                            file_entry.size,
+                            &current_file_name,
+                            current_file_total,
+                            total_size,
+                            start_time,
+                            file_in_flight,
+                            transferred_ref,
+                            published_ref,
+                            cancelled_ref,
+                            progress_ref,
+                        )
+                        .await;
+                        if result.is_err() {
+                            raw_session_failed_ref.store(true, Ordering::Relaxed);
+                        }
                         return result;
                     }
-                    continue;
+
+                    let mut remote_file = sftp
+                        .open_with_flags(&file_entry.path, OpenFlags::READ)
+                        .await
+                        .map_err(|error| {
+                            anyhow!(
+                                "Failed to open remote file {}: {}",
+                                file_entry.path,
+                                error
+                            )
+                        })?;
+                    let (temporary, local_file_handle) =
+                        LocalDownloadTemp::create(&local_file).await?;
+                    let mut local_file_handle =
+                        BufWriter::with_capacity(BUFFER_SIZE, local_file_handle);
+                    let mut buffer = vec![0u8; BUFFER_SIZE];
+                    let mut current_file_transferred = 0u64;
+                    let mut reported_file_transferred = 0u64;
+
+                    loop {
+                        ensure_not_cancelled(cancelled_ref)?;
+                        let bytes_read = remote_file
+                            .read(&mut buffer)
+                            .await
+                            .map_err(|error| {
+                                anyhow!("Failed to read from remote file: {}", error)
+                            })?;
+
+                        if bytes_read == 0 {
+                            break;
+                        }
+
+                        let remaining = file_entry.size.saturating_sub(current_file_transferred);
+                        if bytes_read as u64 > remaining {
+                            return Err(anyhow!(
+                                "Remote file {} changed during download: received bytes beyond expected size {}",
+                                file_entry.path,
+                                file_entry.size
+                            ));
+                        }
+
+                        local_file_handle
+                            .write_all(&buffer[..bytes_read])
+                            .await
+                            .map_err(|error| {
+                                anyhow!("Failed to write to local file: {}", error)
+                            })?;
+
+                        current_file_transferred += bytes_read as u64;
+                        let delta = current_file_transferred.saturating_sub(
+                            reported_file_transferred,
+                        );
+                        reported_file_transferred = current_file_transferred;
+                        let total_transferred =
+                            transferred_ref.fetch_add(delta, Ordering::Relaxed) + delta;
+                        let displayed_transferred = published_ref.publish(total_transferred);
+                        let elapsed = start_time.elapsed().as_secs_f64();
+                        progress_ref(TransferProgress {
+                            transferred: displayed_transferred,
+                            total: total_size,
+                            speed: if elapsed > 0.0 {
+                                displayed_transferred as f64 / elapsed
+                            } else {
+                                0.0
+                            },
+                            current_file: Some(current_file_name.clone()),
+                            current_file_transferred,
+                            current_file_total,
+                        });
+                    }
+
+                    if current_file_transferred != file_entry.size {
+                        return Err(anyhow!(
+                            "Unexpected EOF while downloading {}: received {} of {} bytes",
+                            file_entry.path,
+                            current_file_transferred,
+                            file_entry.size
+                        ));
+                    }
+
+                    remote_file.shutdown().await.map_err(|error| {
+                        anyhow!("Failed to close remote file {}: {}", file_entry.path, error)
+                    })?;
+                    local_file_handle.flush().await.map_err(|error| {
+                        anyhow!("Failed to flush local file: {}", error)
+                    })?;
+                    local_file_handle
+                        .into_inner()
+                        .sync_all()
+                        .await
+                        .map_err(|error| anyhow!("Failed to sync local file: {}", error))?;
+                    temporary.commit(&local_file).await
                 }
-            }
+            },
+        )
+        .await;
 
-            // 小文件或没有 raw session 时走串行下载
-            let mut remote_file = self
-                .sftp
-                .open_with_flags(&file_entry.path, OpenFlags::READ)
-                .await
-                .map_err(|e| anyhow!("Failed to open remote file {}: {}", file_entry.path, e))?;
-
-            let (temporary, local_file_handle) = LocalDownloadTemp::create(&local_file).await?;
-            let mut local_file_handle = BufWriter::with_capacity(BUFFER_SIZE, local_file_handle);
-
-            let mut buffer = vec![0u8; BUFFER_SIZE];
-            let mut current_file_transferred: u64 = 0;
-
-            loop {
-                ensure_not_cancelled(&cancelled)?;
-                let bytes_read = remote_file
-                    .read(&mut buffer)
-                    .await
-                    .map_err(|e| anyhow!("Failed to read from remote file: {}", e))?;
-
-                if bytes_read == 0 {
-                    break;
-                }
-
-                let remaining = file_entry.size.saturating_sub(current_file_transferred);
-                if bytes_read as u64 > remaining {
-                    return Err(anyhow!(
-                        "Remote file {} changed during download: received bytes beyond expected size {}",
-                        file_entry.path,
-                        file_entry.size
-                    ));
-                }
-
-                local_file_handle
-                    .write_all(&buffer[..bytes_read])
-                    .await
-                    .map_err(|e| anyhow!("Failed to write to local file: {}", e))?;
-
-                transferred += bytes_read as u64;
-                current_file_transferred += bytes_read as u64;
-
-                let elapsed = start_time.elapsed().as_secs_f64();
-                let speed = if elapsed > 0.0 {
-                    transferred as f64 / elapsed
-                } else {
-                    0.0
-                };
-
-                progress(TransferProgress {
-                    transferred,
-                    total: total_size,
-                    speed,
-                    current_file: Some(current_file_name.clone()),
-                    current_file_transferred,
-                    current_file_total,
-                });
-            }
-
-            if current_file_transferred != file_entry.size {
-                return Err(anyhow!(
-                    "Unexpected EOF while downloading {}: received {} of {} bytes",
-                    file_entry.path,
-                    current_file_transferred,
-                    file_entry.size
-                ));
-            }
-
-            local_file_handle
-                .flush()
-                .await
-                .map_err(|e| anyhow!("Failed to flush local file: {}", e))?;
-            local_file_handle
-                .into_inner()
-                .sync_all()
-                .await
-                .map_err(|e| anyhow!("Failed to sync local file: {}", e))?;
-            temporary.commit(&local_file).await?;
+        if raw_session_failed.load(Ordering::Relaxed) {
+            self.raw_sftp = None;
         }
+        result?;
+
+        let transferred = transferred.load(Ordering::Relaxed);
 
         progress(TransferProgress {
             transferred,
@@ -2957,10 +3480,7 @@ impl RemoteFileClient for RusshSftpClient {
             .map(|(_, _, size)| size)
             .sum();
         let mut replacement = if conflict_policy == DirectoryConflictPolicy::Replace {
-            Some(
-                race_with_cancel(&cancelled, self.begin_directory_replace(remote_path))
-                    .await?,
-            )
+            Some(race_with_cancel(&cancelled, self.begin_directory_replace(remote_path)).await?)
         } else {
             race_with_cancel(&cancelled, self.ensure_copy_directory(remote_path)).await?;
             None
@@ -3007,6 +3527,7 @@ impl RemoteFileClient for RusshSftpClient {
             let cancelled = &cancelled;
             let progress = &progress;
             let upload_root = upload_root.as_str();
+            let shares_interactive = self.shares_interactive_transport();
             let written = AtomicU64::new(0);
             let written = &written;
             let published = ProgressHighWater::new();
@@ -3014,9 +3535,9 @@ impl RemoteFileClient for RusshSftpClient {
 
             let job_result: Result<(), anyhow::Error> = run_bounded(
                 files,
-                MAX_CONCURRENT_SMALL_FILE_UPLOADS,
+                MAX_CONCURRENT_SMALL_FILE_TRANSFERS,
                 |entry: &(PathBuf, bool, u64)| {
-                    job_weight(entry.2, MAX_CONCURRENT_SMALL_FILE_UPLOADS)
+                    job_weight(entry.2, MAX_CONCURRENT_SMALL_FILE_TRANSFERS)
                 },
                 |(file_path, _, file_size)| async move {
                     ensure_not_cancelled(cancelled)?;
@@ -3047,12 +3568,17 @@ impl RemoteFileClient for RusshSftpClient {
 
                                 loop {
                                     ensure_not_cancelled(cancelled)?;
-                                    let bytes_read = local_file.read(&mut buffer).await.map_err(
-                                        |e| anyhow!("Failed to read from local file: {}", e),
-                                    )?;
+                                    let bytes_read =
+                                        local_file.read(&mut buffer).await.map_err(|e| {
+                                            anyhow!("Failed to read from local file: {}", e)
+                                        })?;
 
                                     if bytes_read == 0 {
                                         break;
+                                    }
+
+                                    if shares_interactive {
+                                        ssh::yield_to_user_input().await;
                                     }
 
                                     remote_file.write_all(&buffer[..bytes_read]).await.map_err(
@@ -3104,6 +3630,7 @@ impl RemoteFileClient for RusshSftpClient {
             .await;
             job_result?;
 
+            // 进入发布临界区之前的最后一个取消点；之后不再响应取消。
             ensure_not_cancelled(cancelled)?;
             Ok(written.load(Ordering::Relaxed))
         }
@@ -3126,12 +3653,12 @@ impl RemoteFileClient for RusshSftpClient {
             }
         };
 
+        // 发布临界区不可取消：数据阶段已全部完成，取消只可能落在「原目录已移到备份、
+        // 暂存目录尚未就位、恢复尚未完成」的窗口里。这里必须跑到「发布成功」或
+        // 「已恢复」为止；恢复失败时错误里带有备份路径。
         if let Some(replacement) = replacement {
-            race_with_cancel(
-                &cancelled,
-                self.commit_directory_replace(replacement, remote_path),
-            )
-            .await?;
+            self.commit_directory_replace(replacement, remote_path)
+                .await?;
         }
 
         progress(TransferProgress {
@@ -3220,8 +3747,7 @@ mod tests {
     #[tokio::test]
     async fn race_with_cancel_passes_through_completed_request() {
         let cancelled = AtomicBool::new(false);
-        let result: Result<u64> =
-            race_with_cancel(&cancelled, async { Ok(42u64) }).await;
+        let result: Result<u64> = race_with_cancel(&cancelled, async { Ok(42u64) }).await;
         assert_eq!(result.expect("must pass through"), 42);
     }
 
@@ -3291,15 +3817,13 @@ mod tests {
         assert!(!names.iter().any(|name| name == "broken_link"));
 
         let find = |name: &str| {
-            entries
-                .iter()
-                .find(|(path, _, _)| {
-                    path.strip_prefix(base)
-                        .expect("strip prefix")
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                        == name
-                })
+            entries.iter().find(|(path, _, _)| {
+                path.strip_prefix(base)
+                    .expect("strip prefix")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    == name
+            })
         };
 
         let regular = find("regular.txt").expect("regular.txt should be present");
@@ -3489,6 +4013,7 @@ mod tests {
             allow_legacy_algorithms: false,
             forward_agent: false,
             agent_identities: Vec::new(),
+            proxy_command: None,
         };
 
         let config =
@@ -3523,6 +4048,7 @@ mod tests {
             allow_legacy_algorithms: false,
             forward_agent: false,
             agent_identities: Vec::new(),
+            proxy_command: None,
         };
 
         let default_config =
@@ -3571,6 +4097,7 @@ mod tests {
             allow_legacy_algorithms: false,
             forward_agent: false,
             agent_identities: Vec::new(),
+            proxy_command: None,
         };
 
         let modern =
@@ -3612,7 +4139,7 @@ mod tests {
 
     #[test]
     fn sftp_session_config_uses_bounded_large_transfer_window_and_timeout() {
-        let config = sftp_session_config();
+        let config = sftp_session_config(SftpTransport::Owned);
 
         assert_eq!(config.max_packet_len, SFTP_MAX_PACKET_LEN);
         assert_eq!(config.max_concurrent_reads, SFTP_MAX_CONCURRENT_READS);
@@ -3642,6 +4169,39 @@ mod tests {
     }
 
     #[test]
+    fn shared_transport_config_keeps_the_write_window_small_enough_for_typing() {
+        let owned = sftp_session_config(SftpTransport::Owned);
+        let shared = sftp_session_config(SftpTransport::Shared);
+
+        // 借用交互连接时，按键最多排这么多字节，直接决定输入延迟：
+        // 256 KiB 在 1 MB/s 的上行链路上约 0.25s，16 MiB 则是十几秒。
+        let shared_write_window =
+            shared.max_write_packet_len as usize * shared.max_concurrent_writes;
+        assert_eq!(
+            shared_write_window,
+            SHARED_MAX_WRITE_PACKET_LEN as usize * SHARED_MAX_CONCURRENT_WRITES
+        );
+        assert_eq!(shared_write_window, 256 * 1024);
+        assert!(
+            shared_write_window * 16
+                <= owned.max_write_packet_len as usize * owned.max_concurrent_writes,
+            "共享连接必须显著小于独占连接的写窗口"
+        );
+
+        // 读取侧同理：SFTP 通道不能把终端连接的 SSH 窗口占满。
+        assert!(shared.max_concurrent_reads < owned.max_concurrent_reads);
+        assert!(
+            shared.max_concurrent_reads * (shared.max_packet_len as usize)
+                < owned.max_concurrent_reads * (owned.max_packet_len as usize)
+        );
+
+        // 共享连接也要保持分钟级请求超时，避免一条卡死请求占住传输车道。
+        assert_eq!(shared.request_timeout_secs, SFTP_REQUEST_TIMEOUT_SECS);
+        // 单次 WRITE 仍然要能装下 header + 句柄。
+        assert!(shared.max_write_packet_len > 25 + 255);
+    }
+
+    #[test]
     fn sftp_transfer_window_matches_ssh_channel_window() {
         let identity = HostKeyIdentity::new("host.example", 22, ssh::HostKeyRoute::Direct);
         let ssh_config = SshConnectConfig {
@@ -3660,11 +4220,12 @@ mod tests {
             allow_legacy_algorithms: false,
             forward_agent: false,
             agent_identities: Vec::new(),
+            proxy_command: None,
         };
 
         let transport =
             build_sftp_russh_config(&ssh_config, &identity).expect("SFTP config should build");
-        let config = sftp_session_config();
+        let config = sftp_session_config(SftpTransport::Owned);
 
         // Each direction must be able to fill the SSH channel window: a packet
         // ceiling times the concurrent request budget that falls short of
@@ -3677,6 +4238,12 @@ mod tests {
         assert_eq!(
             config.max_packet_len as usize * config.max_concurrent_writes,
             transport.window_size as usize
+        );
+        // 共享连接故意小于 SSH 窗口：它要和终端的交互通道抢同一条传输。
+        let shared = sftp_session_config(SftpTransport::Shared);
+        assert!(
+            shared.max_packet_len as usize * shared.max_concurrent_writes
+                < transport.window_size as usize
         );
     }
 
@@ -3903,12 +4470,61 @@ mod tests {
             .expect_err("failed publish must be reported");
 
         assert!(error.to_string().contains("original file was restored"));
+        let replace = error
+            .downcast_ref::<RemoteReplaceError>()
+            .expect("publish failure must be structured");
+        assert!(!replace.target_missing(), "original was restored");
+        assert!(replace.staged_path().is_none(), "staging was cleaned");
         let entries = operations.entries();
         assert_eq!(
             entries.get(target),
             Some(&FakeRemoteEntry::File("original content"))
         );
         assert_eq!(entries.len(), 1, "temporary and backup files must be gone");
+    }
+
+    /// 发布失败且恢复也失败时，错误必须说明原内容只剩备份路径可寻。
+    #[tokio::test]
+    async fn remote_file_replace_reports_recovery_path_when_restore_fails() {
+        let target = "/srv/notes.txt";
+        let temporary_path = "/srv/.notes.txt.navop-part-test";
+        let operations = FakeRemoteReplaceOps::new([
+            (target.to_owned(), FakeRemoteEntry::File("original content")),
+            (
+                temporary_path.to_owned(),
+                FakeRemoteEntry::File("replacement content"),
+            ),
+        ])
+        .with_failed_staged_publish()
+        .with_failed_restore();
+        let temporary = RemoteReplaceTemp {
+            path: temporary_path.to_owned(),
+            committed: false,
+            cleaned: false,
+        };
+
+        let error = temporary
+            .commit(&operations, target)
+            .await
+            .expect_err("restore failure must be reported");
+
+        let replace = error
+            .downcast_ref::<RemoteReplaceError>()
+            .expect("restore failure must be structured");
+        assert!(
+            replace.target_missing(),
+            "original is no longer at its path"
+        );
+        let recovery = replace
+            .recovery_path()
+            .expect("backup path must be reported");
+        assert!(recovery.contains(".navop-backup-"), "{recovery}");
+        let entries = operations.entries();
+        assert!(!entries.contains_key(target), "target was moved away");
+        assert_eq!(
+            entries.get(recovery),
+            Some(&FakeRemoteEntry::File("original content"))
+        );
     }
 
     #[tokio::test]
@@ -4120,6 +4736,10 @@ mod tests {
                 .to_string()
                 .contains("original directory was restored")
         );
+        let replace = error
+            .downcast_ref::<RemoteReplaceError>()
+            .expect("publish failure must be structured");
+        assert!(!replace.target_missing(), "original directory was restored");
         let entries = operations.entries();
         assert_eq!(entries.get(target), Some(&FakeRemoteEntry::Directory));
         assert_eq!(
@@ -4272,6 +4892,123 @@ mod tests {
             .expect("aborting must remove the complete staging tree");
 
         assert!(operations.entries().is_empty());
+    }
+
+    /// 发布临界区不响应取消：数据阶段结束后置位的取消标志不得影响提交结果。
+    ///
+    /// 生产代码在最后一个取消检查之后直接 `.await` 提交；这里用同样的顺序
+    /// （先置位、再提交）证明提交不看取消标志。守护的合同是：提交不得再被包进
+    /// `race_with_cancel`，否则取消可能落在「原目录已移到备份、暂存目录尚未就位」
+    /// 的窗口里。
+    #[tokio::test]
+    async fn remote_directory_replace_publishes_even_when_cancel_is_requested_before_commit() {
+        let target = "/srv/app";
+        let temporary_path = "/srv/.app.navop-part-dir-test";
+        let operations = FakeRemoteReplaceOps::new([
+            (target.to_owned(), FakeRemoteEntry::Directory),
+            (
+                format!("{target}/legacy.txt"),
+                FakeRemoteEntry::File("legacy"),
+            ),
+            (temporary_path.to_owned(), FakeRemoteEntry::Directory),
+            (
+                format!("{temporary_path}/new.txt"),
+                FakeRemoteEntry::File("new"),
+            ),
+        ]);
+        let replacement = RemoteDirectoryReplace {
+            path: temporary_path.to_owned(),
+            committed: false,
+            cleaned: false,
+        };
+        let cancelled = AtomicBool::new(true);
+
+        ensure_not_cancelled(&cancelled).expect_err("the data phase would stop here");
+        replacement
+            .commit(&operations, target)
+            .await
+            .expect("a publish that already started must not be interrupted by cancel");
+
+        let entries = operations.entries();
+        assert_eq!(entries.get(target), Some(&FakeRemoteEntry::Directory));
+        assert_eq!(
+            entries.get(&format!("{target}/new.txt")),
+            Some(&FakeRemoteEntry::File("new")),
+            "the staged content must be published"
+        );
+        assert!(
+            !entries.contains_key(&format!("{target}/legacy.txt")),
+            "the replaced directory must not keep entries missing from the source"
+        );
+        assert!(
+            entries.keys().all(|path| !path.contains(".navop-backup-")),
+            "a successful publish must not leave a backup tree"
+        );
+    }
+
+    #[test]
+    fn remote_download_relative_path_rejects_parent_components() {
+        assert_eq!(
+            PathBuf::from("nested/file.txt"),
+            remote_download_relative_path("/root", "/root/nested/file.txt")
+                .expect("normal descendants must remain accepted")
+        );
+        assert_eq!(
+            PathBuf::from("file.txt"),
+            remote_download_relative_path("/", "/file.txt")
+                .expect("entries under a root download must remain accepted")
+        );
+        assert!(
+            remote_download_relative_path("/root", "/root/../outside.txt").is_err(),
+            "parent components must be rejected even if caller validation regresses"
+        );
+        assert!(
+            remote_download_relative_path("/root", "/other/file.txt").is_err(),
+            "paths outside the selected remote root must be rejected"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            remote_download_relative_path("/root", "/root/c:").is_ok(),
+            "盘符形态的名字在 Linux 上是合法文件名，落盘相对路径仍可安全构造"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remote_download_relative_path_rejects_windows_drive_prefixes() {
+        // Windows 上 `join("c:")` 会解析成盘符相对路径，必须挡在落盘之前。
+        for entry in ["/root/c:", "/root/c:notes.txt", "/root/C:notes.txt"] {
+            assert!(
+                remote_download_relative_path("/root", entry).is_err(),
+                "{entry:?} must be rejected before landing on a local path"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn safe_local_directory_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().expect("temporary directory must be created");
+        let root = directory.path().join("chosen");
+        let outside = directory.path().join("outside");
+        fs::create_dir(&root)
+            .await
+            .expect("download root must be created");
+        fs::create_dir(&outside)
+            .await
+            .expect("outside directory must be created");
+        symlink(&outside, root.join("link")).expect("escape symlink must be created");
+        let canonical_root = fs::canonicalize(&root)
+            .await
+            .expect("download root must resolve");
+
+        let error = ensure_safe_local_directory(&canonical_root, Path::new("link/nested"))
+            .await
+            .expect_err("a symlink under the chosen root must not be traversed");
+
+        assert!(error.to_string().contains("symlink"));
     }
 
     #[tokio::test]
@@ -4443,3 +5180,61 @@ mod tests {
 #[cfg(test)]
 #[path = "russh_impl_short_read_tests.rs"]
 mod short_read_tests;
+
+#[cfg(test)]
+#[path = "russh_impl_directory_concurrency_tests.rs"]
+mod directory_concurrency_tests;
+
+#[cfg(test)]
+#[path = "russh_impl_listing_tests.rs"]
+mod listing_tests;
+
+/// 堡垒机直连下目录浏览的用户可读性保障：超时与「根目录受限」的解释。
+#[cfg(test)]
+mod jump_listing_guard_tests {
+    use super::*;
+
+    #[test]
+    fn bastion_direct_missing_path_explains_restricted_sftp_root() {
+        let message = describe_list_dir_error("/root", true, "No such file: file does not exist");
+
+        assert!(message.contains("/root"), "{message}");
+        assert!(message.contains("文件管理根目录"), "{message}");
+        assert!(
+            !message.contains("Failed to read directory"),
+            "堡垒机直连不该把原始英文错误直接透给用户: {message}"
+        );
+    }
+
+    #[test]
+    fn normal_server_missing_path_keeps_failed_prefix() {
+        let message = describe_list_dir_error("/root", false, "No such file: file does not exist");
+
+        assert!(
+            message.starts_with("Failed to read directory /root"),
+            "{message}"
+        );
+        assert!(!message.contains("文件管理根目录"), "{message}");
+    }
+
+    #[test]
+    fn other_failures_are_passed_through_verbatim() {
+        let message = describe_list_dir_error("/data", true, "Permission denied");
+
+        assert_eq!(message, "Failed to read directory /data: Permission denied");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn directory_listing_times_out_with_path_and_limit() {
+        let result: Result<()> =
+            with_directory_list_timeout("/tmp", std::future::pending::<Result<()>>()).await;
+
+        let message = result.expect_err("永不完结的目录枚举必须超时").to_string();
+        assert!(message.contains("/tmp"), "{message}");
+        assert!(message.contains("超时"), "{message}");
+        assert!(
+            message.contains(&DIRECTORY_LIST_TIMEOUT.as_secs().to_string()),
+            "{message}"
+        );
+    }
+}

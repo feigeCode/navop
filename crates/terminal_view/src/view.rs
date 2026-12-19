@@ -8,6 +8,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::dialog::{DialogButtonProps, DialogFooter};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::notification::Notification;
 use gpui_component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
@@ -37,6 +38,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod blink_cursor;
 pub(crate) mod block_selection;
 mod history_prompt_rules;
+mod approval_notice;
+mod keychain_prompt;
 mod mouse_input;
 mod paste_safety;
 mod workspace_support;
@@ -47,8 +50,8 @@ pub(crate) use workspace_support::{TerminalPaneEvent, TerminalWorkspaceSidebarSn
 
 use crate::addon::{
     AddonManager, CustomHighlightAddon, SearchAddon, TerminalAddonFrameContext,
-    TerminalAddonMouseContext, TerminalSearchDirection, find_terminal_search_match,
-    register_default_addons,
+    TerminalAddonMouseContext, TerminalSearchDirection, TerminalSearchOptions,
+    TerminalSearchToggle, find_terminal_search_match, register_default_addons,
 };
 use crate::broadcast_input::BroadcastClientId;
 use crate::broadcast_registry::{broadcast_input_registry, init_broadcast_input_registry};
@@ -57,16 +60,16 @@ use crate::cd_completion::{
     parse_cd_completion_query,
 };
 use crate::history_prompt::{HistoryPromptAccept, HistoryPromptMode, HistoryPromptState};
-use crate::host_key_dialog::{host_key_dialog_presentation, render_host_key_details_card};
 use crate::public_mcp::TerminalPublicMcpRegistration;
 use crate::quick_command_sync::{QuickCommandSyncEvent, QuickCommandSyncNotifier};
 use crate::selection_highlight_addon::SelectionHighlightAddon;
+use crate::session_settings::TerminalSessionOverrides;
 use crate::settings::{
     GlobalTerminalLocalSettings, TerminalHighlightRule, TerminalSettings, TerminalSettingsEvent,
     current_settings, update_settings,
 };
 use crate::sidebar::tool_dock::{
-    TerminalToolDockLayout, render_internal_tool_panel_frame, right_tool_region_width,
+    TerminalToolDockLayout, render_extension_tool_panel_frame, render_internal_tool_panel_frame,
 };
 use crate::sidebar::{
     LocalWorkspaceSidebar, SidebarPanel, TerminalSidebar, TerminalSidebarEvent,
@@ -74,8 +77,8 @@ use crate::sidebar::{
 };
 use crate::terminal_element::{LineMargin, RenderCache, TerminalElement};
 use crate::theme::{
-    DEFAULT_LINE_HEIGHT_SCALE, MAX_FONT_SIZE, MIN_FONT_SIZE, TerminalTheme, default_font_fallbacks,
-    default_monospace_font, normalize_terminal_primary_font, terminal_cell_width_from_advances,
+    MAX_FONT_SIZE, MIN_FONT_SIZE, TerminalTheme, default_font_fallbacks, default_monospace_font,
+    normalize_terminal_primary_font, terminal_cell_width_from_advances,
 };
 use crate::view::block_selection::{
     BlockSelection, block_selection_text_from_rows, should_start_block_selection,
@@ -94,12 +97,15 @@ use history_prompt_rules::{
     terminal_history_scope,
 };
 use mouse_input::{
-    encode_mouse_modifiers, mouse_button_code, sgr_mouse_button_report, sgr_mouse_mode_enabled,
-    sgr_mouse_wheel_report, should_defer_inline_history_prompt_input_to_text_system,
-    should_defer_sgr_left_press, should_extend_selection_on_shift_click,
-    should_scroll_to_bottom_on_user_input, should_start_selection_from_pending_sgr_press,
-    take_whole_scroll_lines, terminal_selection_autoscroll_delta_rows,
+    encode_mouse_modifiers, is_link_click, mouse_button_code, mouse_button_report,
+    mouse_reporting_enabled, mouse_wheel_report, sgr_mouse_mode_enabled,
+    should_defer_inline_history_prompt_input_to_text_system, should_defer_sgr_left_press,
+    should_extend_selection_on_shift_click, should_scroll_to_bottom_on_user_input,
+    should_start_selection_from_pending_sgr_press, take_whole_scroll_lines,
+    terminal_selection_autoscroll_delta_rows,
 };
+#[cfg(test)]
+use mouse_input::{sgr_mouse_button_report, sgr_mouse_wheel_report};
 use one_core::background_tasks::BackgroundTaskId;
 use one_core::layout::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, TOOLBAR_WIDTH};
 use one_core::sidebar_contribution::{SidebarContribution, SidebarPlacement};
@@ -119,6 +125,7 @@ use remote_image_preview::image_from_local_path;
 use rust_i18n::t;
 use sftp::{RemoteFileClient, RusshSftpClient, SftpClient};
 use ssh::SshSessionManager;
+use ssh_form::host_key_dialog::{host_key_dialog_presentation, render_host_key_details_card};
 use std::ops::Deref;
 use terminal::GpuiEventProxy;
 use terminal::LocalConfig;
@@ -152,13 +159,14 @@ mod host_key_confirmation;
 mod init_config;
 mod initialization;
 mod input_handler;
-mod keybindings;
+pub(crate) mod keybindings;
 mod mouse_down;
 mod mouse_selection;
 mod paste_confirm_dialog;
 mod paste_confirmation;
 mod performance_diagnostics;
 mod preferences;
+mod recording_controls;
 mod recording_footer;
 mod recording_playback_config;
 mod recording_playback_controls;
@@ -171,6 +179,7 @@ mod render_surface;
 mod resize_event_handler;
 mod scroll;
 mod scroll_keys;
+mod search_bar;
 mod selection_autoscroll;
 mod selection_search;
 mod session_log_config;
@@ -183,9 +192,14 @@ mod terminal_render;
 mod text_input;
 mod tool_dock;
 mod vi_input;
+mod x11_status;
 mod zmodem_picker;
 
 use actions::*;
+pub(crate) use actions::{
+    SplitClosePane, SplitDown, SplitFocusNext, SplitFocusPrevious, SplitResetRatio,
+    SplitResizeDecrease, SplitResizeIncrease, SplitRight,
+};
 #[cfg(test)]
 use clipboard_image::join_paste_as_single_line;
 use command_bar::{TerminalCommandBar, TerminalCommandBarConfig, TerminalCommandBarEvent};
@@ -193,9 +207,11 @@ pub(crate) use command_bar_model::quick_command_executes_on_click;
 use helpers::*;
 use init_config::TerminalViewInit;
 use keybindings::{
-    TERMINAL_CLEAR_SCREEN_SHORTCUT, TERMINAL_CONTEXT, TERMINAL_COPY_SHORTCUT,
-    TERMINAL_PASTE_SHORTCUT, TERMINAL_SELECT_ALL_SHORTCUT, TERMINAL_TOGGLE_VI_MODE_SHORTCUT,
-    is_terminal_action_shortcut, terminal_paste_defaults, terminal_shortcut_label,
+    TERMINAL_ACCEPT_NEXT_WORD_DEFAULTS, TERMINAL_CLEAR_SCREEN_SHORTCUT, TERMINAL_CONTEXT,
+    TERMINAL_COPY_SHORTCUT, TERMINAL_HISTORY_SEARCH_SHORTCUT, TERMINAL_PASTE_SHORTCUT,
+    TERMINAL_SEARCH_CONTEXT, TERMINAL_SELECT_ALL_SHORTCUT, TERMINAL_TOGGLE_VI_MODE_SHORTCUT,
+    is_terminal_action_shortcut, terminal_paste_defaults, terminal_search_shortcut_label,
+    terminal_shortcut_label,
 };
 pub use keybindings::{init, refresh_keybindings};
 pub use recording_playback_config::RecordingPlaybackViewConfig;
@@ -219,6 +235,8 @@ pub struct TerminalView {
     session_log_name: Option<SharedString>,
     /// 本地终端工作目录
     local_working_dir: Option<PathBuf>,
+    /// 本地终端的简洁配置名（如 PowerShell / CMD / Ubuntu / 自定义配置名）。
+    local_profile_title: Option<String>,
     /// 光标闪烁管理器
     blink_manager: Entity<BlinkCursor>,
     /// 侧边栏
@@ -230,10 +248,18 @@ pub struct TerminalView {
     ssh_tool_panels_pending: bool,
     /// 本地工作区文件编辑器（仅本地终端）
     workspace_editor: Option<Entity<WorkspaceEditor>>,
+    /// 远程文件嵌入式编辑器（SSH 终端侧栏，按需创建）
+    remote_editor: Option<Entity<remote_file_editor::RemoteFileEditorWindow>>,
     /// 终端底部命令输入栏
     command_bar: Entity<TerminalCommandBar>,
     sidebar_toolbar: Entity<TerminalSidebarToolbar>,
     sidebar_tool_panels: HashMap<SidebarPanel, Entity<TerminalSidebarToolPanel>>,
+
+    /// 只对当前会话生效的终端设置覆盖。
+    ///
+    /// 侧边栏里改字号、主题、粘贴行为时写这里，不动 `AppSettings` 也不落盘；
+    /// 全局默认值在「设置 → 终端」维护。
+    session_overrides: TerminalSessionOverrides,
 
     font_size: Pixels,
     line_height: Pixels,
@@ -263,6 +289,9 @@ pub struct TerminalView {
     pending_render_cache_reset: bool,
     block_selection: Option<BlockSelection>,
     addon_manager: AddonManager,
+    /// 独立于设置侧栏的终端搜索浮层。
+    search_input: Entity<InputState>,
+    search_open: bool,
 
     _subscriptions: Vec<Subscription>,
 
@@ -279,6 +308,8 @@ pub struct TerminalView {
     selection_autoscroll_display_offset: Option<usize>,
     selection_autoscroll_task: Option<Task<()>>,
     focus_handle: FocusHandle,
+    /// 最近一次向终端上报的 DECSET 1004（`FOCUS_IN_OUT`）焦点状态，用于边沿去重。
+    last_reported_terminal_focus: Option<bool>,
     /// Present only when the developer performance diagnostics switch was
     /// enabled when this terminal was created.
     performance_metrics: Option<Arc<terminal::TerminalPerformanceMetrics>>,
@@ -287,22 +318,32 @@ pub struct TerminalView {
 
     ime_state: Option<ImeState>,
     history_prompt: HistoryPromptState,
+    /// 键入命令的待确认缓冲（issue #570）：按下回车后先生成候选，
+    /// 等终端输出里回显出同一行文本才记入历史，密码输入因此不会被记录。
+    typed_history_pending: Option<String>,
+    /// 最近的候选行，收到回显后据此确认。
+    typed_history_awaiting: Option<String>,
     /// 补全/历史浮层列表滚动句柄：键盘切换选中项时 scroll_to_item 跟随。
     history_prompt_scroll_handle: ScrollHandle,
     /// shell prompt 当前是否处于可输入阶段，由 OSC 133 生命周期维护。
     shell_prompt_input_active: bool,
     /// 本地 shell 命令是否处于执行阶段，由 OSC 133;C 到下一次 prompt/input 维护。
     local_command_running: bool,
+    approval_notice: approval_notice::ApprovalNotice,
     /// 上一次已向 TabContainer 广播的连接状态，用于在变化时刷新标签页徽标。
     last_connection_status: Option<one_core::tab_container::TabConnectionStatus>,
+    /// X11 成功只在每次状态跃迁时轻提示一次，不占用终端底部空间。
+    x11_ready_notified: bool,
     /// InlineSuggest 防抖任务（30ms 延迟刷新建议）
     suggestion_debounce: Option<Task<()>>,
     /// 当前 pane 是否正在等待用户选择录制文件保存目录。
     recording_path_prompt_pending: bool,
-    /// 当前 pane 最近一次录制控制错误；在 command bar 中直接展示。
+    /// 当前 pane 最近一次录制控制错误；在录制弹层中直接展示。
     recording_control_error: Option<String>,
-    /// 仅在录制时间持续增长时存在，用于每秒刷新 command bar。
+    /// 仅在录制时间持续增长时存在，用于每秒刷新录制按钮。
     recording_ticker: Option<Task<()>>,
+    /// 录制控制弹层是否打开；按钮位于 pane 右上角悬浮工具条。
+    recording_controls_open: bool,
     /// 当前 pane 独占的 Playback seek 控件状态。
     recording_playback_slider: Entity<SliderState>,
     /// 用户拖动期间只预览位置，Release 后才重建 Playback grid。
@@ -320,6 +361,8 @@ pub struct TerminalView {
     /// 当前正在加载目录候选的父目录
     cd_completion_loading_parent: Option<String>,
     credential_capture: Option<credential_capture::CredentialCapture>,
+    /// 终端交互凭据提示的自动填写与钥匙串选择浮窗状态。
+    keychain_prompt: keychain_prompt::KeychainPromptState,
     /// 当前已打开系统选择器的 ZMODEM 请求 ID，用于去重和拒绝过期结果。
     zmodem_picker_request_id: Option<u64>,
     /// 已桥接到全局后台任务面板、尚未收到终态的 ZMODEM 传输任务。

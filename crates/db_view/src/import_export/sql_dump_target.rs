@@ -75,7 +75,7 @@ pub(crate) fn sanitize_dump_filename_component(value: &str) -> String {
     }
 }
 
-fn non_empty(value: Option<String>) -> Option<String> {
+pub(crate) fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|text| !text.trim().is_empty())
 }
 

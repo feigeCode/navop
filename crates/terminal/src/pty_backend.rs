@@ -82,6 +82,29 @@ pub enum TerminalEvent {
     CommandFinished { exit_code: i32 },
     /// 记录 shell 实际执行过的命令
     CommandRecorded(String),
+    /// 交互 PTY 的设备路径；tmux client 探测通过 tty 精确匹配。
+    NavopTty(String),
+    /// tmux 控制通道已完成初始快照。
+    TmuxAttached {
+        state: crate::tmux::TmuxSessionState,
+        generation: u64,
+    },
+    /// tmux 状态发生变化。
+    TmuxChanged {
+        state: crate::tmux::TmuxSessionState,
+        generation: u64,
+    },
+    /// tmux 控制通道断开。
+    TmuxDetached { reason: String, generation: u64 },
+    /// tmux 控制 handle 已建立，模型层负责保存并注册 MCP。
+    TmuxControllerReady {
+        controller: crate::tmux::TmuxControllerHandle,
+        generation: u64,
+    },
+    /// 一轮 tmux client 探测结束，没有找到匹配会话。
+    TmuxProbeFinished { generation: u64 },
+    /// 终端程序通过 OSC 9 / OSC 777 发出的桌面通知
+    Notification(crate::osc::TerminalNotification),
 }
 
 enum LocalPtyCommand {
@@ -180,6 +203,8 @@ fn terminal_event_from_osc_event(event: OscEvent) -> TerminalEvent {
         OscEvent::CommandFinished { exit_code } => TerminalEvent::CommandFinished { exit_code },
         OscEvent::WorkingDirChanged(reported) => TerminalEvent::WorkingDirChanged(reported),
         OscEvent::CommandRecorded(command) => TerminalEvent::CommandRecorded(command),
+        OscEvent::NavopTty(tty) => TerminalEvent::NavopTty(tty),
+        OscEvent::Notification(notification) => TerminalEvent::Notification(notification),
     }
 }
 
@@ -434,6 +459,9 @@ impl LocalPtyBackend {
         let stopped = Arc::new(AtomicBool::new(false));
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let child_exit_reported = event_proxy.child_exit_reported_handle();
+        #[cfg(target_os = "windows")]
+        let pty = crate::windows_conpty::spawn(&pty_options, window_size)?;
+        #[cfg(not(target_os = "windows"))]
         let pty = tty::new(&pty_options, window_size, 0)?;
         let pty = OscTrackingPty::new(
             pty,
@@ -635,8 +663,8 @@ fn run_local_exec_supervisor(
                                         }));
                                         true
                                     } else {
-                                        let _ = result
-                                            .send(Err(TerminalControlError::Disconnected));
+                                        let _ =
+                                            result.send(Err(TerminalControlError::Disconnected));
                                         false
                                     }
                                 }
@@ -645,12 +673,6 @@ fn run_local_exec_supervisor(
                                     true
                                 }
                             }
-                        }
-                        // 本地终端集成形态不同（Windows profile 文件 / 未来 Unix
-                        // local 注入），POSIX eval 注入体不适用；fail closed 拒绝。
-                        crate::TerminalControlAction::Reintegrate => {
-                            let _ = result.send(Err(TerminalControlError::Unsupported));
-                            true
                         }
                     }
                 }

@@ -30,13 +30,15 @@ use tracing::{error, log::trace};
 use crate::import_export::table_export_view::DataExportView;
 use crate::search_shortcut::{
     DB_SEARCH_CONTEXT, FocusSearchInput, OpenSelectedTableQuery, OpenTableDesigner,
-    focus_search_input,
+    RefreshDatabasePanel, SaveDatabaseChanges, focus_search_input,
 };
 use crate::sidebar::execution_history::ExecutionContext;
 use crate::sidebar::execution_history_panel::ExecutionHistoryPanel;
 use crate::sql_editor::SqlEditor;
+use crate::table_data::column_filter_where::combine_where_clauses;
 use crate::table_data::copy_format::{CopyFormat, CopyFormatContext, CopyFormatter, TableMetadata};
 use crate::table_data::filter_editor::{FilterEditorEvent, TableFilterEditor, TableSchema};
+use crate::table_data::record_json_editor::RecordJsonEditor;
 use crate::table_data::results_delegate::{EditorTableDelegate, RowChange, VerticalCellValue};
 use chrono::Local;
 use db::{
@@ -630,26 +632,33 @@ async fn load_lineage_table_columns_on_runtime(
     }
 
     let result = Tokio::spawn_result(cx, async move {
-        Ok(futures::future::join_all(tables.into_iter().map(|table_name| {
-            let global_state = global_state.clone();
-            let connection_id = connection_id.clone();
-            let database_name = database_name.clone();
-            let schema_name = schema_name.clone();
-            async move {
-                let (database_name, schema_name, table_name) = resolve_metadata_table_identity(
-                    &global_state,
-                    &connection_id,
-                    database_name,
-                    schema_name,
-                    table_name,
-                );
-                global_state
-                    .list_columns_direct(&connection_id, &database_name, schema_name, &table_name)
-                    .await
-                    .ok()
-            }
-        }))
-        .await)
+        Ok(
+            futures::future::join_all(tables.into_iter().map(|table_name| {
+                let global_state = global_state.clone();
+                let connection_id = connection_id.clone();
+                let database_name = database_name.clone();
+                let schema_name = schema_name.clone();
+                async move {
+                    let (database_name, schema_name, table_name) = resolve_metadata_table_identity(
+                        &global_state,
+                        &connection_id,
+                        database_name,
+                        schema_name,
+                        table_name,
+                    );
+                    global_state
+                        .list_columns_direct(
+                            &connection_id,
+                            &database_name,
+                            schema_name,
+                            &table_name,
+                        )
+                        .await
+                        .ok()
+                }
+            }))
+            .await,
+        )
     })
     .await;
 
@@ -948,7 +957,7 @@ pub struct DataGridConfig {
     /// 执行时间（SqlResult 场景使用）
     execution_time: u128,
     /// 数据行数（SqlResult 场景使用）
-    rows_count: usize,
+    pub(crate) rows_count: usize,
 }
 
 impl DataGridConfig {
@@ -1507,7 +1516,7 @@ struct VerticalFontCache {
 /// 数据表格组件
 pub struct DataGrid {
     /// 组件配置
-    config: DataGridConfig,
+    pub(crate) config: DataGridConfig,
     /// 内部表格状态
     pub(crate) table: Entity<EditTableState<EditorTableDelegate>>,
     /// 表格事件订阅
@@ -1549,8 +1558,14 @@ pub struct DataGrid {
     execution_history: Option<Entity<ExecutionHistoryPanel>>,
     /// 侧边栏大文本编辑器是否已为当前表格打开
     is_large_text_editor_sidebar_open: bool,
+    /// 列头筛选编译出的整表 WHERE 片段（`None` 表示没有列筛选）。
+    ///
+    /// 列筛选不能只筛当前页：命中行在别的分页时，首页会一片空白（issue #305）。
+    /// 这里保存筛选条件，加载任意一页时都拼进 SQL，交给服务端在整表范围过滤。
+    column_filter_where: Option<String>,
     /// Invalidates stale asynchronous data and metadata callbacks.
     data_generation: Arc<AtomicU64>,
+    pub(crate) tab_container: Option<Entity<TabContainer>>,
     /// 纵向「列：值」视图的滚动句柄
     vertical_scroll_handle: UniformListScrollHandle,
     /// 纵向视图值区的横向滚动句柄（标签列固定在滚动区外，值区整列同步横滚）
@@ -1628,7 +1643,9 @@ impl DataGrid {
             column_locate_open: false,
             execution_history,
             is_large_text_editor_sidebar_open: false,
+            column_filter_where: None,
             data_generation: Arc::new(AtomicU64::new(0)),
+            tab_container: None,
             vertical_scroll_handle: UniformListScrollHandle::default(),
             vertical_horizontal_scroll_handle: ScrollHandle::default(),
             vertical_value_width: px(0.),
@@ -2343,6 +2360,37 @@ impl DataGrid {
 
     // ========== 数据加载 ==========
 
+    /// 设置列头筛选对应的整表 WHERE 片段，并回到第 1 页重新查询。
+    ///
+    /// 调用点都在表格实体的 `update` 闭包里（筛选面板提交），这里不能
+    /// 同步再更新同一个表格实体，所以把重载推迟到下一帧。
+    pub(crate) fn set_column_filter_where(
+        &mut self,
+        where_clause: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.column_filter_where == where_clause {
+            // 只是开关了一下面板、条件没变，不重查。
+            return;
+        }
+        self.column_filter_where = where_clause;
+        let entity = cx.entity();
+        cx.defer(move |cx: &mut App| {
+            // 网格可能已经随 tab 关闭而释放，此时更新会返回错误而不是 panic。
+            let _ = entity.update(cx, |grid, cx| grid.reload_with_column_filter(cx));
+        });
+    }
+
+    fn reload_with_column_filter(&mut self, cx: &mut Context<Self>) {
+        // SQL 已经按列筛选过滤了整表，本地这层再筛一次只会把自定义值
+        // （不在当前页枚举里的值）筛空，两者只能留一个：以服务端为准。
+        self.table.update(cx, |state, cx| {
+            state.delegate_mut().clear_all_filters();
+            cx.notify();
+        });
+        self.load_data_with_clauses(1, cx);
+    }
+
     fn load_data_with_clauses(&self, page: usize, cx: &mut App) {
         let expected_generation = self.data_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let data_generation = self.data_generation.clone();
@@ -2353,7 +2401,13 @@ impl DataGrid {
         let schema_name = self.config.schema_name.clone();
         let table = self.table.clone();
         let table_data_info = self.table_data_info.clone();
-        let where_clause = self.filter_editor.read(cx).get_where_clause(cx);
+        // 用户手输的 WHERE 与列头筛选都作用于整表：两段各自加括号再拼起来，
+        // 用户输入里含 `OR` 时不会把列筛选一起短路掉。
+        let where_clause = combine_where_clauses(
+            &self.filter_editor.read(cx).get_where_clause(cx),
+            self.column_filter_where.as_deref(),
+        )
+        .unwrap_or_default();
         let order_by_clause = self.filter_editor.read(cx).get_order_by_clause(cx);
         let filter_editor = self.filter_editor.clone();
         let page_size = self.table_data_info.read(cx).page_size;
@@ -3249,6 +3303,25 @@ impl DataGrid {
         cx.emit(DataGridEvent::SaveChangesRequested);
     }
 
+    fn handle_view_record_json(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((display_row_ix, value)) = self.selected_record_json(cx) else {
+            window.push_notification(t!("TableDataGrid.record_json_select_one").to_string(), cx);
+            return;
+        };
+        let json_view = cx.new(|cx| RecordJsonEditor::new(&value, window, cx));
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            dialog
+                .title(t!("TableDataGrid.record_json_title", row = display_row_ix + 1).to_string())
+                .w(px(760.))
+                .child(div().w_full().h(px(540.)).child(json_view.clone()))
+        });
+    }
+
     fn handle_large_text_editor(
         &mut self,
         _: &ClickEvent,
@@ -3283,6 +3356,24 @@ impl DataGrid {
         cx: &mut Context<Self>,
     ) {
         cx.emit(DataGridEvent::OpenTableQueryRequested);
+    }
+
+    fn on_action_refresh_database_panel(
+        &mut self,
+        _: &RefreshDatabasePanel,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_refresh(cx);
+    }
+
+    fn on_action_save_database_changes(
+        &mut self,
+        _: &SaveDatabaseChanges,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_changes(window, cx);
     }
 
     fn handle_toolbar_refresh(
@@ -3653,6 +3744,34 @@ impl DataGrid {
         rows
     }
 
+    /// 返回当前唯一选中记录的显示行号和 JSON 对象。
+    ///
+    /// 读取的是表的强类型行数据：过滤后的显示行会先换回实际行，隐藏列也会
+    /// 保留在记录对象里，避免“看到的是当前列，查看时却丢字段”。
+    pub fn selected_record_json(&self, cx: &App) -> Option<(usize, serde_json::Value)> {
+        let selected_rows = self.selected_row_indices(cx);
+        let [display_row_ix] = selected_rows.as_slice() else {
+            return None;
+        };
+
+        let table = self.table.read(cx);
+        let delegate = table.delegate();
+        let actual_row_ix = delegate.resolve_display_row(*display_row_ix)?;
+        let columns: Vec<SharedString> = delegate
+            .column_names()
+            .into_iter()
+            .map(SharedString::from)
+            .collect();
+        let (data, binary_cells) = delegate.get_rows_with_binary_cells(&[actual_row_ix]).ok()?;
+        let typed_cells = delegate.get_typed_rows_data(&[actual_row_ix]).ok()?;
+        let metadata =
+            TableMetadata::new(self.config.table_name.clone()).with_columns(columns.clone());
+        let context = CopyFormatContext::new(&data, &columns, &metadata)
+            .with_binary_cells(&binary_cells)
+            .with_typed_cells(&typed_cells);
+        CopyFormatter::record_json_value(context, 0).map(|value| (*display_row_ix, value))
+    }
+
     /// 复制当前选中行为指定类型的 SQL
     pub fn copy_selection_as_sql(&self, sql_type: db::CopyAsSqlType, cx: &App) -> String {
         use db::CopyAsSqlType;
@@ -3864,6 +3983,7 @@ impl DataGrid {
                 max_rows: None,
                 streaming: false,
                 reconnect_on_lost_connection: false,
+                cancellation: None,
             };
 
             let result = global_state
@@ -4016,6 +4136,7 @@ impl DataGrid {
                 max_rows: None,
                 streaming: false,
                 reconnect_on_lost_connection: false,
+                cancellation: None,
             };
 
             let result = global_state
@@ -4212,6 +4333,7 @@ impl DataGrid {
             max_rows: None,
             streaming: false,
             reconnect_on_lost_connection: false,
+            cancellation: None,
         };
 
         global_state
@@ -4704,6 +4826,7 @@ impl DataGrid {
         let editable = self.config.editable;
         let loading = self.table.read(cx).delegate().is_loading();
         let saving = self.table.read(cx).delegate().is_saving();
+        let single_record_selected = self.selected_row_indices(cx).len() == 1;
         let data_grid = cx.entity().clone();
         // 纵向「列：值」形态没有「行 × 列」的二维落点：行增删、表内查找、
         // 大文本编辑器收起。但单元格编辑本身在纵向视图里是有落点的（一条
@@ -4785,6 +4908,19 @@ impl DataGrid {
                 )
             })
             .child(div().flex_1())
+            .children(crate::extension_targets::result_toolbar(
+                self,
+                data_grid.downgrade(),
+                cx,
+            ))
+            .child(
+                Button::new("record-json")
+                    .with_size(Size::Medium)
+                    .icon(IconName::Json)
+                    .tooltip(t!("TableDataGrid.record_json").to_string())
+                    .disabled(loading || !single_record_selected)
+                    .on_click(cx.listener(Self::handle_view_record_json)),
+            )
             .child(self.render_view_mode_button(cx))
             .child(self.render_column_visibility_button(cx))
             .child(self.render_column_locate_button(cx))
@@ -5141,6 +5277,10 @@ impl Render for DataGrid {
                     })
                     .on_action(cx.listener(Self::on_action_open_table_designer))
                     .on_action(cx.listener(Self::on_action_open_table_query))
+                    .on_action(cx.listener(Self::on_action_refresh_database_panel))
+                    .when(self.config.editable, |this| {
+                        this.on_action(cx.listener(Self::on_action_save_database_changes))
+                    })
                     .key_context(DB_SEARCH_CONTEXT)
             })
             .size_full()
@@ -5199,7 +5339,9 @@ impl Clone for DataGrid {
             column_locate_open: self.column_locate_open,
             execution_history: self.execution_history.clone(),
             is_large_text_editor_sidebar_open: self.is_large_text_editor_sidebar_open,
+            column_filter_where: self.column_filter_where.clone(),
             data_generation: self.data_generation.clone(),
+            tab_container: self.tab_container.clone(),
             vertical_scroll_handle: self.vertical_scroll_handle.clone(),
             // 句柄与已量到的宽度跟着走：clone 出来的副本指向同一张表，
             // 横向滚到一半时不应又从头开始量（见 `measure_visible_vertical_values`）。
@@ -5438,10 +5580,7 @@ mod tests {
 
     #[test]
     fn incomplete_lineage_with_missing_metadata_falls_back_to_no_comment() {
-        let table_columns = vec![
-            Some(vec![sample_column("name", Some("名称"))]),
-            None,
-        ];
+        let table_columns = vec![Some(vec![sample_column("name", Some("名称"))]), None];
         let lineage = sample_lineage(vec!["users", "orders"], vec![], false);
 
         assert_eq!(
@@ -5771,6 +5910,22 @@ mod tests {
         let source = include_str!("data_grid.rs");
         assert_dialog_callback_and_buttons(source, "fn show_text_editor_dialog(");
         assert_dialog_callback_and_buttons(source, "fn show_sql_editor_dialog(");
+    }
+
+    #[test]
+    fn record_json_toolbar_entry_uses_the_json_icon() {
+        let source = include_str!("data_grid.rs");
+        let start = source
+            .find("Button::new(\"record-json\")")
+            .expect("record JSON button exists");
+        let rest = &source[start..];
+        let end = rest
+            .find(".on_click(cx.listener(Self::handle_view_record_json))")
+            .expect("record JSON button binds its click handler");
+        let button = &rest[..end];
+
+        assert!(button.contains(".icon(IconName::Json)"));
+        assert!(!button.contains(".label("));
     }
 
     fn assert_dialog_callback_and_buttons(source: &str, marker: &str) {

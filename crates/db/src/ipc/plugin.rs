@@ -1,8 +1,8 @@
 use crate::connection::{DbConnection, DbError};
 use crate::executor::{QueryResult, SqlResult, SqlSource};
 use crate::import_export::{
-    ExportConfig, ExportProgressSender, ExportResult, ImportConfig, ImportProgressSender,
-    ImportResult,
+    ExportConfig, ExportProgressSender, ExportResult, ImportAtomicity, ImportConfig,
+    ImportProgressSender, ImportResult,
 };
 use crate::ipc::client::JsonRpcClient;
 use crate::ipc::connection::ExternalDbConnection;
@@ -990,6 +990,54 @@ impl DatabasePlugin for ExternalDatabasePlugin {
         Ok(views.into_iter().map(view_info_from_wire).collect())
     }
 
+    fn supports_view_definition(&self) -> bool {
+        self.driver.methods.is_empty()
+            || self
+                .driver
+                .methods
+                .iter()
+                .any(|method| method == wire_method::SCHEMA_VIEW_DEFINITION)
+    }
+
+    async fn view_definition(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<&str>,
+        view: &str,
+        materialized: bool,
+    ) -> Result<String> {
+        let result: wire_schema::ViewDefinitionResult = self
+            .metadata(
+                connection,
+                wire_method::SCHEMA_VIEW_DEFINITION,
+                serde_json::json!({
+                    "database": database,
+                    "schema": schema,
+                    "view": view,
+                }),
+            )
+            .await?;
+        let definition = result.sql.trim().trim_end_matches(';').trim_end();
+        anyhow::ensure!(
+            !definition.is_empty(),
+            "driver schema/view_definition returned no SQL for view {view}"
+        );
+        if definition
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("CREATE "))
+        {
+            return Ok(definition.to_string());
+        }
+        let reference = self.format_table_reference(database, schema, view);
+        let keyword = if materialized || result.is_materialized {
+            "CREATE MATERIALIZED VIEW"
+        } else {
+            "CREATE VIEW"
+        };
+        Ok(format!("{keyword} {reference} AS\n{definition}"))
+    }
+
     async fn list_views_view(
         &self,
         connection: &dyn DbConnection,
@@ -1091,6 +1139,23 @@ impl DatabasePlugin for ExternalDatabasePlugin {
 
     fn capabilities(&self) -> DatabaseCapabilities {
         self.driver.effective_capabilities()
+    }
+
+    fn driver_declares_method(&self, method: &str) -> bool {
+        self.driver
+            .methods
+            .iter()
+            .any(|declared| declared == method)
+    }
+
+    /// 驱动声明了会话内清表（`data/import_truncate`）才具备原子回滚能力；否则按
+    /// 最保守的 `Unsupported` 处理，事务性导入在清表前就会被拒绝。
+    fn import_atomicity(&self) -> ImportAtomicity {
+        if self.driver_declares_method(wire_method::DATA_IMPORT_TRUNCATE) {
+            ImportAtomicity::Atomic
+        } else {
+            ImportAtomicity::Unsupported
+        }
     }
 
     fn ui_manifest(&self) -> DatabaseUiManifest {
@@ -1601,6 +1666,13 @@ impl DatabasePlugin for ExternalDatabasePlugin {
         column: Option<&ColumnInfo>,
     ) -> String {
         let Some(database_type) = self.driver.dialect.compatible_database_type.as_ref() else {
+            if let (Some(column), TableCellValue::Text(value)) = (column, value) {
+                if self.is_boolean_type(&column.data_type.to_ascii_uppercase()) {
+                    if let Some(boolean) = crate::sql_literal::parse_boolean(value) {
+                        return self.format_boolean_value(if boolean { "true" } else { "false" });
+                    }
+                }
+            }
             return crate::sql_literal::format_table_value_for_database(
                 &self.name(),
                 value,
@@ -2141,6 +2213,12 @@ fn table_options_value(options: &TableOptions) -> serde_json::Value {
 
 fn column_type_string(column: &ColumnDefinition) -> String {
     let mut type_str = column.data_type.clone();
+    // 字符长度单位只在带 length 的字符类型上生效（VARCHAR(50 CHAR)），#697。
+    let length_unit = column
+        .length_unit
+        .filter(|unit| *unit != LengthUnit::Byte)
+        .map(|unit| format!(" {}", unit.sql_suffix()))
+        .unwrap_or_default();
     if let Some(precision) = column.precision {
         if let Some(scale) = column.scale {
             type_str = format!("{}({},{})", type_str, precision, scale);
@@ -2148,7 +2226,7 @@ fn column_type_string(column: &ColumnDefinition) -> String {
             type_str = format!("{}({})", type_str, precision);
         }
     } else if let Some(length) = column.length {
-        type_str = format!("{}({})", type_str, length);
+        type_str = format!("{}({}{})", type_str, length, length_unit);
     }
     type_str
 }
@@ -2616,6 +2694,23 @@ mod tests {
                         "comment": "",
                         "extra": null
                     }]))
+                }
+                wire_method::SCHEMA_VIEW_DEFINITION => {
+                    let view = params["view"].as_str().unwrap_or_default();
+                    Ok(match view {
+                        "already_ddl" => serde_json::json!({
+                            "sql": "CREATE VIEW \"mockdb\".\"already_ddl\" AS SELECT 1;",
+                            "is_materialized": false
+                        }),
+                        "materialized_view" => serde_json::json!({
+                            "sql": "SELECT 1",
+                            "is_materialized": true
+                        }),
+                        _ => serde_json::json!({
+                            "sql": "SELECT 1",
+                            "is_materialized": false
+                        }),
+                    })
                 }
                 wire_method::SCHEMA_OBJECT_VIEW => self
                     .object_view
@@ -3120,6 +3215,77 @@ mod tests {
     }
 
     #[test]
+    fn external_driver_formats_typed_boolean_values_with_dialect_literals() {
+        let mut driver = driver_manifest("gbase8s", true, "gbase8s.connection");
+        driver.dialect.bool_true = "'t'".to_string();
+        driver.dialect.bool_false = "'f'".to_string();
+        driver.dialect.identifier_quote_left = String::new();
+        driver.dialect.identifier_quote_right = Some(String::new());
+        let plugin = ExternalDatabasePlugin::for_driver(driver);
+        let column = column_info("menu_check_strictly", "BOOLEAN", false);
+
+        for value in ["true", "t", "1"] {
+            assert_eq!(
+                "'t'",
+                plugin.format_table_change_value(
+                    &TableCellValue::Text(value.to_string()),
+                    Some(&column)
+                )
+            );
+        }
+        for value in ["false", "f", "0"] {
+            assert_eq!(
+                "'f'",
+                plugin.format_table_change_value(
+                    &TableCellValue::Text(value.to_string()),
+                    Some(&column)
+                )
+            );
+        }
+        assert_eq!(
+            "'unexpected'",
+            plugin.format_table_change_value(
+                &TableCellValue::Text("unexpected".to_string()),
+                Some(&column)
+            )
+        );
+        assert_eq!(
+            "'true'",
+            plugin.format_table_change_value(
+                &TableCellValue::Text("true".to_string()),
+                Some(&column_info("remark", "VARCHAR(20)", false)),
+            )
+        );
+
+        let query_result = QueryResult {
+            sql: "SELECT menu_check_strictly, dept_check_strictly FROM sys_role".to_string(),
+            columns: vec![
+                "menu_check_strictly".to_string(),
+                "dept_check_strictly".to_string(),
+            ],
+            column_meta: vec![
+                crate::executor::QueryColumnMeta::new("menu_check_strictly", "BOOLEAN"),
+                crate::executor::QueryColumnMeta::new("dept_check_strictly", "BOOLEAN"),
+            ],
+            rows: vec![vec![Some("true".to_string()), Some("false".to_string())]],
+            binary_cells: vec![],
+            elapsed_ms: 1,
+            ..Default::default()
+        };
+        let output = crate::import_export::formats::sql_export::render_insert_statements(
+            &plugin,
+            "sys_role",
+            &query_result,
+            1,
+        )
+        .expect("typed external-driver result should render");
+        assert_eq!(
+            "INSERT INTO sys_role (menu_check_strictly, dept_check_strictly) VALUES ('t', 'f');\n",
+            output
+        );
+    }
+
+    #[test]
     fn fixed_driver_plugin_uses_manifest_connection_lifecycle() {
         let mut driver = driver_manifest("singlefile", false, "singlefile.connection");
         driver.connection.single_file = true;
@@ -3160,6 +3326,21 @@ mod tests {
             Some("singlefile:/tmp/from-extra.db".to_string()),
             lifecycle.physical_open_lock_key
         );
+    }
+
+    #[test]
+    fn external_import_is_atomic_only_when_driver_declares_session_truncate() {
+        let mut driver = driver_manifest("atomic", false, "atomic.connection");
+        driver.methods = vec![wire_method::DATA_IMPORT_TRUNCATE.to_string()];
+        let plugin = ExternalDatabasePlugin::for_driver(driver);
+        assert_eq!(plugin.import_atomicity(), ImportAtomicity::Atomic);
+        assert!(plugin.driver_declares_method(wire_method::DATA_IMPORT_TRUNCATE));
+
+        let mut driver = driver_manifest("legacy", false, "legacy.connection");
+        driver.methods = vec![wire_method::DATA_IMPORT_BEGIN.to_string()];
+        let plugin = ExternalDatabasePlugin::for_driver(driver);
+        assert_eq!(plugin.import_atomicity(), ImportAtomicity::Unsupported);
+        assert!(!plugin.driver_declares_method(wire_method::DATA_IMPORT_TRUNCATE));
     }
 
     #[test]
@@ -4160,5 +4341,75 @@ mod tests {
         assert!(sql.contains(
             "ALTER TABLE \"order_items\" ADD CONSTRAINT \"fk_order_items_order\" FOREIGN KEY (\"order_id\") REFERENCES \"orders\" (\"id\") ON DELETE CASCADE ON UPDATE NO ACTION;"
         ));
+    }
+
+    #[test]
+    fn column_type_string_appends_char_unit_only_for_char_length() {
+        let mut column = ColumnDefinition::new("name").data_type("VARCHAR");
+        column.length = Some(50);
+        assert_eq!(column_type_string(&column), "VARCHAR(50)");
+
+        column.length_unit = Some(LengthUnit::Char);
+        assert_eq!(column_type_string(&column), "VARCHAR(50 CHAR)");
+
+        column.length_unit = Some(LengthUnit::Byte);
+        assert_eq!(column_type_string(&column), "VARCHAR(50)");
+
+        column.length = None;
+        column.length_unit = Some(LengthUnit::Char);
+        assert_eq!(column_type_string(&column), "VARCHAR");
+    }
+
+    #[tokio::test]
+    async fn view_definition_wraps_driver_body_into_executable_create_view() {
+        let mut driver = driver_manifest("view-driver", false, "view.connection");
+        driver.methods = vec![wire_method::SCHEMA_VIEW_DEFINITION.to_string()];
+        let plugin = ExternalDatabasePlugin::for_driver(driver);
+        let connection = DriverRequestOnlyConnection::new();
+
+        let sql = plugin
+            .view_definition(&connection, "mockdb", Some("public"), "v1", false)
+            .await
+            .unwrap();
+
+        assert_eq!("CREATE VIEW \"mockdb\".\"v1\" AS\nSELECT 1", sql);
+        assert!(plugin.supports_view_definition());
+    }
+
+    #[tokio::test]
+    async fn view_definition_preserves_driver_ddl_and_materialized_kind() {
+        let mut driver = driver_manifest("view-driver", false, "view.connection");
+        driver.methods = vec![wire_method::SCHEMA_VIEW_DEFINITION.to_string()];
+        let plugin = ExternalDatabasePlugin::for_driver(driver);
+        let connection = DriverRequestOnlyConnection::new();
+
+        let ddl = plugin
+            .view_definition(&connection, "mockdb", None, "already_ddl", false)
+            .await
+            .unwrap();
+        assert_eq!("CREATE VIEW \"mockdb\".\"already_ddl\" AS SELECT 1", ddl);
+
+        let materialized = plugin
+            .view_definition(&connection, "mockdb", None, "materialized_view", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            "CREATE MATERIALIZED VIEW \"mockdb\".\"materialized_view\" AS\nSELECT 1",
+            materialized
+        );
+    }
+
+    #[test]
+    fn view_definition_capability_follows_declared_driver_methods() {
+        let mut driver = driver_manifest("view-driver", false, "view.connection");
+        driver.methods = vec![wire_method::SCHEMA_VIEWS.to_string()];
+        let unsupported = ExternalDatabasePlugin::for_driver(driver.clone());
+        assert!(!unsupported.supports_view_definition());
+
+        driver
+            .methods
+            .push(wire_method::SCHEMA_VIEW_DEFINITION.to_string());
+        let supported = ExternalDatabasePlugin::for_driver(driver);
+        assert!(supported.supports_view_definition());
     }
 }

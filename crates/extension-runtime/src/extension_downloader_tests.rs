@@ -1,8 +1,8 @@
 use std::{fs, sync::Arc};
 
 use crate::extension::{
-    AcpAgentExtensionProvider, CompositeExtensionProvider, DatabaseDriverExtensionProvider,
-    ExtensionKind, ExtensionRegistry, ExtensionSummary, LanguageExtensionProvider,
+    CompositeExtensionProvider, DatabaseDriverExtensionProvider, ExtensionKind, ExtensionRegistry,
+    ExtensionSummary, LanguageBundleExtensionProvider, LanguageExtensionProvider,
 };
 use crate::extension_downloader::{
     MarketplaceManifest, detect_package_kind, install_from_staging_generic,
@@ -177,10 +177,6 @@ fn detect_package_kind_identifies_language_database_composite() {
     fs::create_dir_all(&composite_dir).unwrap();
     fs::write(composite_dir.join("extension.json"), "{}").unwrap();
 
-    let acp_agent_dir = tmp.path().join("acp_agent");
-    fs::create_dir_all(&acp_agent_dir).unwrap();
-    fs::write(acp_agent_dir.join("acp_agent.json"), "{}").unwrap();
-
     assert_eq!(
         ExtensionKind::Language,
         detect_package_kind(&language_dir).unwrap()
@@ -192,10 +188,6 @@ fn detect_package_kind_identifies_language_database_composite() {
     assert_eq!(
         ExtensionKind::Composite,
         detect_package_kind(&composite_dir).unwrap()
-    );
-    assert_eq!(
-        ExtensionKind::AcpAgent,
-        detect_package_kind(&acp_agent_dir).unwrap()
     );
 }
 
@@ -283,35 +275,6 @@ fn install_from_staging_generic_installs_database_driver() {
 }
 
 #[test]
-fn install_from_staging_generic_installs_acp_agent() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let root = tmp.path().join("extensions");
-    let staging = tmp.path().join("staging");
-    fs::create_dir_all(staging.join("bin")).unwrap();
-    fs::write(staging.join("bin/codex-acp"), b"#!/bin/sh\n").unwrap();
-    make_executable(&staging.join("bin/codex-acp"));
-    write_acp_agent_manifest(&staging);
-
-    let mut registry = ExtensionRegistry::new(root.clone());
-    registry.register_provider(Arc::new(AcpAgentExtensionProvider));
-
-    let summary = install_from_staging_generic(&staging, &registry, None).unwrap();
-
-    assert_eq!(
-        ExtensionSummary::new(
-            ExtensionKind::AcpAgent,
-            "codex",
-            "1.2.3",
-            root.join("acp_agents").join("codex")
-        )
-        .with_description("Codex ACP agent"),
-        summary
-    );
-    assert!(root.join("acp_agents/codex/acp_agent.json").exists());
-    assert!(root.join("acp_agents/codex/bin/codex-acp").exists());
-}
-
-#[test]
 fn install_from_staging_generic_installs_language_bundle_children_and_marker() {
     let tmp = tempfile::TempDir::new().unwrap();
     let root = tmp.path().join("extensions");
@@ -338,6 +301,64 @@ fn install_from_staging_generic_installs_language_bundle_children_and_marker() {
         root.join("language_bundles/tree-sitter-languages/manifest.json")
             .exists()
     );
+}
+
+#[test]
+fn language_bundle_install_serializes_with_child_and_bundle_uninstall() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("extensions");
+    let staging = tmp.path().join("staging");
+    write_language_bundle_staging(&staging);
+    let mut registry = ExtensionRegistry::new(root.clone());
+    registry.register_provider(Arc::new(LanguageExtensionProvider));
+    registry.register_provider(Arc::new(LanguageBundleExtensionProvider));
+    install_from_staging_generic(&staging, &registry, Some(ExtensionKind::LanguageBundle)).unwrap();
+    let marker_dir = root.join("language_bundles/tree-sitter-languages");
+    let marker = fs::read(marker_dir.join("manifest.json")).unwrap();
+    let language = fs::read(root.join("languages/rust/manifest.json")).unwrap();
+
+    let _guard = crate::install_lock::acquire_target(
+        &root.join("language_bundles"),
+        "tree-sitter-languages",
+    );
+    let installer = {
+        let staging = staging.clone();
+        let root = root.clone();
+        std::thread::spawn(move || {
+            let mut registry = ExtensionRegistry::new(root);
+            registry.register_provider(Arc::new(LanguageExtensionProvider));
+            registry.register_provider(Arc::new(LanguageBundleExtensionProvider));
+            install_from_staging_generic(&staging, &registry, Some(ExtensionKind::LanguageBundle))
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(!installer.is_finished());
+    let uninstaller = {
+        let root = root.clone();
+        std::thread::spawn(move || {
+            let mut registry = ExtensionRegistry::new(root);
+            registry.register_provider(Arc::new(LanguageBundleExtensionProvider));
+            registry.uninstall(ExtensionKind::LanguageBundle, "tree-sitter-languages")
+        })
+    };
+    assert!(!uninstaller.is_finished());
+    assert!(marker_dir.join("manifest.json").exists());
+    assert!(root.join("languages/rust/manifest.json").exists());
+
+    drop(_guard);
+    installer.join().unwrap().unwrap();
+    uninstaller.join().unwrap().unwrap();
+    // std::sync::Mutex 不保证等待者入锁顺序；无论安装还是卸载先执行，
+    // 最终都必须留下一个完整、可读的安装状态，或完整的卸载状态。
+    if marker_dir.exists() {
+        assert_eq!(marker, fs::read(marker_dir.join("manifest.json")).unwrap());
+        assert_eq!(
+            language,
+            fs::read(root.join("languages/rust/manifest.json")).unwrap()
+        );
+    } else {
+        assert!(!root.join("languages/rust").exists());
+    }
 }
 
 #[test]
@@ -395,7 +416,7 @@ fn install_from_staging_generic_rejects_composite_high_risk_permissions() {
             "name": "Shell Runner",
             "version": "1.0.0",
             "engines": { "onetcli": ">=0.0.0" },
-            "permissions": ["shell:exec"]
+            "permissions": ["fs:write:/etc/hosts"]
         }"#,
     )
     .unwrap();
@@ -414,7 +435,7 @@ fn install_from_staging_with_permission_approval_allows_high_risk_composite() {
     let root = tmp.path().join("extensions");
     let staging = tmp.path().join("staging");
     fs::create_dir_all(&staging).unwrap();
-    write_composite_manifest(&staging, "acme.shell", r#""shell:exec""#);
+    write_composite_manifest(&staging, "acme.shell", r#""fs:write:/etc/hosts""#);
     let mut registry = ExtensionRegistry::new(root.clone());
     registry.register_provider(Arc::new(CompositeExtensionProvider));
 
@@ -553,29 +574,6 @@ fn write_driver_manifest(dir: &std::path::Path, id: &str, name: &str) {
     .unwrap();
 }
 
-fn write_acp_agent_manifest(dir: &std::path::Path) {
-    fs::write(
-        dir.join("acp_agent.json"),
-        r#"{
-            "id": "codex",
-            "name": "Codex",
-            "description": "Codex ACP agent",
-            "version": "1.2.3",
-            "agents": [{
-                "id": "codex",
-                "name": "Codex",
-                "transport": {
-                    "type": "stdio",
-                    "command": "bin/codex-acp",
-                    "args": ["--stdio"],
-                    "env": { "CODEX_HOME": "test-home" }
-                }
-            }]
-        }"#,
-    )
-    .unwrap();
-}
-
 fn write_language_bundle_staging(staging: &std::path::Path) {
     fs::create_dir_all(staging.join("rust")).unwrap();
     fs::create_dir_all(staging.join("javascript")).unwrap();
@@ -603,18 +601,6 @@ fn write_language_bundle_staging(staging: &std::path::Path) {
     fs::write(staging.join("javascript/parser.wasm"), [0u8; 4]).unwrap();
 }
 
-#[cfg(unix)]
-fn make_executable(path: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut permissions = fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).unwrap();
-}
-
-#[cfg(not(unix))]
-fn make_executable(_path: &std::path::Path) {}
-
 fn write_composite_manifest(dir: &std::path::Path, id: &str, permission: &str) {
     fs::write(
         dir.join("extension.json"),
@@ -630,4 +616,53 @@ fn write_composite_manifest(dir: &std::path::Path, id: &str, permission: &str) {
         ),
     )
     .unwrap();
+}
+
+#[test]
+fn resolved_download_urls_include_the_cnb_mirror() {
+    let manifest: MarketplaceManifest = serde_json::from_str(
+        r#"{
+            "schema_version": 2,
+            "release_version": "2026.11",
+            "extensions": [{
+                "id": "clickhouse",
+                "kind": "database_driver",
+                "name": "ClickHouse",
+                "version": "0.1.0",
+                "release_tag": "clickhouse-v0.1.0",
+                "description": "ClickHouse driver",
+                "artifacts": {
+                    "universal": {
+                        "file": "clickhouse-driver-aarch64-apple-darwin.tar.gz",
+                        "sha256": "abc"
+                    }
+                }
+            }]
+        }"#,
+    )
+    .unwrap();
+    let mut entries = manifest.into_entries();
+    entries[0].resolve_downloads_for_test(
+        "https://cdn.example.test/updates/extensions/manifest.json",
+        "https://github.com/feigeCode/navop-extensions/releases/download/clickhouse-v0.1.0/extension-manifest.json",
+    );
+
+    let urls = entries[0].download_urls();
+    assert!(
+        urls.iter()
+            .any(|url| url.starts_with("https://cnb.cool/navop-dev/navop-extensions/")),
+        "候选地址里应带 CNB 镜像: {urls:?}"
+    );
+    assert!(
+        urls.iter()
+            .any(|url| url.contains("github.com/feigeCode/navop-extensions")),
+        "候选地址里应保留 GitHub 镜像: {urls:?}"
+    );
+    assert_eq!(
+        entries[0].asset_url().as_deref(),
+        Some(
+            "https://cdn.example.test/updates/extensions/clickhouse/0.1.0/clickhouse-driver-aarch64-apple-darwin.tar.gz"
+        ),
+        "默认（自动）仍优先 R2"
+    );
 }

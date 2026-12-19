@@ -73,6 +73,7 @@ fn temporary_connection_with_runtime_target(
 struct TerminalSearchCompletion {
     generation: u64,
     pattern: String,
+    options: TerminalSearchOptions,
     previous_match: Option<std::ops::RangeInclusive<AlacPoint>>,
     result: Option<std::ops::RangeInclusive<AlacPoint>>,
     display_offset: Option<usize>,
@@ -99,15 +100,17 @@ impl TerminalView {
         &mut self,
         _notifier: &Entity<QuickCommandSyncNotifier>,
         _event: &QuickCommandSyncEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.command_bar.update(cx, |command_bar, cx| {
-            command_bar.load_quick_commands(cx);
-            command_bar.refresh_suggestions(cx);
-        });
-        self.sidebar.update(cx, |sidebar, cx| {
-            sidebar.refresh_quick_commands(cx);
+        let command_bar = self.command_bar.clone();
+        window.defer(cx, move |_, cx| {
+            command_bar.update(cx, |command_bar, cx| {
+                command_bar.load_quick_commands(cx);
+                command_bar.settle_quick_commands_after_change();
+                command_bar.refresh_quick_command_panel(cx);
+                command_bar.refresh_suggestions(cx);
+            });
         });
     }
 
@@ -136,7 +139,9 @@ impl TerminalView {
     ) {
         match event {
             TerminalSettingsEvent::Changed { current, .. } => {
-                self.apply_settings_snapshot(current, window, cx);
+                // 全局默认值变了：已经有会话覆盖的项保持不变，其余跟着全局走。
+                let settings = self.session_overrides.merged_into(current);
+                self.apply_settings_snapshot(&settings, window, cx);
             }
         }
     }
@@ -146,12 +151,16 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let settings = current_settings(cx);
+        let settings = self.effective_terminal_settings(cx);
         self.apply_settings_snapshot(&settings, window, cx);
+        // 停靠位置也存在设置里：别的终端标签里改过「移动到」后，本标签跟着复位。
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.restore_tool_panel_placements(cx);
+        });
     }
 
     pub(super) fn handle_app_theme_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let settings = current_settings(cx);
+        let settings = self.effective_terminal_settings(cx);
         let theme = TerminalTheme::resolve(&settings.theme, cx.theme());
         self.apply_theme(&theme, window, cx);
     }
@@ -197,38 +206,39 @@ impl TerminalView {
     ) {
         match event {
             TerminalSidebarEvent::PanelChanged(_panel) => {
+                // 面板移动 / 展开 / 收起都会走到这里；位置有变化才真的写盘。
+                self.persist_tool_panel_placements(cx);
                 cx.emit(TabContentEvent::StateChanged);
                 cx.notify();
             }
-            TerminalSidebarEvent::SearchPatternChanged(pattern) => {
-                let _ = self.set_search_pattern(pattern);
-                cx.notify();
-            }
-            TerminalSidebarEvent::SearchPrevious => {
-                self.search_backward_internal(cx);
-            }
-            TerminalSidebarEvent::SearchNext => {
-                self.search_forward_internal(cx);
+            TerminalSidebarEvent::ResetSessionDefaults => {
+                self.reset_session_overrides(window, cx);
             }
             TerminalSidebarEvent::FontSizeChanged(size) => {
                 self.set_font_size(*size, cx);
             }
+            TerminalSidebarEvent::LineHeightScaleChanged(scale) => {
+                let scale = *scale;
+                self.update_session_overrides(window, cx, move |overrides| {
+                    overrides.line_height_scale = Some(scale);
+                });
+            }
             TerminalSidebarEvent::FontFamilyChanged(family) => {
                 let family = family.clone();
-                let _ = update_settings(cx, move |settings| {
-                    settings.font_family = family;
+                self.update_session_overrides(window, cx, move |overrides| {
+                    overrides.font_family = Some(family);
                 });
             }
             TerminalSidebarEvent::ThemeChanged(theme) => {
                 let theme_name = theme.name.to_string();
-                let _ = update_settings(cx, move |settings| {
-                    settings.theme = theme_name;
+                self.update_session_overrides(window, cx, move |overrides| {
+                    overrides.theme = Some(theme_name);
                 });
             }
             TerminalSidebarEvent::ScrollbackLinesChanged(lines) => {
                 let lines = *lines;
-                let _ = update_settings(cx, move |settings| {
-                    settings.scrollback_lines = lines;
+                self.update_session_overrides(window, cx, move |overrides| {
+                    overrides.scrollback_lines = Some(lines);
                 });
             }
             TerminalSidebarEvent::ExecuteCommand(command) => {
@@ -241,12 +251,6 @@ impl TerminalView {
                     self.paste_text(command, window, cx);
                 }
             }
-            TerminalSidebarEvent::QuickCommandsChanged => {
-                self.command_bar.update(cx, |command_bar, cx| {
-                    command_bar.load_quick_commands(cx);
-                    command_bar.refresh_suggestions(cx);
-                });
-            }
             TerminalSidebarEvent::PasteCodeToTerminal(code) => {
                 // 粘贴代码块到终端（使用 bracketed paste 模式，不自动执行）
                 self.paste_code_block(&code, window, cx);
@@ -257,46 +261,41 @@ impl TerminalView {
             }
             TerminalSidebarEvent::CursorBlinkChanged(enabled) => {
                 let enabled = *enabled;
-                let _ = update_settings(cx, move |settings| {
-                    settings.cursor_blink = enabled;
+                self.update_session_overrides(window, cx, move |overrides| {
+                    overrides.cursor_blink = Some(enabled);
                 });
             }
             TerminalSidebarEvent::SelectionHighlightChanged(enabled) => {
                 let enabled = *enabled;
-                let _ = update_settings(cx, move |settings| {
-                    settings.selection_highlight = enabled;
+                self.update_session_overrides(window, cx, move |overrides| {
+                    overrides.selection_highlight = Some(enabled);
                 });
             }
             TerminalSidebarEvent::ShowLineTimestampsChanged(enabled) => {
                 let enabled = *enabled;
-                let _ = update_settings(cx, move |settings| {
-                    settings.show_line_timestamps = enabled;
+                self.update_session_overrides(window, cx, move |overrides| {
+                    overrides.show_line_timestamps = Some(enabled);
                 });
             }
             TerminalSidebarEvent::ShowLineNumbersChanged(enabled) => {
                 let enabled = *enabled;
-                let _ = update_settings(cx, move |settings| {
-                    settings.show_line_numbers = enabled;
+                self.update_session_overrides(window, cx, move |overrides| {
+                    overrides.show_line_numbers = Some(enabled);
                 });
             }
             TerminalSidebarEvent::ConfirmMultilinePasteChanged(enabled) => {
                 let enabled = *enabled;
-                let _ = update_settings(cx, move |settings| {
-                    settings.confirm_multiline_paste = enabled;
+                self.update_session_overrides(window, cx, move |overrides| {
+                    overrides.confirm_multiline_paste = Some(enabled);
                 });
             }
             TerminalSidebarEvent::ConfirmHighRiskCommandChanged(enabled) => {
                 let enabled = *enabled;
-                let _ = update_settings(cx, move |settings| {
-                    settings.confirm_high_risk_command = enabled;
+                self.update_session_overrides(window, cx, move |overrides| {
+                    overrides.confirm_high_risk_command = Some(enabled);
                 });
             }
-            TerminalSidebarEvent::AutoSessionLoggingChanged(enabled) => {
-                let enabled = *enabled;
-                let _ = update_settings(cx, move |settings| {
-                    settings.auto_session_logging = enabled;
-                });
-            }
+
             TerminalSidebarEvent::AutoCopyChanged(enabled) => {
                 self.set_auto_copy(*enabled, cx);
             }
@@ -323,8 +322,20 @@ impl TerminalView {
             }
             TerminalSidebarEvent::SyncPathChanged(enabled) => {
                 let enabled = *enabled;
+                self.update_session_overrides(window, cx, move |overrides| {
+                    overrides.sync_path_with_terminal = Some(enabled);
+                });
+            }
+            TerminalSidebarEvent::TmuxIntegrationChanged(enabled) => {
+                let enabled = *enabled;
                 let _ = update_settings(cx, move |settings| {
-                    settings.sync_path_with_terminal = enabled;
+                    settings.tmux_integration = enabled;
+                });
+            }
+            TerminalSidebarEvent::TmuxSocketChanged(socket) => {
+                let socket = socket.clone();
+                let _ = update_settings(cx, move |settings| {
+                    settings.tmux_socket = socket;
                 });
             }
             TerminalSidebarEvent::CustomHighlightsChanged(rules) => {
@@ -353,6 +364,68 @@ impl TerminalView {
                     self.sidebar.update(cx, |sidebar, cx| {
                         sidebar.sync_file_manager_path(reported, cx);
                     });
+                }
+            }
+            TerminalSidebarEvent::TmuxSelectWindow(window_id) => {
+                self.select_tmux_target(window_id.clone(), None, window, cx);
+            }
+            TerminalSidebarEvent::TmuxSelectPane { window_id, pane_id } => {
+                self.select_tmux_target(window_id.clone(), Some(pane_id.clone()), window, cx);
+            }
+            TerminalSidebarEvent::ToggleEmbeddedRemoteEditor(request) => {
+                let editor = if let Some(editor) = self.remote_editor.clone() {
+                    editor
+                } else {
+                    let created = cx.new(remote_file_editor::RemoteFileEditorWindow::new_embedded);
+                    let sub = cx.subscribe_in(
+                        &created,
+                        window,
+                        |this, _, event: &remote_file_editor::RemoteFileEditorEvent, window, cx| {
+                            if matches!(
+                                event,
+                                remote_file_editor::RemoteFileEditorEvent::VisibilityChanged(false)
+                            ) {
+                                this.focus_terminal(window, cx);
+                            }
+                            if matches!(
+                                event,
+                                remote_file_editor::RemoteFileEditorEvent::VisibilityChanged(_)
+                            ) {
+                                cx.emit(TabContentEvent::StateChanged);
+                                cx.notify();
+                            }
+                        },
+                    );
+                    self._subscriptions.push(sub);
+                    self.remote_editor = Some(created.clone());
+                    created
+                };
+                editor.update(cx, |editor, cx| {
+                    editor.toggle_file(
+                        request.remote_path.clone(),
+                        request.client.clone(),
+                        request.on_remote_changed.clone(),
+                        window,
+                        cx,
+                    );
+                });
+                cx.notify();
+            }
+            TerminalSidebarEvent::LocalFileRowClicked(path) => {
+                let presentation = AppSettings::current(cx)
+                    .remote_file_editor
+                    .built_in_presentation;
+                if presentation == one_core::settings::BuiltInEditorPresentation::FloatingWindow {
+                    let theme = crate::sidebar::workspace_theme_from_terminal_colors(
+                        &self.current_theme.colors(),
+                        cx.theme(),
+                    );
+                    toggle_floating_local_editor(path.clone(), theme, cx);
+                } else if let Some(editor) = self.workspace_editor.clone() {
+                    editor.update(cx, |editor, cx| {
+                        editor.toggle_file(path.clone(), window, cx);
+                    });
+                    cx.notify();
                 }
             }
         }
@@ -463,6 +536,7 @@ impl TerminalView {
             Some(TerminalSearchCompletion {
                 generation,
                 pattern: request.pattern,
+                options: request.options,
                 previous_match: request.current_match,
                 result,
                 display_offset,
@@ -484,6 +558,7 @@ impl TerminalView {
                             .is_some_and(|search| {
                                 search.apply_search_result(
                                     &completion.pattern,
+                                    completion.options,
                                     &completion.previous_match,
                                     completion.result,
                                 )
@@ -516,6 +591,111 @@ impl TerminalView {
     pub(super) fn search_backward_internal(&mut self, cx: &mut Context<Self>) {
         self.enqueue_terminal_search(TerminalSearchDirection::Backward, cx);
     }
+}
+
+#[derive(Clone)]
+struct LocalEditorWindowRef {
+    window: gpui::AnyWindowHandle,
+    view: gpui::WeakEntity<WorkspaceEditor>,
+}
+
+static LOCAL_EDITOR_WINDOW: std::sync::OnceLock<std::sync::Mutex<Option<LocalEditorWindowRef>>> =
+    std::sync::OnceLock::new();
+
+fn local_editor_window_slot() -> &'static std::sync::Mutex<Option<LocalEditorWindowRef>> {
+    LOCAL_EDITOR_WINDOW.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn current_local_editor_window() -> Option<LocalEditorWindowRef> {
+    local_editor_window_slot().lock().ok()?.clone()
+}
+
+fn set_local_editor_window(window: LocalEditorWindowRef) {
+    if let Ok(mut slot) = local_editor_window_slot().lock() {
+        *slot = Some(window);
+    }
+}
+
+fn clear_local_editor_window() {
+    if let Ok(mut slot) = local_editor_window_slot().lock() {
+        *slot = None;
+    }
+}
+
+/// 切换独立浮窗中的本地文件：
+/// - 浮窗已存在时，若当前激活标签正是该文件则关闭该标签（最后一个标签时同步关闭浮窗）；
+///   否则复用同一浮窗打开或聚焦该文件。
+/// - 浮窗置顶显示，点击主窗口其他区域时不会被盖住，仅在再次点击本文件名或手动关闭时关闭。
+fn toggle_floating_local_editor(
+    path: std::path::PathBuf,
+    theme: workspace_explorer::WorkspaceTheme,
+    cx: &mut App,
+) {
+    if let Some(existing) = current_local_editor_window() {
+        let updated = cx.update_window(existing.window, |_, window, cx| {
+            existing
+                .view
+                .update(cx, |editor, cx| {
+                    editor.set_theme(theme, cx);
+                    let opened = editor.toggle_file(path.clone(), window, cx);
+                    if opened {
+                        let title = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        window.set_window_title(&title);
+                        window.activate_window();
+                    } else if !editor.has_open_tabs() {
+                        clear_local_editor_window();
+                        window.remove_window();
+                    }
+                })
+                .is_ok()
+        });
+        match updated {
+            Ok(true) => return,
+            Ok(false) | Err(_) => clear_local_editor_window(),
+        }
+    }
+
+    let title = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    one_core::popup_window::open_popup_window(
+        one_core::popup_window::PopupWindowOptions::new(title)
+            .size(960.0, 720.0)
+            .min_width(640.0)
+            .min_height(480.0)
+            .always_on_top(true),
+        move |window, cx| {
+            let editor = cx.new(move |_| WorkspaceEditor::new(theme));
+            let window_handle = window.window_handle();
+            cx.subscribe(
+                &editor,
+                move |_, event: &workspace_explorer::WorkspaceEditorEvent, cx| {
+                    if matches!(
+                        event,
+                        workspace_explorer::WorkspaceEditorEvent::VisibilityChanged(false)
+                    ) {
+                        clear_local_editor_window();
+                        let _ = cx.update_window(window_handle, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                },
+            )
+            .detach();
+            set_local_editor_window(LocalEditorWindowRef {
+                window: window_handle,
+                view: editor.downgrade(),
+            });
+            editor.update(cx, |editor, cx| editor.open_file(path, window, cx));
+            editor
+        },
+        None,
+        cx,
+    );
 }
 
 #[cfg(test)]

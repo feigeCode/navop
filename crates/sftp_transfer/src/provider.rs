@@ -9,7 +9,8 @@ use sftp::{
 };
 
 use super::{
-    SftpDeleteRemoteExecution, SftpDownloadExecution, SftpUploadConnection, SftpUploadExecution,
+    SftpArchiveDownloadExecution, SftpDeleteRemoteExecution, SftpDownloadExecution,
+    SftpUploadConnection, SftpUploadExecution,
 };
 
 #[async_trait]
@@ -23,6 +24,12 @@ pub trait SftpTransferProvider: Send + Sync {
     async fn download(
         &self,
         execution: SftpDownloadExecution,
+        progress: ProgressCallback,
+    ) -> Result<()>;
+
+    async fn download_archive(
+        &self,
+        execution: SftpArchiveDownloadExecution,
         progress: ProgressCallback,
     ) -> Result<()>;
 
@@ -52,6 +59,17 @@ pub(crate) async fn connect_remote(
         SftpUploadConnection::Config(config) => {
             Ok(Box::new(RusshSftpClient::connect(config).await?))
         }
+        // 远端不支持 scp 时（堡垒机只开放 sftp 子系统、缺少 openssh-client 等）
+        // 会话会整体退回 SFTP，与浏览侧保持同一个命名空间。
+        SftpUploadConnection::Scp(session_manager) => {
+            let session =
+                crate::remote_file_client::connect_scp_session((*session_manager).clone()).await?;
+            let (client, reason) = session.into_parts();
+            if let Some(reason) = reason {
+                tracing::warn!(reason = %reason, "SCP 传输退回 SFTP");
+            }
+            Ok(client)
+        }
         SftpUploadConnection::Ftp(config) => Ok(Box::new(FtpClient::connect(config).await?)),
     }
 }
@@ -72,6 +90,10 @@ impl SftpTransferProvider for RusshSftpTransferProvider {
             is_dir = execution.is_dir,
             "starting remote file upload"
         );
+
+        // 覆盖确认必须在传输开始前交给后端；FTP 等不能原子替换的后端据此决定
+        // 是否允许覆盖已存在的目标。能原子替换的后端忽略该标记。
+        client.set_overwrite_confirmed(execution.overwrite_confirmed);
 
         if execution.is_dir {
             client
@@ -129,6 +151,29 @@ impl SftpTransferProvider for RusshSftpTransferProvider {
                 )
                 .await
         }
+    }
+
+    async fn download_archive(
+        &self,
+        execution: SftpArchiveDownloadExecution,
+        progress: ProgressCallback,
+    ) -> Result<()> {
+        tracing::debug!(
+            transfer_id = execution.id.as_u64(),
+            local_path = %execution.local_path.display(),
+            entry_count = execution.entries.len(),
+            "starting remote archive download"
+        );
+        crate::archive::download_remote_archive(
+            execution.connection_source,
+            execution.id.as_u64(),
+            &execution.remote_dir,
+            &execution.entries,
+            &execution.local_path,
+            execution.cancelled,
+            progress,
+        )
+        .await
     }
 
     async fn delete_remote(

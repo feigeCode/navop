@@ -21,11 +21,17 @@
 
 ```
 ┌─ 连接建立 ─────────────────────────────────────────────┐
-│ exec 通道: case $SHELL in *bash*|*zsh*) → 只读探测      │
-│   ├─ 支持   → 交互通道 pty+shell，标记"请求注入"        │
-│   └─ 不支持 → 交互通道 pty+shell，纯裸终端              │
+│ 先建立交互通道 pty+shell，再通过独立 exec 通道探测     │
+│   ├─ 支持 bash/zsh → 请求运行时注入                     │
+│   └─ 不支持或探测失败 → 纯裸终端                        │
 └────────────────────────────────────────────────────────┘
-          ↓ 登录 expect 完成，首段有效输出（prompt 出现）
+          ↓ 登录 expect 完成，首段有效输出
+┌─ Bootstrap ───────────────────────────────────────────┐
+│ 先发一条几十字节的探针命令，等 shell 真正执行并回私有  │
+│ Bootstrap marker；避免登录 banner 早于 shell 可编辑态时 │
+│ 直接灌入 6KB 脚本，被 PTY 拆成续行                     │
+└────────────────────────────────────────────────────────┘
+          ↓ Bootstrap marker
 ┌─ 注入 ────────────────────────────────────────────────┐
 │ PTY 输入: " : __ONETCLI_RUNTIME_SETUP_1; eval $'...'\r" │
 │ （脚本单行化 + ANSI-C 引号；期间用户输入进暂存队列）     │
@@ -37,7 +43,8 @@
 └────────────────────────────────────────────────────────┘
           ↓ 标记之后的输出恢复转发
 ┌─ 就绪握手 ────────────────────────────────────────────┐
-│ 等首个 OSC 133;B（prompt 渲染完成）→ 放行暂存的用户输入│
+│ ready marker 已证明 hook 安装完成 → 立即放行用户输入  │
+│ 后续 OSC 133;B 只用于命令生命周期事件                 │
 │ 5s 超时 → 发 Ctrl+C、丢弃缓冲、降级为裸终端            │
 └────────────────────────────────────────────────────────┘
           ↓ 正常会话
@@ -52,9 +59,12 @@ OSC 133 A/B/C/D + OSC 7 + OSC 1337 协议与旧版完全一致
 " : __ONETCLI_RUNTIME_SETUP_1; eval $'<脚本体>'\r"
 ```
 
-- **前导空格**：`HISTCONTROL=ignorespace`（多数发行版默认）使该行不进 shell history；
+- **前导空格**：`HISTCONTROL=ignorespace`（部分发行版默认）使该行不进 shell history；服务器未配置时不生效，只能依赖下面的清理/拦截兜底（issue #547）；
 - **`eval $'...'`（ANSI-C quoting）**：把 99 行脚本压成单行。单引号内的 `'` 转义为 `\'`，换行转义为 `\n`。bash/zsh 都支持；
-- **bash 历史兜底清理**：脚本尾部用 `history -d` 删除本条目（防 `ignorespace` 未生效）；
+- **bash 历史兜底清理**：脚本尾部用 `history -d` 倒序删除 bootstrap 行与注入行（防 `ignorespace` 未生效）。两个硬约束（issue #547 踩坑）：
+  - 必须按**倒序**（`sort -rn`）删除：每删一条后续条目都会重编号，升序会让第二个序号失效；
+  - 匹配必须用 `if [[ == ]]` 而不是 `case`：bash 解析「双引号内的 `$()`」时，`case` 模式的右括号会被误判为命令替换结束符，整个清理赋值静默断裂（错误被 `2>/dev/null` 吞掉），注入行残留 history；
+- **zsh 历史拦截**：zsh 的 history 关联数组只读，事后无法删除条目。改为在 bootstrap 行里注册 `zshaddhistory` 钩子（`[[ $1 == *__ONETCLI_RUNTIME_SETUP_1* ]] && return 1`），在**入史前**拦下注入大行。钩子必须放在 bootstrap 行而非注入行内：zsh 在「接受该行」时就做入史决策，注入行 eval 体内注册的钩子来不及拦自己。bootstrap 短行（注册钩子的行）自身无法拦自己是已知可接受残留；
 - **`\r` 结尾**：模拟终端 Enter（网络设备 CLI 也只认 CR）。
 
 ### 2. 脚本体来源（`shell_integration.sh`）
@@ -89,7 +99,11 @@ __ONETCLI_EXIT=$?; command -v __onetcli_precmd_bash >/dev/null 2>&1 && __onetcli
 case "${SHELL:-}" in *bash*|*zsh*) printf '__ONETCLI_SHELL_SUPPORTED__=1\n';; esac
 ```
 
-- 通过独立 exec 通道执行（SSH exec 经登录 shell 解析，`$SHELL` 与交互 shell 一致）；
+- 交互 Shell 请求获服务端确认后，再通过独立 exec 通道探测 `$SHELL`。等待确认时收到的
+  数据留给终端按原顺序处理。Ubuntu OpenSSH 可能在先处理非交互 exec 时清空 PAM 登录消息，
+  导致交互终端只显示 `Last login`（issue #673）；
+- 远端历史读取在终端连接成功后使用同一 SSH 传输。禁用集成、未收到 Shell 确认或探测通道
+  出错时，跳过历史读取；
 - 完整排空到 Close，避免与服务端 channel 复用竞争；
 - 1s 超时；任何失败只记 warn，降级为不注入，不阻断连接；
 - ash/dash 解析不了 bash 函数语法（实测 `Syntax error: "(" unexpected`），fish 被 `$SHELL` 探测排除——探测是必需的安全门。
@@ -97,13 +111,11 @@ case "${SHELL:-}" in *bash*|*zsh*) printf '__ONETCLI_SHELL_SUPPORTED__=1\n';; es
 #### 受限设备探测断连降级（Issue #183）
 
 华为 USG 等嵌入式网络设备只允许单个 SSH 会话：探测通道本身会触发设备回
-`SSH_MSG_DISCONNECT`，把整个传输层一起掐断（日志表现为 `Disconnected`，随后在死
-transport 上开交互通道报 `Channel send error`）。因此探测返回后必须检查
-`client.is_connected()`：
+`SSH_MSG_DISCONNECT`，把整个传输层一起掐断。探测返回后需要检查连接状态与底层错误：
 
 - 传输层已死 → 失效该 transport generation，重建连接并以
   `plain_channel_only` 模式重试（只开一个交互 channel，跳过探测）；
-- 传输层存活 → 按原有路径继续（探测失败仍只降级不注入）。
+- 传输层存活 → 保留已启动的交互通道，探测失败时按裸终端使用。
 
 兜底之外，连接表单高级设置提供「禁用 Shell 集成」开关（`disable_shell_integration`，
 复用存储模型既有字段），针对网络设备/工控主机显式跳过探测；降级重试后仍被设备
@@ -113,43 +125,54 @@ transport 上开交互通道报 `Channel send error`）。因此探测返回后�
 ### 4. 回显抑制状态机（`RuntimeShellIntegration`）
 
 ```
-Disabled ────────────────────────────────────────┐ (未请求注入)
-WaitingForFirstOutput ──should_inject──► Injecting│
-       │ (期间收到 133;B)                        │
-       └────────────► Integrated (legacy 跳过注入)│
-Injecting ──ready marker──► AwaitingPrompt        │
-    │                                            │
-    └──5s 超时──► PlainAwaitingOutput ──► Plain   │
-AwaitingPrompt ──133;B──► Integrated              │
+Disabled ──────────────────────────────────────────────┐ (未请求注入)
+WaitingForFirstOutput ──should_inject──► Bootstrapping│
+       │ (期间收到 133;B)                              │
+       └────────────► Integrated (legacy 跳过注入)    │
+Bootstrapping ──bootstrap marker──► BootstrapReady    │
+BootstrapReady ──发送完整脚本──► Injecting             │
+Injecting ──ready marker──► Integrated                │
+    │                                                  │
+    └──5s 超时──► Plain（立即放行输入）                │
 ```
 
+- `WaitingForFirstOutput` 的首段输出可能只是 PAM/登录 banner，此时 PTY 仍可能处于非行编辑态；
+  直接发送 6KB 集成脚本会被拆行或进入 `>` 续行。先发几十字节 Bootstrap 命令，等 marker
+  证明交互 shell 已真正执行命令，再发送完整脚本；
+- Bootstrap 阶段会暂存输出；收到 bootstrap marker 时必须保留完整首屏行（例如 Ubuntu
+  的 `pam_motd` 内容），只逐行剔掉内部命令回显和末尾未完成的提示符残行。PTY 可能在
+  MOTD 前就回显 Bootstrap 命令，远端也可能设置 `stty -echo` 完全不回显，因此不能假设
+  首屏一定位于回显之前；否则仍会出现“只显示 Last login、看不到 MOTD”（issue #657/#673）；
 - `Injecting` 期间所有输出进 `suppressed` 缓冲（上限 64KB，防止挂死 shell 无限撑内存）；
-- 在缓冲中跨 chunk 搜索完成标记 `OSC 1337;ShellIntegrationReady=1`，找到后标记之后的 suffix 恢复转发；
+- 在缓冲中跨 chunk 搜索 `ShellIntegrationReady=1` / `ShellIntegrationFailed=1`；
+  ready 后恢复转发，failed 则立即丢弃注入回显并降级 Plain；
+- ready marker 由集成脚本在 hook 安装完成后主动发出，收到即进入 `Integrated` 并放行输入；
+  不再等待可能被 oh-my-posh / starship / p10k 等提示符框架冲掉的 `OSC 133;B`；
 - 注入期间 `accepts_terminal_input() == false`：actor 把用户 `Write`/`TerminalResponse` 命令压入 deferred 队列，就绪后按序重放。
 
 #### 就绪握手看门狗（Issue #206）
 
-握手态（`WaitingForFirstOutput` / `Injecting` / `AwaitingPrompt` / `PlainAwaitingOutput`）
+握手态（`WaitingForFirstOutput` / `Bootstrapping` / `BootstrapReady` / `Injecting`）
 统一表现为 `accepts_terminal_input() == false`，即**所有用户键盘输入（含 Enter、Ctrl+C）
-都被压入 deferred 队列**。这四个状态只能靠远端输出推进：
+都被压入 deferred 队列**。这些状态只能靠远端输出推进：
 
 | 状态 | 解除条件 |
 |---|---|
-| `WaitingForFirstOutput` | `should_inject`（需登录 expect 完成）或 OSC 133;B |
-| `Injecting` | ready marker 或 5s 注入超时 |
-| `AwaitingPrompt` | 下一个 OSC 133;B |
-| `PlainAwaitingOutput` | 下一段输出 |
+| `WaitingForFirstOutput` | 首段输出触发 Bootstrap，或 legacy OSC 133;B |
+| `Bootstrapping` | bootstrap marker 或 5s 超时 |
+| `BootstrapReady` | actor 发送完整注入命令 |
+| `Injecting` | ready/failed marker 或 5s 超时 |
 
 当远端长时间不再产生可解除握手的输出时——登录 expect 永不匹配（`login_expect` 未完成，
 `should_inject` 便永不触发）、远端不复现 prompt 结束标记等——会话会永久停在暂存态：
 远端输出照常刷新、终端看起来完全正常，但键盘输入被静默吞掉，界面没有任何提示
-（Issue #206 的现象）。`Injecting` 有 5s 超时兜底，另外三个状态在引入本看门狗前没有任何超时。
+（Issue #206 的现象）。Bootstrap/注入都有 5s 超时兜底，超时后立即进入 Plain 并放行输入。
 
 兜底实现（`SshBackend` actor）：
 
 - actor 启动时若 `accepts_terminal_input() == false`，武装
   `SHELL_INTEGRATION_HANDSHAKE_TIMEOUT`（30s）看门狗；
-- 到期时 `RuntimeShellIntegration::force_release_input()` 把上述四个状态强制推进到
+- 到期时 `RuntimeShellIntegration::force_release_input()` 把上述握手状态强制推进到
   `Plain`（丢弃注入回显缓冲，此后不再抑制输出、不再注入），并置 `shell_ready = true`
   让初始化命令不再等 OSC prompt 信号；
 - 下一轮循环按序重放 deferred 队列，用户输入恢复投递；
@@ -169,13 +192,14 @@ AwaitingPrompt ──133;B──► Integrated              │
 ```
 decode → login_expect.advance → filter_output(抑制/转发)
   → osc_parser.push → exec_supervisor.on_terminal_chunk
-  → TerminalEvent 分发（133;B 时 on_input_start + shell_ready）
-  → should_inject? → 发送注入命令 + 起 5s 定时器
+  → TerminalEvent 分发（ready marker 时 shell_ready；133;B 时 on_input_start）
+  → should_inject? → 发送 Bootstrap 命令 + 起 5s 定时器
+  → bootstrap marker → 发送完整注入命令 + 重置 5s 定时器
   → shell_ready 后发送 init_commands（integrated 无延迟；plain 保持 250ms 间隔）
 ```
 
-- 注入完成（收到 ready marker）即取消定时器；
-- 超时触发：`send 0x03`（Ctrl+C）→ 降级 Plain → 下一段输出携带 `ShellIntegrationReady::Plain` 恢复 `shell_ready`，放行暂存输入。
+- 注入完成（收到 ready/failed marker）即取消定时器；
+- 超时触发：`send 0x03`（Ctrl+C）→ 立即降级 Plain、放行暂存输入，不再等下一段输出。
 
 ### 6. 旧版遗留兼容
 
@@ -193,9 +217,9 @@ decode → login_expect.advance → filter_output(抑制/转发)
 
 | 层级 | 内容 |
 |---|---|
-| 单元契约（7 个） | 命令单行化/不含远端路径与 mkdir；跨 chunk 回显抑制；超时降级；禁用路径直通；登录未完成/expect 轮延迟注入；legacy 133;B 检测；**真实 bash/zsh 执行注入命令并输出完成标记** |
+| 单元契约 | Bootstrap marker 分段对齐；完整脚本 ready/failed marker；跨 chunk 回显抑制；超时立即放行；禁用路径直通；登录未完成/expect 轮延迟注入；legacy 133;B 检测；真实 bash/zsh 执行注入命令 |
 | ssh_backend mock | 探测通道只读（Exec+Close）；不支持 shell 跳过注入；channel open 失败单通道重连；探测超时降级 |
-| 真机（181，`#[ignore]`） | 旧残留自动卸载 → 探测 → 注入 → 回显无泄漏 → 133;B 就绪 → `echo` 经 OSC 1337 记录 → **连接前后远端 md5 快照一致** |
+| 真机（181，`#[ignore]`） | 旧残留自动卸载 → 探测 → Bootstrap → 完整注入 → 回显无泄漏 → ready marker 就绪 → `echo` 经 OSC 1337 记录 → **连接前后远端 md5 快照一致** |
 | 回归 | terminal 446+5、ssh 144、terminal_view 35 全通过 |
 
 真机测试入口：

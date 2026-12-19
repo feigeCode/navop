@@ -25,6 +25,22 @@ TerminalWorkspace:
     en: Cancel Split and Return to Tab Bar
     zh-CN: 取消分屏并返回标签栏
     zh-HK: 取消分屏並返回標籤列
+  tmux_split_failed:
+    en: "Failed to split tmux pane: %{error}"
+    zh-CN: "tmux 分屏失败：%{error}"
+    zh-HK: "tmux 分屏失敗：%{error}"
+  tmux_pane_tree:
+    en: tmux Panes
+    zh-CN: tmux 窗格
+    zh-HK: tmux 窗格
+  tmux_detached:
+    en: tmux control channel disconnected
+    zh-CN: tmux 控制通道已断开
+    zh-HK: tmux 控制通道已斷開
+  tmux_select_failed:
+    en: "Failed to switch tmux pane: %{error}"
+    zh-CN: "切换 tmux 窗格失败：%{error}"
+    zh-HK: "切換 tmux 窗格失敗：%{error}"
   close_title:
     en: Close Terminal Workspace?
     zh-CN: 关闭终端工作区？
@@ -706,10 +722,30 @@ Settings:
     en: Search...
     zh-CN: 搜索...
     zh-HK: 搜尋...
+  search_open_hint:
+    en: "Open with %{shortcut} or the terminal right-click menu."
+    zh-CN: "可按 %{shortcut}，或使用终端右键菜单打开。"
+    zh-HK: "可按 %{shortcut}，或使用終端右鍵選單開啟。"
   search_shortcuts_hint:
-    en: Press ⌘G for next, ⇧⌘G for previous
-    zh-CN: 按 ⌘G 跳到下一个，按 ⇧⌘G 跳到上一个
-    zh-HK: 按 ⌘G 跳到下一個，按 ⇧⌘G 跳到上一個
+    en: Press Enter for next, Shift+Enter for previous
+    zh-CN: 按 Enter 跳到下一个，按 Shift+Enter 跳到上一个
+    zh-HK: 按 Enter 跳到下一個，按 Shift+Enter 跳到上一個
+  search_match_case:
+    en: Match case
+    zh-CN: 区分大小写
+    zh-HK: 區分大小寫
+  search_whole_word:
+    en: Match whole word
+    zh-CN: 全词匹配
+    zh-HK: 全詞匹配
+  search_regex:
+    en: Use regular expression
+    zh-CN: 使用正则表达式
+    zh-HK: 使用正則表達式
+  search_regex_invalid:
+    en: Invalid regular expression
+    zh-CN: 正则表达式无效
+    zh-HK: 正則表達式無效
   font_size:
     en: Font Size
     zh-CN: 字体大小
@@ -718,6 +754,14 @@ Settings:
     en: Font Family
     zh-CN: 字体
     zh-HK: 字體
+  line_height_scale:
+    en: Line Height
+    zh-CN: 行高
+    zh-HK: 行高
+  line_height_scale_help:
+    en: Multiplier from 1.0 to 2.5; the default is 1.4.
+    zh-CN: 相对字号的倍率，范围 1.0–2.5，默认 1.4。
+    zh-HK: 相對於字號的倍率，範圍 1.0–2.5，預設 1.4。
   font_family_placeholder:
     en: Select font...
     zh-CN: 选择字体...
@@ -778,6 +822,18 @@ Settings:
     en: Terminal autocomplete
     zh-CN: 终端自动补全
     zh-HK: 終端自動補全
+  pane_toolbar_section:
+    en: Panel
+    zh-CN: 面板
+    zh-HK: 面板
+  pane_toolbar:
+    en: Pane toolbar
+    zh-CN: 面板工具条
+    zh-HK: 面板工具列
+  pane_toolbar_help:
+    en: Show the floating toolbar with split and recording buttons in the top-right corner of the terminal pane.
+    zh-CN: 在终端面板右上角显示包含分屏与录制按钮的悬浮工具条。
+    zh-HK: 在終端面板右上角顯示包含分屏與錄製按鈕的懸浮工具列。
   middle_click_paste:
     en: Middle click paste
     zh-CN: 中键粘贴
@@ -806,6 +862,26 @@ Settings:
     en: Show line numbers
     zh-CN: 显示行号
     zh-HK: 顯示行號
+  tmux_section:
+    en: tmux
+    zh-CN: tmux
+    zh-HK: tmux
+  tmux_integration:
+    en: Enable tmux integration
+    zh-CN: 启用 tmux 集成
+    zh-HK: 啟用 tmux 整合
+  tmux_socket:
+    en: Custom socket path
+    zh-CN: 自定义 socket 路径
+    zh-HK: 自訂 socket 路徑
+  tmux_socket_placeholder:
+    en: Leave empty for the default tmux socket
+    zh-CN: 留空使用 tmux 默认 socket
+    zh-HK: 留空使用 tmux 預設 socket
+  tmux_socket_help:
+    en: Global setting. Applies to local and SSH terminals; changing it rebuilds the tmux control channel.
+    zh-CN: 全局设置，作用于本地和 SSH 终端；修改后会重建 tmux 控制通道。
+    zh-HK: 全域設定，作用於本機與 SSH 終端；修改後會重建 tmux 控制通道。
   file_manager_section:
     en: FILE MANAGER
     zh-CN: 文件管理器
@@ -1056,6 +1132,10 @@ CustomHighlight:
 
 # 右键菜单
 ContextMenu:
+  search_with_shortcut:
+    en: "Search (%{shortcut})"
+    zh-CN: "搜索（%{shortcut}）"
+    zh-HK: "搜尋（%{shortcut}）"
   copy:
     en: Copy
     zh-CN: 复制
@@ -1153,6 +1233,18 @@ TerminalView:
     en: "Clipboard image upload task failed: %{error}"
     zh-CN: "上传剪贴板图片任务失败：%{error}"
     zh-HK: "上傳剪貼簿圖片工作失敗：%{error}"
+  clipboard_image_upload_disabled:
+    en: Image upload to the remote shell is turned off in settings, so the clipboard image was not sent.
+    zh-CN: 设置里关闭了「把图片上传到远端」，剪贴板里的图片没有发送。
+    zh-HK: 設定裡關閉了「把圖片上傳到遠端」，剪貼簿裡的圖片沒有傳送。
+  clipboard_image_saved_locally:
+    en: "Clipboard image saved locally, path pasted: %{path}"
+    zh-CN: "剪贴板图片已保存到本地并粘贴路径：%{path}"
+    zh-HK: "剪貼簿圖片已儲存到本機並貼上路徑：%{path}"
+  clipboard_image_save_local_failed:
+    en: "Failed to save the clipboard image locally: %{error}"
+    zh-CN: "保存剪贴板图片到本地失败：%{error}"
+    zh-HK: "儲存剪貼簿圖片到本機失敗：%{error}"
   terminal_size_changed:
     en: "Terminal size changed: %{old} -> %{new}, cell_width=%{cell_width}, line_height=%{line_height}, bounds=%{bounds}"
     zh-CN: "终端尺寸变化: %{old} -> %{new}, cell_width=%{cell_width}, line_height=%{line_height}, bounds=%{bounds}"
@@ -1185,9 +1277,25 @@ TerminalView:
     zh-CN: "已进入 Vi 模式。再次按 %{shortcut} 或按 Esc 退出。"
     zh-HK: "已進入 Vi 模式。再次按 %{shortcut} 或按 Esc 退出。"
   vi_mode_disabled:
-    en: "Vi mode disabled."
-    zh-CN: "已退出 Vi 模式。"
-    zh-HK: "已退出 Vi 模式。"
+    en: "Vi mode disabled. Press %{shortcut} to enable it again."
+    zh-CN: "已退出 Vi 模式。再次按 %{shortcut} 可重新进入。"
+    zh-HK: "已退出 Vi 模式。再次按 %{shortcut} 可重新進入。"
+  reset_session_settings:
+    en: Reset to global defaults
+    zh-CN: 恢复全局默认
+    zh-HK: 恢復全域預設
+  reset_session_settings_hint:
+    en: Resets back to the global defaults set in Settings → Terminal.
+    zh-CN: 重置后回到「设置 → 终端」里的全局默认值。
+    zh-HK: 重設後回到「設定 → 終端」裡的全域預設值。
+  session_scope_hint_title:
+    en: Applies to this session only
+    zh-CN: 仅对当前会话生效
+    zh-HK: 僅對當前工作階段生效
+  session_scope_hint_body:
+    en: Changes here are not saved. To change the defaults for new terminals, go to Settings → Terminal.
+    zh-CN: 这里的改动不会保存；如需对所有终端生效，请到「设置 → 终端」调整。
+    zh-HK: 這裡的改動不會儲存；如需對所有終端生效，請到「設定 → 終端」調整。
   font_reset_triggered:
     en: "Terminal font size has been reset to 15."
     zh-CN: "已触发终端字体重置为 15。"
@@ -1228,6 +1336,10 @@ TerminalView:
     en: Paste preview
     zh-CN: 粘贴预览
     zh-HK: 貼上預覽
+  paste_edit:
+    en: Review and edit
+    zh-CN: 检查并编辑
+    zh-HK: 檢查並編輯
   paste_summary:
     en: "%{lines} lines · %{chars} chars"
     zh-CN: 共 %{lines} 行 · %{chars} 字符
@@ -1236,6 +1348,10 @@ TerminalView:
     en: Paste as single line
     zh-CN: 合并为单行粘贴
     zh-HK: 合併為單行貼上
+  paste_line_by_line:
+    en: Send line by line
+    zh-CN: 逐行发送
+    zh-HK: 逐行傳送
   paste_open_settings:
     en: Open Settings
     zh-CN: 打开设置
@@ -1286,10 +1402,18 @@ TerminalSidebar:
     en: File Manager
     zh-CN: 文件管理器
     zh-HK: 檔案管理器
+  connection_notes:
+    en: Connection Notes
+    zh-CN: 连接笔记
+    zh-HK: 連線筆記
   server_monitor:
     en: Server Monitor
     zh-CN: 服务器监控
     zh-HK: 伺服器監控
+  tmux_panes:
+    en: tmux Panes
+    zh-CN: tmux 窗格
+    zh-HK: tmux 窗格
   save_as_connection:
     en: Save as connection
     zh-CN: 保存为连接
@@ -1330,6 +1454,22 @@ ServerMonitor:
     en: Server Monitor
     zh-CN: 服务器监控
     zh-HK: 伺服器監控
+  overview:
+    en: Overview
+    zh-CN: 总览
+    zh-HK: 總覽
+  gpu:
+    en: GPU
+    zh-CN: GPU
+    zh-HK: GPU
+  npu:
+    en: NPU
+    zh-CN: NPU
+    zh-HK: NPU
+  utilization:
+    en: Utilization
+    zh-CN: 使用率
+    zh-HK: 使用率
   start:
     en: Start Monitoring
     zh-CN: 开始监控
@@ -1390,6 +1530,18 @@ ServerMonitor:
     en: By Memory
     zh-CN: 按内存
     zh-HK: 按記憶體
+  process_filter_placeholder:
+    en: Filter by process name or exact PID
+    zh-CN: 按进程名称或精确 PID 筛选
+    zh-HK: 按行程名稱或精確 PID 篩選
+  process_display_limit:
+    en: Rows
+    zh-CN: 显示数量
+    zh-HK: 顯示數量
+  process_no_results:
+    en: No matching processes
+    zh-CN: 没有匹配的进程
+    zh-HK: 沒有匹配的行程
   awaiting_data:
     en: Awaiting next sample...
     zh-CN: 等待下一次采样...
@@ -1398,6 +1550,40 @@ ServerMonitor:
     en: Unavailable
     zh-CN: 暂不可用
     zh-HK: 暫不可用
+
+ConnectionNotes:
+  placeholder:
+    en: Record server details, setup commands, maintenance steps, or reminders...
+    zh-CN: 记录服务器信息、安装命令、维护步骤或备忘事项...
+    zh-HK: 記錄伺服器資訊、安裝命令、維護步驟或備忘事項...
+  description:
+    en: Notes are saved with this connection and remain available whenever it is opened.
+    zh-CN: 笔记随当前连接保存，之后再次打开该连接时仍可查看。
+    zh-HK: 筆記會隨目前連線儲存，之後再次開啟該連線時仍可查看。
+  security_hint:
+    en: Do not store plaintext passwords or other secrets here.
+    zh-CN: 请勿在此保存明文密码或其他密钥。
+    zh-HK: 請勿在此儲存明文密碼或其他密鑰。
+  save:
+    en: Save notes
+    zh-CN: 保存笔记
+    zh-HK: 儲存筆記
+  unsaved:
+    en: Unsaved changes
+    zh-CN: 有未保存的修改
+    zh-HK: 有未儲存的修改
+  saved:
+    en: Saved
+    zh-CN: 已保存
+    zh-HK: 已儲存
+  storage_unavailable:
+    en: Connection storage is unavailable.
+    zh-CN: 连接存储不可用。
+    zh-HK: 連線儲存不可用。
+  save_failed:
+    en: "Failed to save notes: %{error}"
+    zh-CN: "保存笔记失败：%{error}"
+    zh-HK: "儲存筆記失敗：%{error}"
 
 QuickCommand:
   search:
@@ -1409,9 +1595,9 @@ QuickCommand:
     zh-CN: 名称
     zh-HK: 名稱
   name_placeholder:
-    en: Enter a short name (optional)
-    zh-CN: 输入简短名称（可选）
-    zh-HK: 輸入簡短名稱（選填）
+    en: Enter a short name
+    zh-CN: 输入简短名称
+    zh-HK: 輸入簡短名稱
   description:
     en: Description
     zh-CN: 说明
@@ -1437,9 +1623,21 @@ QuickCommand:
     zh-CN: 命令
     zh-HK: 命令
   command_placeholder:
-    en: Enter command
-    zh-CN: 输入命令
-    zh-HK: 輸入命令
+    en: "Enter command, e.g. ssh {{host}} — use {{name}} for parameters"
+    zh-CN: "输入命令，如 ssh {{host}}；用 {{name}} 定义参数"
+    zh-HK: "輸入命令，如 ssh {{host}}；用 {{name}} 定義參數"
+  parameters_title:
+    en: Fill Command Parameters
+    zh-CN: 填写命令参数
+    zh-HK: 填寫命令參數
+  parameters_hint:
+    en: "Use {{name}} placeholders in the command; fill their values here before sending."
+    zh-CN: "在命令中使用 {{name}} 占位符，发送前在这里填写对应值。"
+    zh-HK: "在命令中使用 {{name}} 佔位符，傳送前在這裡填寫對應值。"
+  parameter_placeholder:
+    en: Enter %{name}
+    zh-CN: 输入 %{name}
+    zh-HK: 輸入 %{name}
   auto_run:
     en: Execute on click
     zh-CN: 点击执行
@@ -1504,6 +1702,10 @@ QuickCommand:
     en: Command is required
     zh-CN: 命令不能为空
     zh-HK: 命令不能為空
+  name_required:
+    en: Name is required
+    zh-CN: 名称不能为空
+    zh-HK: 名稱不能為空
   save_failed:
     en: "Failed to save quick command: %{error}"
     zh-CN: "保存快捷命令失败：%{error}"
@@ -1602,6 +1804,10 @@ QuickCommand:
     zh-HK: 刪除
 
 HistoryCommand:
+  remote_history_unavailable:
+    en: No shell history was found for this session. The device may block reading history files or keep it somewhere else.
+    zh-CN: 这个会话没有读到历史命令。设备可能禁止读取历史文件，或把历史写在了其他位置。
+    zh-HK: 這個工作階段沒有讀到歷史指令。裝置可能禁止讀取歷史檔案，或把歷史寫在其他位置。
   search:
     en: Search
     zh-CN: 搜索
@@ -1696,6 +1902,14 @@ TerminalCommandBar:
     en: Close quick commands
     zh-CN: 关闭快捷指令
     zh-HK: 關閉快速指令
+  quick_bar_hint:
+    en: Pinned quick commands appear here
+    zh-CN: 置顶的快捷指令会显示在这里
+    zh-HK: 置頂的快捷指令會顯示在這裡
+  quick_bar_hint_tooltip:
+    en: Pin a command with the star in the quick command list to show it here.
+    zh-CN: 在快捷指令列表中点击星标置顶，置顶后会常驻显示在这里。
+    zh-HK: 在快捷指令列表中點擊星標置頂，置頂後會常駐顯示在這裡。
   fill:
     en: Fill
     zh-CN: 填入
@@ -1742,6 +1956,18 @@ Sidebar:
     en: Remove from Sidebar
     zh-CN: 从侧边栏移除
     zh-HK: 從側邊欄移除
+  add_extension_panel:
+    en: Add extension panel
+    zh-CN: 添加扩展面板
+    zh-HK: 添加擴展面板
+  maximize_panel:
+    en: Expand panel
+    zh-CN: 放大面板
+    zh-HK: 放大面板
+  restore_panel:
+    en: Restore panel
+    zh-CN: 还原面板
+    zh-HK: 還原面板
 
 # Telnet 连接
 Telnet:
@@ -2092,6 +2318,30 @@ SshSession:
 
 # 文件管理器
 FileManager:
+  connect_credentials_title:
+    en: Credentials required
+    zh-CN: 需要输入连接凭据
+    zh-HK: 需要輸入連線憑證
+  connect_credentials_hint:
+    en: The saved connection does not store a password. Enter the credentials for this session; they are kept in memory only.
+    zh-CN: 这个连接没有保存密码，请为本次会话输入凭据（只保存在内存中）。
+    zh-HK: 這個連線沒有儲存密碼，請為本次工作階段輸入憑證（只保存在記憶體中）。
+  connect_credentials_username:
+    en: Username
+    zh-CN: 用户名
+    zh-HK: 使用者名稱
+  connect_credentials_password:
+    en: Password
+    zh-CN: 密码
+    zh-HK: 密碼
+  connect_credentials_username_required:
+    en: Username is required.
+    zh-CN: 请输入用户名。
+    zh-HK: 請輸入使用者名稱。
+  connect_credentials_password_required:
+    en: Password is required.
+    zh-CN: 请输入密码。
+    zh-HK: 請輸入密碼。
   open_sftp:
     en: Open SFTP in New Tab
     zh-CN: 在新页签中打开 SFTP
@@ -2132,10 +2382,18 @@ FileManager:
     en: Connection failed
     zh-CN: 连接失败
     zh-HK: 連接失敗
+  scp_fallback_to_sftp:
+    en: "The remote host does not support scp (%{reason}); this session now uses SFTP."
+    zh-CN: "远端不支持 scp（%{reason}），本次会话已改用 SFTP。"
+    zh-HK: "遠端不支援 scp（%{reason}），本次對話已改用 SFTP。"
   read_dir_failed_recovered:
     en: "Failed to read directory: %{error}. Returned to your working directory."
     zh-CN: "读取目录失败：%{error}。已返回你的工作目录。"
     zh-HK: "讀取目錄失敗：%{error}。已返回你的工作目錄。"
+  follow_suspended_restricted_root:
+    en: "Stopped following the terminal directory: this session exposes only a restricted file root (such as a bastion host's file management root), so the terminal's paths do not exist remotely. The panel went back to the root directory; browse it manually, or turn following back on from the toolbar."
+    zh-CN: "已停止跟随终端目录：当前会话只开放了受限的文件根目录（如堡垒机的「文件管理根目录」），终端里的路径在远端并不存在。面板已回到根目录，可手动浏览；需要时可在工具栏重新打开跟随。"
+    zh-HK: "已停止跟隨終端目錄：目前工作階段只開放受限的檔案根目錄（如堡壘機的「檔案管理根目錄」），終端中的路徑在遠端並不存在。面板已回到根目錄，可手動瀏覽；需要時可在工具列重新開啟跟隨。"
   foreign_host_notice:
     en: "Terminal is now on %{host}; the file panel is still connected to %{connection}."
     zh-CN: "终端已进入 %{host}，文件面板仍连接 %{connection}。"
@@ -2604,6 +2862,34 @@ Conflict:
     en: Overwrite
     zh-CN: 覆盖
     zh-HK: 覆蓋
+  difference_hint:
+    en: "Merge keeps everything already in the destination folder and only replaces files with the same name. Overwrite replaces the whole folder, so files that exist only in the destination are deleted."
+    zh-CN: "合并：保留目标文件夹里已有的内容，只替换同名文件；覆盖：整个文件夹被替换，目标文件夹里独有的文件会被删除。"
+    zh-HK: "合併：保留目標文件夾裡已有的內容，只替換同名檔案；覆蓋：整個文件夾被替換，目標文件夾裡獨有的檔案會被刪除。"
+  overwrite_warning_title:
+    en: Confirm Overwrite Folder
+    zh-CN: 确认覆盖文件夹
+    zh-HK: 確認覆蓋文件夾
+  overwrite_warning:
+    en: "Overwrite replaces the existing folder at the destination with the local folder as a whole. Files that exist only in the destination folder will be deleted. Choose Merge if you only want to replace files with the same name and keep the rest."
+    zh-CN: "覆盖会用本地文件夹的整体内容替换目标位置的同名文件夹，只存在于目标文件夹里的其它文件会被删除。如果只想替换同名文件、保留目标文件夹里的其它内容，请选择「合并」。"
+    zh-HK: "覆蓋會用本地文件夾的整體內容替換目標位置的同名文件夾，只存在於目標文件夾裡的其它檔案會被刪除。如果只想替換同名檔案、保留目標文件夾裡的其它內容，請選擇「合併」。"
+  overwrite_warning_apply_all:
+    en: "Note: 'Apply to all similar conflicts' is checked, so every similar folder conflict will use overwrite."
+    zh-CN: "注意：已勾选「应用到所有同类冲突」，确认后所有同类的文件夹冲突都会按覆盖处理。"
+    zh-HK: "注意：已勾選「套用到所有同類衝突」，確認後所有同類的文件夾衝突都會按覆蓋處理。"
+  non_atomic_overwrite_title:
+    en: "This server cannot replace files atomically"
+    zh-CN: "当前服务器无法原子替换文件"
+    zh-HK: "當前伺服器無法原子替換檔案"
+  non_atomic_overwrite_warning:
+    en: "Overwriting goes through a staged upload followed by a server rename, but this protocol does not guarantee the rename replaces the target in one step. If the transfer is interrupted at that moment, the destination may be missing or only partially written. Keep both if you cannot afford to lose the current copy."
+    zh-CN: "覆盖会先上传临时文件再由服务器改名，但当前协议不保证改名会一步完成替换。若此刻传输被中断，目标文件可能缺失或只写入一部分。如果不能承受现有副本丢失，请选择「保留两者」。"
+    zh-HK: "覆蓋會先上傳臨時檔案再由伺服器改名，但當前協議不保證改名會一步完成替換。若此刻傳輸被中斷，目標檔案可能缺失或只寫入一部分。如果不能承受現有副本丟失，請選擇「保留兩者」。"
+  overwrite_confirm:
+    en: Overwrite Anyway
+    zh-CN: 仍然覆盖
+    zh-HK: 仍然覆蓋
   n_files:
     en: "%{name} and %{count} other files"
     zh-CN: "%{name} 等 %{count} 个文件"
@@ -2674,6 +2960,12 @@ TerminalRecording:
     en: Failed to select recording folder
     zh-CN: 选择录制目录失败
     zh-HK: 選擇錄製目錄失敗
+
+TerminalX11:
+  external:
+    en: "External X server: %{server}"
+    zh-CN: "外部 X server：%{server}"
+    zh-HK: "外部 X server：%{server}"
 
 TerminalSessionLog:
   tab_title:
@@ -2892,3 +3184,18 @@ File:
     en: "File actions"
     zh-CN: "文件操作"
     zh-HK: "文件操作"
+
+# 侧栏 composer 的上下文行：工作区目录选择、worktree 创建失败的提示。
+# `t!` 只查调用方 crate 的语言包，不能指望 workspace_explorer / main 里那两份。
+WorkspaceExplorer:
+  frame:
+    choose_root:
+      en: "Choose Workspace Folder"
+      zh-CN: "选择工作区目录"
+      zh-HK: "選擇工作區資料夾"
+
+Home:
+  worktree_create_failed:
+    en: "Could not create the Git worktree, message not sent: %{error}"
+    zh-CN: "Git worktree 创建失败，消息未发送：%{error}"
+    zh-HK: "Git worktree 建立失敗，訊息未傳送：%{error}"

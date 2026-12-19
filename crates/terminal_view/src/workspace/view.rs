@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use gpui::{App, AppContext as _, Context, Entity, Subscription, Window};
 use gpui_component::Icon;
+use one_core::settings::AppSettings;
 use one_core::storage::models::StoredConnection;
 use terminal::LocalConfig;
 use terminal::terminal::TerminalConnectionKind;
@@ -48,8 +49,19 @@ impl TerminalWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_local_with_profile_title(config, None, tab_index, window, cx)
+    }
+
+    pub fn new_local_with_profile_title(
+        config: LocalConfig,
+        profile_title: Option<String>,
+        tab_index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let main = cx.new(|cx| {
-            TerminalView::new_with_index(config, tab_index, window, cx).with_workspace_pane()
+            TerminalView::new_local_with_profile_title(config, profile_title, tab_index, window, cx)
+                .with_workspace_pane()
         });
         Self::from_pane(main, window, cx)
     }
@@ -174,6 +186,8 @@ impl TerminalWorkspace {
         };
         this.subscribe_to_pane(initial_pane_id, pane, window, cx);
         this.set_active_pane_metric_state(cx);
+        cx.observe_global::<AppSettings>(|_, cx| cx.notify())
+            .detach();
         this
     }
 
@@ -183,6 +197,21 @@ impl TerminalWorkspace {
 
     pub fn connection_id(&self, cx: &App) -> Option<i64> {
         self.active_pane().read(cx).connection_id(cx)
+    }
+
+    /// 捕获当前激活窗格的最近纯文本输出，供重启恢复时回显。
+    pub fn capture_plain_text_snapshot(&self, max_lines: usize, cx: &App) -> Option<String> {
+        self.active_pane()
+            .read(cx)
+            .capture_plain_text_snapshot(max_lines, cx)
+    }
+
+    /// 将重启前保存的纯文本快照预写入当前激活窗格的终端缓冲。
+    pub fn restore_plain_text_snapshot(&mut self, snapshot: &str, cx: &mut Context<Self>) {
+        let pane = self.active_pane();
+        pane.update(cx, |pane, cx| {
+            pane.restore_plain_text_snapshot(snapshot, cx);
+        });
     }
 
     pub(super) fn active_pane(&self) -> Entity<TerminalView> {

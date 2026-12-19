@@ -1,4 +1,5 @@
 use db::connection::DbConnection;
+use db::import_export::{DataFormat, ExportConfig};
 use db::plugin::DatabasePlugin;
 use db::postgresql::PostgresPlugin;
 use db::types::{DbNode, DbNodeType, TableObjectType};
@@ -68,6 +69,7 @@ async fn postgres_real_foreign_table_and_materialized_view_flow() {
     assert_tree_children(&plugin, conn, &schema).await;
     assert_foreign_table_lifecycle(&plugin, conn, &schema, &server).await;
     assert_materialized_view_lifecycle(&plugin, conn, &schema).await;
+    assert_foreign_table_export_skipped(&plugin, conn, &schema).await;
 
     drop_schema(&plugin, conn, &schema).await;
     execute(
@@ -83,6 +85,43 @@ async fn postgres_real_foreign_table_and_materialized_view_flow() {
         .disconnect()
         .await
         .expect("PostgreSQL should disconnect");
+}
+
+/// 外部表导出必须显式跳过：写成 `CREATE TABLE` 会在目标库造出一张假表。
+async fn assert_foreign_table_export_skipped(
+    plugin: &PostgresPlugin,
+    connection: &(dyn DbConnection + Send + Sync),
+    schema: &str,
+) {
+    let exported = plugin
+        .export_data(
+            connection,
+            &ExportConfig {
+                format: DataFormat::Sql,
+                database: "postgres".to_string(),
+                schema: Some(schema.to_string()),
+                tables: vec!["remote_orders_2".to_string()],
+                include_schema: true,
+                include_data: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("foreign table export should run");
+    assert!(exported.success, "export errors: {:?}", exported.errors);
+    assert!(
+        exported
+            .output
+            .contains("-- Skipped table remote_orders_2:"),
+        "foreign tables must be skipped explicitly:\n{}",
+        exported.output
+    );
+    assert!(
+        !exported.output.contains("CREATE TABLE"),
+        "a foreign table must not be exported as a plain table:\n{}",
+        exported.output
+    );
+    assert_eq!(exported.rows_exported, 0);
 }
 
 async fn create_foreign_table(

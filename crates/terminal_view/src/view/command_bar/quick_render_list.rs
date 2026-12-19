@@ -1,22 +1,24 @@
 use super::*;
 use crate::view::command_bar::quick_render::group_color;
-use crate::view::command_bar_model::QuickCommandGroup;
+use crate::view::command_bar_model::{
+    QuickCommandGroup, quick_command_display_name, quick_command_row_tooltip,
+};
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme, Icon, Sizable, Size, h_flex, input::Input, scroll::ScrollableElement, v_flex,
-    v_virtual_list,
+    ActiveTheme, Icon, Sizable, Size, button::Button, h_flex, input::Input,
+    scroll::ScrollableElement, tooltip::Tooltip, v_flex, v_virtual_list,
 };
 use one_assets::IconName;
+use one_ui::{IconButton, IconButtonRole};
 use rust_i18n::t;
 use std::rc::Rc;
 
 const QUICK_POPOVER_HEADER_HEIGHT: f32 = 48.0;
 const QUICK_GROUP_ROW_HEIGHT: f32 = 32.0;
 const QUICK_COMMAND_BASE_ROW_HEIGHT: f32 = 40.0;
-const QUICK_COMMAND_METADATA_ROW_HEIGHT: f32 = 20.0;
 const QUICK_COMMAND_GROUP_ID_STRIDE: usize = 10_000;
 
 #[derive(Clone)]
@@ -37,17 +39,7 @@ impl QuickCommandListItem {
     fn height(&self) -> f32 {
         match self {
             Self::Group { .. } => QUICK_GROUP_ROW_HEIGHT,
-            Self::Command { command, .. } => {
-                let value = command.command.trim();
-                let has_label = command
-                    .name
-                    .as_deref()
-                    .is_some_and(|name| name.trim() != value);
-                let metadata_rows =
-                    usize::from(has_label) + usize::from(command.description.is_some());
-                QUICK_COMMAND_BASE_ROW_HEIGHT
-                    + metadata_rows as f32 * QUICK_COMMAND_METADATA_ROW_HEIGHT
-            }
+            Self::Command { .. } => QUICK_COMMAND_BASE_ROW_HEIGHT,
         }
     }
 }
@@ -78,7 +70,7 @@ impl TerminalCommandBar {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .when(items_empty, |body| body.child(self.render_quick_empty()))
+                    .when(items_empty, |body| body.child(self.render_quick_empty(cx)))
                     .when(!items_empty, |body| {
                         body.child(
                             v_virtual_list(
@@ -125,7 +117,7 @@ impl TerminalCommandBar {
             .into_any_element()
     }
 
-    fn render_quick_empty(&self) -> AnyElement {
+    fn render_quick_empty(&self, cx: &mut Context<Self>) -> AnyElement {
         v_flex()
             .h(px(180.0))
             .items_center()
@@ -141,6 +133,16 @@ impl TerminalCommandBar {
                 div()
                     .text_sm()
                     .child(t!("TerminalCommandBar.no_quick_commands").to_string()),
+            )
+            .child(
+                Button::new("terminal-command-quick-empty-add")
+                    .label(t!("QuickCommand.add_command").to_string())
+                    .small()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.quick_command_panel.update(cx, |panel, cx| {
+                            panel.open_add_command_dialog(window, cx);
+                        });
+                    })),
             )
             .into_any_element()
     }
@@ -231,16 +233,17 @@ impl TerminalCommandBar {
         let (group_index, command_index) = item_index;
         let selected = self.selected_quick_command == Some(command_index);
         let value = command.command.clone();
-        let label = command
-            .name
-            .clone()
-            .filter(|name| name.trim() != value.trim());
-        let row_height = QUICK_COMMAND_BASE_ROW_HEIGHT
-            + (usize::from(label.is_some()) + usize::from(command.description.is_some())) as f32
-                * QUICK_COMMAND_METADATA_ROW_HEIGHT;
+        let value_for_copy = value.clone();
+        let value_for_delete = value.clone();
+        let existing_for_edit = command.clone();
+        let id = command.id.unwrap_or(0);
+        let is_pinned = command.pinned;
+        let hover_group = SharedString::from(format!(
+            "terminal-quick-command-hover-{group_index}-{command_index}"
+        ));
         div()
             .w_full()
-            .h(px(row_height))
+            .h(px(QUICK_COMMAND_BASE_ROW_HEIGHT))
             .px_2()
             .pb_1()
             .child(
@@ -253,6 +256,7 @@ impl TerminalCommandBar {
                     .min_w_0()
                     .gap_2()
                     .items_center()
+                    .group(hover_group.clone())
                     .rounded(cx.theme().radius)
                     .px_2()
                     .py_2()
@@ -262,54 +266,140 @@ impl TerminalCommandBar {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.choose_command(value.clone(), window, cx);
                     }))
-                    .child(self.render_quick_command_text(label, command))
+                    .child(self.render_quick_command_name(id, &command))
                     .child(
-                        div()
+                        h_flex()
                             .flex_shrink_0()
-                            .text_xs()
-                            .text_color(self.colors.muted_foreground)
-                            .child(t!("TerminalCommandBar.fill").to_string()),
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .invisible()
+                                    .group_hover(hover_group, |style| style.visible())
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(
+                                        IconButton::new(
+                                            SharedString::from(format!(
+                                                "terminal-quick-command-pin-{id}"
+                                            )),
+                                            if is_pinned {
+                                                IconName::StarOff
+                                            } else {
+                                                IconName::Star
+                                            },
+                                        )
+                                        .role(IconButtonRole::Compact)
+                                        .tooltip(if is_pinned {
+                                            t!("QuickCommand.unpin_tooltip").to_string()
+                                        } else {
+                                            t!("QuickCommand.pin_tooltip").to_string()
+                                        })
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.quick_command_panel.update(cx, |panel, cx| {
+                                                    panel.toggle_command_pin(id, cx);
+                                                });
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        IconButton::new(
+                                            SharedString::from(format!(
+                                                "terminal-quick-command-edit-{id}"
+                                            )),
+                                            IconName::Edit,
+                                        )
+                                        .role(IconButtonRole::Compact)
+                                        .tooltip(t!("QuickCommand.edit_tooltip").to_string())
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.quick_command_panel.update(cx, |panel, cx| {
+                                                    panel.open_edit_command_dialog(
+                                                        existing_for_edit.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        IconButton::new(
+                                            SharedString::from(format!(
+                                                "terminal-quick-command-copy-{id}"
+                                            )),
+                                            IconName::Copy,
+                                        )
+                                        .role(IconButtonRole::Compact)
+                                        .tooltip(t!("QuickCommand.copy_tooltip").to_string())
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.quick_command_panel.update(cx, |panel, cx| {
+                                                    panel.copy_command_to_clipboard(
+                                                        &value_for_copy,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        IconButton::new(
+                                            SharedString::from(format!(
+                                                "terminal-quick-command-delete-{id}"
+                                            )),
+                                            IconName::Remove,
+                                        )
+                                        .role(IconButtonRole::Compact)
+                                        .text_color(cx.theme().danger)
+                                        .tooltip(t!("QuickCommand.delete_tooltip").to_string())
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.quick_command_panel.update(cx, |panel, cx| {
+                                                    panel.open_delete_command_dialog(
+                                                        id,
+                                                        value_for_delete.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.colors.muted_foreground)
+                                    .child(t!("TerminalCommandBar.fill").to_string()),
+                            ),
                     ),
             )
             .into_any_element()
     }
 
-    fn render_quick_command_text(
-        &self,
-        label: Option<String>,
-        command: QuickCommand,
-    ) -> AnyElement {
-        v_flex()
+    /// 名称行只显示单行名称，完整命令放在 tooltip 里，避免多行命令撑破固定行高。
+    fn render_quick_command_name(&self, id: i64, command: &QuickCommand) -> AnyElement {
+        let tooltip = quick_command_row_tooltip(command);
+        div()
+            .id(SharedString::from(format!(
+                "terminal-quick-command-name-{id}"
+            )))
             .min_w_0()
             .flex_1()
-            .gap_1()
-            .child(
-                div()
-                    .truncate()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .font_family("monospace")
-                    .text_color(self.colors.foreground)
-                    .child(command.command),
-            )
-            .when_some(label, |row, label| {
-                row.child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(self.colors.accent)
-                        .child(label),
-                )
-            })
-            .when_some(command.description, |row, description| {
-                row.child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(self.colors.muted_foreground)
-                        .child(description),
-                )
-            })
+            .truncate()
+            .text_sm()
+            .text_color(self.colors.foreground)
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .child(quick_command_display_name(command))
             .into_any_element()
     }
 }
+
+#[cfg(test)]
+#[path = "quick_render_list_tests.rs"]
+mod tests;

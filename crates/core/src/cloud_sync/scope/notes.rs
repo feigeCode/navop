@@ -23,11 +23,11 @@ pub struct NoteSyncItem {
 impl NoteSyncItem {
     /// 由相对路径推导标题（去掉扩展名，取最后一段）
     pub fn title(&self) -> String {
-        self.relative_path
-            .rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches(".md")
+        let file_name = self.relative_path.rsplit('/').next().unwrap_or_default();
+        std::path::Path::new(file_name)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(file_name)
             .to_string()
     }
 }
@@ -62,6 +62,17 @@ mod tests {
         let item = NoteSyncItem {
             document_id: "doc-1".to_string(),
             relative_path: "work/notes/todo.md".to_string(),
+            modified_at: 0,
+            content: String::new(),
+        };
+        assert_eq!("todo", item.title());
+    }
+
+    #[test]
+    fn title_strips_plain_text_extension() {
+        let item = NoteSyncItem {
+            document_id: "doc-txt".to_string(),
+            relative_path: "work/notes/todo.txt".to_string(),
             modified_at: 0,
             content: String::new(),
         };

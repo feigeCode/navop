@@ -76,6 +76,37 @@ fn settings_entry_stays_after_background_tasks_and_before_window_controls() {
 }
 
 #[test]
+fn github_entry_stays_after_settings_and_before_window_controls() {
+    let source = include_str!("tab_container.rs");
+    let settings = source
+        .find(".id(\"tab-bar-settings-entry\")")
+        .expect("settings entry");
+    let github = source[settings..]
+        .find(".id(\"tab-bar-github-entry\")")
+        .map(|offset| settings + offset)
+        .expect("github entry");
+    let controls = source[github..]
+        .find("self.render_window_controls(window, cx)")
+        .map(|offset| github + offset)
+        .expect("window controls");
+
+    assert!(
+        settings < github,
+        "the GitHub button must follow the settings entry"
+    );
+    assert!(
+        github < controls,
+        "the GitHub button must precede native window controls"
+    );
+
+    let button_boundary = &source[github..controls];
+    assert!(button_boundary.contains("\"tab-bar-github\""));
+    assert!(button_boundary.contains("IconName::GitHub"));
+    assert!(button_boundary.contains(".flex_shrink_0()"));
+    assert!(source.contains("with_github_button("));
+}
+
+#[test]
 fn active_tab_intrinsic_size_cannot_shrink_the_window_chrome() {
     let source = include_str!("tab_container.rs");
     let render_start = source
@@ -270,15 +301,29 @@ fn windows_native_controls_occlude_the_tab_drag_region() {
 }
 
 #[test]
-fn tab_items_keep_visible_blocks_and_a_distinct_active_outline() {
+fn tab_items_keep_visible_blocks_and_an_accent_active_outline() {
     let source = include_str!("tab_container.rs").replace("\r\n", "\n");
     let tab_bar_start = source
         .find("pub fn render_tab_bar")
         .expect("tab bar renderer");
     let tab_bar = &source[tab_bar_start..];
 
-    assert!(tab_bar.contains("let inactive_tab_border_color = border_color.opacity(0.65);"));
-    assert!(tab_bar.contains("let active_tab_border_color = theme.primary.opacity(0.85);"));
+    assert!(tab_bar.contains(".unwrap_or(gpui::transparent_black())"));
+    // 选中页签靠 accent 描边区分：与未选中页签共用中性 border 时，
+    // 深色主题下只剩一两档底色亮度差，选中态几乎不可见。
+    assert!(tab_bar.contains("let active_tab_border_color = theme.list_active_border;"));
+    assert!(
+        tab_bar.contains(
+            "let active_tab_color = self.active_tab_bg_color.unwrap_or(theme.background);"
+        )
+    );
+    // 选中页签的文字也要比未选中亮一档，而不是所有页签共用 tab.foreground。
+    assert!(
+        tab_bar.contains(
+            "let text_color = self.tab_text_color.unwrap_or(theme.tab_active_foreground);"
+        )
+    );
+    assert!(tab_bar.matches("tab_text_color").count() >= 6);
     assert!(tab_bar.matches(".border_1()").count() >= 2);
     assert!(
         tab_bar

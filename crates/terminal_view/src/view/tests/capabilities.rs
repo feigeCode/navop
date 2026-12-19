@@ -23,6 +23,43 @@ fn assert_function_guard_precedes(
 }
 
 #[test]
+fn quick_command_parameters_are_handled_by_every_execution_entry() {
+    let sidebar = include_str!("../../sidebar/quick_command_panel.rs");
+    let command_bar = include_str!("../command_bar/interaction.rs");
+    let quick_command_bar = include_str!("../command_bar/quick_interaction.rs");
+    let shortcut = include_str!("../text_input.rs");
+    let prompt = "prompt_for_quick_command_parameters";
+
+    assert!(
+        sidebar.contains(prompt),
+        "侧边栏快捷指令必须解析 {{name}} 参数"
+    );
+    assert!(
+        command_bar.contains(prompt)
+            && command_bar.contains("suggestion.kind == CommandSuggestionKind::QuickCommand"),
+        "命令栏建议中的快捷指令必须在提交前解析参数，普通终端输入不应被拦截"
+    );
+    assert!(
+        quick_command_bar.contains(prompt),
+        "命令栏快捷指令列表必须解析 {{name}} 参数"
+    );
+    assert!(
+        shortcut.contains(prompt),
+        "快捷指令键盘快捷键必须解析 {{name}} 参数"
+    );
+    let shortcut_submission = function_region(
+        shortcut,
+        "if let Some(command) = self",
+        "let backspace_code",
+    );
+    assert!(
+        shortcut_submission.contains("terminal.write_to_pty(command.into_bytes(), cx)")
+            && shortcut_submission.contains("terminal.focus_terminal(window, cx)"),
+        "快捷键参数表单确认后必须把焦点交回终端，否则下一次 Enter 无法发送"
+    );
+}
+
+#[test]
 fn playback_never_registers_or_uses_ssh_broadcast_input() {
     let source = include_str!("../registrations.rs");
     let registration = function_region(
@@ -213,27 +250,46 @@ fn quick_command_shortcuts_do_not_override_any_terminal_action_shortcut() {
 }
 
 #[test]
-fn quick_command_changes_refresh_the_command_bar_cache() {
-    let source = include_str!("../sidebar_events.rs");
-    let handler = function_region(
-        source,
-        "pub(super) fn handle_sidebar_event",
-        "pub(super) fn invalidate_terminal_searches",
-    );
-    let event = handler
-        .find("TerminalSidebarEvent::QuickCommandsChanged")
-        .expect("sidebar should forward quick-command changes");
-    let update = handler[event..]
-        .find("self.command_bar.update")
-        .expect("quick-command changes should update the command bar");
-    let load = handler[event..]
+fn quick_command_management_lives_in_the_bottom_command_bar() {
+    let command_bar = include_str!("../command_bar/interaction.rs");
+    let event = command_bar
+        .find("QuickCommandPanelEvent::QuickCommandsChanged")
+        .expect("the bottom command bar should subscribe to quick-command changes");
+    let load = command_bar[event..]
         .find("load_quick_commands")
         .expect("quick-command changes should reload the cache");
-    let refresh = handler[event..]
+    let refresh = command_bar[event..]
         .find("refresh_suggestions")
         .expect("quick-command changes should refresh active suggestions");
 
-    assert!(update < load && load < refresh);
+    assert!(load < refresh);
+    let management = include_str!("../command_bar/quick_render_sidebar.rs");
+    assert!(
+        management.contains("panel.open_add_command_dialog"),
+        "the bottom command bar must expose quick-command creation"
+    );
+    let rows = include_str!("../command_bar/quick_render_list.rs");
+    for action in [
+        "panel.toggle_command_pin",
+        "panel.open_edit_command_dialog",
+        "panel.copy_command_to_clipboard",
+        "panel.open_delete_command_dialog",
+    ] {
+        assert!(
+            rows.contains(action),
+            "the bottom command bar must expose `{action}`"
+        );
+    }
+    assert!(
+        management.contains("QuickCommandPanel::group_context_menu_for"),
+        "group rename, recolor, and delete should remain available from the bottom popover"
+    );
+
+    let sidebar = include_str!("../../sidebar/mod.rs");
+    assert!(
+        !sidebar.contains("SidebarPanel::QuickCommand"),
+        "quick commands must not remain in the terminal sidebar"
+    );
 }
 
 #[test]
@@ -279,22 +335,83 @@ fn quick_command_sync_refreshes_open_terminal_views_globally() {
         "pub(super) fn handle_sidebar_event",
     );
     let command_bar = sync_handler
-        .find("self.command_bar.update")
+        .find("command_bar.update")
         .expect("sync should refresh the command-bar cache");
     let load = command_bar
         + sync_handler[command_bar..]
             .find("load_quick_commands")
             .expect("sync should reload quick commands");
-    let sidebar = command_bar
-        + sync_handler[command_bar..]
-            .find("self.sidebar.update")
-            .expect("sync should refresh the sidebar panel");
-    let panel_refresh = sidebar
-        + sync_handler[sidebar..]
-            .find("refresh_quick_commands")
-            .expect("sync should reload sidebar quick commands");
+    assert!(command_bar < load);
+}
 
-    assert!(command_bar < load && load < sidebar && sidebar < panel_refresh);
+#[test]
+fn quick_command_changes_refresh_an_open_popover_without_closing_it() {
+    let command_bar = include_str!("../command_bar/interaction.rs");
+    let refresh = function_region(
+        command_bar,
+        "pub(in crate::view) fn refresh_suggestions",
+        "pub(in crate::view) fn command_for_shortcut",
+    );
+    assert!(
+        !refresh.contains("quick_commands_open = false"),
+        "刷新建议列表不得顺带关闭快捷指令弹层，否则连续修改或删除时每条都要重新打开"
+    );
+
+    let event = command_bar
+        .find("QuickCommandPanelEvent::QuickCommandsChanged")
+        .expect("the bottom command bar should subscribe to quick-command changes");
+    let settle = command_bar[event..]
+        .find("settle_quick_commands_after_change")
+        .expect("数据变更后应重置失效的选中项并校正当前分组");
+    let refresh = command_bar[event..]
+        .find("refresh_suggestions")
+        .expect("quick-command changes should refresh active suggestions");
+    assert!(settle < refresh);
+
+    let source = include_str!("../sidebar_events.rs");
+    let sync_handler = function_region(
+        source,
+        "pub(super) fn handle_quick_command_sync_event",
+        "pub(super) fn handle_sidebar_event",
+    );
+    assert!(
+        sync_handler.contains("settle_quick_commands_after_change"),
+        "全局同步刷新同样要保持弹层可用"
+    );
+
+    // 用户转去输入命令时，弹层仍然让位。
+    let focus_arm = function_region(
+        command_bar,
+        "InputEvent::Focus => {",
+        "InputEvent::PressEnter",
+    );
+    assert!(
+        focus_arm.contains("hide_quick_commands"),
+        "命令输入框获得焦点时应收起弹层"
+    );
+    let input_change = function_region(command_bar, "fn handle_input_change", "fn submit(");
+    assert!(
+        input_change.contains("hide_quick_commands"),
+        "命令输入内容变化时应收起弹层"
+    );
+}
+
+#[test]
+fn quick_command_popover_ignores_outside_clicks_while_a_dialog_is_open() {
+    let source = include_str!("../command_bar/quick_render.rs");
+    let popover = function_region(
+        source,
+        "pub(super) fn render_quick_commands",
+        "pub(super) fn filtered_quick_groups",
+    );
+    let guard = popover
+        .find("active_dialog_count(window, cx)")
+        .expect("对话框打开期间，不得把对话框内的点击当作弹层外部点击");
+    let close = popover
+        .find("this.close_quick_commands(window, cx)")
+        .expect("点击弹层外部仍应关闭弹层");
+
+    assert!(guard < close);
 }
 
 #[test]
@@ -441,6 +558,21 @@ fn playback_has_dedicated_read_only_view_and_workspace_constructors() {
     );
     assert!(workspace_constructor.contains("TerminalView::new_recording_playback"));
     assert!(workspace_constructor.contains("with_workspace_pane()"));
+}
+
+#[test]
+fn workspace_pane_terminal_never_renders_the_internal_sidebar() {
+    // AI 工作台里的终端走 WorkspacePane：它不渲染内建侧栏，因此原始终端侧栏
+    // 恢复出来的 AI 面板不会出现在 AI 工作台的终端里。这里钉住这个前提。
+    let support = include_str!("../workspace_support.rs");
+    let render_layout = include_str!("../render_layout.rs");
+
+    assert!(support.contains("self.render_mode = TerminalRenderMode::WorkspacePane;"));
+    assert!(
+        render_layout.contains(
+            "let render_internal_dock = self.render_mode == TerminalRenderMode::Embedded;"
+        )
+    );
 }
 
 #[test]
@@ -598,6 +730,96 @@ fn terminal_key_and_selection_actions_never_wait_for_the_parser() {
 }
 
 #[test]
+fn terminal_search_uses_an_independent_overlay_without_opening_settings() {
+    let selection = include_str!("../selection_search.rs");
+    for action in [
+        "pub(super) fn search_forward",
+        "pub(super) fn search_backward",
+    ] {
+        let region = function_region(selection, action, "\n    pub ");
+        assert!(
+            region.contains("self.open_search(window, cx)"),
+            "搜索快捷键必须打开独立搜索浮层"
+        );
+        assert!(
+            !region.contains("SidebarPanel::Settings"),
+            "搜索快捷键不得展开设置侧栏"
+        );
+    }
+
+    let close = function_region(selection, "pub(super) fn close_search", "\n    pub ");
+    assert!(
+        close.contains("self.search_open = false")
+            && close.contains("input.set_value(\"\", window, cx)")
+            && close.contains("search.clear()")
+            && close.contains("self.invalidate_terminal_searches()")
+            && close.contains("self.focus_terminal(window, cx)"),
+        "关闭搜索必须清理匹配、取消旧任务并恢复终端焦点"
+    );
+
+    let surface = include_str!("../render_surface.rs");
+    assert!(
+        surface.contains(".when(self.search_open")
+            && surface.contains("render_terminal_search_bar"),
+        "搜索浮层应挂在终端视口内"
+    );
+    let search_bar = include_str!("../search_bar.rs");
+    assert!(
+        search_bar.contains(".absolute()") && search_bar.contains(".occlude()"),
+        "搜索框必须是覆盖层，不能挤动终端画布"
+    );
+
+    let settings = include_str!("../../sidebar/settings_panel.rs");
+    assert!(
+        !settings.contains("render_search_section") && !settings.contains("search_input_state"),
+        "设置面板不得保留另一套不同步的搜索框"
+    );
+}
+
+#[test]
+fn terminal_search_has_mouse_entries_and_accurate_trigger_help() {
+    let context_menu = include_str!("../terminal_render.rs");
+    assert!(
+        context_menu.contains("ContextMenu.search_with_shortcut")
+            && context_menu.contains("this.open_search(window, cx)"),
+        "终端右键菜单必须提供无需键盘的搜索入口"
+    );
+
+    let sidebar = include_str!("../../sidebar/mod.rs");
+    assert!(
+        !sidebar.contains("terminal-toolbar-search")
+            && !sidebar.contains("self.render_search_button(item_size, &snapshot.colors, cx)"),
+        "侧边工具栏不再保留搜索按钮，避免重复入口"
+    );
+
+    let command_bar = include_str!("../command_bar/render.rs");
+    let command_bar_events = include_str!("../command_bar_events.rs");
+    assert!(
+        !command_bar.contains("render_search_button")
+            && !command_bar_events.contains("TerminalCommandBarEvent::OpenSearch"),
+        "搜索入口不应放在底部命令栏"
+    );
+
+    let settings = include_str!("../../sidebar/settings_panel.rs");
+    assert!(
+        settings.contains("Settings.search_open_hint")
+            && settings.contains("Settings.search_shortcuts_hint"),
+        "设置中应说明鼠标入口与前后匹配按键"
+    );
+
+    let keybindings = include_str!("../keybindings.rs");
+    assert!(
+        keybindings.contains("pub(crate) fn terminal_search_shortcut_label")
+            && keybindings.contains("shortcuts_for("),
+        "入口提示必须读取用户当前快捷键，而不是硬编码默认键位"
+    );
+    assert!(
+        keybindings.contains("[TERMINAL_CONTEXT, TERMINAL_SEARCH_CONTEXT]"),
+        "搜索快捷键在输入框聚焦后仍应可用"
+    );
+}
+
+#[test]
 fn terminal_search_never_waits_for_the_parser_on_the_gpui_thread() {
     let source = include_str!("../sidebar_events.rs");
     let forward = function_region(
@@ -637,19 +859,19 @@ fn playback_mouse_reporting_is_rejected_before_report_side_effects() {
 
     assert_function_guard_precedes(
         source,
-        "pub(super) fn try_report_sgr_mouse_button",
-        "pub(super) fn write_sgr_mouse_button_report",
+        "pub(super) fn try_report_mouse_button",
+        "pub(super) fn write_mouse_button_report",
         "if !self.accepts_live_terminal_input(cx)",
-        "self.terminal_frame_snapshot.mode",
-        "SGR mouse reporting",
+        "self.live_term_mode(cx)",
+        "terminal mouse reporting",
     );
     assert_function_guard_precedes(
         source,
-        "pub(super) fn write_sgr_mouse_button_report",
+        "pub(super) fn write_mouse_button_report",
         "\n}",
         "if !self.accepts_live_terminal_input(cx)",
-        "mouse_button_code(button)",
-        "SGR mouse report construction",
+        "mouse_button_report(",
+        "terminal mouse report construction",
     );
 }
 
@@ -662,7 +884,7 @@ fn playback_mouse_paste_handlers_reject_before_reporting_or_ui_side_effects() {
         "pub(super) fn handle_middle_mouse_down",
         "pub(super) fn handle_right_mouse_down",
         "if !self.accepts_live_terminal_input(cx)",
-        "self.try_report_sgr_mouse_button",
+        "self.try_report_mouse_button",
         "middle-click reporting and paste",
     );
     assert_function_guard_precedes(
@@ -672,6 +894,25 @@ fn playback_mouse_paste_handlers_reject_before_reporting_or_ui_side_effects() {
         "if !self.accepts_live_terminal_input(cx)",
         "cx.stop_propagation()",
         "right-click paste",
+    );
+}
+
+#[test]
+fn middle_click_paste_uses_image_aware_paste_path() {
+    let source = include_str!("../mouse_down.rs");
+    let middle_click = function_region(
+        source,
+        "pub(super) fn handle_middle_mouse_down",
+        "pub(super) fn handle_right_mouse_down",
+    );
+
+    assert!(
+        middle_click.contains("self.paste(&Paste, window, cx)"),
+        "middle-click paste must share the normal image-aware paste path"
+    );
+    assert!(
+        !middle_click.contains("cx.read_from_clipboard()"),
+        "middle-click paste must not bypass image handling by reading clipboard text directly"
     );
 }
 
@@ -890,5 +1131,74 @@ fn copy_writes_to_clipboard_before_dropping_the_selection() {
     assert!(
         !copy_clear.contains("toggle_vi_mode"),
         "复制只清选区，不能顺带切换 VI 模式（那是 Escape/ClearSelection 的语义）"
+    );
+}
+
+#[test]
+fn sidebar_panel_placements_persist_through_settings() {
+    let settings = include_str!("../../../../core/src/settings.rs");
+    assert!(
+        settings.contains("pub terminal_tool_panel_placements: BTreeMap<String, SidebarPlacement>"),
+        "「移动到」之后的停靠位置必须落在 AppSettings 里才谈得上持久化"
+    );
+
+    let sidebar = include_str!("../../sidebar/mod.rs");
+    assert!(
+        sidebar
+            .contains("pub fn tool_panel_placements(&self) -> BTreeMap<String, SidebarPlacement>"),
+        "侧栏要能把各面板的停靠位置快照成设置里的键值"
+    );
+    assert!(
+        sidebar.contains("sidebar.restore_tool_panel_placements(cx);"),
+        "侧栏构造时要按上次保存的位置复位"
+    );
+    assert!(
+        sidebar.contains("self.restore_tool_panel_placements(cx);"),
+        "补建 SSH 面板后也要再套一次保存过的位置"
+    );
+
+    let events = include_str!("../sidebar_events.rs");
+    let handler = function_region(
+        events,
+        "pub(super) fn handle_sidebar_event",
+        "pub(super) fn invalidate_terminal_searches",
+    );
+    let panel_changed = handler
+        .find("TerminalSidebarEvent::PanelChanged")
+        .expect("侧栏面板变化要通知终端视图");
+    assert!(
+        handler[panel_changed..].contains("self.persist_tool_panel_placements(cx)"),
+        "面板移动 / 展开 / 收起后要把停靠位置写回设置"
+    );
+
+    let settings_changed = function_region(
+        events,
+        "pub(super) fn handle_app_settings_changed",
+        "pub(super) fn handle_app_theme_changed",
+    );
+    assert!(
+        settings_changed.contains("restore_tool_panel_placements(cx)"),
+        "别的终端标签改了停靠位置后，本标签要跟着设置复位"
+    );
+}
+
+#[test]
+fn terminal_printable_keys_are_consumed_before_the_platform_text_system() {
+    let source = include_str!("../text_input.rs");
+    let handler = function_region(source, "pub(super) fn handle_key_event(", "\n    }\n}");
+
+    let direct = handler
+        .find("crate::keys::direct_input_text(&event.keystroke)")
+        .expect("终端必须在 keydown 中识别可打印字符，避免长按进入 macOS 文本输入系统");
+    let commit = handler
+        .find("self.commit_text(text, cx)")
+        .expect("可打印字符应复用 commit_text 写入 PTY");
+    let stop = handler
+        .find("cx.stop_propagation()")
+        .expect("可打印字符被消费后必须停止传播，否则 macOS 仍会弹出重音候选框");
+
+    assert!(
+        direct < commit && commit < stop,
+        "可打印字符必须先用 commit_text 写入 PTY，再调用 stop_propagation"
     );
 }

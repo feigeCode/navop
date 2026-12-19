@@ -8,7 +8,7 @@ use crate::storage::row_mapping::FromSqliteRow;
 use crate::storage::traits::{Entity, Repository};
 use crate::storage::{GlobalStorageState, now};
 
-use super::types::{ProviderConfig, ProviderType};
+use super::types::{ApiMode, ProviderConfig, ProviderType, ReasoningEffort};
 
 struct ProviderConfigRow {
     id: i64,
@@ -17,6 +17,10 @@ struct ProviderConfigRow {
     api_key: Option<String>,
     api_base: Option<String>,
     api_version: Option<String>,
+    extra_headers: Option<String>,
+    proxy: Option<String>,
+    reasoning_effort: Option<String>,
+    api_mode: Option<String>,
     model: String,
     models: Option<String>,
     max_tokens: Option<i32>,
@@ -36,6 +40,10 @@ impl FromSqliteRow for ProviderConfigRow {
             api_key: row.get("api_key")?,
             api_base: row.get("api_base")?,
             api_version: row.get("api_version")?,
+            extra_headers: row.get("extra_headers")?,
+            proxy: row.get("proxy")?,
+            reasoning_effort: row.get("reasoning_effort")?,
+            api_mode: row.get("api_mode")?,
             model: row.get("model")?,
             models: row.get("models")?,
             max_tokens: row.get("max_tokens")?,
@@ -59,6 +67,24 @@ impl TryFrom<ProviderConfigRow> for ProviderConfig {
             Some(json) => serde_json::from_str::<Vec<String>>(json).unwrap_or_default(),
             None => Vec::new(),
         };
+        let extra_headers = match row.extra_headers.as_deref() {
+            Some(json) => serde_json::from_str::<Vec<(String, String)>>(json).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let reasoning_effort = row
+            .reasoning_effort
+            .as_deref()
+            .and_then(ReasoningEffort::parse);
+        // 老配置没有这一列值（NULL），按默认的 chat/completions 处理。
+        let api_mode = row
+            .api_mode
+            .as_deref()
+            .and_then(ApiMode::from_str)
+            .unwrap_or_default();
+        let proxy = row
+            .proxy
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
         let mut models = models;
         if !row.model.is_empty() {
             if models.is_empty() {
@@ -75,6 +101,10 @@ impl TryFrom<ProviderConfigRow> for ProviderConfig {
             api_key: row.api_key,
             api_base: row.api_base,
             api_version: row.api_version,
+            extra_headers,
+            proxy,
+            reasoning_effort,
+            api_mode,
             model: row.model,
             models,
             max_tokens: row.max_tokens,
@@ -134,6 +164,18 @@ impl Repository for ProviderRepository {
         let api_key = item.api_key.clone();
         let api_base = item.api_base.clone();
         let api_version = item.api_version.clone();
+        let extra_headers =
+            serde_json::to_string(&item.extra_headers).unwrap_or_else(|_| "[]".to_string());
+        let proxy = item
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let reasoning_effort = item
+            .reasoning_effort
+            .map(|effort| effort.as_str().to_string());
+        let api_mode = item.api_mode.as_str().to_string();
         let model = item.model.clone();
         let models = if item.models.is_empty() && !item.model.is_empty() {
             vec![item.model.clone()]
@@ -151,18 +193,18 @@ impl Repository for ProviderRepository {
         self.conn.with_connection(|conn| {
             if assign_rowid {
                 conn.execute(
-                    "INSERT INTO llm_providers (name, provider_type, api_key, api_base, api_version, model, models, max_tokens, temperature, enabled, is_default, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                    params![name, provider_type, api_key, api_base, api_version, model, models_json, max_tokens, temperature, enabled, is_default, created_at, updated_at],
+                    "INSERT INTO llm_providers (name, provider_type, api_key, api_base, api_version, extra_headers, proxy, reasoning_effort, api_mode, model, models, max_tokens, temperature, enabled, is_default, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    params![name, provider_type, api_key, api_base, api_version, extra_headers, proxy, reasoning_effort, api_mode, model, models_json, max_tokens, temperature, enabled, is_default, created_at, updated_at],
                 )?;
                 let rowid = conn.last_insert_rowid();
                 item.id = rowid;
                 Ok(rowid)
             } else {
                 conn.execute(
-                    "INSERT INTO llm_providers (id, name, provider_type, api_key, api_base, api_version, model, models, max_tokens, temperature, enabled, is_default, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                    params![id, name, provider_type, api_key, api_base, api_version, model, models_json, max_tokens, temperature, enabled, is_default, created_at, updated_at],
+                    "INSERT INTO llm_providers (id, name, provider_type, api_key, api_base, api_version, extra_headers, proxy, reasoning_effort, api_mode, model, models, max_tokens, temperature, enabled, is_default, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                    params![id, name, provider_type, api_key, api_base, api_version, extra_headers, proxy, reasoning_effort, api_mode, model, models_json, max_tokens, temperature, enabled, is_default, created_at, updated_at],
                 )?;
                 Ok(id)
             }
@@ -176,6 +218,18 @@ impl Repository for ProviderRepository {
         let api_key = item.api_key.clone();
         let api_base = item.api_base.clone();
         let api_version = item.api_version.clone();
+        let extra_headers =
+            serde_json::to_string(&item.extra_headers).unwrap_or_else(|_| "[]".to_string());
+        let proxy = item
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let reasoning_effort = item
+            .reasoning_effort
+            .map(|effort| effort.as_str().to_string());
+        let api_mode = item.api_mode.as_str().to_string();
         let model = item.model.clone();
         let models = if item.models.is_empty() && !item.model.is_empty() {
             vec![item.model.clone()]
@@ -191,8 +245,8 @@ impl Repository for ProviderRepository {
 
         self.conn.with_connection(|conn| {
             conn.execute(
-                "UPDATE llm_providers SET name = ?1, provider_type = ?2, api_key = ?3, api_base = ?4, api_version = ?5, model = ?6, models = ?7, max_tokens = ?8, temperature = ?9, enabled = ?10, is_default = ?11, updated_at = ?12 WHERE id = ?13",
-                params![name, provider_type, api_key, api_base, api_version, model, models_json, max_tokens, temperature, enabled, is_default, updated_at, id],
+                "UPDATE llm_providers SET name = ?1, provider_type = ?2, api_key = ?3, api_base = ?4, api_version = ?5, extra_headers = ?6, proxy = ?7, reasoning_effort = ?8, api_mode = ?9, model = ?10, models = ?11, max_tokens = ?12, temperature = ?13, enabled = ?14, is_default = ?15, updated_at = ?16 WHERE id = ?17",
+                params![name, provider_type, api_key, api_base, api_version, extra_headers, proxy, reasoning_effort, api_mode, model, models_json, max_tokens, temperature, enabled, is_default, updated_at, id],
             )?;
             Ok(())
         })
@@ -208,7 +262,7 @@ impl Repository for ProviderRepository {
     fn get(&self, id: i64) -> Result<Option<Self::Entity>> {
         self.conn.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, name, provider_type, api_key, api_base, api_version, model, models, max_tokens, temperature, enabled, is_default, created_at, updated_at FROM llm_providers WHERE id = ?1",
+                "SELECT id, name, provider_type, api_key, api_base, api_version, extra_headers, proxy, reasoning_effort, api_mode, model, models, max_tokens, temperature, enabled, is_default, created_at, updated_at FROM llm_providers WHERE id = ?1",
             )?;
             let mut rows = stmt.query(params![id])?;
             if let Some(row) = rows.next()? {
@@ -223,7 +277,7 @@ impl Repository for ProviderRepository {
     fn list(&self) -> Result<Vec<Self::Entity>> {
         self.conn.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, name, provider_type, api_key, api_base, api_version, model, models, max_tokens, temperature, enabled, is_default, created_at, updated_at FROM llm_providers ORDER BY created_at DESC",
+                "SELECT id, name, provider_type, api_key, api_base, api_version, extra_headers, proxy, reasoning_effort, api_mode, model, models, max_tokens, temperature, enabled, is_default, created_at, updated_at FROM llm_providers ORDER BY created_at DESC",
             )?;
             let rows = stmt.query_map([], |row| ProviderConfigRow::from_row(row))?;
             let mut results = Vec::new();
@@ -262,12 +316,17 @@ pub fn init(cx: &mut App) {
     let provider_repo = ProviderRepository::new(conn.clone());
     let session_repo = SessionRepository::new(conn.clone());
     let message_repo = MessageRepository::new(conn.clone());
+    let agent_usage_repo = crate::llm::usage_history::AgentUsageRepository::new(conn.clone());
+    let composer_draft_repo =
+        crate::llm::composer_draft::ComposerDraftRepository::new(conn.clone());
     let agent_session_repo = AgentSessionRepository::new(conn);
 
     storage.register(provider_repo);
     storage.register(session_repo);
     storage.register(message_repo);
     storage.register(agent_session_repo);
+    storage.register(agent_usage_repo);
+    storage.register(composer_draft_repo);
 }
 
 #[cfg(test)]
@@ -355,6 +414,10 @@ mod tests {
             api_key: None,
             api_base: None,
             api_version: None,
+            extra_headers: None,
+            proxy: None,
+            reasoning_effort: None,
+            api_mode: None,
             model: String::new(),
             models: Some(serde_json::to_string(&["qwen-max", "deepseek-v3"]).unwrap()),
             max_tokens: None,
@@ -378,6 +441,10 @@ mod tests {
             api_key: None,
             api_base: None,
             api_version: None,
+            extra_headers: None,
+            proxy: None,
+            reasoning_effort: None,
+            api_mode: None,
             model: String::new(),
             models: None,
             max_tokens: None,
@@ -390,5 +457,230 @@ mod tests {
         let config = ProviderConfig::try_from(row).unwrap();
         assert!(config.model.is_empty());
         assert!(config.models.is_empty());
+    }
+
+    #[test]
+    fn provider_config_row_round_trips_extra_headers() {
+        let headers = vec![
+            ("x-opencode-session".to_string(), "ses_test".to_string()),
+            ("User-Agent".to_string(), "custom-agent".to_string()),
+        ];
+        let row = ProviderConfigRow {
+            id: 1,
+            name: "opencode-go".into(),
+            provider_type: ProviderType::OpenAICompatible.as_str().to_string(),
+            api_key: Some("sk-test".into()),
+            api_base: Some("https://opencode.ai/inference/go/openai/v1".into()),
+            api_version: None,
+            extra_headers: Some(serde_json::to_string(&headers).unwrap()),
+            proxy: None,
+            reasoning_effort: None,
+            api_mode: None,
+            model: "deepseek-v4.1-flash".into(),
+            models: None,
+            max_tokens: None,
+            temperature: None,
+            enabled: 1,
+            is_default: 0,
+            created_at: 0,
+            updated_at: 0,
+        };
+
+        let config = ProviderConfig::try_from(row).unwrap();
+        assert_eq!(headers, config.extra_headers);
+    }
+
+    #[test]
+    fn malformed_stored_extra_headers_fall_back_to_empty() {
+        let row = ProviderConfigRow {
+            id: 1,
+            name: "custom".into(),
+            provider_type: ProviderType::OpenAICompatible.as_str().to_string(),
+            api_key: Some("sk-test".into()),
+            api_base: Some("https://llm.example.com/v1".into()),
+            api_version: None,
+            extra_headers: Some("not-json".into()),
+            proxy: None,
+            reasoning_effort: None,
+            api_mode: None,
+            model: "custom-model".into(),
+            models: None,
+            max_tokens: None,
+            temperature: None,
+            enabled: 1,
+            is_default: 0,
+            created_at: 0,
+            updated_at: 0,
+        };
+
+        let config = ProviderConfig::try_from(row).unwrap();
+        assert!(config.extra_headers.is_empty());
+    }
+
+    #[test]
+    fn provider_repository_round_trips_extra_headers_after_migration() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let connection = SqliteConnection::open_with_pool_size(temp.path().join("providers.db"), 1)
+            .expect("open sqlite");
+        connection
+            .with_connection(run_migrations)
+            .expect("run migrations");
+        let repository = ProviderRepository::new(connection);
+        let headers = vec![
+            ("x-opencode-session".to_string(), "ses_test".to_string()),
+            ("User-Agent".to_string(), "opencode-navop".to_string()),
+        ];
+        let mut config = ProviderConfig {
+            id: 42,
+            name: "opencode-go".to_string(),
+            provider_type: ProviderType::OpenAICompatible,
+            api_key: Some("sk-test".to_string()),
+            api_base: Some("https://opencode.ai/inference/go/openai/v1".to_string()),
+            extra_headers: headers.clone(),
+            model: "deepseek-v4.1-flash".to_string(),
+            models: vec!["deepseek-v4.1-flash".to_string()],
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+            ..Default::default()
+        };
+
+        repository.insert(&mut config).expect("insert provider");
+        let stored = repository
+            .get(config.id)
+            .expect("load provider")
+            .expect("provider exists");
+
+        assert_eq!(headers, stored.extra_headers);
+    }
+
+    #[test]
+    fn provider_repository_round_trips_reasoning_effort_after_migration() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let connection = SqliteConnection::open_with_pool_size(temp.path().join("providers.db"), 1)
+            .expect("open sqlite");
+        connection
+            .with_connection(run_migrations)
+            .expect("run migrations");
+        let repository = ProviderRepository::new(connection);
+        let mut config = ProviderConfig {
+            id: 43,
+            name: "reasoning".to_string(),
+            provider_type: ProviderType::OpenAICompatible,
+            api_key: Some("sk-test".to_string()),
+            model: "gpt-5.5".to_string(),
+            models: vec!["gpt-5.5".to_string()],
+            reasoning_effort: Some(ReasoningEffort::High),
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+            ..Default::default()
+        };
+
+        repository.insert(&mut config).expect("insert provider");
+        let stored = repository
+            .get(config.id)
+            .expect("load provider")
+            .expect("provider exists");
+        assert_eq!(Some(ReasoningEffort::High), stored.reasoning_effort);
+
+        config.reasoning_effort = None;
+        repository.update(&config).expect("update provider");
+        let stored = repository
+            .get(config.id)
+            .expect("load provider")
+            .expect("provider exists");
+        assert_eq!(None, stored.reasoning_effort, "「自动」应存成 NULL");
+    }
+
+    #[test]
+    fn provider_repository_round_trips_api_mode_after_migration() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let connection = SqliteConnection::open_with_pool_size(temp.path().join("providers.db"), 1)
+            .expect("open sqlite");
+        connection
+            .with_connection(run_migrations)
+            .expect("run migrations");
+        let repository = ProviderRepository::new(connection);
+        let mut config = ProviderConfig {
+            id: 45,
+            name: "responses".to_string(),
+            provider_type: ProviderType::OpenAICompatible,
+            api_key: Some("sk-test".to_string()),
+            api_base: Some("https://ark.cn-beijing.volces.com/api/v3".to_string()),
+            model: "doubao-seed-2-0".to_string(),
+            models: vec!["doubao-seed-2-0".to_string()],
+            api_mode: ApiMode::Responses,
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+            ..Default::default()
+        };
+
+        repository.insert(&mut config).expect("insert provider");
+        let stored = repository
+            .get(config.id)
+            .expect("load provider")
+            .expect("provider exists");
+        assert_eq!(ApiMode::Responses, stored.api_mode);
+
+        config.api_mode = ApiMode::ChatCompletions;
+        repository.update(&config).expect("update provider");
+        let stored = repository
+            .get(config.id)
+            .expect("load provider")
+            .expect("provider exists");
+        assert_eq!(ApiMode::ChatCompletions, stored.api_mode);
+    }
+
+    #[test]
+    fn provider_repository_round_trips_provider_level_proxy() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let connection = SqliteConnection::open_with_pool_size(temp.path().join("providers.db"), 1)
+            .expect("open sqlite");
+        connection
+            .with_connection(run_migrations)
+            .expect("run migrations");
+        let repository = ProviderRepository::new(connection);
+        let mut config = ProviderConfig {
+            id: 44,
+            name: "proxied".to_string(),
+            provider_type: ProviderType::Anthropic,
+            api_key: Some("sk-ant".to_string()),
+            extra_headers: vec![("X-Tenant-ID".to_string(), "tenant-a".to_string())],
+            model: "claude-sonnet-4-5".to_string(),
+            models: vec!["claude-sonnet-4-5".to_string()],
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+            ..Default::default()
+        };
+
+        repository.insert(&mut config).expect("insert provider");
+        let stored = repository
+            .get(config.id)
+            .expect("load provider")
+            .expect("provider exists");
+        assert_eq!(None, stored.proxy, "未配置代理时存成 NULL");
+        assert_eq!(
+            vec![("X-Tenant-ID".to_string(), "tenant-a".to_string())],
+            stored.extra_headers
+        );
+
+        config.proxy = Some("socks5://127.0.0.1:7890".to_string());
+        repository.update(&config).expect("update provider");
+        let stored = repository
+            .get(config.id)
+            .expect("load provider")
+            .expect("provider exists");
+        assert_eq!(Some("socks5://127.0.0.1:7890".to_string()), stored.proxy);
+
+        config.proxy = Some("   ".to_string());
+        repository.update(&config).expect("update provider");
+        let stored = repository
+            .get(config.id)
+            .expect("load provider")
+            .expect("provider exists");
+        assert_eq!(None, stored.proxy, "空白代理地址按「跟随全局」处理");
     }
 }

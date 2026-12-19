@@ -17,6 +17,65 @@ fn sgr_mouse_wheel_report_maps_negative_lines_to_wheel_down() {
 }
 
 #[test]
+fn mouse_reporting_enabled_accepts_legacy_click_tracking() {
+    assert!(mouse_reporting_enabled(TermMode::MOUSE_REPORT_CLICK));
+    assert!(mouse_reporting_enabled(TermMode::MOUSE_DRAG));
+    assert!(mouse_reporting_enabled(TermMode::MOUSE_MOTION));
+    assert!(!mouse_reporting_enabled(TermMode::SGR_MOUSE));
+    assert!(!mouse_reporting_enabled(TermMode::empty()));
+}
+
+#[test]
+fn mouse_button_report_encodes_legacy_x10_press() {
+    assert_eq!(
+        mouse_button_report(0, 4, 2, true, TermMode::MOUSE_REPORT_CLICK),
+        Some(b"\x1b[M %#".to_vec())
+    );
+}
+
+#[test]
+fn mouse_button_report_encodes_legacy_x10_release() {
+    assert_eq!(
+        mouse_button_report(0, 5, 3, false, TermMode::MOUSE_REPORT_CLICK),
+        Some(b"\x1b[M#&$".to_vec())
+    );
+}
+
+#[test]
+fn mouse_button_report_prefers_sgr_when_both_protocols_are_enabled() {
+    let mode = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+    assert_eq!(
+        mouse_button_report(0, 4, 2, true, mode),
+        Some(b"\x1b[<0;5;3M".to_vec())
+    );
+}
+
+#[test]
+fn mouse_wheel_report_encodes_legacy_x10_wheel() {
+    assert_eq!(
+        mouse_wheel_report(1, 4, 2, TermMode::MOUSE_REPORT_CLICK),
+        Some(b"\x1b[M`%#".to_vec())
+    );
+    assert_eq!(
+        mouse_wheel_report(-1, 4, 2, TermMode::MOUSE_REPORT_CLICK),
+        Some(b"\x1b[Ma%#".to_vec())
+    );
+}
+
+#[test]
+fn legacy_mouse_report_supports_utf8_coordinates() {
+    let mode = TermMode::MOUSE_REPORT_CLICK | TermMode::UTF8_MOUSE;
+    assert_eq!(
+        mouse_button_report(0, 223, 2, true, mode),
+        Some(b"\x1b[M \xc4\x80#".to_vec())
+    );
+    assert_eq!(
+        mouse_button_report(0, 223, 2, true, TermMode::MOUSE_REPORT_CLICK),
+        None
+    );
+}
+
+#[test]
 fn sgr_mouse_button_report_uses_capital_m_on_press() {
     // 左键按下，列 0、行 0 -> 转 1-based
     let s = sgr_mouse_button_report(0, 0, 0, true);
@@ -292,4 +351,80 @@ fn playback_sgr_mode_never_defers_local_left_button_selection() {
         .expect("pending SGR press must be restricted to live input");
 
     assert!(capability < deferred_press);
+}
+
+#[test]
+fn link_click_is_platform_modifier_with_left_button() {
+    let platform = Modifiers {
+        platform: cfg!(target_os = "macos"),
+        control: !cfg!(target_os = "macos"),
+        ..Default::default()
+    };
+
+    assert!(is_link_click(MouseButton::Left, platform));
+    assert!(!is_link_click(MouseButton::Right, platform));
+    assert!(!is_link_click(MouseButton::Left, Modifiers::default()));
+}
+
+#[test]
+fn mouse_reporting_mode_opens_links_before_forwarding_the_click() {
+    let source = include_str!("../mouse_down.rs");
+    let handler = source
+        .split("pub(super) fn handle_mouse_down")
+        .nth(1)
+        .and_then(|source| source.split("fn open_link_at").next())
+        .expect("mouse-down handler should exist");
+
+    // tmux、vim 等开了鼠标报告后，平台修饰键 + 单击要先交给链接 addon，再决定是否报给 TUI。
+    let link_click = handler
+        .split("if mouse_reporting_enabled(mode)")
+        .nth(1)
+        .and_then(|rest| rest.split("self.open_link_at(").next())
+        .expect("mouse-reporting mode must try to open links before reporting the click");
+    assert!(link_click.contains("&& is_link_click(event.button, event.modifiers)"));
+
+    let open_link = handler
+        .find("self.open_link_at(event.position, event.modifiers, cx)")
+        .expect("platform-click must go through the link addons");
+    let report = handler
+        .find("self.try_report_mouse_button(")
+        .expect("other clicks in mouse-reporting mode must still be reported");
+    assert!(open_link < report);
+    assert!(handler.contains("self.mouse_state.link_press_consumed = true;"));
+}
+
+#[test]
+fn link_click_release_is_not_forwarded_to_the_tui() {
+    let source = include_str!("../mouse_selection.rs");
+    let mouse_up = source
+        .split("pub(super) fn handle_mouse_up")
+        .nth(1)
+        .and_then(|source| source.split("pub(super) fn handle_window_mouse_up").next())
+        .expect("mouse-up handler should exist");
+
+    let consumed = mouse_up
+        .find("std::mem::take(&mut self.mouse_state.link_press_consumed)")
+        .expect("a press that opened a link must not be followed by a release report");
+    let release = mouse_up
+        .find("self.try_report_mouse_button(")
+        .expect("other releases in mouse-reporting mode must still be reported");
+    assert!(consumed < release);
+}
+
+#[test]
+fn mouse_reporting_paths_read_live_term_mode_instead_of_stale_snapshot() {
+    for source in [
+        include_str!("../mouse_down.rs"),
+        include_str!("../mouse_selection.rs"),
+        include_str!("../scroll.rs"),
+    ] {
+        assert!(
+            source.contains("self.live_term_mode(cx)"),
+            "mouse reporting must use the live terminal mode"
+        );
+        assert!(
+            !source.contains("self.terminal_frame_snapshot.mode"),
+            "mouse reporting must not trust the stale render-frame mode"
+        );
+    }
 }

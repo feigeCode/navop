@@ -18,7 +18,7 @@ use gpui::{App, Hsla, Pixels, SharedString, hsla, rgb};
 use gpui_component::Theme;
 use gpui_component::button::ButtonCustomVariant;
 use one_core::settings::{
-    DEFAULT_TERMINAL_THEME, default_grid_font_fallback_families,
+    AppSettings, DEFAULT_TERMINAL_THEME, default_grid_font_fallback_families,
     default_grid_monospace_font_family, is_supported_grid_monospace_font,
     normalize_grid_monospace_font_family,
 };
@@ -27,11 +27,11 @@ use rust_i18n::t;
 /// 使用当前应用主题生成终端配色。
 pub const APPLICATION_THEME_NAME: &str = DEFAULT_TERMINAL_THEME;
 /// 最小字体大小
-pub const MIN_FONT_SIZE: f32 = 8.0;
+pub const MIN_FONT_SIZE: f32 = one_ui::MIN_FONT_SIZE;
 /// 最大字体大小
-pub const MAX_FONT_SIZE: f32 = 32.0;
+pub const MAX_FONT_SIZE: f32 = one_ui::MAX_FONT_SIZE;
 /// 默认行高比例
-pub const DEFAULT_LINE_HEIGHT_SCALE: f32 = 1.4;
+pub const DEFAULT_LINE_HEIGHT_SCALE: f32 = AppSettings::DEFAULT_TERMINAL_LINE_HEIGHT_SCALE;
 const TERMINAL_CELL_WIDTH_RATIO: f32 = 0.6;
 const MIN_TERMINAL_CELL_WIDTH_RATIO: f32 = 0.3;
 const MAX_TERMINAL_CELL_WIDTH_RATIO: f32 = 1.2;
@@ -193,6 +193,23 @@ impl TerminalTheme {
     pub fn resolve(name: &str, application_theme: &Theme) -> Self {
         Self::find_by_name(name, application_theme)
             .unwrap_or_else(|| Self::from_application_theme(application_theme))
+    }
+
+    /// 窗口透明度是应用级能力，固定终端主题也必须遵守。
+    ///
+    /// 终端画布以及由画布派生的次要表面（侧栏、卡片、弹层）统一继承
+    /// 窗口 alpha；前景、光标、选区和 ANSI 单元格颜色保持不变。
+    pub fn with_window_opacity(mut self, opacity: f32) -> Self {
+        let opacity = if opacity.is_finite() {
+            opacity.clamp(
+                AppSettings::MIN_WINDOW_OPACITY,
+                AppSettings::MAX_WINDOW_OPACITY,
+            )
+        } else {
+            AppSettings::MAX_WINDOW_OPACITY
+        };
+        self.background = self.background.alpha(opacity);
+        self
     }
 
     fn presets() -> Vec<Self> {
@@ -463,6 +480,7 @@ impl TerminalTheme {
 
     fn semantic_colors(&self) -> TerminalColors {
         let is_dark = self.is_dark();
+        let surface_alpha = self.background.a;
 
         // 计算 muted 背景色（卡片、列表项等）
         let muted = if is_dark {
@@ -471,7 +489,7 @@ impl TerminalTheme {
                 self.background.h,
                 self.background.s,
                 (self.background.l + 0.06).min(0.25),
-                1.0,
+                surface_alpha,
             )
         } else {
             // 浅色主题：muted 比背景稍暗
@@ -479,7 +497,7 @@ impl TerminalTheme {
                 self.background.h,
                 self.background.s.min(0.1),
                 (self.background.l - 0.06).max(0.85),
-                1.0,
+                surface_alpha,
             )
         };
 
@@ -556,46 +574,7 @@ impl TerminalTheme {
 
 /// 获取可用的等宽字体列表（按操作系统优化排序）。
 pub fn available_monospace_fonts() -> Vec<&'static str> {
-    if cfg!(target_os = "macos") {
-        vec![
-            "Menlo",
-            "Monaco",
-            "SF Mono",
-            "Courier New",
-            "Fira Code",
-            "JetBrains Mono",
-            "Source Code Pro",
-            "Cascadia Code",
-            "Hack",
-            "IBM Plex Mono",
-        ]
-    } else if cfg!(target_os = "windows") {
-        vec![
-            "Consolas",
-            "Cascadia Mono",
-            "Cascadia Code",
-            "Courier New",
-            "Lucida Console",
-            "Fira Code",
-            "JetBrains Mono",
-            "Source Code Pro",
-            "Hack",
-            "IBM Plex Mono",
-        ]
-    } else {
-        vec![
-            "DejaVu Sans Mono",
-            "Ubuntu Mono",
-            "Liberation Mono",
-            "Courier New",
-            "Fira Code",
-            "JetBrains Mono",
-            "Source Code Pro",
-            "Cascadia Code",
-            "Hack",
-            "IBM Plex Mono",
-        ]
-    }
+    one_ui::available_monospace_fonts()
 }
 
 #[cfg(test)]

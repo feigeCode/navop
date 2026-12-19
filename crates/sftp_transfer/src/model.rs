@@ -55,6 +55,33 @@ pub fn download_task_key(
     .into()
 }
 
+pub fn archive_download_task_key(
+    connection: &SftpConnectionIdentity,
+    remote_dir: &str,
+    local_path: &Path,
+    entries: &[SftpArchiveEntry],
+) -> SharedString {
+    let connection = connection_label(connection);
+    let local_path = local_path.to_string_lossy();
+    let mut key = format!(
+        "sftp-download-archive:{connection}:{}:{remote_dir}:{}:{local_path}:{}",
+        remote_dir.len(),
+        local_path.len(),
+        entries.len()
+    );
+    for entry in entries {
+        let kind = if entry.is_dir { 'd' } else { 'f' };
+        key.push_str(&format!(
+            ":{}:{}:{kind}:{}:{}",
+            entry.remote_path.len(),
+            entry.remote_path,
+            entry.archive_path.len(),
+            entry.archive_path
+        ));
+    }
+    key.into()
+}
+
 pub fn delete_remote_task_key(
     connection: &SftpConnectionIdentity,
     remote_dir: &str,
@@ -102,6 +129,8 @@ impl SftpTransferId {
 pub enum SftpUploadConnection {
     SessionManager(Arc<SshSessionManager>),
     Config(SshConnectConfig),
+    /// SCP（rcp 协议）：复用 SSH 会话传文件，目录操作走远端 shell 命令。
+    Scp(Arc<SshSessionManager>),
     Ftp(FtpConnectConfig),
 }
 
@@ -170,6 +199,9 @@ pub struct SftpUploadRequest {
     pub remote_path: String,
     pub is_dir: bool,
     pub directory_conflict_policy: DirectoryConflictPolicy,
+    /// 用户已在冲突提示里显式确认覆盖已有目标。不能原子替换的后端（FTP）
+    /// 只在确认后才允许覆盖已存在的目标。
+    pub overwrite_confirmed: bool,
     pub display_name: String,
     pub title: SharedString,
     pub task_group: Option<SharedString>,
@@ -184,6 +216,8 @@ pub struct SftpUploadExecution {
     pub remote_path: String,
     pub is_dir: bool,
     pub directory_conflict_policy: DirectoryConflictPolicy,
+    /// 见 [`SftpUploadRequest::overwrite_confirmed`]。
+    pub overwrite_confirmed: bool,
     pub cancelled: Arc<AtomicBool>,
 }
 
@@ -207,6 +241,37 @@ pub struct SftpDownloadExecution {
     pub remote_path: String,
     pub local_path: PathBuf,
     pub is_dir: bool,
+    pub cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpArchiveEntry {
+    pub remote_path: String,
+    pub archive_path: String,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
+#[derive(Clone)]
+pub struct SftpArchiveDownloadRequest {
+    pub connection: SftpConnectionIdentity,
+    pub connection_source: SftpUploadConnection,
+    pub remote_dir: String,
+    pub entries: Vec<SftpArchiveEntry>,
+    pub local_path: PathBuf,
+    pub display_name: String,
+    pub title: SharedString,
+    pub task_group: Option<SharedString>,
+    pub task_key: Option<SharedString>,
+}
+
+#[derive(Clone)]
+pub struct SftpArchiveDownloadExecution {
+    pub id: SftpTransferId,
+    pub connection_source: SftpUploadConnection,
+    pub remote_dir: String,
+    pub entries: Vec<SftpArchiveEntry>,
+    pub local_path: PathBuf,
     pub cancelled: Arc<AtomicBool>,
 }
 
@@ -241,6 +306,7 @@ pub struct SftpDeleteRemoteExecution {
 pub enum SftpTransferOperation {
     Upload,
     Download,
+    DownloadArchive,
     DeleteRemote,
 }
 
@@ -451,6 +517,7 @@ mod tests {
             allow_legacy_algorithms: false,
             forward_agent: false,
             agent_identities: Vec::new(),
+            proxy_command: None,
         }
     }
 }

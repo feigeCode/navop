@@ -4,6 +4,7 @@ use crate::compare::{
     DataCompareLimits, DataCompareParams, DataCompareTablePair, SchemaCompareParams,
 };
 use db::compare::TypeMappingOverrides;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
 pub(super) struct DataCompareSelection {
@@ -98,6 +99,7 @@ pub(super) fn data_compare_params(
         key_columns: split_columns(settings.key_columns),
         case_sensitive_identifiers: settings.case_sensitive_identifiers,
         limits: settings.limits,
+        cancellation: CancellationToken::new(),
     })
 }
 
@@ -276,6 +278,7 @@ pub(super) fn schema_compare_params(
         ignore_table_options: settings.ignore_table_options,
         compare_column_order: settings.compare_column_order,
         type_mapping_overrides: settings.type_mapping_overrides,
+        cancellation: CancellationToken::new(),
     })
 }
 

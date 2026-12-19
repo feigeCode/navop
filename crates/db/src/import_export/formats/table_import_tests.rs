@@ -188,6 +188,8 @@ fn import_config() -> ImportConfig {
         truncate_before_import: true,
         use_transaction: true,
         stop_on_error: false,
+        // MySQL 只能提供 Partial 原子性；这些用例验证的是既有的单脚本行为。
+        allow_partial_commit: true,
         ..ImportConfig::default()
     }
 }
@@ -296,6 +298,8 @@ fn bit_import_config() -> ImportConfig {
         truncate_before_import: true,
         use_transaction: true,
         stop_on_error: false,
+        // MySQL 只能提供 Partial 原子性；这些用例验证的是既有的单脚本行为。
+        allow_partial_commit: true,
         ..ImportConfig::default()
     }
 }

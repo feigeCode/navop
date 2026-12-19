@@ -172,6 +172,14 @@ Volume:
 
 # 文件操作
 File:
+  download_to_directory:
+    en: Download To...
+    zh-CN: 下载到…
+    zh-HK: 下載到…
+  download_to_directory_prompt:
+    en: Choose download directory
+    zh-CN: 选择下载目录
+    zh-HK: 選擇下載目錄
   column_name:
     en: Name
     zh-CN: 名称
@@ -336,6 +344,10 @@ File:
     en: Upload Folder
     zh-CN: 上传文件夹
     zh-HK: 上傳文件夾
+  download_archive:
+    en: Download as tar.gz
+    zh-CN: 打包下载 (tar.gz)
+    zh-HK: 打包下載 (tar.gz)
   toggle_hidden:
     en: Show/Hide Hidden Files
     zh-CN: 显示/隐藏隐藏文件
@@ -448,6 +460,34 @@ Conflict:
     en: Overwrite
     zh-CN: 覆盖
     zh-HK: 覆蓋
+  difference_hint:
+    en: "Merge keeps everything already in the destination folder and only replaces files with the same name. Overwrite replaces the whole folder, so files that exist only in the destination are deleted."
+    zh-CN: "合并：保留目标文件夹里已有的内容，只替换同名文件；覆盖：整个文件夹被替换，目标文件夹里独有的文件会被删除。"
+    zh-HK: "合併：保留目標文件夾裡已有的內容，只替換同名檔案；覆蓋：整個文件夾被替換，目標文件夾裡獨有的檔案會被刪除。"
+  overwrite_warning_title:
+    en: Confirm Overwrite Folder
+    zh-CN: 确认覆盖文件夹
+    zh-HK: 確認覆蓋文件夾
+  overwrite_warning:
+    en: "Overwrite replaces the existing folder at the destination with the local folder as a whole. Files that exist only in the destination folder will be deleted. Choose Merge if you only want to replace files with the same name and keep the rest."
+    zh-CN: "覆盖会用本地文件夹的整体内容替换目标位置的同名文件夹，只存在于目标文件夹里的其它文件会被删除。如果只想替换同名文件、保留目标文件夹里的其它内容，请选择「合并」。"
+    zh-HK: "覆蓋會用本地文件夾的整體內容替換目標位置的同名文件夾，只存在於目標文件夾裡的其它檔案會被刪除。如果只想替換同名檔案、保留目標文件夾裡的其它內容，請選擇「合併」。"
+  overwrite_warning_apply_all:
+    en: "Note: 'Apply to all similar conflicts' is checked, so every similar folder conflict will use overwrite."
+    zh-CN: "注意：已勾选「应用到所有同类冲突」，确认后所有同类的文件夹冲突都会按覆盖处理。"
+    zh-HK: "注意：已勾選「套用到所有同類衝突」，確認後所有同類的文件夾衝突都會按覆蓋處理。"
+  non_atomic_overwrite_title:
+    en: "This server cannot replace files atomically"
+    zh-CN: "当前服务器无法原子替换文件"
+    zh-HK: "當前伺服器無法原子替換檔案"
+  non_atomic_overwrite_warning:
+    en: "Overwriting goes through a staged upload followed by a server rename, but this protocol does not guarantee the rename replaces the target in one step. If the transfer is interrupted at that moment, the destination may be missing or only partially written. Keep both if you cannot afford to lose the current copy."
+    zh-CN: "覆盖会先上传临时文件再由服务器改名，但当前协议不保证改名会一步完成替换。若此刻传输被中断，目标文件可能缺失或只写入一部分。如果不能承受现有副本丢失，请选择「保留两者」。"
+    zh-HK: "覆蓋會先上傳臨時檔案再由伺服器改名，但當前協議不保證改名會一步完成替換。若此刻傳輸被中斷，目標檔案可能缺失或只寫入一部分。如果不能承受現有副本丟失，請選擇「保留兩者」。"
+  overwrite_confirm:
+    en: Overwrite Anyway
+    zh-CN: 仍然覆盖
+    zh-HK: 仍然覆蓋
   n_files:
     en: "%{name} and %{count} other files"
     zh-CN: "%{name} 等 %{count} 个文件"
@@ -514,6 +554,10 @@ Connection:
     en: SFTP session disconnected.
     zh-CN: SFTP 会话已断开连接。
     zh-HK: SFTP 會話已斷開連接。
+  scp_fallback_to_sftp:
+    en: "The remote host does not support scp (%{reason}); this session now uses SFTP."
+    zh-CN: "远端不支持 scp（%{reason}），本次会话已改用 SFTP。"
+    zh-HK: "遠端不支援 scp（%{reason}），本次對話已改用 SFTP。"
 
 # SSH 凭据
 Credentials:
@@ -549,6 +593,29 @@ Credentials:
     en: Password is required.
     zh-CN: 请输入密码。
     zh-HK: 請輸入密碼。
+
+# Keyboard-interactive / MFA
+Mfa:
+  title:
+    en: Keyboard-interactive authentication
+    zh-CN: 键盘交互认证
+    zh-HK: 鍵盤互動認證
+  response_placeholder:
+    en: MFA response
+    zh-CN: MFA 响应
+    zh-HK: MFA 回應
+  response_required:
+    en: Please fill in every field.
+    zh-CN: 请填写所有字段。
+    zh-HK: 請填寫所有欄位。
+  auth_keyboard_interactive_cancelled:
+    en: MFA/keyboard-interactive authentication was cancelled
+    zh-CN: 已取消 MFA/keyboard-interactive 二次认证
+    zh-HK: 已取消 MFA/keyboard-interactive 二次認證
+  submit:
+    en: Continue
+    zh-CN: 继续
+    zh-HK: 繼續
 
 # 终端
 Terminal:
@@ -689,6 +756,10 @@ Error:
     en: A folder cannot be pasted into itself or one of its descendants
     zh-CN: 文件夹不能粘贴到自身或其子目录
     zh-HK: 文件夾不能貼上到自身或其子目錄
+  not_a_directory:
+    en: The drop target is not a directory
+    zh-CN: 拖拽落点不是目录
+    zh-HK: 拖曳落點不是目錄
   paste_failed:
     en: "Paste failed: %{error}"
     zh-CN: "粘贴失败：%{error}"
@@ -771,6 +842,10 @@ FilePicker:
 
 # 传输相关
 Transfer:
+  overwrite_refused:
+    en: "Not uploaded: %{target} already exists and this server cannot replace files atomically. The existing file is unchanged. Keep both or confirm overwrite to continue."
+    zh-CN: "未上传：%{target} 已存在，且当前服务器无法原子替换文件。现有文件未改动。请选择「保留两者」或确认覆盖后重试。"
+    zh-HK: "未上傳：%{target} 已存在，且當前伺服器無法原子替換檔案。現有檔案未改動。請選擇「保留兩者」或確認覆蓋後重試。"
   transfer_to_left:
     en: Transfer to left server
     zh-CN: 传输到左侧服务器

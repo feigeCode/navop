@@ -46,6 +46,36 @@ fn execute_request_denies_unpermitted_sql_access() {
 }
 
 #[test]
+fn nsh_database_metadata_grant_is_scoped_and_does_not_grant_sql() {
+    let permissions = PermissionSet::new(["db:metadata:conn1"]);
+    for access in [
+        SqlAccess::Read,
+        SqlAccess::Write,
+        SqlAccess::Schema,
+        SqlAccess::Admin,
+    ] {
+        assert!(!permissions.allows_db(access, "conn1"));
+    }
+    let gateway = ExtensionDbGateway::new("ext", permissions, db_state());
+    let list = |id: &str| futures::executor::block_on(gateway.list_databases(id.into()));
+    assert_eq!(list("conn2").unwrap_err().code, "permission_denied");
+    assert_ne!(list("conn1").unwrap_err().code, "permission_denied");
+}
+
+#[test]
+fn nsh_database_write_cte_cannot_use_read_permission() {
+    let mut state = db_state();
+    state.register_connection(config("conn1"));
+    let gateway = ExtensionDbGateway::new("ext", PermissionSet::new(["db:read:conn1"]), state);
+    let result = futures::executor::block_on(gateway.execute(ExecuteSqlRequest {
+        session_id: "unopened".into(), connection_id: "conn1".into(),
+        sql: "WITH deleted AS (DELETE FROM users RETURNING id) SELECT id FROM deleted".into(),
+        options: Default::default(),
+    }));
+    assert_eq!(result.unwrap_err().code, "permission_denied");
+}
+
+#[test]
 fn schema_metadata_requires_schema_permission() {
     let gateway = ExtensionDbGateway::new("ext", PermissionSet::new(["db:read:conn1"]), db_state());
 

@@ -12,26 +12,37 @@ impl TerminalView {
         self.terminal.read(cx).connection_id()
     }
 
+    pub(crate) fn stored_connection(&self, cx: &App) -> Option<StoredConnection> {
+        self.sidebar.read(cx).stored_connection()
+    }
+
     /// 获取本地终端的工作目录
     pub fn local_working_dir(&self) -> Option<&std::path::Path> {
         self.local_working_dir.as_deref()
     }
 
-    /// 设置字体大小
+    /// 设置字体大小。
+    ///
+    /// 只影响当前会话：写进会话覆盖并立刻重排，不落盘。全局默认字号在
+    /// 「设置 → 终端」里改。
     pub fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
         let clamped = size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         let current = f32::from(self.font_size);
         if (current - clamped).abs() < f32::EPSILON {
             return;
         }
-        let _ = update_settings(cx, move |settings| {
-            settings.font_size = clamped;
-        });
+        self.session_overrides.font_size = Some(clamped);
+        self.font_size = px(clamped);
+        self.line_height = self.font_size * self.line_height_scale;
+        self.font_metrics = None;
+        self.last_size = None;
+        cx.notify();
     }
 
     pub fn apply_terminal_settings(
         &mut self,
         font_size: f32,
+        line_height_scale: f32,
         font_family: String,
         auto_copy: bool,
         autocomplete_enabled: bool,
@@ -45,6 +56,14 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let line_height_scale =
+            AppSettings::normalize_terminal_line_height_scale(line_height_scale);
+        if (self.line_height_scale - line_height_scale).abs() >= f32::EPSILON {
+            self.line_height_scale = line_height_scale;
+            self.line_height = self.font_size * self.line_height_scale;
+            self.last_size = None;
+        }
+
         // 字体大小
         let clamped = font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         let current = f32::from(self.font_size);
@@ -84,6 +103,7 @@ impl TerminalView {
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.update_current_theme(&theme, window, cx);
             sidebar.set_font_size(clamped, window, cx);
+            sidebar.set_line_height_scale(line_height_scale, window, cx);
             sidebar.set_font_family(font_family, window, cx);
             sidebar.set_auto_copy(auto_copy, cx);
             sidebar.set_middle_click_paste(middle_click_paste, cx);
@@ -105,6 +125,7 @@ impl TerminalView {
     ) {
         self.apply_terminal_settings(
             settings.font_size,
+            settings.line_height_scale,
             settings.font_family.clone(),
             settings.auto_copy,
             settings.enable_autocomplete,
@@ -130,6 +151,16 @@ impl TerminalView {
         self.apply_custom_highlight_rules(&settings.custom_highlights, cx);
         self.apply_selection_highlight(settings.selection_highlight, cx);
         self.apply_line_margin(settings, cx);
+        let tmux_integration = settings.tmux_integration;
+        let tmux_socket = settings.tmux_socket.clone();
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.configure_tmux_integration(tmux_integration, tmux_socket, cx);
+        });
+        let tmux_socket = settings.tmux_socket.clone();
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_tmux_integration(tmux_integration, cx);
+            sidebar.set_tmux_socket(&tmux_socket, window, cx);
+        });
         let theme = TerminalTheme::resolve(&settings.theme, cx.theme());
         self.apply_theme(&theme, window, cx);
     }
@@ -194,10 +225,13 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.current_theme == *theme {
+        let theme = theme
+            .clone()
+            .with_window_opacity(AppSettings::global(cx).window_opacity);
+        if self.current_theme == theme {
             return;
         }
-        self.current_theme = theme.clone();
+        self.current_theme = theme;
         self.sync_sidebar_theme(window, cx);
         cx.emit(TabContentEvent::StateChanged);
         cx.notify();

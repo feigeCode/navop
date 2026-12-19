@@ -1,64 +1,29 @@
 use super::{SidebarPanel, TerminalSidebar};
 use crate::theme::TerminalColors;
 use gpui::{
-    Anchor, AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Pixels, SharedString, Styled, Window, div, prelude::FluentBuilder, px,
+    Anchor, AnyElement, AnyView, App, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_component::{
     Sizable,
     button::ButtonVariants as _,
     h_flex,
     menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+    tooltip::Tooltip,
     v_flex,
 };
 use one_assets::IconName;
-use one_core::layout::TOOLBAR_WIDTH;
+use one_core::dock::ToolDockLayout;
 use one_core::sidebar_contribution::SidebarPlacement;
 use one_ui::IconSize;
 use one_ui::{IconButton, PanelHeader};
 use rust_i18n::t;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct TerminalToolDockLayout {
-    pub(crate) left: Option<SidebarPanel>,
-    pub(crate) right: Option<SidebarPanel>,
-    pub(crate) bottom: Option<SidebarPanel>,
-}
+/// 终端侧栏的三边停靠布局。模型与几何与工作台外壳共用 [`one_core::dock`]。
+pub(crate) type TerminalToolDockLayout = ToolDockLayout<SidebarPanel>;
 
-impl TerminalToolDockLayout {
-    pub(crate) fn from_open_panels(
-        open_panels: impl IntoIterator<Item = (SidebarPanel, SidebarPlacement)>,
-    ) -> Self {
-        let mut layout = Self::default();
-        for (panel, placement) in open_panels {
-            match placement {
-                SidebarPlacement::Left => layout.left = Some(panel),
-                SidebarPlacement::Right => layout.right = Some(panel),
-                SidebarPlacement::Bottom => layout.bottom = Some(panel),
-            }
-        }
-        layout
-    }
-
-    pub(crate) fn has_right(&self) -> bool {
-        self.right.is_some()
-    }
-}
-
-pub(crate) fn right_tool_region_width(
-    layout: &TerminalToolDockLayout,
-    panel_size: Pixels,
-) -> Pixels {
-    if layout.has_right() {
-        panel_size + TOOLBAR_WIDTH
-    } else {
-        TOOLBAR_WIDTH
-    }
-}
-
-pub(crate) fn right_sidebar_width(outer_right: Pixels, mouse_x: Pixels) -> Pixels {
-    outer_right - TOOLBAR_WIDTH - mouse_x
-}
+pub(crate) use one_core::dock::right_sidebar_width;
 
 pub(crate) fn render_internal_tool_panel_frame(
     sidebar: Entity<TerminalSidebar>,
@@ -274,10 +239,230 @@ fn build_options_menu(
         )
 }
 
+/// 扩展面板的外框：标题 + 移动菜单 + 关闭。
+///
+/// 内嵌模式的 `TerminalView` 与工作区模式（`WorkspacePane`）共用这一份，
+/// 后者没有 `TerminalView` 可借，所以只依赖 `sidebar` 实体。
+pub(crate) fn render_extension_tool_panel_frame(
+    sidebar: Entity<TerminalSidebar>,
+    id: SharedString,
+    placement: SidebarPlacement,
+    content: AnyView,
+    colors: TerminalColors,
+    cx: &App,
+) -> AnyElement {
+    let title = sidebar
+        .read(cx)
+        .extension_panel_title(&id)
+        .unwrap_or_else(|| id.clone());
+    let panel_header = one_ui::theme_geometry().layout.panel_header;
+    // 放大是侧栏级状态：同一个页面实例铺满内容区，不换 surface。
+    let maximized = sidebar
+        .read(cx)
+        .maximized_extension_panel()
+        .is_some_and(|maximized| maximized == &id);
+
+    v_flex()
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        // 和内建面板同一个外框：没有边线时面板与终端是两片同色区域，
+        // 拖动分隔条找不到着力点（分隔条本身只有一条细带）。
+        .bg(colors.background)
+        .border_1()
+        .border_color(colors.border)
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .h(panel_header)
+                .items_center()
+                .justify_between()
+                .px_2()
+                .bg(colors.muted)
+                .border_b_1()
+                .border_color(colors.border)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(colors.foreground)
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(extension_maximize_button(
+                            sidebar.clone(),
+                            id.clone(),
+                            maximized,
+                            &colors,
+                            cx,
+                        ))
+                        .child(extension_options_button(
+                            sidebar.clone(),
+                            id.clone(),
+                            placement,
+                            &colors,
+                            cx,
+                        ))
+                        .child(extension_close_button(sidebar, id, &colors, cx)),
+                ),
+        )
+        .child(div().flex_1().min_h_0().overflow_hidden().child(content))
+        .into_any_element()
+}
+
+/// 放大 / 还原按钮：放大后面板铺满终端内容区。
+///
+/// 提示框没走 `IconButton::tooltip`：那条路的弹层底色来自应用主题（浅色主题
+/// 是白底），悬在终端的深色面板上很刺眼；这里按终端配色自己画，并挂在
+/// 外层 `div` 的 `tooltip` 上（`Container` 的样式不会影响内部按钮）。
+fn extension_maximize_button(
+    sidebar: Entity<TerminalSidebar>,
+    id: SharedString,
+    maximized: bool,
+    colors: &TerminalColors,
+    cx: &App,
+) -> AnyElement {
+    let tooltip = if maximized {
+        t!("Sidebar.restore_panel")
+    } else {
+        t!("Sidebar.maximize_panel")
+    }
+    .to_string();
+    let tooltip_background = colors.background;
+    let tooltip_foreground = colors.foreground;
+    let tooltip_border = colors.border;
+    let wrapper_id = SharedString::from(format!("terminal-ext-maximize-wrap-{id}"));
+    let button = IconButton::new(
+        SharedString::from(format!("terminal-ext-maximize-{id}")),
+        if maximized {
+            // 还原：两个箭头向里收（lucide minimize-2），和放大时向外展开成对。
+            IconName::Minimize
+        } else {
+            // 放大：两支箭头向外展开（lucide maximize-2）。
+            IconName::Maximize
+        },
+    )
+    .custom(colors.icon_button_variant(colors.foreground, cx))
+    .on_click(move |_, _, cx| {
+        let id = id.clone();
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.toggle_extension_panel_maximized(&id, cx);
+        });
+    });
+    div()
+        .id(wrapper_id)
+        .debug_selector(|| "terminal-ext-maximize".to_string())
+        .child(button)
+        .tooltip(move |window, cx| {
+            Tooltip::new(tooltip.clone())
+                .bg(tooltip_background)
+                .text_color(tooltip_foreground)
+                .border_color(tooltip_border)
+                .build(window, cx)
+        })
+        .into_any_element()
+}
+
+fn extension_options_button(
+    sidebar: Entity<TerminalSidebar>,
+    id: SharedString,
+    placement: SidebarPlacement,
+    colors: &TerminalColors,
+    cx: &App,
+) -> impl IntoElement {
+    IconButton::new(
+        SharedString::from(format!("terminal-ext-options-{id}")),
+        IconName::Ellipsis,
+    )
+    .custom(colors.icon_button_variant(colors.foreground, cx))
+    .tooltip(t!("Sidebar.panel_options").to_string())
+    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+        build_extension_options_menu(menu, sidebar.clone(), id.clone(), placement, window, cx)
+    })
+}
+
+fn extension_close_button(
+    sidebar: Entity<TerminalSidebar>,
+    id: SharedString,
+    colors: &TerminalColors,
+    cx: &App,
+) -> IconButton {
+    IconButton::new(
+        SharedString::from(format!("terminal-ext-close-{id}")),
+        IconName::Close,
+    )
+    .custom(colors.icon_button_variant(colors.foreground, cx))
+    .tooltip(t!("Sidebar.close_panel").to_string())
+    .on_click(move |_, _window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.close_extension_panel(&id, cx);
+        });
+    })
+}
+
+fn build_extension_options_menu(
+    menu: PopupMenu,
+    sidebar: Entity<TerminalSidebar>,
+    id: SharedString,
+    placement: SidebarPlacement,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let move_sidebar = sidebar.clone();
+    let move_id = id.clone();
+    let remove_sidebar = sidebar.clone();
+    let remove_id = id.clone();
+
+    menu.min_w(px(220.0))
+        .submenu_with_icon(
+            Some(IconName::PanelRight.into()),
+            t!("Sidebar.move_to").to_string(),
+            window,
+            cx,
+            move |submenu, _window, _cx| {
+                [
+                    SidebarPlacement::Left,
+                    SidebarPlacement::Right,
+                    SidebarPlacement::Bottom,
+                ]
+                .into_iter()
+                .fold(submenu, |submenu, target| {
+                    let sidebar = move_sidebar.clone();
+                    let id = move_id.clone();
+                    submenu.item(
+                        PopupMenuItem::new(placement_label(target))
+                            .icon(placement_icon(target))
+                            .checked(target == placement)
+                            .disabled(target == placement)
+                            .on_click(move |_, _, cx| {
+                                sidebar.update(cx, |sidebar, cx| {
+                                    sidebar.move_extension_panel(&id, target, cx);
+                                });
+                            }),
+                    )
+                })
+            },
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(t!("Sidebar.remove_from_sidebar").to_string())
+                .icon(IconName::Close)
+                .on_click(move |_, _, cx| {
+                    remove_sidebar.update(cx, |sidebar, cx| {
+                        sidebar.close_extension_panel(&remove_id, cx);
+                    });
+                }),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::px;
+    use one_core::layout::TOOLBAR_WIDTH;
 
     #[test]
     fn layout_maps_open_panels_to_edges() {
@@ -299,7 +484,10 @@ mod tests {
             SidebarPlacement::Left,
         )]);
 
-        assert_eq!(TOOLBAR_WIDTH, right_tool_region_width(&layout, px(420.0)));
+        assert_eq!(
+            TOOLBAR_WIDTH,
+            one_core::dock::dock_region_width(&layout, px(420.0))
+        );
     }
 
     #[test]
@@ -311,7 +499,7 @@ mod tests {
 
         assert_eq!(
             px(420.0) + TOOLBAR_WIDTH,
-            right_tool_region_width(&layout, px(420.0))
+            one_core::dock::dock_region_width(&layout, px(420.0))
         );
     }
 

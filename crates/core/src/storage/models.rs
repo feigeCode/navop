@@ -7,6 +7,7 @@ use gpui::Global;
 use gpui_component::Size::Large;
 use gpui_component::{Icon, Sizable};
 use one_assets::IconName;
+use otp::OtpSecret;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -443,11 +444,53 @@ pub struct SshAccountExpect {
     pub username: TerminalExpectSend,
     #[serde(default, skip_serializing_if = "TerminalExpectSend::is_empty")]
     pub password: TerminalExpectSend,
+    /// 会话内 `su` / `sudo` 密码提示的自动应答配置。
+    #[serde(default, skip_serializing_if = "SshElevationExpect::is_empty")]
+    pub elevation: SshElevationExpect,
 }
 
 impl SshAccountExpect {
     pub fn is_empty(&self) -> bool {
-        self.username.is_empty() && self.password.is_empty()
+        self.username.is_empty() && self.password.is_empty() && self.elevation.is_empty()
+    }
+}
+
+/// SSH 会话内提权（`su` / `sudo`）密码提示的自动应答配置。
+///
+/// 与 [`SshAccountExpect`] 的登录期望不同，提权提示会在会话中反复出现，
+/// 因此这里只保留「是否自动应答」和可选的提权密码，判定交给终端后端。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshElevationExpect {
+    /// 是否自动应答会话内的 `su` / `sudo` 密码提示。
+    ///
+    /// 默认关闭：`None` 与 `Some(false)` 都按关闭处理，只有用户在 SSH 表单里
+    /// 手动勾选（落库为 `Some(true)`）才会自动填入，避免把密码交给远端伪造的提示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_fill: Option<bool>,
+    /// 提权密码；为空时使用本次连接的登录密码。
+    ///
+    /// `su root` 要求输入 root 的密码，常与登录用户密码不同，因此单独保留一个字段。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+}
+
+impl SshElevationExpect {
+    pub fn is_empty(&self) -> bool {
+        self.auto_fill.is_none() && self.password.is_empty()
+    }
+
+    /// 解析本次连接的生效配置：返回「是否自动应答」与「实际使用的密码」。
+    ///
+    /// 自动应答默认关闭，只有显式开启（`auto_fill == Some(true)`）才生效。
+    /// `login_password` 仅是提权密码为空时的取值来源，不再影响开关。
+    pub fn resolve(&self, login_password: Option<&str>) -> (bool, Option<String>) {
+        let password = if self.password.is_empty() {
+            login_password.map(str::to_string)
+        } else {
+            Some(self.password.clone())
+        };
+        let enabled = self.auto_fill.unwrap_or(false);
+        (enabled && password.is_some(), password)
     }
 }
 
@@ -487,6 +530,12 @@ pub struct SshParams {
     /// 旧连接没有该字段时保持历史行为：允许 keyboard-interactive。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard_interactive: Option<bool>,
+    /// 主机的一次性验证码（TOTP）密钥。
+    ///
+    /// 配置后 keyboard-interactive 认证中 `Verification code:` 这类提示由客户端
+    /// 本地生成验证码自动应答，不再弹输入框；`None` 表示该主机不需要 OTP。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otp: Option<OtpSecret>,
     /// SSH 终端文本编码；旧连接缺少此字段时保持 UTF-8。
     #[serde(default, skip_serializing_if = "StoredTerminalEncoding::is_utf8")]
     pub terminal_encoding: StoredTerminalEncoding,
@@ -524,6 +573,14 @@ pub struct SshParams {
     /// 并把选中的 keychain 私钥加入本地 ssh-agent。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_agent: Option<bool>,
+    /// 每个终端标签使用独立 SSH 连接，不在标签之间共享底层 transport。
+    ///
+    /// 堡垒机（登录后由服务端菜单选择资产）把登录与资产绑定记在连接上：
+    /// 共享连接时新标签只是同一连接上的新 channel，菜单只剩上一次选中的
+    /// 资产（issue #717）。`None` 表示保持历史行为——同配置标签共享一条连
+    /// 接以复用认证。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolate_session: Option<bool>,
     /// 要加入本地 ssh-agent 并转发的私钥（仅存在于运行时解析副本中）。
     ///
     /// 与 `auth_method` 无关：即使本连接用密码认证，只要引用的 keychain
@@ -540,6 +597,12 @@ pub struct SshParams {
     /// 代理配置
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxyConfig>,
+    /// OpenSSH 风格的 ProxyCommand（issue #540）。
+    ///
+    /// `%h`/`%p` 会替换成目标主机与端口；命令的 stdin/stdout 作为 SSH 传输层。
+    /// 与跳板机、代理互斥，同时存在时优先使用本字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_command: Option<String>,
     /// 远端操作系统 ID（测试连接时从 /etc/os-release 探测，用于连接图标展示）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os_id: Option<String>,
@@ -565,6 +628,11 @@ impl SshParams {
 
     pub fn keyboard_interactive_enabled(&self) -> bool {
         self.keyboard_interactive.unwrap_or(true)
+    }
+
+    /// 是否禁止与其他终端标签共享底层 SSH 连接。
+    pub fn isolate_session_enabled(&self) -> bool {
+        self.isolate_session.unwrap_or(false)
     }
 
     /// 清除只应存在于当前连接尝试中的凭据，返回可安全持久化的参数。
@@ -758,6 +826,38 @@ impl RemoteDesktopParams {
     }
 }
 
+/// 跳板机工作模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum JumpMode {
+    /// 现有语义：在跳板机上开 direct-tcpip 通道连目标（ProxyJump 式）。
+    #[default]
+    ProxyJump,
+    /// 直连型堡垒机：目标会话就是堡垒机会话，用户名按预设格式渲染
+    /// （JumpServer 的 `{user}#{account}#{asset}`），不开端口转发通道。
+    BastionDirect,
+}
+
+/// 堡垒机用户名格式预设
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BastionUserFormat {
+    /// JumpServer：`{user}#{account}#{asset}`
+    #[default]
+    JumpServer,
+    /// H3C SecPath 运维审计：`{user}/{asset}/{account}`（资产按地址填写）
+    H3cSecPath,
+}
+
+/// 堡垒机直连目标（`JumpMode::BastionDirect` 时生效）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BastionTarget {
+    /// 资产 IP / 名称 / UUID（JumpServer 支持资产 UUID）
+    pub asset: String,
+    /// 资产账号（如 root）
+    pub account: String,
+    /// 用户名格式预设
+    pub user_format: BastionUserFormat,
+}
+
 /// 跳板机配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JumpServerConfig {
@@ -767,6 +867,37 @@ pub struct JumpServerConfig {
     pub auth_method: SshAuthMethod,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_reference: Option<CredentialReference>,
+    /// 工作模式。存量数据无此字段，反序列化缺省为 ProxyJump。
+    #[serde(default, skip_serializing_if = "is_default_jump_mode")]
+    pub mode: JumpMode,
+    /// 堡垒机直连目标。仅 `JumpMode::BastionDirect` 时有意义。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bastion: Option<BastionTarget>,
+}
+
+/// `mode` 为缺省值（ProxyJump）时序列化省略，保证旧数据可读、diff 干净。
+fn is_default_jump_mode(mode: &JumpMode) -> bool {
+    matches!(mode, JumpMode::ProxyJump)
+}
+
+impl JumpServerConfig {
+    /// 渲染堡垒机直连登录用户名。
+    ///
+    /// 仅 `JumpMode::BastionDirect` 且已配置 `bastion` 时返回 `Some`；
+    /// ProxyJump 或漏配目标时返回 `None`，由调用方沿用普通用户名。
+    pub fn bastion_login_username(&self) -> Option<String> {
+        let bastion = self.bastion.as_ref()?;
+        match bastion.user_format {
+            BastionUserFormat::JumpServer => Some(format!(
+                "{}#{}#{}",
+                self.username, bastion.account, bastion.asset
+            )),
+            BastionUserFormat::H3cSecPath => Some(format!(
+                "{}/{}/{}",
+                self.username, bastion.asset, bastion.account
+            )),
+        }
+    }
 }
 
 /// 代理类型
@@ -820,6 +951,8 @@ pub enum SshAuthMethod {
     Agent,
     Pageant,
     AutoPublicKey,
+    /// 服务端允许无认证登录（RFC 4252 `none`）。
+    None,
     /// 多因素认证：服务器要求依次通过多个因素（例如 `AuthenticationMethods password,publickey`）。
     ///
     /// 列表只声明「客户端持有哪些因素」，实际提交顺序由服务器返回的
@@ -895,6 +1028,7 @@ fn tunnel_auth_fields(auth: &SshAuthMethod) -> TunnelAuthFields {
         SshAuthMethod::Agent => empty("agent"),
         SshAuthMethod::Pageant => empty("pageant"),
         SshAuthMethod::AutoPublicKey => empty("auto_publickey"),
+        SshAuthMethod::None => empty("none"),
         SshAuthMethod::Chain(steps) => {
             let mut fields = empty("password_and_private_key");
             for step in steps {
@@ -918,6 +1052,70 @@ fn tunnel_auth_fields(auth: &SshAuthMethod) -> TunnelAuthFields {
             }
             fields
         }
+    }
+}
+
+/// 把引用 SSH 连接的 jump/proxy 继承进隧道配置（T1 隧道继承）。
+///
+/// 历史 bug：`apply_referenced_ssh_tunnel` 只回填 host/port/username/auth/timeout，
+/// 引用带跳板机的 SSH 连接时跳板被静默丢弃，隧道直连内网地址导致连接失败。
+/// 统一在各 `apply_referenced_ssh_tunnel` 末尾调用本函数，隧道随引用连接走跳板。
+pub fn inherit_tunnel_jump_and_proxy(
+    tunnel: &mut SshTunnelConfig,
+    ssh_params: &SshParams,
+) {
+    if tunnel.jump.is_none() {
+        tunnel.jump = ssh_params.jump_server.as_ref().map(tunnel_jump_from_storage);
+    }
+    if tunnel.proxy.is_none() {
+        tunnel.proxy = ssh_params.proxy.as_ref().map(tunnel_proxy_from_storage);
+    }
+}
+
+/// 存储 `JumpServerConfig` → 隧道 `TunnelJumpConfig`（已解析凭据子集）。
+fn tunnel_jump_from_storage(jump: &JumpServerConfig) -> connection_tunnel::TunnelJumpConfig {
+    let fields = tunnel_auth_fields(&jump.auth_method);
+    connection_tunnel::TunnelJumpConfig {
+        host: jump.host.clone(),
+        port: jump.port,
+        username: jump.username.clone(),
+        auth_type: fields.auth_type.to_string(),
+        password: fields.password,
+        private_key_path: fields.private_key_path,
+        private_key_content: fields.private_key_content,
+        private_key_passphrase: fields.passphrase,
+        mode: match jump.mode {
+            JumpMode::ProxyJump => connection_tunnel::TunnelJumpMode::ProxyJump,
+            JumpMode::BastionDirect => connection_tunnel::TunnelJumpMode::BastionDirect,
+        },
+        bastion_asset: jump.bastion.as_ref().map(|target| target.asset.clone()),
+        bastion_account: jump.bastion.as_ref().map(|target| target.account.clone()),
+        bastion_user_format: jump
+            .bastion
+            .as_ref()
+            .map(|target| match target.user_format {
+                BastionUserFormat::JumpServer => {
+                    connection_tunnel::TunnelBastionUserFormat::JumpServer
+                }
+                BastionUserFormat::H3cSecPath => {
+                    connection_tunnel::TunnelBastionUserFormat::H3cSecPath
+                }
+            })
+            .unwrap_or_default(),
+    }
+}
+
+/// 存储 `ProxyConfig` → 隧道 `TunnelProxyConfig`。
+fn tunnel_proxy_from_storage(proxy: &ProxyConfig) -> connection_tunnel::TunnelProxyConfig {
+    connection_tunnel::TunnelProxyConfig {
+        proxy_type: match proxy.proxy_type {
+            ProxyType::Socks5 => "socks5".to_string(),
+            ProxyType::Http => "http".to_string(),
+        },
+        host: proxy.host.clone(),
+        port: proxy.port,
+        username: proxy.username.clone(),
+        password: proxy.password.clone(),
     }
 }
 
@@ -1019,6 +1217,7 @@ impl RedisParams {
         }
 
         let ssh_params = ssh_connection.to_ssh_params()?;
+        inherit_tunnel_jump_and_proxy(tunnel, &ssh_params);
         tunnel.host = ssh_params.host;
         tunnel.port = ssh_params.port;
         tunnel.username = ssh_params.username;
@@ -1032,6 +1231,7 @@ impl RedisParams {
         tunnel.private_key_path = auth_fields.private_key_path;
         tunnel.private_key_content = auth_fields.private_key_content;
         tunnel.private_key_passphrase = auth_fields.passphrase;
+
 
         Ok(())
     }
@@ -1118,6 +1318,7 @@ impl MongoDBParams {
         }
 
         let ssh_params = ssh_connection.to_ssh_params()?;
+        inherit_tunnel_jump_and_proxy(tunnel, &ssh_params);
         tunnel.host = ssh_params.host;
         tunnel.port = ssh_params.port;
         tunnel.username = ssh_params.username;
@@ -1131,6 +1332,7 @@ impl MongoDBParams {
         tunnel.private_key_path = auth_fields.private_key_path;
         tunnel.private_key_content = auth_fields.private_key_content;
         tunnel.private_key_passphrase = auth_fields.passphrase;
+
 
         Ok(())
     }
@@ -1243,6 +1445,7 @@ impl MqttParams {
         }
 
         let ssh_params = ssh_connection.to_ssh_params()?;
+        inherit_tunnel_jump_and_proxy(tunnel, &ssh_params);
         tunnel.host = ssh_params.host;
         tunnel.port = ssh_params.port;
         tunnel.username = ssh_params.username;
@@ -1256,6 +1459,7 @@ impl MqttParams {
         tunnel.private_key_path = auth_fields.private_key_path;
         tunnel.private_key_content = auth_fields.private_key_content;
         tunnel.private_key_passphrase = auth_fields.passphrase;
+
 
         Ok(())
     }
@@ -1610,17 +1814,23 @@ impl FtpParams {
 /// SSH/SFTP 连接记录上远程文件面板使用的协议。
 ///
 /// 一条 `ConnectionType::SshSftp` 连接记录的 SSH terminal 始终走 SSH，
-/// 远程文件面板可以在 SFTP 与 FTP/FTPS 之间选择；旧配置缺少该字段时默认 SFTP。
+/// 远程文件面板可以在 SFTP、SCP 与 FTP/FTPS 之间选择；旧配置缺少该字段时默认 SFTP。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemoteFileProtocol {
     #[default]
     Sftp,
+    /// SCP（rcp 协议）：复用 SSH 连接传文件，目录浏览靠远端 shell 命令。
+    Scp,
     Ftp,
 }
 
 impl RemoteFileProtocol {
     pub fn is_sftp(self) -> bool {
         matches!(self, Self::Sftp)
+    }
+
+    pub fn is_scp(self) -> bool {
+        matches!(self, Self::Scp)
     }
 
     pub fn is_ftp(self) -> bool {
@@ -1795,6 +2005,104 @@ fn default_forward_bind_host() -> String {
     "127.0.0.1".to_string()
 }
 
+/// 连接所处的环境标记（issue #30 第 5 点）。
+///
+/// 目前只用于在界面上给出「生产环境」提示，避免在正式库上误执行破坏性 SQL；
+/// 值存放在 `DbConnectionConfig::extra_params` 的 `environment` 键里。
+pub const ENVIRONMENT_PARAM: &str = "environment";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DbEnvironment {
+    /// 未标记：不做任何提示，行为与旧版本一致。
+    #[default]
+    Unspecified,
+    Development,
+    Staging,
+    Production,
+}
+
+impl DbEnvironment {
+    pub fn from_param(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "development" | "dev" => Self::Development,
+            "staging" | "test" | "testing" => Self::Staging,
+            "production" | "prod" => Self::Production,
+            _ => Self::Unspecified,
+        }
+    }
+
+    pub fn from_params(extra_params: &std::collections::HashMap<String, String>) -> Self {
+        extra_params
+            .get(ENVIRONMENT_PARAM)
+            .map(|value| Self::from_param(value))
+            .unwrap_or_default()
+    }
+
+    pub fn as_param(self) -> &'static str {
+        match self {
+            Self::Unspecified => "",
+            Self::Development => "development",
+            Self::Staging => "staging",
+            Self::Production => "production",
+        }
+    }
+
+    pub fn is_production(self) -> bool {
+        matches!(self, Self::Production)
+    }
+}
+
+/// 连接时是否向用户询问凭据（issue #39 的延迟录入）。
+pub const PROMPT_CREDENTIALS_PARAM: &str = "prompt_credentials";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DbCredentialPrompt {
+    /// 直接使用已保存的凭据（旧行为）。
+    #[default]
+    Never,
+    /// 每次连接都询问密码，用户名用连接里保存的。
+    Password,
+    /// 每次连接都询问用户名与密码。
+    UsernameAndPassword,
+}
+
+impl DbCredentialPrompt {
+    pub fn from_param(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "password" => Self::Password,
+            "both" | "username_and_password" => Self::UsernameAndPassword,
+            _ => Self::Never,
+        }
+    }
+
+    pub fn from_params(extra_params: &std::collections::HashMap<String, String>) -> Self {
+        extra_params
+            .get(PROMPT_CREDENTIALS_PARAM)
+            .map(|value| Self::from_param(value))
+            .unwrap_or_default()
+    }
+
+    pub fn as_param(self) -> &'static str {
+        match self {
+            Self::Never => "",
+            Self::Password => "password",
+            Self::UsernameAndPassword => "both",
+        }
+    }
+
+    pub fn prompts(self) -> bool {
+        !matches!(self, Self::Never)
+    }
+
+    pub fn prompts_for_username(self) -> bool {
+        matches!(self, Self::UsernameAndPassword)
+    }
+
+    pub fn prompts_for_password(self) -> bool {
+        matches!(self, Self::Password | Self::UsernameAndPassword)
+    }
+}
+
 /// Connection configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DbConnectionConfig {
@@ -1820,6 +2128,40 @@ pub struct DbConnectionConfig {
     pub extra_params: std::collections::HashMap<String, String>,
 }
 
+/// 本次会话中由用户临时输入的凭据（issue #39）。
+///
+/// 只存在内存里，不写回连接配置；连接一旦关闭或应用退出即丢弃。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DbSessionCredentials {
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+impl DbConnectionConfig {
+    /// 该连接是否要求连接时询问凭据。
+    pub fn credential_prompt(&self) -> DbCredentialPrompt {
+        DbCredentialPrompt::from_params(&self.extra_params)
+    }
+
+    /// 把本次会话输入的凭据合并进配置：只有开启了对应提示的字段才会被覆盖，
+    /// 未开启时仍以连接里保存的值为准（issue #39）。
+    pub fn with_session_credentials(mut self, credentials: &DbSessionCredentials) -> Self {
+        let prompt = self.credential_prompt();
+        if prompt.prompts_for_username()
+            && let Some(username) = credentials.username.as_deref()
+            && !username.trim().is_empty()
+        {
+            self.username = username.to_string();
+        }
+        if prompt.prompts_for_password()
+            && let Some(password) = credentials.password.as_deref()
+        {
+            self.password = password.to_string();
+        }
+        self
+    }
+}
+
 impl DbConnectionConfig {
     pub fn get_param(&self, key: &str) -> Option<&String> {
         self.extra_params.get(key)
@@ -1840,6 +2182,22 @@ impl DbConnectionConfig {
         match self.database_type {
             DatabaseType::SQLite | DatabaseType::DuckDB => format!("{}", self.host),
             _ => format!("{}:{}", self.host, self.port),
+        }
+    }
+
+    /// 去掉主机字段首尾的空白与不可见控制字符。
+    ///
+    /// 主机地址经常是从聊天工具、网页或终端里粘贴过来的，末尾可能夹带 NUL
+    /// 之类的控制字符。这类字符会让地址解析（`getaddrinfo`）直接失败，并报出
+    /// 与文件名相关的误导性错误 `file name contained an unexpected NUL byte`，
+    /// 因此在保存连接与读取连接时都统一清洗一次。
+    pub fn sanitize_host(&mut self) {
+        let sanitized = self
+            .host
+            .trim_matches(|c: char| c.is_whitespace() || c.is_control())
+            .to_string();
+        if sanitized != self.host {
+            self.host = sanitized;
         }
     }
 
@@ -1904,6 +2262,16 @@ impl DbConnectionConfig {
         if let Some(passphrase) = auth_fields.passphrase {
             self.extra_params
                 .insert("ssh_private_key_passphrase".to_string(), passphrase);
+        }
+
+        // T1 隧道继承：引用连接的 jump/proxy 经 extra_params 传递
+        // （DbConnectionConfig 不持有 SshTunnelConfig 结构体，序列化进去）。
+        if self.extra_params.get("ssh_jump_config").is_none() {
+            if let Some(jump) = &ssh_params.jump_server {
+                if let Ok(encoded) = serde_json::to_string(&tunnel_jump_from_storage(jump)) {
+                    self.extra_params.insert("ssh_jump_config".to_string(), encoded);
+                }
+            }
         }
 
         Ok(())
@@ -2375,9 +2743,10 @@ impl StoredConnection {
 
     pub fn new_database(
         name: String,
-        params: DbConnectionConfig,
+        mut params: DbConnectionConfig,
         workspace_id: Option<i64>,
     ) -> Self {
+        params.sanitize_host();
         let name = default_database_name(name, &params);
         Self {
             ai_access_level: AiAccessLevel::Allowed,
@@ -2699,6 +3068,7 @@ impl StoredConnection {
 
     pub fn to_db_connection(&self) -> Result<DbConnectionConfig, serde_json::Error> {
         let mut params: DbConnectionConfig = serde_json::from_str(&self.params)?;
+        params.sanitize_host();
         params.name = self.name.clone();
         params.workspace_id = self.workspace_id;
         params.id = self.id.unwrap_or(0).to_string();
@@ -2909,6 +3279,8 @@ mod tests {
         let mut connection = StoredConnection::new_ssh(
             "prod-bastion".to_string(),
             SshParams {
+                isolate_session: None,
+                otp: None,
                 remote_file: None,
                 disabled_jump_server: None,
                 sftp_default_directory: None,
@@ -2939,6 +3311,7 @@ mod tests {
                 icon: None,
                 icon_file_path: None,
                 account_expect: Default::default(),
+                proxy_command: None,
             },
             Some(7),
         );
@@ -3003,6 +3376,41 @@ mod tests {
         let config: DbConnectionConfig = serde_json::from_str(json).unwrap();
 
         assert!(config.proxy.is_none());
+    }
+
+    #[test]
+    fn sanitize_host_trims_whitespace_and_control_characters() {
+        let mut config = database_config_with_ssh_ref(7);
+        config.host = "\t 172.31.1.8\r\n\u{0}".to_string();
+        config.sanitize_host();
+        assert_eq!("172.31.1.8", config.host);
+
+        // 正常主机不受影响
+        config.host = "mysql.internal".to_string();
+        config.sanitize_host();
+        assert_eq!("mysql.internal", config.host);
+    }
+
+    #[test]
+    fn database_connection_host_is_sanitized_on_save_and_load() {
+        let mut config = database_config_with_ssh_ref(7);
+        config.host = "172.31.1.8\u{0}".to_string();
+
+        // 保存：落库的参数里不能留下 NUL
+        let stored = StoredConnection::new_database("prod".into(), config.clone(), None);
+        assert!(
+            !stored.params.contains("\\u0000"),
+            "保存的连接参数不应包含 NUL: {}",
+            stored.params
+        );
+
+        // 读取：旧版本已经落库的脏数据同样要清洗，避免地址解析报
+        // `file name contained an unexpected NUL byte`
+        let mut legacy = stored.clone();
+        legacy.params = serde_json::to_string(&config).expect("序列化脏参数");
+        assert!(legacy.params.contains("\\u0000"));
+        let loaded = legacy.to_db_connection().expect("to_db_connection");
+        assert_eq!("172.31.1.8", loaded.host);
     }
 
     #[test]
@@ -3107,6 +3515,8 @@ mod tests {
         );
 
         let ssh = SshParams {
+            isolate_session: None,
+            otp: None,
             remote_file: None,
             disabled_jump_server: None,
             sftp_default_directory: None,
@@ -3137,6 +3547,7 @@ mod tests {
             icon: None,
             icon_file_path: None,
             account_expect: Default::default(),
+            proxy_command: None,
         };
         assert_eq!(
             "root@localhost:22",
@@ -3573,6 +3984,137 @@ fn decrypt_json_passwords(json_str: &str) -> String {
         }
         Err(_) => json_str.to_string(),
     }
+}
+
+/// 导出迁移包时脱敏 `params`：把敏感字段的值替换为空串。
+///
+/// 迁移包里的可见参数只用于展示与排重，真正的密码/密钥会另行用导出密码加密
+/// 后放在包内的独立密文里。扩展连接的敏感字段名由扩展自定义，统一收敛在
+/// `secrets` 对象里，因此整组脱敏；其余连接按 [`is_sensitive_field`] 递归处理。
+/// 只替换字符串值，布尔/数字等普通配置保持原样。
+pub fn redact_sensitive_params(json_str: &str) -> String {
+    match serde_json::from_str::<Value>(json_str) {
+        Ok(mut value) => {
+            redact_sensitive_value(&mut value);
+            serde_json::to_string(&value).unwrap_or_else(|_| json_str.to_string())
+        }
+        Err(_) => json_str.to_string(),
+    }
+}
+
+fn redact_sensitive_value(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if is_sensitive_field(key) {
+                    if matches!(val, Value::String(_)) {
+                        *val = Value::String(String::new());
+                    }
+                } else if key == "secrets" && val.is_object() {
+                    if let Value::Object(secrets) = val {
+                        for secret in secrets.values_mut() {
+                            if matches!(secret, Value::String(_)) {
+                                *secret = Value::String(String::new());
+                            }
+                        }
+                    }
+                } else {
+                    redact_sensitive_value(val);
+                }
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                redact_sensitive_value(value);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 判断 `params` 里是否还有用主密钥加密的敏感字段。
+///
+/// 全量产品数据库直读时用它决定是否需要向用户索取源环境主密钥；扩展连接的
+/// 敏感字段统一在 `secrets` 对象里，因此整组检查。
+pub fn has_encrypted_sensitive_fields(json_str: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(json_str) else {
+        return false;
+    };
+    encrypted_sensitive_value(&value)
+}
+
+fn encrypted_sensitive_value(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            if key == "secrets" && value.is_object() {
+                value
+                    .as_object()
+                    .is_some_and(|secrets| secrets.values().any(encrypted_sensitive_string))
+            } else if is_sensitive_field(key) {
+                encrypted_sensitive_string(value)
+            } else {
+                encrypted_sensitive_value(value)
+            }
+        }),
+        Value::Array(values) => values.iter().any(encrypted_sensitive_value),
+        _ => false,
+    }
+}
+
+fn encrypted_sensitive_string(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| text.starts_with("ENC:"))
+}
+
+/// 用显式主密钥解密 `params` 里的敏感字段，供全量产品环境迁移使用。
+///
+/// 与 [`StoredConnection::decrypt_params`] 不同，这里不依赖当前会话的主密钥，
+/// 因此可以解开从另一套环境拷贝过来的数据库；普通字段原样保留。
+pub fn decrypt_sensitive_params_with_key(
+    json_str: &str,
+    master_key: &str,
+) -> anyhow::Result<String> {
+    let mut value: Value = serde_json::from_str(json_str)?;
+    decrypt_sensitive_value_with_key(&mut value, master_key)?;
+    Ok(serde_json::to_string(&value)?)
+}
+
+fn decrypt_sensitive_value_with_key(value: &mut Value, master_key: &str) -> anyhow::Result<()> {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map.iter_mut() {
+                if key == "secrets" && value.is_object() {
+                    if let Some(secrets) = value.as_object_mut() {
+                        for secret in secrets.values_mut() {
+                            decrypt_sensitive_string_with_key(secret, master_key)?;
+                        }
+                    }
+                } else if is_sensitive_field(key) {
+                    decrypt_sensitive_string_with_key(value, master_key)?;
+                } else {
+                    decrypt_sensitive_value_with_key(value, master_key)?;
+                }
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                decrypt_sensitive_value_with_key(value, master_key)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn decrypt_sensitive_string_with_key(value: &mut Value, master_key: &str) -> anyhow::Result<()> {
+    let Value::String(secret) = value else {
+        return Ok(());
+    };
+    if !secret.starts_with("ENC:") {
+        return Ok(());
+    }
+    *secret = crypto::decrypt_with_key(secret, master_key)
+        .map_err(|error| anyhow::anyhow!("敏感字段解密失败：{error}"))?;
+    Ok(())
 }
 
 pub(crate) fn re_encrypt_sensitive_json(
@@ -4102,6 +4644,15 @@ mod serial_tests {
     }
 
     #[test]
+    fn ssh_auth_method_none_serialize_deserialize() {
+        let auth = SshAuthMethod::None;
+        let json = serde_json::to_string(&auth).expect("无认证方式应可序列化");
+        assert_eq!(json, "\"None\"");
+        let parsed: SshAuthMethod = serde_json::from_str(&json).expect("无认证方式应可反序列化");
+        assert!(matches!(parsed, SshAuthMethod::None));
+    }
+
+    #[test]
     fn ssh_os_icon_maps_known_distros_and_defaults_to_penguin() {
         use super::ssh_os_icon;
 
@@ -4159,6 +4710,8 @@ mod serial_tests {
     #[test]
     fn ssh_params_os_id_round_trips_through_json() {
         let mut params = SshParams {
+            isolate_session: None,
+            otp: None,
             remote_file: None,
             disabled_jump_server: None,
             sftp_default_directory: None,
@@ -4189,6 +4742,7 @@ mod serial_tests {
             icon: None,
             icon_file_path: None,
             account_expect: Default::default(),
+            proxy_command: None,
         };
         let json = serde_json::to_string(&params).expect("SshParams 应可序列化");
         assert!(json.contains("\"os_id\":\"ubuntu\""));
@@ -4235,6 +4789,28 @@ mod serial_tests {
 
         let parsed: SshParams = serde_json::from_str(&json).expect("SshParams 应可反序列化");
         assert_eq!(parsed.allow_legacy_algorithms, Some(true));
+    }
+
+    #[test]
+    fn ssh_params_proxy_command_round_trips_and_legacy_json_defaults_none() {
+        let legacy: SshParams = serde_json::from_str(
+            r#"{"host":"example.com","port":22,"username":"root","auth_method":"Agent"}"#,
+        )
+        .expect("旧连接缺少 ProxyCommand 字段时应可反序列化");
+        assert!(legacy.proxy_command.is_none());
+        let legacy_json = serde_json::to_string(&legacy).expect("SshParams 应可序列化");
+        assert!(!legacy_json.contains("proxy_command"));
+
+        let mut params = legacy;
+        params.proxy_command = Some("cloudflared access tcp -T %h:%p".to_string());
+        let json = serde_json::to_string(&params).expect("SshParams 应可序列化");
+        assert!(json.contains("proxy_command"));
+
+        let parsed: SshParams = serde_json::from_str(&json).expect("SshParams 应可反序列化");
+        assert_eq!(
+            parsed.proxy_command.as_deref(),
+            Some("cloudflared access tcp -T %h:%p")
+        );
     }
 
     #[test]
@@ -4381,6 +4957,31 @@ mod serial_tests {
     }
 
     #[test]
+    fn ssh_params_isolate_session_defaults_to_shared_and_round_trips() {
+        let legacy: SshParams = serde_json::from_str(
+            r#"{"host":"example.com","port":22,"username":"root","auth_method":"Agent"}"#,
+        )
+        .expect("旧 SSH 配置缺少独立会话字段时应可反序列化");
+        assert!(
+            !legacy.isolate_session_enabled(),
+            "旧连接默认仍与其他标签共享 SSH 连接"
+        );
+        let legacy_json = serde_json::to_string(&legacy).expect("旧 SSH 配置应可序列化");
+        assert!(
+            !legacy_json.contains("isolate_session"),
+            "未开启独立会话时不应落库该字段"
+        );
+
+        let mut params = legacy;
+        params.isolate_session = Some(true);
+        let json = serde_json::to_string(&params).expect("SSH 配置应可序列化");
+        assert!(json.contains("\"isolate_session\":true"));
+
+        let parsed: SshParams = serde_json::from_str(&json).expect("SSH 配置应可再次反序列化");
+        assert!(parsed.isolate_session_enabled(), "开启后应保持独立会话");
+    }
+
+    #[test]
     fn ssh_params_credential_prompt_policy_is_backward_compatible() {
         let mut params: SshParams = serde_json::from_str(
             r#"{"host":"example.com","port":22,"username":"root","auth_method":{"Password":{"password":"secret"}}}"#,
@@ -4442,6 +5043,8 @@ mod serial_tests {
         let mut connection = StoredConnection::new_ssh(
             "example".to_string(),
             SshParams {
+                isolate_session: None,
+                otp: None,
                 remote_file: None,
                 disabled_jump_server: None,
                 sftp_default_directory: None,
@@ -4472,6 +5075,7 @@ mod serial_tests {
                 icon: None,
                 icon_file_path: None,
                 account_expect: Default::default(),
+                proxy_command: None,
             },
             None,
         );
@@ -4781,6 +5385,8 @@ mod serial_tests {
 
     fn ssh_params_for_remote_file_tests() -> SshParams {
         SshParams {
+            isolate_session: None,
+            otp: None,
             remote_file: None,
             host: "ssh.example.com".to_string(),
             port: 22,
@@ -4813,6 +5419,7 @@ mod serial_tests {
             os_id: None,
             icon: None,
             icon_file_path: None,
+            proxy_command: None,
         }
     }
 
@@ -4870,6 +5477,35 @@ mod serial_tests {
         let envelope = connection.remote_file_params().expect("params");
         assert_eq!(envelope.protocol, RemoteFileProtocol::Ftp);
         assert!(envelope.ftp.is_some());
+    }
+
+    #[test]
+    fn scp_remote_file_params_roundtrip() {
+        let mut params = ssh_params_for_remote_file_tests();
+        params.remote_file = Some(RemoteFileParams {
+            protocol: RemoteFileProtocol::Scp,
+            ftp: None,
+        });
+
+        let json = serde_json::to_string(&params).expect("serialize SshParams");
+        assert!(
+            json.contains("\"protocol\":\"Scp\""),
+            "SCP 协议必须以 Scp 字符串落库：{json}"
+        );
+        let parsed: SshParams = serde_json::from_str(&json).expect("deserialize SshParams");
+        assert_eq!(parsed.remote_file_protocol(), RemoteFileProtocol::Scp);
+        assert!(parsed.remote_file_protocol().is_scp());
+        assert!(!parsed.remote_file_protocol().is_ftp());
+        assert!(parsed.ftp_params().is_none());
+
+        let connection = StoredConnection::new_ssh("scp-host".to_string(), parsed, None);
+        assert_eq!(
+            connection.remote_file_protocol().expect("protocol"),
+            RemoteFileProtocol::Scp
+        );
+        let envelope = connection.remote_file_params().expect("params");
+        assert_eq!(envelope.protocol, RemoteFileProtocol::Scp);
+        assert!(envelope.ftp.is_none());
     }
 
     #[test]
@@ -5019,6 +5655,8 @@ mod serial_tests {
         let ssh = StoredConnection::new_ssh(
             "ssh".to_string(),
             SshParams {
+                isolate_session: None,
+                otp: None,
                 remote_file: None,
                 sftp_default_directory: None,
                 disabled_jump_server: None,
@@ -5051,6 +5689,7 @@ mod serial_tests {
                 icon: None,
                 icon_file_path: None,
                 account_expect: Default::default(),
+                proxy_command: None,
             },
             None,
         );
@@ -5088,5 +5727,270 @@ mod serial_tests {
         assert!(value.get("preferred_open_mode").is_none());
         let restored: StoredConnection = serde_json::from_str(&legacy).expect("deserialize");
         assert_eq!(restored.effective_open_mode(), PreferredOpenMode::DualPane);
+    }
+
+    #[test]
+    fn elevation_expect_is_disabled_by_default() {
+        let default = SshElevationExpect::default();
+        assert!(default.is_empty(), "默认配置不携带任何信息");
+        // 默认关闭：即使登录方式本身知道密码，也要用户显式开启才会自动应答。
+        assert_eq!(
+            default.resolve(Some("login-pass")),
+            (false, Some("login-pass".into()))
+        );
+        assert_eq!(default.resolve(None), (false, None));
+        assert_eq!(default.resolve(Some("")), (false, Some(String::new())));
+    }
+
+    #[test]
+    fn elevation_expect_password_alone_does_not_enable_auto_fill() {
+        let elevation = SshElevationExpect {
+            auto_fill: None,
+            password: "root-pass".into(),
+        };
+        assert_eq!(
+            elevation.resolve(Some("login-pass")),
+            (false, Some("root-pass".into()))
+        );
+    }
+
+    #[test]
+    fn elevation_expect_prefers_its_own_password() {
+        let elevation = SshElevationExpect {
+            auto_fill: Some(true),
+            password: "root-pass".into(),
+        };
+        assert_eq!(
+            elevation.resolve(Some("login-pass")),
+            (true, Some("root-pass".into()))
+        );
+        assert_eq!(elevation.resolve(None), (true, Some("root-pass".into())));
+    }
+
+    #[test]
+    fn elevation_expect_respects_an_explicit_opt_out() {
+        let elevation = SshElevationExpect {
+            auto_fill: Some(false),
+            password: String::new(),
+        };
+        assert_eq!(
+            elevation.resolve(Some("login-pass")),
+            (false, Some("login-pass".into()))
+        );
+        assert!(
+            !SshAccountExpect {
+                elevation,
+                ..SshAccountExpect::default()
+            }
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn elevation_expect_keeps_the_stored_json_compact() {
+        let default = SshAccountExpect::default();
+        assert_eq!(
+            serde_json::to_value(&default).unwrap(),
+            serde_json::json!({})
+        );
+
+        let elevation = SshAccountExpect {
+            elevation: SshElevationExpect {
+                auto_fill: Some(true),
+                password: "root-pass".into(),
+            },
+            ..SshAccountExpect::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&elevation).unwrap(),
+            serde_json::json!({
+                "elevation": { "auto_fill": true, "password": "root-pass" }
+            })
+        );
+    }
+
+    #[test]
+    fn redact_sensitive_params_hides_secrets_but_keeps_readable_fields() {
+        let params = serde_json::json!({
+            "host": "db.internal",
+            "port": 5432,
+            "password": "p@ss",
+            "nested": { "private_key": "key", "passphrase": "phrase" },
+            "login_script": [{ "send": "enable-pass" }],
+            "api_password": "token",
+            "secrets": { "api_key": "extension-secret", "region": "cn" },
+            "save_password": true
+        })
+        .to_string();
+
+        let redacted = redact_sensitive_params(&params);
+        let value: Value = serde_json::from_str(&redacted).unwrap();
+
+        assert_eq!(value["host"], "db.internal");
+        assert_eq!(value["port"], 5432);
+        assert_eq!(value["save_password"], true, "非字符串配置不应被改写");
+        for (pointer, expected) in [
+            ("/password", ""),
+            ("/nested/private_key", ""),
+            ("/nested/passphrase", ""),
+            ("/login_script/0/send", ""),
+            ("/api_password", ""),
+            ("/secrets/api_key", ""),
+            ("/secrets/region", ""),
+        ] {
+            assert_eq!(
+                value.pointer(pointer).and_then(Value::as_str),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn redact_sensitive_params_keeps_invalid_json_unchanged() {
+        assert_eq!(redact_sensitive_params("{not json"), "{not json");
+    }
+
+    #[test]
+    fn decrypt_sensitive_params_with_explicit_key_restores_only_secrets() {
+        let params = serde_json::json!({
+            "host": "db.internal",
+            "password": crypto::encrypt_with_key("p@ss", "source-master"),
+            "nested": {"private_key_content": crypto::encrypt_with_key("key", "source-master")},
+            "save_password": true
+        })
+        .to_string();
+        assert!(has_encrypted_sensitive_fields(&params));
+
+        let decrypted =
+            decrypt_sensitive_params_with_key(&params, "source-master").expect("应能解密");
+        let value: Value = serde_json::from_str(&decrypted).unwrap();
+        assert_eq!(value["host"], "db.internal");
+        assert_eq!(value["password"], "p@ss");
+        assert_eq!(value["nested"]["private_key_content"], "key");
+        assert_eq!(value["save_password"], true);
+        assert!(!has_encrypted_sensitive_fields(&decrypted));
+
+        let error = decrypt_sensitive_params_with_key(&params, "wrong-master").unwrap_err();
+        assert!(error.to_string().contains("解密失败"), "{error}");
+    }
+
+    #[test]
+    fn decrypt_sensitive_params_keeps_plaintext_and_invalid_json() {
+        let params = r#"{"host":"127.0.0.1","password":"plain"}"#;
+        assert!(!has_encrypted_sensitive_fields(params));
+        assert_eq!(
+            decrypt_sensitive_params_with_key(params, "unused").unwrap(),
+            params
+        );
+        assert!(decrypt_sensitive_params_with_key("{not json", "unused").is_err());
+    }
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+
+    #[test]
+    fn environment_parses_known_aliases_and_defaults_to_unspecified() {
+        assert_eq!(
+            DbEnvironment::Production,
+            DbEnvironment::from_param("production")
+        );
+        assert_eq!(DbEnvironment::Production, DbEnvironment::from_param(" PROD "));
+        assert_eq!(DbEnvironment::Staging, DbEnvironment::from_param("test"));
+        assert_eq!(DbEnvironment::Development, DbEnvironment::from_param("dev"));
+        assert_eq!(DbEnvironment::Unspecified, DbEnvironment::from_param(""));
+        assert_eq!(
+            DbEnvironment::Unspecified,
+            DbEnvironment::from_param("eu-west-1")
+        );
+    }
+
+    #[test]
+    fn environment_reads_the_extra_params_key_and_round_trips() {
+        let mut params = std::collections::HashMap::new();
+        params.insert(ENVIRONMENT_PARAM.to_string(), "production".to_string());
+
+        let environment = DbEnvironment::from_params(&params);
+        assert!(environment.is_production());
+        assert_eq!("production", environment.as_param());
+        assert_eq!("", DbEnvironment::Unspecified.as_param());
+    }
+
+    fn config_with_prompt(prompt: DbCredentialPrompt) -> DbConnectionConfig {
+        let mut params = std::collections::HashMap::new();
+        if !prompt.as_param().is_empty() {
+            params.insert(
+                PROMPT_CREDENTIALS_PARAM.to_string(),
+                prompt.as_param().to_string(),
+            );
+        }
+        DbConnectionConfig {
+            id: "1".to_string(),
+            database_type: DatabaseType::MySQL,
+            name: "local".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 3306,
+            username: "saved-user".to_string(),
+            password: "saved-password".to_string(),
+            credential_reference: None,
+            database: None,
+            service_name: None,
+            sid: None,
+            workspace_id: None,
+            proxy: None,
+            extra_params: params,
+        }
+    }
+
+    #[test]
+    fn credential_prompt_parses_known_values() {
+        assert_eq!(
+            DbCredentialPrompt::Password,
+            DbCredentialPrompt::from_param("password")
+        );
+        assert_eq!(
+            DbCredentialPrompt::UsernameAndPassword,
+            DbCredentialPrompt::from_param(" BOTH ")
+        );
+        assert_eq!(
+            DbCredentialPrompt::Never,
+            DbCredentialPrompt::from_param("something-else")
+        );
+        assert!(!DbCredentialPrompt::Never.prompts());
+        assert!(DbCredentialPrompt::Password.prompts_for_password());
+        assert!(!DbCredentialPrompt::Password.prompts_for_username());
+        assert!(DbCredentialPrompt::UsernameAndPassword.prompts_for_username());
+    }
+
+    #[test]
+    fn session_credentials_only_override_the_fields_being_prompted() {
+        // 只提示密码：用户名仍用连接里保存的。
+        let password_only = config_with_prompt(DbCredentialPrompt::Password)
+            .with_session_credentials(&DbSessionCredentials {
+                username: Some("typed-user".to_string()),
+                password: Some("typed-password".to_string()),
+            });
+        assert_eq!("saved-user", password_only.username);
+        assert_eq!("typed-password", password_only.password);
+
+        // 用户名 + 密码都提示：两个字段都用本次输入。
+        let both = config_with_prompt(DbCredentialPrompt::UsernameAndPassword)
+            .with_session_credentials(&DbSessionCredentials {
+                username: Some("typed-user".to_string()),
+                password: Some("typed-password".to_string()),
+            });
+        assert_eq!("typed-user", both.username);
+        assert_eq!("typed-password", both.password);
+
+        // 没开提示：本次输入一律忽略。
+        let never = config_with_prompt(DbCredentialPrompt::Never).with_session_credentials(
+            &DbSessionCredentials {
+                username: Some("typed-user".to_string()),
+                password: Some("typed-password".to_string()),
+            },
+        );
+        assert_eq!("saved-user", never.username);
+        assert_eq!("saved-password", never.password);
     }
 }

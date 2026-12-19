@@ -684,6 +684,9 @@ mod tests {
             },
             warnings: Vec::new(),
             sql_text: String::new(),
+            non_transactional: false,
+            requires_rebuild: false,
+            unsupported: false,
         };
         let index = build_statement_index(Some(&plan));
         let key = std::collections::HashMap::from([("id".to_string(), json!(1))]);

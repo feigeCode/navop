@@ -104,6 +104,7 @@ async fn export_via_driver(
         output,
         rows_exported: total_rows,
         elapsed_ms,
+        ..Default::default()
     })
 }
 

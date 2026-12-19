@@ -104,6 +104,25 @@ fn sync_write_moves_the_document_when_its_id_is_registered_elsewhere() -> Result
 }
 
 #[test]
+fn sync_write_preserves_plain_text_document_format() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let storage = NotesStorage::open(temp.path().join("notes"))?;
+
+    storage.sync_write_document(&NoteDocument {
+        document_id: uuid::Uuid::new_v4().to_string(),
+        relative_path: "纯文本.txt".to_string(),
+        modified_at: 0,
+        content: "plain text".to_string(),
+    })?;
+
+    let descriptor = storage.descriptor(Path::new("纯文本.txt"))?;
+    assert_eq!(DocumentFormat::Text, descriptor.format);
+    let (_, content) = storage.read_document(&descriptor.relative_path)?;
+    assert_eq!("plain text", content);
+    Ok(())
+}
+
+#[test]
 fn sync_delete_removes_the_document_by_identity() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let storage = NotesStorage::open(temp.path().join("notes"))?;
@@ -137,6 +156,25 @@ fn markdown_documents_use_stable_index_ids() -> Result<()> {
     let renamed = storage.rename_node(&created.relative_path, "Guide")?;
     let reopened = storage.descriptor(&renamed)?;
     assert_eq!(created.document_id, reopened.document_id);
+    Ok(())
+}
+
+#[test]
+fn reads_and_writes_documents_through_validated_storage_api() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let storage = NotesStorage::open(temp.path().join("notes"))?;
+    storage.create_notebook("Notes", "")?;
+    let document = storage.create_document(Path::new(""), "Runbook")?;
+
+    storage.write_document(&document.relative_path, "# Deploy\n")?;
+    let (descriptor, source) = storage.read_document(&document.relative_path)?;
+
+    assert_eq!(document.relative_path, descriptor.relative_path);
+    assert_eq!("# Deploy\n", source);
+    assert!(
+        storage.read_document(Path::new("../outside.md")).is_err(),
+        "MCP note reads must keep the existing notes-root boundary"
+    );
     Ok(())
 }
 

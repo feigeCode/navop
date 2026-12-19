@@ -70,7 +70,6 @@ impl Render for ResizeHandleTestHost {
                         &columns,
                         col_ix,
                         cx,
-                        |this: &Self, col_ix| this.columns.get(col_ix).map(|it| it.width),
                         |this: &mut Self, col_ix, width| {
                             resize_table_column(&mut this.columns, col_ix, width);
                         },
@@ -125,17 +124,20 @@ fn handle(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> 
         .unwrap_or_else(|| panic!("{selector} 应当被渲染出来"))
 }
 
+/// 拖动起步前先走的一小段：gpui 的拖动要等指针离开按下点超过 2px 才真正开始，
+/// 起步那一帧只记录基准、不改列宽。真实鼠标也是这么一格格来的。
+const DRAG_START_STEP: f32 = 3.;
+
 /// 从 `start` 按下、向右拖 `distance` 后再松手。
 fn drag_from(cx: &mut VisualTestContext, start: Point<Pixels>, distance: f32) {
     let end = point(start.x + px(distance), start.y);
     cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
-    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
-    // 多走一格再松手，确保拖动本身真正起步（起步阈值 2px）。
     cx.simulate_mouse_move(
-        point(end.x + px(1.), end.y),
+        point(start.x + px(DRAG_START_STEP), start.y),
         MouseButton::Left,
         Modifiers::default(),
     );
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
     cx.run_until_parked();
 }
@@ -228,5 +230,88 @@ fn a_click_on_the_divider_keeps_the_column_width(cx: &mut TestAppContext) {
         px(COLUMN_WIDTH),
         column_width(&mut cx, &host, 0),
         "点一下分隔条不应改列宽"
+    );
+}
+
+/// issue #645：拖动列宽必须跟着指针走，不能来回抽动。
+///
+/// 同一条列边界的左右两半抓取区都会收到 `on_drag_move`，旧的实现拿「当前列宽 + 指针与
+/// 抓取区中心的距离」逐帧累加：一帧里两半各加一次，而且抓取区中心是上一帧的位置，于是
+/// 列宽在「比指针宽」和「比指针窄」之间反复横跳，肉眼看就是剧烈抖动。
+#[gpui::test]
+fn dragging_the_divider_follows_the_pointer_without_oscillating(cx: &mut TestAppContext) {
+    let (mut cx, host) = open_resize_handle_host(cx);
+
+    let trailing = handle(&mut cx, TRAILING_HANDLE);
+    let start = point(trailing.right() - px(1.), trailing.center().y);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+
+    // 一格格挪指针，模拟真实鼠标；每挪一格格画一帧。
+    let steps = 30;
+    let step_px = 1.5;
+    let mut widths = Vec::with_capacity(steps);
+    for step in 1..=steps {
+        let x = start.x + px(step_px * step as f32);
+        cx.simulate_mouse_move(point(x, start.y), MouseButton::Left, Modifiers::default());
+        widths.push(f32::from(column_width(&mut cx, &host, 0)));
+    }
+    cx.simulate_mouse_up(
+        point(start.x + px(step_px * steps as f32), start.y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+
+    for (step, pair) in widths.windows(2).enumerate() {
+        assert!(
+            pair[1] >= pair[0],
+            "列宽必须随指针单向变宽，第 {} 步却缩回去了（抖动）：{widths:?}",
+            step + 2
+        );
+    }
+
+    // 起步会吞掉最初的 2px 阈值，之后列宽应当 1:1 跟随指针，绝不会跑到指针前面。
+    let final_pointer_dx = step_px * steps as f32;
+    let max_width = f32::from(px(COLUMN_WIDTH + final_pointer_dx));
+    assert!(
+        widths[widths.len() - 1] <= max_width,
+        "列宽不该超过指针走过的距离（说明被叠加了两次）：{widths:?}"
+    );
+    assert!(
+        widths[widths.len() - 1] >= max_width - 3.,
+        "列宽应当紧跟指针，缺口不该超过一个拖动阈值：{widths:?}"
+    );
+}
+
+/// issue #645：一次大跨度移动也只按指针位移改一次列宽，不能被左右两半各算一遍。
+#[gpui::test]
+fn one_large_pointer_step_resizes_the_column_once(cx: &mut TestAppContext) {
+    let (mut cx, host) = open_resize_handle_host(cx);
+
+    let trailing = handle(&mut cx, TRAILING_HANDLE);
+    let start = point(trailing.right() - px(1.), trailing.center().y);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+
+    // 起步：只记基准，不动列宽。
+    cx.simulate_mouse_move(
+        point(start.x + px(3.), start.y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    assert_eq!(
+        px(COLUMN_WIDTH),
+        column_width(&mut cx, &host, 0),
+        "起步那一帧不该改列宽"
+    );
+
+    // 再一次挪 40px：列宽就该 +40，而不是左右两半各加一次变成 +80。
+    cx.simulate_mouse_move(
+        point(start.x + px(43.), start.y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    let width = f32::from(column_width(&mut cx, &host, 0));
+    assert!(
+        (width - (COLUMN_WIDTH + 40.)).abs() <= 1.,
+        "一次 40px 的移动应当只加 40px，实际 {width}"
     );
 }

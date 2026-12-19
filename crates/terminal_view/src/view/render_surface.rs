@@ -46,6 +46,9 @@ impl TerminalView {
             .flex_col()
             .overflow_hidden()
             .child(self.render_terminal_core(state, cx))
+            .when(self.search_open, |this| {
+                this.child(self.render_terminal_search_bar(cx))
+            })
             .when(show_scrollbar, |this| {
                 this.child(self.render_terminal_scrollbar())
             })
@@ -92,6 +95,7 @@ impl TerminalView {
             .key_context(TERMINAL_CONTEXT)
             .on_action(cx.listener(Self::send_tab))
             .on_action(cx.listener(Self::send_shift_tab))
+            .on_action(cx.listener(Self::send_ctrl_b))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::select_all))
@@ -111,7 +115,7 @@ impl TerminalView {
             .flex_1()
             .relative()
             .overflow_hidden()
-            .on_scroll_wheel(cx.listener(Self::handle_scroll))
+            .on_scroll(cx.listener(Self::handle_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(
                 MouseButton::Middle,
@@ -160,13 +164,14 @@ impl TerminalView {
         let view = cx.entity().clone();
         let bounds_view = cx.entity().downgrade();
         let sidebar = self.sidebar.clone();
+        // 背景由 render_tool_dock 的根容器统一绘制一次：这里再铺一层同色底会让
+        // 半透明背景在多图层叠后接近不透明（窗口透明度失效），见 render_layout.rs。
         let terminal_surface = div()
             .absolute()
             .left(px(12.0))
             .right(px(12.0))
             .top(px(12.0))
             .bottom(px(12.0))
-            .bg(self.current_theme.background)
             .overflow_hidden()
             .on_prepaint(move |bounds, window, cx| {
                 let viewport_bounds =
@@ -183,6 +188,9 @@ impl TerminalView {
             })
             .child(self.render_terminal(state.font_family.clone(), cx))
             .when_some(self.render_history_prompt_overlay(cx), |this, overlay| {
+                this.child(overlay)
+            })
+            .when_some(self.render_keychain_prompt_overlay(cx), |this, overlay| {
                 this.child(overlay)
             });
         if state.right_click_paste {

@@ -339,6 +339,8 @@ pub struct PopupWindowOptions {
     pub fullscreen: bool,
     pub hide_titlebar_when_fullscreen: bool,
     pub fullscreen_hint: Option<SharedString>,
+    /// 是否以置顶悬浮窗口显示（点击主窗口其他区域时不被盖到后面）。
+    pub always_on_top: bool,
 }
 
 impl Default for PopupWindowOptions {
@@ -352,6 +354,7 @@ impl Default for PopupWindowOptions {
             fullscreen: false,
             hide_titlebar_when_fullscreen: false,
             fullscreen_hint: None,
+            always_on_top: false,
         }
     }
 }
@@ -402,6 +405,11 @@ impl PopupWindowOptions {
 
     pub fn fullscreen_hint(mut self, hint: impl Into<SharedString>) -> Self {
         self.fullscreen_hint = Some(hint.into());
+        self
+    }
+
+    pub fn always_on_top(mut self, always_on_top: bool) -> Self {
+        self.always_on_top = always_on_top;
         self
     }
 }
@@ -636,7 +644,11 @@ fn open_popup_window_inner(
                 height: px(options.min_height),
             }),
             display_id: parent_display_id,
-            kind: WindowKind::Normal,
+            kind: if options.always_on_top {
+                WindowKind::Floating
+            } else {
+                WindowKind::Normal
+            },
             window_background: gpui::WindowBackgroundAppearance::Transparent,
             #[cfg(target_os = "linux")]
             window_decorations: Some(gpui::WindowDecorations::Client),
@@ -699,7 +711,7 @@ pub(crate) struct PopupWindowContent {
 }
 
 impl PopupWindowContent {
-    fn new(view: AnyView, title: String, hide_titlebar_when_fullscreen: bool) -> Self {
+    pub(crate) fn new(view: AnyView, title: String, hide_titlebar_when_fullscreen: bool) -> Self {
         crate::popup_lifecycle::record_session_opened();
         Self {
             view: Some(view),
@@ -765,14 +777,26 @@ impl Render for PopupWindowContent {
                         cx.notify();
                     }))
             })
-            .justify_center()
             .size_full()
             .bg(cx.theme().background)
-            .opacity(crate::settings::AppSettings::global(cx).window_opacity)
             .when(!auto_hide_titlebar, |this| {
                 this.child(render_popup_titlebar(self.title.clone()))
             })
-            .children(self.view.clone())
+            // 标题栏优先级高于业务内容：业务视图只使用标题栏下方的剩余高度。
+            // 业务视图普遍用 `size_full()` 占满整窗；若把它直接作为这个 v_flex 的子项，
+            // 标题栏 34px + 整窗高度会超出窗口，而 `justify_center` 会把超出的部分
+            // 平均挤到上下两侧，导致标题栏向上溢出被裁（Windows 自绘的最小化/最大化/
+            // 关闭按钮全在这 34px 内，表现为按钮显示不全）。
+            // 用 `flex_1 + min_h_0` 承接后，视图在剩余空间内布局，超出部分由弹窗
+            // 边界裁剪，永远不会顶掉标题栏。
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .children(self.view.clone()),
+            )
             .children(sheet_layer)
             .children(dialog_layer)
             .children(notification_layer)
@@ -913,6 +937,22 @@ mod reuse_contract_tests {
             after_save.contains("push_notification"),
             "close_window_after_save must tell the user when the window could not be closed"
         );
+    }
+
+    #[test]
+    fn popup_transparency_does_not_fade_its_content() {
+        let render = body(POPUP_SOURCE, "impl Render for PopupWindowContent");
+        let whole_tree_opacity = [
+            ".opacity(crate::settings::AppSettings::global(cx).",
+            "window_opacity)",
+        ]
+        .concat();
+
+        assert!(
+            !render.contains(&whole_tree_opacity),
+            "window opacity must only affect the background; applying it to the popup root also fades text and controls"
+        );
+        assert!(render.contains(".bg(cx.theme().background)"));
     }
 
     /// 重新显示时用**本次调用**的 factory 重建 view（经由 `replace_session`）。

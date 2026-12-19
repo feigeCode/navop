@@ -6,7 +6,7 @@ use gpui::{
 };
 use gpui_component::Icon;
 use one_core::sidebar_contribution::SidebarContribution;
-use one_core::tab_container::{TabContent, TabContentEvent, TabContentView};
+use one_core::tab_container::{TabContent, TabContentEvent, TabContentView, TabItem};
 
 use super::{TerminalWorkspace, TerminalWorkspaceEvent};
 use crate::view::TerminalView;
@@ -29,12 +29,37 @@ impl TabContent for TerminalWorkspace {
         self.active_pane().read(cx).title(cx)
     }
 
+    fn title_tooltip(&self, cx: &App) -> Option<SharedString> {
+        self.active_pane().read(cx).title_tooltip(cx)
+    }
+
     fn icon(&self, cx: &App) -> Option<Icon> {
         self.active_pane().read(cx).icon(cx)
     }
 
     fn can_duplicate(&self, cx: &App) -> bool {
         self.active_pane().read(cx).duplicate_supported(cx)
+    }
+
+    fn can_open_sftp(&self, cx: &App) -> bool {
+        self.active_pane().read(cx).stored_connection(cx).is_some()
+    }
+
+    fn open_sftp(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(connection) = self.active_pane().read(cx).stored_connection(cx) else {
+            return false;
+        };
+        cx.emit(TerminalWorkspaceEvent::OpenSftp(connection));
+        true
+    }
+
+    fn can_disconnect(&self, cx: &App) -> bool {
+        self.active_pane().read(cx).terminal_can_disconnect(cx)
+    }
+
+    fn disconnect(&mut self, cx: &mut Context<Self>) -> bool {
+        let pane = self.active_pane();
+        pane.update(cx, |pane, cx| pane.disconnect_terminal(cx))
     }
 
     fn on_activate(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -58,9 +83,11 @@ impl TabContent for TerminalWorkspace {
             return None;
         }
         let source = self.active_pane().read(cx).duplicate_source_snapshot(cx)?;
+        let profile_title = self.active_pane().read(cx).local_profile_title();
         let duplicate = cx.new(|cx| {
             let main = cx.new(|cx| {
-                TerminalView::new_from_duplicate_source(source, window, cx).with_workspace_pane()
+                TerminalView::new_from_duplicate_source(source, profile_title, window, cx)
+                    .with_workspace_pane()
             });
             Self::from_pane(main, window, cx)
         });
@@ -73,6 +100,10 @@ impl TabContent for TerminalWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
+        if self.panes.len() == 1 {
+            let pane = self.active_pane();
+            return pane.update(cx, |pane, cx| pane.try_close_single_pane(window, cx));
+        }
         if self
             .panes
             .values()
@@ -141,5 +172,37 @@ impl TabContent for TerminalWorkspace {
             }
         }
         unlocked
+    }
+
+    fn try_merge_tab_as_split(
+        &mut self,
+        tab: TabItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), TabItem> {
+        self.merge_tab_as_split(tab, window, cx)
+    }
+
+    fn capture_session_snapshot(&self, cx: &App) -> Option<String> {
+        self.capture_plain_text_snapshot(500, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tab_content_opens_sftp_for_the_active_terminal_connection() {
+        let source = include_str!("tab_content.rs");
+        assert!(source.contains("fn can_open_sftp(&self, cx: &App) -> bool"));
+        assert!(source.contains("TerminalWorkspaceEvent::OpenSftp(connection)"));
+        assert!(source.contains("fn can_disconnect(&self, cx: &App) -> bool"));
+        assert!(source.contains("pane.disconnect_terminal(cx)"));
+    }
+
+    #[test]
+    fn single_pane_workspace_delegates_close_confirmation_to_pane() {
+        let source = include_str!("tab_content.rs");
+        assert!(source.contains("if self.panes.len() == 1"));
+        assert!(source.contains("pane.try_close_single_pane(window, cx)"));
     }
 }

@@ -132,6 +132,26 @@ pub struct TableDiff {
     pub table_options_changed: bool,
 }
 
+/// 目标端的一条外键关系：`table` 通过 `constraint` 引用 `ref_table`。
+///
+/// 结构同步用它在删表前先移除入向外键、说明依赖关系并检测循环依赖，
+/// 从而不必靠 `CASCADE` 隐式解决顺序问题。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaForeignKeyEdge {
+    pub table: String,
+    pub constraint: String,
+    pub ref_table: String,
+}
+
+/// 结构比较中被跳过的表级对象。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaCompareSkippedTable {
+    pub side: CompareSchemaSide,
+    pub table: String,
+    /// 跳过原因，直接展示给用户。
+    pub reason: String,
+}
+
 /// 结构比较结果
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SchemaCompareResult {
@@ -148,6 +168,13 @@ pub struct SchemaCompareResult {
     /// 单表元数据读取失败。存在失败时，差异结果仅供查看，不能安全生成同步 SQL。
     #[serde(default)]
     pub table_failures: Vec<SchemaCompareTableFailure>,
+    /// 结构比较时跳过的外部表（按侧记录）。外部表只做只读展示：没有普通表
+    /// 结构，不能生成可执行的同步 DDL，也不计入结构差异。
+    #[serde(default)]
+    pub skipped_foreign_tables: Vec<SchemaCompareSkippedTable>,
+    /// 目标端全部外键关系（含没有差异的表），供同步计划排序和依赖说明。
+    #[serde(default)]
+    pub target_foreign_key_edges: Vec<SchemaForeignKeyEdge>,
     #[serde(default)]
     pub added_count: usize,
     #[serde(default)]

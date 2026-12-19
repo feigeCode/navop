@@ -1,4 +1,6 @@
 use super::*;
+use crate::quick_command_parameters::prompt_for_quick_command_parameters;
+use crate::view::command_bar::quick_render::reconciled_quick_group_filter;
 use crate::view::command_bar_model::{
     SelectionDirection, bounded_selection, quick_command_executes_on_click, selected_quick_command,
 };
@@ -46,13 +48,14 @@ impl TerminalCommandBar {
             return;
         }
         self.load_quick_commands(cx);
+        self.refresh_quick_command_panel(cx);
         self.quick_commands_open = true;
-        self.recording_controls_open = false;
         self.suggestions.clear();
         self.selected_suggestion = None;
         self.clear_inline_completion(cx);
         self.selected_quick_command = None;
-        self.quick_group_filter = QuickGroupFilter::All;
+        self.quick_group_filter =
+            reconciled_quick_group_filter(&self.quick_group_filter, &self.quick_group_summaries());
         self.quick_group_scroll_handle = ScrollHandle::new();
         self.quick_scroll_handle = VirtualListScrollHandle::new();
         self.quick_search_state.update(cx, |state, cx| {
@@ -66,6 +69,29 @@ impl TerminalCommandBar {
     }
 
     pub(super) fn choose_command(
+        &mut self,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let command_bar = cx.entity();
+        if prompt_for_quick_command_parameters(
+            &command,
+            self.colors.muted_foreground,
+            window,
+            cx,
+            move |command, window, cx| {
+                command_bar.update(cx, |command_bar, cx| {
+                    command_bar.commit_chosen_command(command, window, cx)
+                });
+            },
+        ) {
+            return;
+        }
+        self.commit_chosen_command(command, window, cx);
+    }
+
+    pub(super) fn commit_chosen_command(
         &mut self,
         command: String,
         window: &mut Window,
@@ -96,6 +122,19 @@ impl TerminalCommandBar {
         self.selected_quick_command = None;
         self.quick_scroll_handle = VirtualListScrollHandle::new();
         cx.notify();
+    }
+
+    /// 不改动焦点，仅收起弹层：用户转去输入命令时让位。
+    pub(super) fn hide_quick_commands(&mut self) {
+        self.quick_commands_open = false;
+        self.selected_quick_command = None;
+    }
+
+    /// 数据变更后弹层保持打开，但选中项索引已失效，当前分组也可能已被改名或删除。
+    pub(in crate::view) fn settle_quick_commands_after_change(&mut self) {
+        self.selected_quick_command = None;
+        self.quick_group_filter =
+            reconciled_quick_group_filter(&self.quick_group_filter, &self.quick_group_summaries());
     }
 
     pub(super) fn handle_quick_key_down(
@@ -161,8 +200,7 @@ impl TerminalCommandBar {
     }
 
     pub(super) fn close_quick_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.quick_commands_open = false;
-        self.selected_quick_command = None;
+        self.hide_quick_commands();
         if self.collapsed {
             cx.emit(TerminalCommandBarEvent::FocusTerminal);
             cx.notify();

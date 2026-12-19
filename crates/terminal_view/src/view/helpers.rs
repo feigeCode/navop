@@ -2,7 +2,7 @@ use super::*;
 use alacritty_terminal::sync::FairMutex;
 
 pub(super) const REMOTE_CLIPBOARD_IMAGE_DIR: &str = "/tmp";
-pub(super) const REMOTE_CLIPBOARD_IMAGE_PREFIX: &str = "onetcli-paste";
+pub(super) const REMOTE_CLIPBOARD_IMAGE_PREFIX: &str = "navop-paste";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct WrappedLineSegment {
@@ -103,20 +103,24 @@ pub(super) fn normalize_paste_line_endings(text: &str) -> Cow<'_, str> {
 }
 
 pub(super) fn terminal_paste_bytes(text: &str, mode: TermMode) -> Vec<u8> {
+    // 安全检查及预览保留规范化的 LF，仅在写入 PTY 时转换成终端回车字节。
+    // 旧版 ClickHouse/replxx 只把 bracketed paste 中的 CR 转为 SQL 换行；
+    // LF 可能作为控制字符进入查询并引发乱码（issue #683）。
     let text = normalize_paste_line_endings(text);
-    if mode.contains(TermMode::BRACKETED_PASTE) {
-        format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")).into_bytes()
+    let text = if mode.contains(TermMode::BRACKETED_PASTE) {
+        text.replace('\x1b', "")
     } else {
-        // 非 bracketed 程序按字面解释控制字符，粘贴路径过滤掉它们。
-        let text = strip_dangerous_control_chars(text.as_ref());
-        match text {
-            Cow::Borrowed(text) => text.as_bytes().to_vec(),
-            Cow::Owned(text) => text.into_bytes(),
-        }
+        strip_dangerous_control_chars(text.as_ref()).into_owned()
+    };
+    let text = text.replace('\n', "\r");
+    if mode.contains(TermMode::BRACKETED_PASTE) {
+        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+    } else {
+        text.into_bytes()
     }
 }
 
-/// 粘贴等一次性输入决策用的实时终端模式。
+/// 粘贴、鼠标上报等输入事件决策用的实时终端模式。
 ///
 /// 渲染帧缓存的 `terminal_frame_snapshot.mode` 在解析线程持锁时会保留旧值
 /// （见 `terminal_render.rs` 的 with_terminal_if_ready 注释），而 bash 5.1+
@@ -174,6 +178,33 @@ pub(super) fn clipboard_image_from_item(item: &ClipboardItem) -> Option<Image> {
             .find_map(|path| image_from_local_path(path)),
         ClipboardEntry::String(_) => None,
     })
+}
+
+/// 本地粘贴图片时的临时目录名（相对系统临时目录）。
+pub(super) const LOCAL_PASTE_IMAGE_DIR: &str = "navop-pasted-images";
+
+/// 本地粘贴图片的落盘路径：`<temp>/navop-pasted-images/image-<timestamp>.<ext>`。
+pub(super) fn local_clipboard_image_path(
+    directory: &std::path::Path,
+    format: ImageFormat,
+    timestamp_millis: u128,
+) -> std::path::PathBuf {
+    directory.join(format!(
+        "image-{timestamp_millis}.{}",
+        image_format_extension(format)
+    ))
+}
+
+/// 剪贴板里是图片、但设置里关掉了「图片上传到远端」：SSH 终端要给出提示，
+/// 而不是像以前那样静默丢弃（#529）。
+pub(super) fn clipboard_image_upload_is_disabled(
+    paste_image_upload_enabled: bool,
+    connection_kind: TerminalConnectionKind,
+    has_clipboard_image: bool,
+) -> bool {
+    has_clipboard_image
+        && !paste_image_upload_enabled
+        && connection_kind == TerminalConnectionKind::Ssh
 }
 
 pub(super) fn should_upload_clipboard_image_to_remote_cli(

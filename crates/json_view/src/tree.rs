@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::h_flex;
 
@@ -20,6 +21,8 @@ pub(crate) struct FlatRow {
     pub depth: usize,
     pub path: NodePath,
     pub kind: RowKind,
+    pub is_match: bool,
+    pub is_current_match: bool,
 }
 
 #[derive(Clone)]
@@ -71,6 +74,63 @@ pub(crate) fn flatten(
     path: &mut Vec<u32>,
     out: &mut Vec<FlatRow>,
 ) {
+    flatten_impl(value, key, depth, is_last, expanded, path, out, None);
+}
+
+#[derive(Clone, Copy)]
+struct FlattenFilter<'a> {
+    visible: &'a HashSet<NodePath>,
+    auto_expand: &'a HashSet<NodePath>,
+    collapsed: &'a HashSet<NodePath>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flatten_filtered(
+    value: &serde_json::Value,
+    expanded: &HashSet<NodePath>,
+    visible: &HashSet<NodePath>,
+    auto_expand: &HashSet<NodePath>,
+    collapsed: &HashSet<NodePath>,
+    out: &mut Vec<FlatRow>,
+) {
+    flatten_impl(
+        value,
+        "",
+        0,
+        true,
+        expanded,
+        &mut Vec::new(),
+        out,
+        Some(FlattenFilter {
+            visible,
+            auto_expand,
+            collapsed,
+        }),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flatten_impl(
+    value: &serde_json::Value,
+    key: &str,
+    depth: usize,
+    is_last: bool,
+    expanded: &HashSet<NodePath>,
+    path: &mut Vec<u32>,
+    out: &mut Vec<FlatRow>,
+    filter: Option<FlattenFilter<'_>>,
+) {
+    if filter.is_some_and(|filter| !filter.visible.contains(path)) {
+        return;
+    }
+    let is_expanded = |path: &NodePath| {
+        if let Some(filter) = filter {
+            !filter.collapsed.contains(path)
+                && (expanded.contains(path) || filter.auto_expand.contains(path))
+        } else {
+            depth == 0 || expanded.contains(path)
+        }
+    };
     let key_prefix = if key.is_empty() {
         String::new()
     } else {
@@ -79,10 +139,12 @@ pub(crate) fn flatten(
 
     match value {
         serde_json::Value::Object(map) => {
-            let is_expanded = depth == 0 || expanded.contains(path);
+            let is_expanded = is_expanded(path);
             out.push(FlatRow {
                 depth,
                 path: path.clone(),
+                is_match: false,
+                is_current_match: false,
                 kind: RowKind::Object {
                     key: key_prefix.clone(),
                     count: map.len(),
@@ -91,30 +153,43 @@ pub(crate) fn flatten(
             });
             if is_expanded {
                 let count = map.len();
+                let has_visible_children = filter.is_none_or(|filter| {
+                    (0..count).any(|i| {
+                        let mut child = path.clone();
+                        child.push(i as u32);
+                        filter.visible.contains(&child)
+                    })
+                });
                 for (i, (k, v)) in map.iter().enumerate() {
                     path.push(i as u32);
-                    flatten(v, k, depth + 1, i + 1 == count, expanded, path, out);
+                    flatten_impl(v, k, depth + 1, i + 1 == count, expanded, path, out, filter);
                     path.pop();
                 }
-                out.push(FlatRow {
-                    depth,
-                    path: {
-                        let mut p = path.clone();
-                        p.push(u32::MAX);
-                        p
-                    },
-                    kind: RowKind::Close {
-                        bracket: '}',
-                        needs_comma: !is_last,
-                    },
-                });
+                if has_visible_children {
+                    out.push(FlatRow {
+                        depth,
+                        path: {
+                            let mut p = path.clone();
+                            p.push(u32::MAX);
+                            p
+                        },
+                        is_match: false,
+                        is_current_match: false,
+                        kind: RowKind::Close {
+                            bracket: '}',
+                            needs_comma: !is_last,
+                        },
+                    });
+                }
             }
         }
         serde_json::Value::Array(arr) => {
-            let is_expanded = depth == 0 || expanded.contains(path);
+            let is_expanded = is_expanded(path);
             out.push(FlatRow {
                 depth,
                 path: path.clone(),
+                is_match: false,
+                is_current_match: false,
                 kind: RowKind::Array {
                     key: key_prefix.clone(),
                     count: arr.len(),
@@ -123,28 +198,50 @@ pub(crate) fn flatten(
             });
             if is_expanded {
                 let count = arr.len();
+                let has_visible_children = filter.is_none_or(|filter| {
+                    (0..count).any(|i| {
+                        let mut child = path.clone();
+                        child.push(i as u32);
+                        filter.visible.contains(&child)
+                    })
+                });
                 for (i, v) in arr.iter().enumerate() {
                     path.push(i as u32);
-                    flatten(v, "", depth + 1, i + 1 == count, expanded, path, out);
+                    flatten_impl(
+                        v,
+                        "",
+                        depth + 1,
+                        i + 1 == count,
+                        expanded,
+                        path,
+                        out,
+                        filter,
+                    );
                     path.pop();
                 }
-                out.push(FlatRow {
-                    depth,
-                    path: {
-                        let mut p = path.clone();
-                        p.push(u32::MAX);
-                        p
-                    },
-                    kind: RowKind::Close {
-                        bracket: ']',
-                        needs_comma: !is_last,
-                    },
-                });
+                if has_visible_children {
+                    out.push(FlatRow {
+                        depth,
+                        path: {
+                            let mut p = path.clone();
+                            p.push(u32::MAX);
+                            p
+                        },
+                        is_match: false,
+                        is_current_match: false,
+                        kind: RowKind::Close {
+                            bracket: ']',
+                            needs_comma: !is_last,
+                        },
+                    });
+                }
             }
         }
         serde_json::Value::String(s) => out.push(FlatRow {
             depth,
             path: path.clone(),
+            is_match: false,
+            is_current_match: false,
             kind: RowKind::Primitive {
                 key: key_prefix,
                 value: serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")),
@@ -156,6 +253,8 @@ pub(crate) fn flatten(
         serde_json::Value::Number(n) => out.push(FlatRow {
             depth,
             path: path.clone(),
+            is_match: false,
+            is_current_match: false,
             kind: RowKind::Primitive {
                 key: key_prefix,
                 value: n.to_string(),
@@ -167,6 +266,8 @@ pub(crate) fn flatten(
         serde_json::Value::Bool(b) => out.push(FlatRow {
             depth,
             path: path.clone(),
+            is_match: false,
+            is_current_match: false,
             kind: RowKind::Primitive {
                 key: key_prefix,
                 value: b.to_string(),
@@ -178,6 +279,8 @@ pub(crate) fn flatten(
         serde_json::Value::Null => out.push(FlatRow {
             depth,
             path: path.clone(),
+            is_match: false,
+            is_current_match: false,
             kind: RowKind::Primitive {
                 key: key_prefix,
                 value: "null".to_string(),
@@ -287,7 +390,9 @@ pub(crate) fn render_flat_row(
         .pl(px(indent_width) * row.depth)
         .w_full()
         .font_family(mono_font.clone())
-        .text_sm();
+        .text_sm()
+        .when(row.is_match, |row| row.bg(info.opacity(0.07)))
+        .when(row.is_current_match, |row| row.bg(info.opacity(0.18)));
 
     match &row.kind {
         RowKind::Object {
@@ -442,7 +547,10 @@ fn row_open(
 
 #[cfg(test)]
 mod tests {
-    use super::{COLLAPSE_THRESHOLD, collect_all_paths, flatten, seed_default_expanded, simplify};
+    use super::{
+        COLLAPSE_THRESHOLD, RowKind, collect_all_paths, flatten, flatten_filtered,
+        seed_default_expanded, simplify,
+    };
     use serde_json::json;
     use std::collections::HashSet;
 
@@ -474,6 +582,54 @@ mod tests {
         let mut paths = HashSet::new();
         collect_all_paths(&v, &mut Vec::new(), &mut paths);
         assert_eq!(paths.len(), 3);
+    }
+
+    #[test]
+    fn filtered_flatten_is_prunable_and_explicit_collapse_wins() {
+        let value = json!({"outer": {"match": 1, "hidden": 2}, "other": 3});
+        let visible = HashSet::from([vec![], vec![0], vec![0, 0]]);
+        let auto_expand = HashSet::from([vec![], vec![0]]);
+        let expanded = HashSet::new();
+        let collapsed = HashSet::new();
+        let mut rows = Vec::new();
+        flatten_filtered(
+            &value,
+            &expanded,
+            &visible,
+            &auto_expand,
+            &collapsed,
+            &mut rows,
+        );
+        assert_eq!(
+            rows.iter().map(|row| &row.path).collect::<Vec<_>>(),
+            vec![
+                &vec![],
+                &vec![0],
+                &vec![0, 0],
+                &vec![0, u32::MAX],
+                &vec![u32::MAX]
+            ]
+        );
+        assert!(rows.iter().all(|row| row.path.first() != Some(&1)));
+
+        let collapsed = HashSet::from([vec![0]]);
+        let mut rows = Vec::new();
+        flatten_filtered(
+            &value,
+            &expanded,
+            &visible,
+            &auto_expand,
+            &collapsed,
+            &mut rows,
+        );
+        assert!(matches!(
+            rows[1].kind,
+            RowKind::Object {
+                expanded: false,
+                ..
+            }
+        ));
+        assert!(!rows.iter().any(|row| row.path == vec![0, 0]));
     }
 
     #[test]

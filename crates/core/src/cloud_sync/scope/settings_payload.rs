@@ -88,6 +88,8 @@ impl SettingsGroup {
                 "custom_fonts",
                 "auto_update",
                 "startup_default_page",
+                "app_layout",
+                "connection_management_view",
                 "home_connection_layout",
                 "connection_sort_order",
                 "connection_sidebar_expanded",
@@ -404,6 +406,8 @@ mod tests {
         let settings = AppSettings::default();
         let payload = extract_payload(general(), &settings).expect("extract");
         assert!(payload.get("font_size").is_some());
+        assert!(payload.get("app_layout").is_some());
+        assert!(payload.get("connection_management_view").is_some());
         // 同步配置自身绝不能出现在载荷里（R7 / Q9）
         assert!(payload.get("sync_scope").is_none());
         assert!(payload.get("sync_provider").is_none());

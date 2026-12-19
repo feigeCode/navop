@@ -1450,11 +1450,9 @@ impl Element for TerminalElementImpl {
         }
         let render_started = self.performance_metrics.as_ref().map(|_| Instant::now());
 
-        // 背景覆盖整个 content_mask 可见区域，而非仅 terminal_bounds
-        // terminal_bounds 基于缓存尺寸 (num_cols * cell_width, num_lines * cell_height)，
-        // 在 resize 过渡期间或交互式程序重绘时可能小于实际可见区域，
-        // 导致边缘区域残留上一帧的文字。使用 content_mask 可确保全部区域被清除。
-        window.paint_quad(fill(content_mask, self.custom_background));
+        // 这里不铺整块底色：终端背景已由 TerminalView 根容器绘制一次，
+        // 每帧渲染器都会以透明清屏，cell 之外的区域由父级背景透出即可。
+        // 再叠加同色半透明底会让窗口透明度被多次 alpha 合成稀释。
 
         let first_visible = ((intersection.origin.y - tb.origin.y) / tb.cell_height)
             .floor()

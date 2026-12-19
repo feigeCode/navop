@@ -3,6 +3,9 @@ use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 
+use super::import_execution::{
+    CANCELLED_MESSAGE, execute_truncate, import_without_rows, preflight_truncate,
+};
 use super::xml_codec::{ImportedRow, ImportedValue, parse_rows};
 use super::{format_import_table_reference, load_import_columns};
 use crate::DatabasePlugin;
@@ -43,21 +46,43 @@ pub(super) async fn import_xml(request: XmlImportRequest<'_>) -> Result<ImportRe
         table_columns: &columns,
     };
     let (mut statements, errors) = build_insert_statements(&context, rows);
+    let has_data = !statements.is_empty();
     if statements.is_empty() && errors.is_empty() {
-        return Ok(finished_import(&request, start, 0, Vec::new()));
+        let table_ref = format_import_table_reference(request.plugin, request.config, table);
+        return import_without_rows(
+            request.plugin,
+            request.connection,
+            request.config,
+            &table_ref,
+            start.elapsed().as_millis(),
+        )
+        .await;
     }
     if request.config.use_transaction && !errors.is_empty() {
-        return Ok(finished_import(&request, start, 0, errors));
+        return Ok(finished_import(&request, start, 0, errors, false));
     }
-    let truncate_inserted = prepend_truncate(&request, table, &mut statements);
+    let allow_truncate = preflight_truncate(request.plugin, request.config, has_data)?;
+    let truncate_inserted = prepend_truncate(&request, table, &mut statements, allow_truncate);
     send_statement_progress(&request, statements.len());
-    let (mut rows_imported, mut all_errors) =
+    let (mut rows_imported, mut all_errors, truncate_ok) =
         execute_statements(&request, statements, truncate_inserted).await;
     all_errors.splice(0..0, errors);
     if request.config.use_transaction && !all_errors.is_empty() {
         rows_imported = 0;
     }
-    Ok(finished_import(&request, start, rows_imported, all_errors))
+    let truncated = truncate_inserted
+        && if request.config.use_transaction {
+            all_errors.is_empty()
+        } else {
+            truncate_ok
+        };
+    Ok(finished_import(
+        &request,
+        start,
+        rows_imported,
+        all_errors,
+        truncated,
+    ))
 }
 
 fn sanitize_legacy_tag_name(name: &str) -> String {
@@ -184,8 +209,9 @@ fn prepend_truncate(
     request: &XmlImportRequest<'_>,
     table: &str,
     statements: &mut Vec<String>,
+    allowed: bool,
 ) -> bool {
-    let enabled = request.config.truncate_before_import && !statements.is_empty();
+    let enabled = allowed && !statements.is_empty();
     if enabled {
         let table_ref = format_import_table_reference(request.plugin, request.config, table);
         statements.insert(0, format!("TRUNCATE TABLE {table_ref}"));
@@ -208,25 +234,53 @@ fn send_statement_progress(request: &XmlImportRequest<'_>, total: usize) {
 
 async fn execute_statements(
     request: &XmlImportRequest<'_>,
-    statements: Vec<String>,
+    mut statements: Vec<String>,
     skip_first_result: bool,
-) -> (u64, Vec<String>) {
+) -> (u64, Vec<String>, bool) {
+    let mut skip_first = skip_first_result;
+    let mut truncate_ok = false;
+    // 非事务模式下，清表失败后不能再继续插入，否则会在未清空的表上追加数据。
+    if skip_first && !request.config.use_transaction {
+        let truncate_sql = statements.remove(0);
+        match execute_truncate(
+            request.plugin,
+            request.connection,
+            &truncate_sql,
+            request.config.cancellation.as_ref(),
+        )
+        .await
+        {
+            Some(error) => {
+                let message = format!("Truncate failed: {error}");
+                send_error(request, &message);
+                return (0, vec![message], false);
+            }
+            None => {
+                truncate_ok = true;
+                skip_first = false;
+            }
+        }
+    }
     let options = ExecOptions {
         stop_on_error: request.config.stop_on_error,
         transactional: request.config.use_transaction,
         max_rows: None,
         streaming: false,
         reconnect_on_lost_connection: false,
+        cancellation: request.config.cancellation.clone(),
     };
     match request
         .connection
         .execute(request.plugin, &statements.join(";\n"), options)
         .await
     {
-        Ok(results) => collect_results(request, results, skip_first_result),
+        Ok(results) => {
+            let (rows, errors) = collect_results(request, results, skip_first);
+            (rows, errors, truncate_ok)
+        }
         Err(error) => {
             send_error(request, &error.to_string());
-            (0, vec![error.to_string()])
+            (0, vec![error.to_string()], truncate_ok)
         }
     }
 }
@@ -253,6 +307,9 @@ fn collect_results(
                 );
             }
             SqlResult::Error(error) => {
+                if error.message == CANCELLED_MESSAGE {
+                    continue;
+                }
                 errors.push(error.message.clone());
                 send_error(request, &error.message);
             }
@@ -277,6 +334,7 @@ fn finished_import(
     start: Instant,
     rows_imported: u64,
     errors: Vec<String>,
+    truncated: bool,
 ) -> ImportResult {
     send_progress(
         &request.progress_tx,
@@ -285,11 +343,21 @@ fn finished_import(
             rows_imported,
         },
     );
+    let cancelled = request
+        .config
+        .cancellation
+        .as_ref()
+        .is_some_and(|token| token.is_cancelled());
     ImportResult {
-        success: errors.is_empty(),
+        success: !cancelled && errors.is_empty(),
         rows_imported,
+        failed_rows: errors.iter().filter(|error| error.contains("row")).count() as u64,
         errors,
         elapsed_ms: start.elapsed().as_millis(),
+        atomicity: request.plugin.import_atomicity(),
+        truncated_before_import: truncated,
+        cancelled,
+        ..Default::default()
     }
 }
 

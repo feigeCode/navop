@@ -57,6 +57,8 @@ fn tab_duplicate_requires_a_live_local_ssh_or_serial_terminal() {
     let ssh = StoredConnection::new_ssh(
         "ssh".to_string(),
         SshParams {
+            isolate_session: None,
+            otp: None,
             remote_file: None,
             sftp_default_directory: None,
             disabled_jump_server: None,
@@ -87,6 +89,7 @@ fn tab_duplicate_requires_a_live_local_ssh_or_serial_terminal() {
             icon: None,
             icon_file_path: None,
             account_expect: Default::default(),
+            proxy_command: None,
         },
         None,
     );
@@ -231,6 +234,8 @@ fn duplicate_source_for_ssh_terminal_prefers_current_working_dir() {
     let ssh = StoredConnection::new_ssh(
         "ssh".to_string(),
         SshParams {
+            isolate_session: None,
+            otp: None,
             remote_file: None,
             sftp_default_directory: None,
             disabled_jump_server: None,
@@ -261,6 +266,7 @@ fn duplicate_source_for_ssh_terminal_prefers_current_working_dir() {
             icon: None,
             icon_file_path: None,
             account_expect: Default::default(),
+            proxy_command: None,
         },
         None,
     );
@@ -291,6 +297,8 @@ fn ssh_reconnect_resolves_latest_saved_connection_by_id() {
     let mut original = StoredConnection::new_ssh(
         "ssh".to_string(),
         SshParams {
+            isolate_session: None,
+            otp: None,
             remote_file: None,
             sftp_default_directory: None,
             disabled_jump_server: None,
@@ -323,12 +331,15 @@ fn ssh_reconnect_resolves_latest_saved_connection_by_id() {
             icon: None,
             icon_file_path: None,
             account_expect: Default::default(),
+            proxy_command: None,
         },
         None,
     );
     original.id = Some(42);
     let mut latest = original.clone();
     latest.params = serde_json::to_string(&SshParams {
+        isolate_session: None,
+        otp: None,
         remote_file: None,
         sftp_default_directory: None,
         disabled_jump_server: None,
@@ -361,6 +372,7 @@ fn ssh_reconnect_resolves_latest_saved_connection_by_id() {
         icon: None,
         icon_file_path: None,
         account_expect: Default::default(),
+        proxy_command: None,
     })
     .expect("SSH params should serialize");
     let source = TerminalDuplicateSource::Ssh {
@@ -431,17 +443,71 @@ fn recording_playback_tab_title_is_visibly_read_only_playback() {
 }
 
 #[test]
+fn concise_local_terminal_title_strips_windows_executable_paths() {
+    use super::super::tab_content::{concise_local_terminal_title, local_terminal_tooltip};
+
+    assert_eq!(
+        "PowerShell",
+        concise_local_terminal_title(
+            None,
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            None
+        )
+    );
+    assert_eq!(
+        "PowerShell",
+        concise_local_terminal_title(None, r"C:\Program Files\PowerShell\7\pwsh.exe", None)
+    );
+    assert_eq!(
+        "CMD",
+        concise_local_terminal_title(None, r"C:\Windows\System32\cmd.exe", None)
+    );
+    assert_eq!(
+        "Git Bash",
+        concise_local_terminal_title(None, r"C:\Program Files\Git\bin\bash.exe", None)
+    );
+    assert_eq!(
+        "Ubuntu-24.04",
+        concise_local_terminal_title(Some("Ubuntu-24.04"), r"C:\Windows\System32\wsl.exe", None)
+    );
+    assert_eq!(
+        "OpenCode",
+        concise_local_terminal_title(Some("OpenCode"), r"C:\Tools\opencode.exe", None)
+    );
+    assert_eq!(
+        "vim main.rs",
+        concise_local_terminal_title(None, "vim main.rs", Some("/bin/zsh"))
+    );
+    assert_eq!(
+        "Zsh",
+        concise_local_terminal_title(None, "", Some("/bin/zsh"))
+    );
+
+    let tooltip = local_terminal_tooltip(
+        "PowerShell",
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        Some(r"C:\Users\demo\workspace\navop"),
+    )
+    .expect("tooltip should include full title and cwd");
+    assert_eq!(
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\nC:\\Users\\demo\\workspace\\navop",
+        tooltip.as_ref()
+    );
+    assert!(local_terminal_tooltip("PowerShell", "PowerShell", None).is_none());
+}
+
+#[test]
 fn remote_clipboard_image_path_uses_tmp_prefix_and_format_extension() {
     let path = remote_clipboard_image_path(ImageFormat::Png, 1_720_000_000_123);
 
-    assert_eq!("/tmp/onetcli-paste-1720000000123.png", path);
+    assert_eq!("/tmp/navop-paste-1720000000123.png", path);
 }
 
 #[test]
 fn remote_clipboard_image_path_uses_jpg_for_jpeg_images() {
     let path = remote_clipboard_image_path(ImageFormat::Jpeg, 42);
 
-    assert_eq!("/tmp/onetcli-paste-42.jpg", path);
+    assert_eq!("/tmp/navop-paste-42.jpg", path);
 }
 
 #[test]
@@ -459,6 +525,22 @@ fn clipboard_image_from_item_ignores_text_clipboard() {
     let item = ClipboardItem::new_string("/tmp/image.png".to_string());
 
     assert!(clipboard_image_from_item(&item).is_none());
+}
+
+#[test]
+fn clipboard_image_from_item_prefers_image_over_path_text() {
+    let image = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
+    let item = ClipboardItem {
+        entries: vec![
+            ClipboardEntry::String("/tmp/pasted-image.tiff".to_string().into()),
+            ClipboardEntry::Image(image),
+        ],
+    };
+
+    let extracted = clipboard_image_from_item(&item).expect("image should take precedence");
+
+    assert_eq!(ImageFormat::Png, extracted.format);
+    assert_eq!(vec![1, 2, 3], extracted.bytes);
 }
 
 #[test]
@@ -492,6 +574,32 @@ fn clipboard_image_upload_is_only_for_ssh_shell_paste() {
 }
 
 #[test]
+fn disabled_ssh_image_upload_reports_instead_of_dropping_the_image() {
+    // #529：SSH 终端关掉「图片上传到远端」时，以前会把图片静默丢掉。
+    assert!(clipboard_image_upload_is_disabled(
+        false,
+        TerminalConnectionKind::Ssh,
+        true
+    ));
+    // 没图、或不是 SSH、或上传本来就是开着的，都不该提示。
+    assert!(!clipboard_image_upload_is_disabled(
+        false,
+        TerminalConnectionKind::Ssh,
+        false
+    ));
+    assert!(!clipboard_image_upload_is_disabled(
+        false,
+        TerminalConnectionKind::Local,
+        true
+    ));
+    assert!(!clipboard_image_upload_is_disabled(
+        true,
+        TerminalConnectionKind::Ssh,
+        true
+    ));
+}
+
+#[test]
 fn clipboard_image_upload_intercepts_ssh_tui_modes() {
     for mode in [
         TermMode::ALT_SCREEN,
@@ -511,4 +619,80 @@ fn clipboard_image_upload_intercepts_ssh_tui_modes() {
             mode
         ));
     }
+}
+
+#[test]
+fn local_clipboard_image_path_uses_extension_of_the_format() {
+    use crate::view::helpers::local_clipboard_image_path;
+    use gpui::ImageFormat;
+
+    let directory = std::path::Path::new("/tmp/navop-pasted-images");
+    assert_eq!(
+        local_clipboard_image_path(directory, ImageFormat::Png, 42),
+        std::path::PathBuf::from("/tmp/navop-pasted-images/image-42.png")
+    );
+    assert_eq!(
+        local_clipboard_image_path(directory, ImageFormat::Jpeg, 7),
+        std::path::PathBuf::from("/tmp/navop-pasted-images/image-7.jpg")
+    );
+}
+
+#[test]
+fn terminal_focus_report_emits_csi_i_and_o_only_when_focus_in_out_enabled() {
+    use super::super::initialization::terminal_focus_report_sequence;
+
+    assert_eq!(
+        terminal_focus_report_sequence(TermMode::empty(), None, true),
+        None
+    );
+    assert_eq!(
+        terminal_focus_report_sequence(TermMode::empty(), None, false),
+        None
+    );
+    assert_eq!(
+        terminal_focus_report_sequence(TermMode::FOCUS_IN_OUT, None, true),
+        Some(b"\x1b[I".as_slice())
+    );
+    assert_eq!(
+        terminal_focus_report_sequence(TermMode::FOCUS_IN_OUT, Some(true), true),
+        None
+    );
+    assert_eq!(
+        terminal_focus_report_sequence(TermMode::FOCUS_IN_OUT, Some(true), false),
+        Some(b"\x1b[O".as_slice())
+    );
+    assert_eq!(
+        terminal_focus_report_sequence(TermMode::FOCUS_IN_OUT, Some(false), false),
+        None
+    );
+    assert_eq!(
+        terminal_focus_report_sequence(TermMode::FOCUS_IN_OUT, Some(false), true),
+        Some(b"\x1b[I".as_slice())
+    );
+}
+
+#[test]
+fn typed_history_line_captures_printable_input_until_enter() {
+    use crate::view::text_input::typed_history_line_after_input;
+
+    let (buffer, submitted) = typed_history_line_after_input("", b"ls -l");
+    assert_eq!(buffer, "ls -l");
+    assert!(submitted.is_none());
+
+    let (buffer, submitted) = typed_history_line_after_input(&buffer, b"\r");
+    assert_eq!(buffer, "");
+    assert_eq!(submitted.as_deref(), Some("ls -l"));
+}
+
+#[test]
+fn typed_history_line_ignores_escape_sequences_and_handles_backspace() {
+    use crate::view::text_input::typed_history_line_after_input;
+
+    // 退格删除一个字符；方向键的转义序列不进入缓冲。
+    let (buffer, _) = typed_history_line_after_input("lss", b"\x7f\x1b[A");
+    assert_eq!(buffer, "ls");
+
+    // 空白行按回车不提交。
+    let (_, submitted) = typed_history_line_after_input("   ", b"\r");
+    assert!(submitted.is_none());
 }

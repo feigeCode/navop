@@ -64,9 +64,10 @@ pub(crate) fn installed_card(
     crate::cards::card_shell(
         card_shell_data(
             summary.kind,
-            summary.name.clone(),
+            summary.display_name.clone(),
             summary.version.clone(),
             summary.description.clone(),
+            summary.languages.clone(),
             vec![reload, uninstall],
         ),
         format!("ext-card-installed-{}", summary.name),
@@ -106,6 +107,7 @@ pub(crate) fn marketplace_card(
             entry.name.clone(),
             entry.version.clone(),
             crate::cards::marketplace_description_public(&entry),
+            entry.languages.clone(),
             vec![install],
         ),
         format!("ext-card-market-{}", entry.id),
@@ -149,6 +151,7 @@ fn card_shell_data(
     name: String,
     version: String,
     description: String,
+    languages: Vec<String>,
     actions: Vec<Button>,
 ) -> crate::cards::CardShell {
     crate::cards::CardShell {
@@ -157,12 +160,24 @@ fn card_shell_data(
         name,
         version,
         description,
+        languages,
         actions,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn installed_card_title_uses_display_name() {
+        let source = include_str!("card_view.rs");
+
+        assert!(source.contains("summary.display_name.clone()"));
+        assert!(
+            !source.contains("summary.name.clone(),\n            summary.version"),
+            "已安装扩展卡片不能用安装 ID 当标题"
+        );
+    }
+
     /// 卡片按钮在 `ExtensionManagerView` 上挂 listener，且安装按钮要阻止冒泡
     /// 到「整卡点击打开详情」。
     #[test]

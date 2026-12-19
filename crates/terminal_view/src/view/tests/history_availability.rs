@@ -156,12 +156,16 @@ fn suggestion_popup_opacity_travels_from_the_settings_panel_to_the_dropdown() {
     assert!(events.contains("self.set_suggestion_popup_opacity("));
 
     let preferences = include_str!("../preferences.rs");
-    assert!(preferences.contains("settings.suggestion_popup_opacity = opacity;"));
+    // 弹层透明度改成会话覆盖后不再写全局设置。
+    assert!(
+        preferences.contains("self.session_overrides.suggestion_popup_opacity = Some(opacity);")
+    );
 
     let settings = include_str!("../../settings.rs");
     assert!(
-        settings
-            .contains("settings.terminal_suggestion_popup_opacity = next.suggestion_popup_opacity;")
+        settings.contains(
+            "settings.terminal_suggestion_popup_opacity = next.suggestion_popup_opacity;"
+        )
     );
 
     let appearance = include_str!("../appearance.rs");
@@ -170,6 +174,38 @@ fn suggestion_popup_opacity_travels_from_the_settings_panel_to_the_dropdown() {
 
     let render = include_str!("../history_render.rs");
     assert!(render.contains("self.suggestion_popup_opacity"));
+}
+
+#[test]
+fn line_height_scale_travels_from_both_settings_surfaces_to_the_renderer() {
+    let panel = include_str!("../../sidebar/settings_panel.rs");
+    assert!(panel.contains("LineHeightScaleChanged"));
+    assert!(panel.contains("line_height_scale_input_state"));
+    assert!(panel.contains("Settings.line_height_scale"));
+
+    let sidebar = include_str!("../../sidebar/mod.rs");
+    assert!(sidebar.contains("SettingsPanelEvent::LineHeightScaleChanged"));
+    assert!(sidebar.contains("TerminalSidebarEvent::LineHeightScaleChanged"));
+
+    let events = include_str!("../sidebar_events.rs");
+    assert!(events.contains("TerminalSidebarEvent::LineHeightScaleChanged("));
+    assert!(events.contains("overrides.line_height_scale = Some(scale);"));
+
+    let preferences = include_str!("../preferences.rs");
+    assert!(preferences.contains("pub fn set_line_height_scale("));
+
+    let settings = include_str!("../../settings.rs");
+    assert!(settings.contains("settings.terminal_line_height_scale = next.line_height_scale;"));
+
+    let appearance = include_str!("../appearance.rs");
+    assert!(appearance.contains("line_height_scale: f32,"));
+    assert!(appearance.contains("self.line_height_scale ="));
+
+    let renderer = include_str!("../../terminal_element.rs");
+    assert!(renderer.contains("self.font_size * self.line_height_scale"));
+
+    let shell_settings = include_str!("../../../../shell_domain/src/settings.rs");
+    assert!(shell_settings.contains("line_height_scale_item(defaults)"));
 }
 
 #[test]

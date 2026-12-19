@@ -1,0 +1,22 @@
+[package]
+name = "scp"
+version = "0.1.0"
+publish.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+sftp = { workspace = true }
+ssh = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+russh = { workspace = true }
+rand = "0.10"
+tempfile = "3"
+
+[lints]
+workspace = true

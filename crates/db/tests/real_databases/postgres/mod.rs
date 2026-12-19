@@ -1,6 +1,11 @@
+mod close_sessions;
+mod compare_transfer;
 mod core_flow;
 mod data;
 mod designer;
+mod export_all_types_roundtrip;
+mod export_fk_order;
+mod export_serial_restore;
 mod foreign_matview;
 mod import_export;
 mod sequences;

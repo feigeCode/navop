@@ -41,7 +41,8 @@ use crate::extension_menu::{
     DbTreeExtensionMenuRegistry, GlobalDbTreeExtensionActionHandler,
 };
 use crate::search_shortcut::{
-    DB_SEARCH_CONTEXT, FocusSearchInput, OpenSelectedTableQuery, focus_search_input,
+    DB_SEARCH_CONTEXT, FocusSearchInput, OpenSelectedTableQuery, RefreshDatabasePanel,
+    focus_search_input,
 };
 use crate::table_copy_menu::append_table_copy_items;
 use db::{
@@ -288,19 +289,24 @@ fn extension_menu_items_for_node(
     })
 }
 
+/// 菜单项图标：扩展目录里的图片文件走 `local-icon/` 资产命名空间，
+/// 由应用 `AssetSource` 直接读盘（SVG 经 `img()` 解码可保留原色）。
+/// 文件不存在时返回 `None`，菜单项退化成纯文字。
+fn menu_item_icon(path: &std::path::Path) -> Option<gpui_component::Icon> {
+    path.is_file().then(|| {
+        gpui_component::Icon::default()
+            .path(one_core::storage::connection_icon::local_icon_asset_path(
+                path,
+            ))
+            .color()
+    })
+}
+
 fn extension_action_context_for_item(
     node: &DbNode,
     item: &DbTreeExtensionMenuItem,
 ) -> DbTreeExtensionActionContext {
-    DbTreeExtensionActionContext {
-        extension_id: item.extension_id.clone(),
-        command_id: item.command_id.clone(),
-        node_id: node.id.clone(),
-        node_name: node.name.clone(),
-        node_type: node.node_type,
-        database_type: node.database_type.clone(),
-        connection_id: node.connection_id.clone(),
-    }
+    DbTreeExtensionActionContext::for_node(node, item)
 }
 
 // ============================================================================
@@ -555,6 +561,10 @@ pub enum DbTreeViewEvent {
     CopyTable { node_id: String },
     /// 清空表
     TruncateTable { node_id: String },
+    /// 查看视图定义
+    ViewDefinition { node_id: String },
+    /// 复制视图 DDL
+    CopyViewDdl { node_id: String },
     /// 删除视图
     DeleteView { node_id: String },
     /// 定位到当前激活的标签页对应的节点
@@ -725,6 +735,8 @@ pub struct DbTreeView {
     db_filter_popover_open: HashMap<String, bool>,
     // 当前 Tab 跟踪的连接 ID 列表
     tracked_connection_ids: Vec<i64>,
+    // 本树所在标签页自己的页签容器（`kind: "nsh"` 的菜单命令把扩展页开在这里）
+    extension_tab_container: Option<gpui::WeakEntity<one_core::tab_container::TabContainer>>,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -760,6 +772,22 @@ impl DbTreeView {
         ) {
             cx.emit(DbTreeViewEvent::CreateNewQuery { node_id });
         }
+    }
+
+    fn on_action_refresh_database_panel(
+        &mut self,
+        _: &RefreshDatabasePanel,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(node_id) = self
+            .selected_node_id
+            .clone()
+            .or_else(|| self.selected_or_first_node_id())
+        else {
+            return;
+        };
+        self.refresh_tree(node_id, cx);
     }
 
     /// 将 ContextMenuItem 渲染到 PopupMenu
@@ -833,28 +861,43 @@ impl DbTreeView {
         items: Vec<DbTreeExtensionMenuItem>,
         is_active: bool,
         node: &DbNode,
+        tab_container: Option<gpui::WeakEntity<one_core::tab_container::TabContainer>>,
     ) -> PopupMenu {
         let mut result_menu = menu;
         for item in items {
             let disabled = item.requires_active && !is_active;
             let context = extension_action_context_for_item(node, &item);
+            let tab_container = tab_container.clone();
             let label = item.label.clone();
-            result_menu = result_menu.item(PopupMenuItem::new(label).disabled(disabled).on_click(
-                move |_, window, cx| {
-                    match cx
-                        .try_global::<GlobalDbTreeExtensionActionHandler>()
-                        .cloned()
-                    {
-                        Some(handler) => handler.run(context.clone(), window, cx),
-                        None => warn!(
-                            "db tree extension action handler is not registered for {}",
-                            context.command_id
-                        ),
+            let mut entry = PopupMenuItem::new(label).disabled(disabled);
+            if let Some(icon) = item.icon.as_deref().and_then(menu_item_icon) {
+                entry = entry.icon(icon);
+            }
+            result_menu = result_menu.item(entry.on_click(move |_, window, cx| {
+                match cx
+                    .try_global::<GlobalDbTreeExtensionActionHandler>()
+                    .cloned()
+                {
+                    Some(handler) => {
+                        handler.run(context.clone(), tab_container.clone(), window, cx)
                     }
-                },
-            ));
+                    None => warn!(
+                        "db tree extension action handler is not registered for {}",
+                        context.command_id
+                    ),
+                }
+            }));
         }
         result_menu
+    }
+
+    /// 记下本树所在的页签容器：右键菜单里 `kind: "nsh"` 的命令要把扩展页
+    /// 开在数据库自己的页签栏，和查询页签并排。
+    pub fn set_extension_tab_container(
+        &mut self,
+        container: gpui::WeakEntity<one_core::tab_container::TabContainer>,
+    ) {
+        self.extension_tab_container = Some(container);
     }
 
     pub fn new(
@@ -981,6 +1024,7 @@ impl DbTreeView {
             db_filter_list_states: HashMap::new(),
             db_filter_popover_open: HashMap::new(),
             tracked_connection_ids,
+            extension_tab_container: None,
             _subscriptions: subscriptions,
         }
     }
@@ -1666,6 +1710,22 @@ impl DbTreeView {
     ///
     /// 之所以不提前清空：清空会让这个节点——以及搜索/过滤命中它子节点的分支——
     /// 在刷新期间从界面上先消失一下再长回来（issue #362）。
+    /// 已打开的连接根节点 id（`only` 给定时只返回该连接）。
+    ///
+    /// 宿主侧的 `navop.db.refreshTree` 拿不到连接快照，用它枚举“哪些连接根
+    /// 需要刷新”；节点按 id 排序，保证同一棵树上的刷新顺序稳定。
+    pub fn connection_root_ids(&self, only: Option<&str>) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .db_nodes
+            .values()
+            .filter(|node| node.node_type == DbNodeType::Connection)
+            .filter(|node| only.map_or(true, |id| id == node.id))
+            .map(|node| node.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     pub fn refresh_tree(&mut self, node_id: String, cx: &mut Context<Self>) {
         let refresh_node_id = self
             .db_nodes
@@ -2640,8 +2700,9 @@ impl DbTreeView {
         // 添加到 db_nodes
         self.db_nodes.insert(db_node_id.clone(), db_node.clone());
 
-        // 添加到连接节点的子节点列表
+        // 添加到连接节点的子节点列表；同一数据库可能被建库流程和刷新流程各加一次，先按 id 去重
         if let Some(conn_node) = self.db_nodes.get_mut(connection_id) {
+            conn_node.children.retain(|child| child.id != db_node_id);
             conn_node.children.push(db_node);
             conn_node.children.sort();
         }
@@ -2801,6 +2862,7 @@ impl Render for DbTreeView {
             .key_context(DB_SEARCH_CONTEXT)
             .on_action(cx.listener(Self::on_action_focus_search))
             .on_action(cx.listener(Self::on_action_open_selected_table_query))
+            .on_action(cx.listener(Self::on_action_refresh_database_panel))
             .bg(cx.theme().sidebar)
             .child({
                 let view_for_collapse = cx.entity();
@@ -3031,7 +3093,8 @@ impl DbTreeView {
         let selection_bg = cx.theme().sidebar_accent;
         let selection_bar_color = cx.theme().blue;
         let selection_text_color = cx.theme().sidebar_accent_foreground;
-        let hover_bg = cx.theme().secondary;
+        // 行悬停用前景色叠一层黑/白：面板是外壳灰时 list_hover 几乎看不出来。
+        let hover_bg = cx.theme().foreground.opacity(0.06);
         let folder_text_color = cx.theme().muted_foreground;
         let foreground_color = cx.theme().sidebar_foreground;
         let tree = one_ui::theme_geometry().tree;
@@ -3357,8 +3420,15 @@ impl DbTreeView {
             .map(|registry| extension_menu_items_for_node(node, registry))
             .unwrap_or_default();
         if !extension_items.is_empty() {
+            let tab_container = view.read(cx).extension_tab_container.clone();
             menu = menu.separator();
-            menu = Self::render_extension_menu_items(menu, extension_items, is_active, node);
+            menu = Self::render_extension_menu_items(
+                menu,
+                extension_items,
+                is_active,
+                node,
+                tab_container,
+            );
         }
 
         if node.node_type == DbNodeType::Table {
@@ -3675,6 +3745,7 @@ mod tests {
         registry.add(
             "db.tree.table",
             DbTreeExtensionMenuItem {
+                icon: None,
                 extension_id: "com.example.tools".to_string(),
                 command_id: "example.sync_table".to_string(),
                 label: "同步表".to_string(),
@@ -3686,6 +3757,7 @@ mod tests {
         registry.add(
             "db.tree.table",
             DbTreeExtensionMenuItem {
+                icon: None,
                 extension_id: "com.example.tools".to_string(),
                 command_id: "example.hidden".to_string(),
                 label: "Hidden".to_string(),
@@ -3790,6 +3862,23 @@ mod tests {
         let mut ids: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
         ids.sort();
         ids
+    }
+
+    /// 宿主刷新树时按连接根枚举：只认 Connection 节点，可按连接 id 过滤。
+    #[gpui::test]
+    fn connection_root_ids_list_only_connection_roots(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(GlobalDbState::default()));
+        let (view, _visual) = search_fixture_view(cx);
+
+        view.update(cx, |view, _cx| {
+            assert_eq!(
+                vec!["conn-1".to_string()],
+                view.connection_root_ids(Some("conn-1"))
+            );
+            assert!(view.connection_root_ids(Some("conn-2")).is_empty());
+            // 不过滤时也只返回连接节点，库/表目录都不在其中。
+            assert_eq!(vec!["conn-1".to_string()], view.connection_root_ids(None));
+        });
     }
 
     /// 刷新一个被过滤的表目录时，命中的表不能先消失一下（issue #362）。
@@ -4343,6 +4432,15 @@ mod tests {
         assert_eq!(
             vec!["conn-1", "db-app", "tables-folder", "node-users"],
             flat_entry_ids(&view, visual)
+        );
+    }
+
+    #[test]
+    fn 行悬停在外壳灰面板上仍可辨认() {
+        let source = include_str!("db_tree_view.rs");
+        assert!(
+            source.contains("let hover_bg = cx.theme().foreground.opacity(0.06);"),
+            "数据库树挂在外壳灰面板上，行悬停不能再用接近底色的 secondary"
         );
     }
 }

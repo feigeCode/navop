@@ -34,6 +34,11 @@ impl TerminalCommandBar {
             .shadow_lg()
             .on_key_down(cx.listener(Self::handle_quick_key_down))
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                // 对话框打开期间，落在对话框里的点击也在弹层之外；这时不收起弹层，
+                // 否则修改或删除指令的确认过程会把弹层关掉。
+                if gpui_component::active_dialog_count(window, cx) > 0 {
+                    return;
+                }
                 let command_bar = cx.entity().downgrade();
                 window.defer(cx, move |window, cx| {
                     let _ = command_bar.update(cx, |this, cx| {
@@ -96,6 +101,19 @@ impl TerminalCommandBar {
     }
 }
 
+/// 当前筛选必须对应一个仍然存在的分组，否则回到「全部」。
+pub(super) fn reconciled_quick_group_filter(
+    current: &QuickGroupFilter,
+    groups: &[QuickGroupSummary],
+) -> QuickGroupFilter {
+    groups
+        .iter()
+        .map(|group| &group.filter)
+        .any(|filter| filter == current)
+        .then(|| current.clone())
+        .unwrap_or_default()
+}
+
 pub(super) fn group_color(value: Option<&str>, fallback: gpui::Hsla) -> gpui::Hsla {
     match value.unwrap_or_default() {
         "blue" => rgb(0x3b82f6).into(),
@@ -110,3 +128,7 @@ pub(super) fn group_color(value: Option<&str>, fallback: gpui::Hsla) -> gpui::Hs
         _ => fallback,
     }
 }
+
+#[cfg(test)]
+#[path = "quick_render_tests.rs"]
+mod tests;

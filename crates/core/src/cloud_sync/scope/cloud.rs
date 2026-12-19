@@ -128,20 +128,7 @@ fn quick_plain(command: &crate::storage::QuickCommand) -> QuickCommandPlainData 
 }
 
 fn provider_plain(provider: &ProviderConfig) -> LlmProviderPlainData {
-    LlmProviderPlainData {
-        format_version: PAYLOAD_FORMAT_VERSION,
-        name: provider.name.clone(),
-        provider_type: provider.provider_type.as_str().to_string(),
-        api_key: provider.api_key.clone(),
-        api_base: provider.api_base.clone(),
-        api_version: provider.api_version.clone(),
-        model: provider.model.clone(),
-        models: provider.models.clone(),
-        max_tokens: provider.max_tokens,
-        temperature_milli: provider.temperature.map(|v| (v * 1000.0).round() as i64),
-        enabled: provider.enabled,
-        is_default: provider.is_default,
-    }
+    LlmProviderPlainData::from(provider)
 }
 
 /// 上传侧：钥匙串条目的明文载荷。
@@ -506,6 +493,17 @@ impl ScopeSyncTypeHandler {
                     api_key: plain.api_key.clone(),
                     api_base: plain.api_base.clone(),
                     api_version: plain.api_version.clone(),
+                    extra_headers: plain.extra_headers.clone(),
+                    proxy: plain.proxy.clone(),
+                    reasoning_effort: plain
+                        .reasoning_effort
+                        .as_deref()
+                        .and_then(crate::llm::types::ReasoningEffort::parse),
+                    api_mode: plain
+                        .api_mode
+                        .as_deref()
+                        .and_then(crate::llm::types::ApiMode::from_str)
+                        .unwrap_or_default(),
                     model: plain.model.clone(),
                     models: plain.models.clone(),
                     max_tokens: plain.max_tokens,
@@ -1434,7 +1432,7 @@ mod tests {
         handler.ensure_state_row("3");
 
         // 模拟 list_local 返回（只含存活项 1）
-        let items = vec![ScopeSyncItem {
+        let items = [ScopeSyncItem {
             record_type: data_type::QUICK_COMMAND.to_string(),
             key: "1".to_string(),
             id: 1,
@@ -2021,6 +2019,67 @@ mod tests {
             &self,
             _team: &crate::cloud_sync::models::Team,
             _records: &[CloudSyncData],
+        ) -> Result<(), crate::cloud_sync::client::CloudApiError> {
+            Err(not_used())
+        }
+
+        async fn create_team_with_owner(
+            &self,
+            _name: &str,
+            _description: Option<&str>,
+        ) -> Result<String, crate::cloud_sync::client::CloudApiError> {
+            Err(not_used())
+        }
+
+        async fn update_team_profile(
+            &self,
+            _team_id: &str,
+            _name: &str,
+            _description: Option<&str>,
+        ) -> Result<crate::cloud_sync::models::Team, crate::cloud_sync::client::CloudApiError>
+        {
+            Err(not_used())
+        }
+
+        async fn add_team_member_by_email(
+            &self,
+            _team_id: &str,
+            _email: &str,
+            _role: crate::cloud_sync::models::TeamRole,
+        ) -> Result<String, crate::cloud_sync::client::CloudApiError> {
+            Err(not_used())
+        }
+
+        async fn list_team_members_with_email(
+            &self,
+            _team_id: &str,
+        ) -> Result<
+            Vec<crate::cloud_sync::models::TeamMemberWithEmail>,
+            crate::cloud_sync::client::CloudApiError,
+        > {
+            Err(not_used())
+        }
+
+        async fn set_team_member_role(
+            &self,
+            _team_id: &str,
+            _member_id: &str,
+            _role: crate::cloud_sync::models::TeamRole,
+        ) -> Result<(), crate::cloud_sync::client::CloudApiError> {
+            Err(not_used())
+        }
+
+        async fn remove_team_member(
+            &self,
+            _team_id: &str,
+            _member_id: &str,
+        ) -> Result<(), crate::cloud_sync::client::CloudApiError> {
+            Err(not_used())
+        }
+
+        async fn leave_team(
+            &self,
+            _team_id: &str,
         ) -> Result<(), crate::cloud_sync::client::CloudApiError> {
             Err(not_used())
         }

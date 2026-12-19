@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use extension_protocol::envelope::{Notification, Request, RequestId, ResponseBody, RpcMessage};
@@ -36,6 +36,39 @@ use crate::transport::{
     FramedTransport, MAX_FRAME_BYTES, ReadFramed, WriteFramed, is_frame_too_large, recv_async,
     send_async,
 };
+
+/// 单个会话的通知缓冲容量；溢出时丢弃新通知，绝不阻塞 JSON-RPC 读循环。
+pub const DEFAULT_NOTIFICATION_CAPACITY: usize = 1024;
+
+/// 通知接收统计。`received` 包含已消费和仍在队列中的通知。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NotificationStatsSnapshot {
+    pub received: u64,
+    pub dropped: u64,
+}
+
+#[derive(Debug, Default)]
+struct NotificationStats {
+    received: AtomicU64,
+    dropped: AtomicU64,
+}
+
+impl NotificationStats {
+    fn snapshot(&self) -> NotificationStatsSnapshot {
+        NotificationStatsSnapshot {
+            received: self.received.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+        }
+    }
+
+    fn record_drop(&self, notification: &Notification, closed: bool) {
+        let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        // 高频丢弃只允许低频日志；精确数量始终通过统计接口读取。
+        if dropped == 1 || dropped.is_power_of_two() {
+            warn!(method = %notification.method, dropped, closed, "extension notification dropped");
+        }
+    }
+}
 
 /// 单次请求的可选项。
 #[derive(Debug, Clone, Default)]
@@ -159,6 +192,11 @@ impl JsonRpcClientHandle {
     /// 是否已关闭(reader task 退出 / 用户调 close)。
     pub fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::SeqCst)
+    }
+
+    /// 当前会话的通知接收与丢弃计数。
+    pub fn notification_stats(&self) -> NotificationStatsSnapshot {
+        self.inner.notification_stats.snapshot()
     }
 
     /// 发送一个 `Request` 并等待匹配的 `Response`。
@@ -310,7 +348,7 @@ impl JsonRpcClientHandle {
 pub struct JsonRpcClient {
     handle: JsonRpcClientHandle,
     reader_task: JoinHandle<()>,
-    notif_rx: Option<mpsc::UnboundedReceiver<Notification>>,
+    notif_rx: Option<mpsc::Receiver<Notification>>,
 }
 
 impl JsonRpcClient {
@@ -369,7 +407,7 @@ impl JsonRpcClient {
         let writer: Box<dyn WriteFramed> = Box::new(writer);
 
         let (notif_tx, notif_rx) = if with_sink {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::channel(DEFAULT_NOTIFICATION_CAPACITY);
             (Some(tx), Some(rx))
         } else {
             (None, None)
@@ -392,6 +430,7 @@ impl JsonRpcClient {
                 }) as InboundHandler
             }),
             notif_tx,
+            notification_stats: NotificationStats::default(),
         });
 
         let reader_shared = Arc::clone(&shared);
@@ -407,8 +446,13 @@ impl JsonRpcClient {
     }
 
     /// 取出 notification 接收端;只允许 take 一次。
-    pub fn take_notifications(&mut self) -> Option<mpsc::UnboundedReceiver<Notification>> {
+    pub fn take_notifications(&mut self) -> Option<mpsc::Receiver<Notification>> {
         self.notif_rx.take()
+    }
+
+    /// 当前会话的通知接收与丢弃计数。
+    pub fn notification_stats(&self) -> NotificationStatsSnapshot {
+        self.handle.inner.notification_stats.snapshot()
     }
 
     /// 克隆轻量 handle,可分发给多个调用方。
@@ -439,7 +483,8 @@ struct ClientShared {
     next_id: AtomicI64,
     closed: AtomicBool,
     inbound_handler: Option<InboundHandler>,
-    notif_tx: Option<mpsc::UnboundedSender<Notification>>,
+    notif_tx: Option<mpsc::Sender<Notification>>,
+    notification_stats: NotificationStats,
 }
 
 type InboundHandler =
@@ -505,7 +550,20 @@ where
             Ok(RpcMessage::Notification(n)) => {
                 trace!(method = %n.method, "received notification");
                 if let Some(tx) = &shared.notif_tx {
-                    let _ = tx.send(n);
+                    match tx.try_send(n) {
+                        Ok(()) => {
+                            shared
+                                .notification_stats
+                                .received
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(mpsc::error::TrySendError::Full(n)) => {
+                            shared.notification_stats.record_drop(&n, false);
+                        }
+                        Err(mpsc::error::TrySendError::Closed(n)) => {
+                            shared.notification_stats.record_drop(&n, true);
+                        }
+                    }
                 }
             }
             Ok(RpcMessage::Request(req)) => {
@@ -596,6 +654,53 @@ mod tests {
     use extension_protocol::{conn::SecretRef, host};
     use tokio::io::duplex;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn notification_overflow_drops_new_messages_without_blocking_responses() {
+        let (client_side, server_side) = duplex(2 * 1024 * 1024);
+        let (client_reader, client_writer) = tokio::io::split(client_side);
+        let (mut server_reader, mut server_writer) = tokio::io::split(server_side);
+        let client = JsonRpcClient::start(FramedTransport::new(client_reader, client_writer));
+        let handle = client.handle();
+
+        let server = tokio::spawn(async move {
+            for index in 0..DEFAULT_NOTIFICATION_CAPACITY + 17 {
+                let notification = Notification::new("test/progress", serde_json::json!(index));
+                send_async(&mut server_writer, &RpcMessage::Notification(notification))
+                    .await
+                    .unwrap();
+            }
+            let request: RpcMessage = recv_async(&mut server_reader).await.unwrap();
+            let RpcMessage::Request(request) = request else {
+                panic!("expected response-capable request after notification flood");
+            };
+            send_async(
+                &mut server_writer,
+                &RpcMessage::Response(Response::ok(request.id, request.params)),
+            )
+            .await
+            .unwrap();
+        });
+
+        // 不取走接收端，模拟会话已建立但业务层没有通知消费者。
+        let echoed: Value = handle
+            .call(
+                "echo",
+                serde_json::json!({"alive": true}),
+                RequestOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(serde_json::json!({"alive": true}), echoed);
+        assert_eq!(
+            NotificationStatsSnapshot {
+                received: DEFAULT_NOTIFICATION_CAPACITY as u64,
+                dropped: 17,
+            },
+            handle.notification_stats()
+        );
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn child_token_follows_parent_but_not_the_reverse() {

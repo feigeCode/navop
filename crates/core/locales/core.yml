@@ -17,6 +17,10 @@ Common:
     en: "Settings"
     zh-CN: "设置"
     zh-HK: "設定"
+  github:
+    en: "Open GitHub repository"
+    zh-CN: "打开 GitHub 仓库"
+    zh-HK: "開啟 GitHub 儲存庫"
 
 TabSwitcher:
   title:
@@ -33,8 +37,8 @@ TabSwitcher:
     zh-HK: 搜尋標籤頁
   search_or_connect:
     en: Search tabs by title, or enter ssh -p 2222 user@host to quickly connect to a server
-    zh-CN: 输入标题搜索标签页，或输入ssh -p 2222 user@host快速连接服务器
-    zh-HK: 輸入標題搜尋標籤頁，或輸入ssh -p 2222 user@host快速連線至伺服器
+    zh-CN: 输入标题搜索标签页，或输入 ssh -p 2222 user@host 快速连接服务器
+    zh-HK: 輸入標題搜尋標籤頁，或輸入 ssh -p 2222 user@host 快速連線至伺服器
 
 BackgroundTasks:
   title:
@@ -136,6 +140,36 @@ Window:
     zh-CN: 已保存，但窗口没能关闭。可以再次关闭窗口重试，数据已经保存好了。
     zh-HK: 已儲存，但視窗未能關閉。可以再次關閉視窗重試，資料已經儲存好了。
 
+CredentialError:
+  not_found:
+    en: "Keychain entry %{id} was not found"
+    zh-CN: "未找到钥匙串记录 %{id}"
+    zh-HK: "找不到鑰匙串記錄 %{id}"
+  empty_field:
+    en: "Keychain entry \"%{name}\" has no %{field}"
+    zh-CN: "钥匙串记录“%{name}”中没有%{field}"
+    zh-HK: "鑰匙串記錄「%{name}」中沒有%{field}"
+  field_username:
+    en: username
+    zh-CN: 用户名
+    zh-HK: 使用者名稱
+  field_password:
+    en: password
+    zh-CN: 密码
+    zh-HK: 密碼
+  field_private_key:
+    en: private key
+    zh-CN: 私钥
+    zh-HK: 私鑰
+  field_passphrase:
+    en: key passphrase
+    zh-CN: 私钥口令
+    zh-HK: 私鑰口令
+  field_secret:
+    en: password or private key
+    zh-CN: 密码或私钥
+    zh-HK: 密碼或私鑰
+
 Home:
   open_connection:
     en: Open Connection
@@ -181,6 +215,14 @@ TabContextMenu:
     en: "Duplicate Tab"
     zh-CN: "复制标签页"
     zh-HK: "複製標籤頁"
+  open_sftp:
+    en: "Open SFTP File View"
+    zh-CN: "打开 SFTP 文件视图"
+    zh-HK: "開啟 SFTP 檔案檢視"
+  disconnect_session:
+    en: "Disconnect"
+    zh-CN: "断开连接"
+    zh-HK: "中斷連線"
   lock_session:
     en: "Lock Session"
     zh-CN: "锁定会话"

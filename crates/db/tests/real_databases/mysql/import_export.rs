@@ -187,6 +187,9 @@ async fn import(
                 table: Some("data".into()),
                 truncate_before_import: true,
                 use_transaction: true,
+                // MySQL 的 TRUNCATE 会隐式提交，驱动原子性为 Partial；这里与 UI
+                // 「清表确认」后的降级路径一致，显式允许部分提交。
+                allow_partial_commit: true,
                 csv_config: if format == DataFormat::Csv {
                     Some(CsvImportConfig::default())
                 } else {

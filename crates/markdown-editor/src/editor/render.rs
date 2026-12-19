@@ -749,8 +749,11 @@ impl Render for Editor {
             .on_mouse_move(cx.listener(Self::on_editor_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_editor_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_editor_mouse_up))
-            .on_scroll_wheel(cx.listener(Self::on_editor_scroll_wheel))
-            .p(px(d.editor_padding))
+            .on_scroll(cx.listener(Self::on_editor_scroll_wheel))
+            .px(px(d.editor_padding))
+            // 顶部留白只留内边距的一半：编辑器紧贴工具栏，正文不再从半空开始。
+            // 左右仍按 editor_padding 排，和工具条的左边距、块缩进保持同一套栅格。
+            .pt(px(d.editor_padding * 0.5))
             .pb(px(d.editor_padding
                 + scroll_trigger_padding
                 + scroll_beyond_bottom))
@@ -860,10 +863,11 @@ impl Render for Editor {
         // is an ancestor of every block, so one listener here covers a link in any
         // block while editing. Gated to the secondary modifier so Shift during
         // selection does not repaint.
-        let follow_modifier_active = window.modifiers().secondary();
+        let follow_modifier_active = window.modifiers().secondary(cx);
         let bounds_editor = cx.entity().downgrade();
 
         let base = div()
+            .key_context(crate::components::EDITOR_CONTEXT)
             .w_full()
             .min_w(px(0.0))
             .h_full()
@@ -878,8 +882,8 @@ impl Render for Editor {
                     editor.root_bounds = bounds;
                 });
             })
-            .on_modifiers_changed(move |event, window, _| {
-                if event.modifiers.secondary() != follow_modifier_active {
+            .on_modifiers_changed(move |event, window, cx| {
+                if event.modifiers.secondary(cx) != follow_modifier_active {
                     window.refresh();
                 }
             })

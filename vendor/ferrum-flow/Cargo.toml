@@ -25,3 +25,6 @@ serde_json = { workspace = true }
 futures = { workspace = true, features = ["std"] }
 uuid = { workspace = true }
 log = { workspace = true }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

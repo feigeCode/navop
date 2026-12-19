@@ -200,6 +200,62 @@ Connection:
 # 连接表单
 ConnectionForm:
   # 标签组
+  environment:
+    en: Environment
+    zh-CN: 环境
+    zh-HK: 環境
+  environment_unset:
+    en: Not marked
+    zh-CN: 未标记
+    zh-HK: 未標記
+  environment_development:
+    en: Development
+    zh-CN: 开发
+    zh-HK: 開發
+  environment_staging:
+    en: Staging
+    zh-CN: 测试
+    zh-HK: 測試
+  environment_production:
+    en: Production
+    zh-CN: 生产
+    zh-HK: 生產
+  production_badge:
+    en: PRODUCTION
+    zh-CN: 生产环境
+    zh-HK: 生產環境
+  credential_prompt:
+    en: Prompt for credentials
+    zh-CN: 连接时凭据提示
+    zh-HK: 連線時憑證提示
+  credential_prompt_never:
+    en: Use saved credentials
+    zh-CN: 使用已保存的凭据
+    zh-HK: 使用已儲存的憑證
+  credential_prompt_password:
+    en: Ask for password
+    zh-CN: 每次询问密码
+    zh-HK: 每次詢問密碼
+  credential_prompt_both:
+    en: Ask for username and password
+    zh-CN: 每次询问用户名与密码
+    zh-HK: 每次詢問使用者名稱與密碼
+  credential_prompt_title:
+    en: Enter credentials
+    zh-CN: 输入连接凭据
+    zh-HK: 輸入連線憑證
+  credential_prompt_hint:
+    en: "%{name} asks for credentials on every connection. They are kept in memory only."
+    zh-CN: "「%{name}」设置为每次连接都询问凭据。输入的值只保存在内存中，不会写回连接配置。"
+    zh-HK: "「%{name}」設定為每次連線都詢問憑證。輸入的值只保存在記憶體中，不會寫回連線設定。"
+  credential_prompt_username_required:
+    en: Username cannot be empty.
+    zh-CN: 用户名不能为空。
+    zh-HK: 使用者名稱不能為空。
+  credential_prompt_password_required:
+    en: Password cannot be empty.
+    zh-CN: 密码不能为空。
+    zh-HK: 密碼不能為空。
   general:
     en: General
     zh-CN: 常规
@@ -1089,6 +1145,26 @@ Table:
     en: Table Comment
     zh-CN: 表注释
     zh-HK: 表註釋
+  batch_add_columns:
+    en: Add Columns in Bulk
+    zh-CN: 批量添加列
+    zh-HK: 批次新增欄
+  batch_add_columns_placeholder:
+    en: "email VARCHAR(255)"
+    zh-CN: email VARCHAR(255)
+    zh-HK: email VARCHAR(255)
+  batch_add_columns_hint:
+    en: "One per line: name, or name TYPE(length). Types not in the list keep the default type and are reported."
+    zh-CN: 一行一条：列名，或「列名 类型(长度)」；类型不在列表里时按默认类型添加并提示。
+    zh-HK: 一行一條：欄名，或「欄名 類型(長度)」；類型不在清單裡時按預設類型新增並提示。
+  batch_add_columns_unknown_type:
+    en: "Unknown type for: %{types} (kept the default type)"
+    zh-CN: 以下类型不在当前数据库的类型列表里，已按默认类型添加：%{types}
+    zh-HK: 以下類型不在目前資料庫的類型清單裡，已按預設類型新增：%{types}
+  batch_add_columns_empty:
+    en: Enter at least one column name
+    zh-CN: 请至少输入一个列名
+    zh-HK: 請至少輸入一個欄名
   add_column:
     en: Add Column
     zh-CN: 添加列
@@ -1163,6 +1239,18 @@ Table:
     en: Length
     zh-CN: 长度
     zh-HK: 長度
+  length_unit:
+    en: Length unit
+    zh-CN: 长度单位
+    zh-HK: 長度單位
+  length_unit_default:
+    en: Default
+    zh-CN: 默认
+    zh-HK: 預設
+  length_unit_char:
+    en: CHAR
+    zh-CN: CHAR
+    zh-HK: CHAR
   decimal_places:
     en: Decimal Places
     zh-CN: 小数位
@@ -1206,6 +1294,14 @@ View:
     en: View Data
     zh-CN: 查看视图数据
     zh-HK: 檢視視圖資料
+  view_definition:
+    en: View Definition
+    zh-CN: 查看定义
+    zh-HK: 檢視定義
+  copy_ddl:
+    en: Copy DDL
+    zh-CN: 复制 DDL
+    zh-HK: 複製 DDL
   delete_view:
     en: Delete View
     zh-CN: 删除视图
@@ -1350,6 +1446,14 @@ Query:
     en: Query content is empty
     zh-CN: 查询内容为空
     zh-HK: 查詢內容為空
+  execution_history:
+    en: Recently Executed SQL
+    zh-CN: 最近执行的 SQL
+    zh-HK: 最近執行的 SQL
+  execution_history_empty:
+    en: No SQL has been executed in this editor yet
+    zh-CN: 这个编辑器还没有执行过 SQL
+    zh-HK: 這個編輯器還沒有執行過 SQL
   query_editor_prefix:
     en: Query
     zh-CN: 查询
@@ -1434,10 +1538,6 @@ Query:
     en: "Failed to generate DDL: %{error}"
     zh-CN: "生成 DDL 失败: %{error}"
     zh-HK: "產生 DDL 失敗: %{error}"
-  object_details_view_ddl_unavailable:
-    en: Views have no CREATE TABLE DDL; the columns above come from the metadata.
-    zh-CN: 视图没有建表 DDL，上面的列信息来自元数据。
-    zh-HK: 檢視表沒有建表 DDL，上面的欄位資訊來自中繼資料。
   no_hover_details_at_cursor:
     en: No database object details at the cursor
     zh-CN: 光标处没有可查看的数据库对象详情
@@ -1450,6 +1550,10 @@ Query:
     en: Save
     zh-CN: 保存
     zh-HK: 儲存
+  save_as_file:
+    en: Save As File...
+    zh-CN: 另存为文件…
+    zh-HK: 另存為檔案…
   save_query_title:
     en: Save Query
     zh-CN: 保存查询
@@ -1765,6 +1869,18 @@ ImportExport:
     en: "Import error: %{error}"
     zh-CN: "导入错误: %{error}"
     zh-HK: "匯入錯誤: %{error}"
+  import_cancelled:
+    en: "Import cancelled"
+    zh-CN: "导入已取消"
+    zh-HK: "匯入已取消"
+  import_cancelled_summary:
+    en: "Import cancelled: %{rows} rows were committed before cancellation"
+    zh-CN: "导入已取消: 取消前已提交 %{rows} 行"
+    zh-HK: "匯入已取消: 取消前已提交 %{rows} 行"
+  import_cancelling:
+    en: "Cancelling…"
+    zh-CN: "取消中…"
+    zh-HK: "取消中…"
 
   # 导入统计
   file:
@@ -1879,6 +1995,10 @@ ImportExport:
     en: "Failed to write file: %{error}"
     zh-CN: "写入文件失败: %{error}"
     zh-HK: "寫入檔案失敗: %{error}"
+  write_file_failed_short:
+    en: "Failed to write the export file; nothing was published"
+    zh-CN: "写入导出文件失败，未发布任何内容"
+    zh-HK: "寫入匯出檔案失敗，未發布任何內容"
   export_start:
     en: "Start (%{current}/%{total})"
     zh-CN: "开始 (%{current}/%{total})"
@@ -1903,6 +2023,14 @@ ImportExport:
     en: "Export complete: %{rows} rows, %{elapsed_ms} ms"
     zh-CN: "导出完成: %{rows} 行, 耗时 %{elapsed_ms}ms"
     zh-HK: "匯出完成: %{rows} 行, 耗時 %{elapsed_ms}ms"
+  export_finished_summary:
+    en: "Export finished: %{rows} rows, %{elapsed_ms} ms"
+    zh-CN: "导出结束: %{rows} 行, 耗时 %{elapsed_ms}ms"
+    zh-HK: "匯出結束: %{rows} 行, 耗時 %{elapsed_ms}ms"
+  export_incomplete_summary:
+    en: "Export incomplete: %{errors} error(s). The file is not a complete dump."
+    zh-CN: "导出不完整: %{errors} 个错误，文件不是完整转储。"
+    zh-HK: "匯出不完整: %{errors} 個錯誤，檔案不是完整轉儲。"
   file_saved:
     en: "File saved: %{path}"
     zh-CN: "文件已保存: %{path}"
@@ -1911,6 +2039,34 @@ ImportExport:
     en: "Export error: %{error}"
     zh-CN: "导出错误: %{error}"
     zh-HK: "匯出錯誤: %{error}"
+  export_no_output:
+    en: "Export produced no file. Nothing was written to %{path}"
+    zh-CN: "导出未生成任何文件，%{path} 未被写入。"
+    zh-HK: "匯出未產生任何檔案，%{path} 未被寫入。"
+  export_cancelled:
+    en: "Export cancelled. Nothing was published to %{path}"
+    zh-CN: "导出已取消，%{path} 未发布任何内容"
+    zh-HK: "匯出已取消，%{path} 未發布任何內容"
+  export_cancelling:
+    en: "Cancelling…"
+    zh-CN: "取消中…"
+    zh-HK: "取消中…"
+  overwrite_file_title:
+    en: Overwrite Existing File
+    zh-CN: 覆盖已有文件
+    zh-HK: 覆蓋已有檔案
+  overwrite_file_message:
+    en: "File already exists: %{path}"
+    zh-CN: "文件已存在: %{path}"
+    zh-HK: "檔案已存在: %{path}"
+  overwrite_file_desc:
+    en: The existing file will be replaced only after the new export completes successfully.
+    zh-CN: 只有新导出完整成功后才会替换已有文件；导出失败或取消不会影响原文件。
+    zh-HK: 只有新匯出完整成功後才會取代已有檔案；匯出失敗或取消不會影響原檔案。
+  overwrite_file_confirm:
+    en: Overwrite
+    zh-CN: 覆盖
+    zh-HK: 覆蓋
   export_hint:
     en: "Note: Please select the export format and configure options, then click [Next] to continue."
     zh-CN: "注：请选择导出格式并配置选项，然后点击 [下一步] 继续。"
@@ -2067,6 +2223,22 @@ DbTreeEvent:
     en: "Failed to load procedure: %{error}"
     zh-CN: "加载存储过程失败：%{error}"
     zh-HK: "載入預存程序失敗：%{error}"
+  view_definition_title:
+    en: "%{view} - View"
+    zh-CN: "%{view} - 视图"
+    zh-HK: "%{view} - 檢視表"
+  view_definition_unavailable:
+    en: This object does not support view definitions.
+    zh-CN: 当前对象不支持查看视图定义。
+    zh-HK: 目前物件不支援檢視定義。
+  load_view_definition_failed:
+    en: "Failed to load view definition: %{error}"
+    zh-CN: "加载视图定义失败：%{error}"
+    zh-HK: "載入檢視定義失敗：%{error}"
+  view_definition_copied:
+    en: View DDL copied to clipboard
+    zh-CN: 视图 DDL 已复制到剪贴板
+    zh-HK: 檢視 DDL 已複製到剪貼簿
   design_table_title:
     en: "Design Table: %{table}"
     zh-CN: "设计表: %{table}"
@@ -2135,6 +2307,30 @@ DbTreeEvent:
     en: Database created successfully
     zh-CN: 数据库创建成功
     zh-HK: 資料庫建立成功
+  grant_role:
+    en: "Grant to role:"
+    zh-CN: "授权角色:"
+    zh-HK: "授權角色:"
+  grant_role_placeholder:
+    en: "Existing role name, e.g. app_writer"
+    zh-CN: "已存在的角色名，例如 app_writer"
+    zh-HK: "已存在的角色名稱，例如 app_writer"
+  grant_enabled:
+    en: "Grant privileges after creation"
+    zh-CN: "建库后自动授权"
+    zh-HK: "建立資料庫後自動授權"
+  create_database_grant_role_missing:
+    en: "Database created, but role %{role} does not exist; privileges were not granted."
+    zh-CN: "数据库创建成功，但角色 %{role} 不存在，已跳过授权。"
+    zh-HK: "資料庫建立成功，但角色 %{role} 不存在，已略過授權。"
+  create_database_and_grant_success:
+    en: "Database created and privileges granted to %{role}"
+    zh-CN: "数据库创建成功，已授权给 %{role}"
+    zh-HK: "資料庫建立成功，已授權給 %{role}"
+  create_database_grant_failed:
+    en: "Database created, but granting privileges failed: %{error}"
+    zh-CN: "数据库创建成功，但授权失败: %{error}"
+    zh-HK: "資料庫建立成功，但授權失敗: %{error}"
   create_database_failed:
     en: "Failed to create database: %{error}"
     zh-CN: "创建数据库失败: %{error}"
@@ -2155,6 +2351,10 @@ DbTreeEvent:
     en: "Database %{name} closed"
     zh-CN: "数据库 %{name} 已关闭"
     zh-HK: "資料庫 %{name} 已關閉"
+  close_database_failed:
+    en: "Failed to close database: %{error}"
+    zh-CN: "关闭数据库失败: %{error}"
+    zh-HK: "關閉資料庫失敗: %{error}"
   confirm_delete_database_message:
     en: "Are you sure you want to delete database \"%{name}\"?"
     zh-CN: "确定要删除数据库 \"%{name}\" 吗？"
@@ -2561,6 +2761,14 @@ TableData:
     en: Copied to clipboard
     zh-CN: 已复制到剪贴板
     zh-HK: 已複製到剪貼簿
+  copy_sql_requires_primary_key:
+    en: "Cannot generate UPDATE/DELETE: no primary key found for this table"
+    zh-CN: "无法生成 UPDATE/DELETE：未识别到该表的主键"
+    zh-HK: "無法產生 UPDATE/DELETE：未識別到該表的主鍵"
+  copy_sql_unavailable:
+    en: "Cannot generate UPDATE/DELETE: primary key value is empty, or the selection only contains primary key columns"
+    zh-CN: "无法生成 UPDATE/DELETE：主键值为空，或选区只包含主键列"
+    zh-HK: "無法產生 UPDATE/DELETE：主鍵值為空，或選區只包含主鍵欄位"
   copy_column_name:
     en: Copy Column Name
     zh-CN: 复制字段名称
@@ -2606,6 +2814,30 @@ TableDataGrid:
     en: "Column: Value"
     zh-CN: "列：值"
     zh-HK: "欄：值"
+  record_json:
+    en: View selected record as JSON
+    zh-CN: 以 JSON 查看选中记录
+    zh-HK: 以 JSON 檢視選中記錄
+  record_json_title:
+    en: "Record %{row} as JSON"
+    zh-CN: "记录 %{row} · JSON"
+    zh-HK: "記錄 %{row} · JSON"
+  record_json_select_one:
+    en: Select exactly one record first
+    zh-CN: 请先选中一条记录
+    zh-HK: 請先選中一筆記錄
+  record_json_format:
+    en: Format
+    zh-CN: 格式化
+    zh-HK: 格式化
+  record_json_compact:
+    en: Compact
+    zh-CN: 压缩
+    zh-HK: 壓縮
+  record_json_invalid:
+    en: The editor does not contain valid JSON
+    zh-CN: 当前内容不是有效的 JSON
+    zh-HK: 目前內容不是有效的 JSON
   vertical_record:
     en: "Record %{index}"
     zh-CN: "记录 %{index}"
@@ -2891,6 +3123,30 @@ SqlRun:
     en: "SQL File:"
     zh-CN: "SQL文件:"
     zh-HK: "SQL檔案:"
+  connection_label:
+    en: "Connection:"
+    zh-CN: "连接:"
+    zh-HK: "連線:"
+  database_label:
+    en: "Database:"
+    zh-CN: "数据库:"
+    zh-HK: "資料庫:"
+  schema_label:
+    en: "Schema:"
+    zh-CN: "模式:"
+    zh-HK: "模式:"
+  default_database_hint:
+    en: (not specified, uses the connection default database)
+    zh-CN: （未指定，使用连接默认库）
+    zh-HK: （未指定，使用連線預設資料庫）
+  target_database_log:
+    en: "Target database: %{database}"
+    zh-CN: "目标数据库: %{database}"
+    zh-HK: "目標資料庫: %{database}"
+  target_database_default_log:
+    en: "Target database: %{database} (connection default)"
+    zh-CN: "目标数据库: %{database}（连接默认库）"
+    zh-HK: "目標資料庫: %{database}（連線預設資料庫）"
   browse:
     en: Browse
     zh-CN: 浏览
@@ -2972,6 +3228,10 @@ SqlDump:
     en: "Rows per statement:"
     zh-CN: "每条语句的数据行数:"
     zh-HK: "每條語句的資料行數:"
+  drop_tables:
+    en: "Drop existing tables"
+    zh-CN: "覆盖同名表"
+    zh-HK: "覆蓋同名表"
   processed_records:
     en: "Processed records:"
     zh-CN: "已处理记录:"
@@ -2996,6 +3256,14 @@ SqlDump:
     en: Exporting...
     zh-CN: 导出中...
     zh-HK: 匯出中...
+  cancel:
+    en: Cancel
+    zh-CN: 取消
+    zh-HK: 取消
+  cancelling:
+    en: Cancelling…
+    zh-CN: 取消中…
+    zh-HK: 取消中…
   close:
     en: Close
     zh-CN: 关闭
@@ -3047,6 +3315,10 @@ EditorView:
     en: SQL Preview
     zh-CN: SQL 预览
     zh-HK: SQL 預覽
+  grant_preview_header:
+    en: "The statements below run automatically against the new database after creation (shown as comments so this preview is never executed):"
+    zh-CN: "以下授权语句会在建库成功后连接到新库自动执行（这里以注释展示，不会在本库执行）："
+    zh-HK: "以下授權語句會在建立資料庫成功後連線到新資料庫自動執行（這裡以註解展示，不會在本資料庫執行）："
 DatabaseToolbar:
   show_objects:
     en: Show
@@ -3643,6 +3915,10 @@ DbObjectSelector:
     zh-HK: "已載入 %{count} 項"
 
 ExtensionWidget:
+  commands:
+    en: Extension commands
+    zh-CN: 扩展命令
+    zh-HK: 擴充指令
   selected_options_count:
     en: "%{selected} / %{count} options"
     zh-CN: "%{selected} / %{count} 个选项"
@@ -4105,6 +4381,14 @@ Compare:
     en: Execute Anyway
     zh-CN: 继续执行
     zh-HK: 繼續執行
+  sync_sql_partial_confirm_title:
+    en: Schema DDL Cannot Be Rolled Back
+    zh-CN: 结构变更无法回滚
+    zh-HK: 結構變更無法回復
+  sync_sql_may_complete_partially:
+    en: This target cannot roll back DDL in a transaction. If any statement fails, earlier statements stay applied and the schema may be left partially synced; fix the error and compare again before re-running.
+    zh-CN: 该目标库无法在事务中回滚 DDL。任一语句失败时，已执行的语句会保留，结构可能处于部分同步状态；请先修复错误并重新比较后再执行。
+    zh-HK: 該目標資料庫無法在交易中回復 DDL。任一語句失敗時，已執行的語句會保留，結構可能處於部分同步狀態；請先修復錯誤並重新比較後再執行。
   unnamed_object:
     en: Unnamed object
     zh-CN: 未命名对象
@@ -4201,6 +4485,10 @@ Compare:
     en: The sync plan has changed. Review the latest compare results and confirm the SQL again.
     zh-CN: 同步计划已发生变化，请检查最新比较结果并重新确认执行内容
     zh-HK: 同步計劃已發生變化，請檢查最新比較結果並重新確認執行內容
+  sync_sql_executed_recompare:
+    en: Sync SQL was executed, so the old plan is expired. Run compare again to confirm the target no longer differs.
+    zh-CN: 同步 SQL 已执行，旧计划已过期。请重新比较以确认目标结构已无差异
+    zh-HK: 同步 SQL 已執行，舊計劃已過期。請重新比較以確認目標結構已無差異
   sync_sql_executing:
     en: Executing sync SQL...
     zh-CN: 正在执行同步 SQL…
@@ -4235,6 +4523,14 @@ Compare:
     zh-HK: "INSERT: %{insert} | UPDATE: %{update} | DELETE: %{delete} | DDL: %{ddl} | 總計: %{total}"
 
 DatabaseSidebar:
+  add_extension_panel:
+    en: Add extension panel
+    zh-CN: 添加扩展面板
+    zh-HK: 添加擴展面板
+  close_extension:
+    en: Close panel
+    zh-CN: 关闭面板
+    zh-HK: 關閉面板
   ai_chat:
     en: AI Chat
     zh-CN: AI 对话

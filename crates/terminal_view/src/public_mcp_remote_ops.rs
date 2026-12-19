@@ -16,6 +16,14 @@ use tokio::runtime::Handle;
 /// SSH channel 事件的默认 exec 超时，单位毫秒。
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
+/// 收到 `ExitStatus` 之后，再等剩余输出/关闭事件的收尾上限。
+///
+/// 正常的 sshd 会在 `ExitStatus` 后补发剩余输出，再发 `EOF` / `Close`；但
+/// 一些受限 sshd、堡垒机或代理不会发关闭事件。以前这里要一直等到命令的
+/// 硬超时（默认 30s，插件侧 15s）才返回，于是「命令明明 200ms 就跑完了」
+/// 也会被报成「命令超时」。
+const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(1_500);
+
 /// 默认非交互环境，避免 pager 进入交互模式导致自动化卡住。
 fn default_env() -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
@@ -35,17 +43,36 @@ fn merged_env(caller_env: &BTreeMap<String, String>) -> BTreeMap<String, String>
 }
 
 /// 把调用方 cwd/env 组装成 shell 前缀，拼到命令前面，确保 exec 在指定上下文执行。
-fn build_full_command(request: &RemoteExecRequest) -> String {
+fn build_full_command(command: &str, cwd: Option<&str>, env: &BTreeMap<String, String>) -> String {
     let mut prefix = String::new();
-    if let Some(cwd) = &request.cwd {
-        prefix.push_str(&format!("cd {cwd} && "));
+    if let Some(cwd) = cwd {
+        prefix.push_str(&cwd_prefix(cwd));
     }
-    for (key, value) in &request.env {
+    for (key, value) in env {
         // shell 安全引用 value；此处用单引号包裹并对内部单引号转义。
         let escaped = value.replace('\'', "'\"'\"'");
         prefix.push_str(&format!("{key}='{escaped}' "));
     }
-    format!("{prefix}{}", request.command)
+    format!("{prefix}{command}")
+}
+
+/// 生成 `cd <cwd> && ` 前缀。
+///
+/// cwd 常来自 shell 集成上报的真实路径，可能含空格（`/data/My Project`），
+/// 不加引号会被拆成多个参数；但 `~`、`$HOME` 这类显式要求 shell 展开的写法
+/// 必须保持原样，否则单引号会把展开禁用掉。
+fn cwd_prefix(cwd: &str) -> String {
+    if cwd.starts_with('~') || cwd.starts_with('$') {
+        return format!("cd {cwd} && ");
+    }
+    format!("cd {} && ", shell_quote(cwd))
+}
+
+/// 选择本次执行目录：显式参数优先，空白视为省略，省略时用终端上报的 cwd。
+fn inherit_cwd(requested: Option<&str>, reported: Option<&str>) -> Option<String> {
+    let requested = requested.map(str::trim).filter(|cwd| !cwd.is_empty());
+    let reported = reported.map(str::trim).filter(|cwd| !cwd.is_empty());
+    requested.or(reported).map(str::to_string)
 }
 
 /// 在当前 tokio runtime 上同步执行一个 async future。
@@ -106,6 +133,21 @@ impl SshRemoteOpsHandle {
         *self.state.lock().expect("remote ops state lock poisoned") = snapshot;
     }
 
+    /// 本次执行实际使用的 cwd。
+    ///
+    /// 省略 `cwd` 时继承目标会话由 shell 集成上报的当前目录：用户说「写到当前目录」
+    /// 指的是他站的那个目录，而不是 SSH channel 的默认目录（通常是 `$HOME`）。
+    /// 调用方显式传了 `cwd`（包括 `~` / `$HOME`）就完全以它为准。
+    fn effective_cwd(&self, requested: Option<&str>) -> Option<String> {
+        let reported = self
+            .state
+            .lock()
+            .expect("remote ops state lock poisoned")
+            .cwd
+            .clone();
+        inherit_cwd(requested, reported.as_deref())
+    }
+
     fn spawn_command(
         &self,
         full_command: String,
@@ -157,9 +199,9 @@ impl SshRemoteOpsHandle {
         &self,
         full_command: String,
         env: BTreeMap<String, String>,
-        timeout_ms: u64,
+        timeout_ms: Option<u64>,
     ) -> Result<RemoteExecResult> {
-        let spawned = self.spawn_command(full_command, env, Some(timeout_ms))?;
+        let spawned = self.spawn_command(full_command, env, timeout_ms)?;
         Ok(RemoteExecResult::background(
             spawned.command_id,
             spawned.started_at_ms,
@@ -202,11 +244,15 @@ impl RemoteOpsSessionHandle for SshRemoteOpsHandle {
 
     fn exec(&self, request: RemoteExecRequest) -> Result<RemoteExecResult> {
         let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-        let full_command = build_full_command(&request);
+        let cwd = self.effective_cwd(request.cwd.as_deref());
+        let full_command = build_full_command(&request.command, cwd.as_deref(), &request.env);
         let env = merged_env(&request.env);
 
         if matches!(request.mode, RemoteCommandMode::Background) {
-            return self.spawn_background(full_command, env, timeout_ms);
+            // `timeoutMs: 0` 表示不设截止时间（长跑跟随，如 `docker logs -f`）；
+            // 缺省仍是 30s，保持既有语义。
+            let background_timeout = (timeout_ms > 0).then_some(timeout_ms);
+            return self.spawn_background(full_command, env, background_timeout);
         }
 
         let spawned = self.spawn_command(full_command, env, None)?;
@@ -261,7 +307,8 @@ impl RemoteOpsSessionHandle for SshRemoteOpsHandle {
             mode: public_mcp::remote_ops::RemoteCommandMode::Foreground,
         };
 
-        let full_command = build_full_command(&exec_request);
+        // 写入用绝对路径，不继承终端 cwd：避免把路径写进一个意外的工作目录。
+        let full_command = build_full_command(&exec_request.command, None, &exec_request.env);
         let env = merged_env(&exec_request.env);
         let spawned = self.spawn_command(full_command, env, Some(DEFAULT_TIMEOUT_MS))?;
         let completed = block_on_async(spawned.entry.wait_for_completion(Duration::from_millis(
@@ -361,6 +408,8 @@ async fn run_exec_channel_with_cancel<C: SshChannel + ?Sized>(
     let mut exit_code: Option<i32> = None;
     let mut cancelled = false;
     let mut timed_out = false;
+    // 命令退出后，最多再等这么久收尾；见 `EXIT_DRAIN_GRACE`。
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
 
     let deadline = hard_timeout_ms
         .map(|timeout_ms| tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
@@ -383,6 +432,15 @@ async fn run_exec_channel_with_cancel<C: SshChannel + ?Sized>(
                 timed_out = true;
                 break;
             }
+            _ = async {
+                if let Some(drain_deadline) = drain_deadline {
+                    tokio::time::sleep_until(drain_deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if drain_deadline.is_some() => {
+                break;
+            }
             event = channel.recv() => {
                 match event {
                     Some(ChannelEvent::Data(data)) => {
@@ -395,9 +453,11 @@ async fn run_exec_channel_with_cancel<C: SshChannel + ?Sized>(
                     }
                     Some(ChannelEvent::ExitStatus(code)) => {
                         exit_code = Some(code as i32);
+                        drain_deadline = Some(tokio::time::Instant::now() + EXIT_DRAIN_GRACE);
                     }
                     Some(ChannelEvent::ExitSignal { signal_name, error_message }) => {
                         exit_code = Some(130);
+                        drain_deadline = Some(tokio::time::Instant::now() + EXIT_DRAIN_GRACE);
                         if !error_message.is_empty() {
                             entry.push_stderr(error_message.as_bytes());
                         }
@@ -487,6 +547,8 @@ mod tests {
     struct FakeSshChannel {
         ops: Vec<ChannelOp>,
         events: VecDeque<ChannelEvent>,
+        /// 事件耗尽后是否挂起，用于模拟不发 Eof/Close 的 sshd。
+        hang_on_empty: bool,
     }
 
     #[async_trait]
@@ -520,7 +582,11 @@ mod tests {
 
         async fn recv(&mut self) -> Option<ChannelEvent> {
             self.ops.push(ChannelOp::Recv);
-            self.events.pop_front()
+            match self.events.pop_front() {
+                Some(event) => Some(event),
+                None if self.hang_on_empty => std::future::pending().await,
+                None => None,
+            }
         }
 
         async fn eof(&mut self) -> Result<()> {
@@ -547,18 +613,64 @@ mod tests {
     fn build_full_command_prepends_cwd_and_env() {
         let mut env = BTreeMap::new();
         env.insert("FOO".to_string(), "bar".to_string());
-        let request = RemoteExecRequest {
-            session_id: String::new(),
-            command: "echo hi".to_string(),
-            cwd: Some("/data".to_string()),
-            env,
-            timeout_ms: None,
-            mode: public_mcp::remote_ops::RemoteCommandMode::Foreground,
-        };
-        let full = build_full_command(&request);
-        assert!(full.starts_with("cd /data && "));
+        let full = build_full_command("echo hi", Some("/data"), &env);
+        assert!(full.starts_with("cd '/data' && "), "{full}");
         assert!(full.contains("FOO='bar'"));
         assert!(full.ends_with("echo hi"));
+    }
+
+    #[test]
+    fn build_full_command_quotes_cwd_with_spaces() {
+        let full = build_full_command("ls", Some("/data/My Project"), &BTreeMap::new());
+        assert_eq!("cd '/data/My Project' && ls", full);
+    }
+
+    #[test]
+    fn build_full_command_keeps_shell_expansion_in_cwd() {
+        let home = build_full_command("ls", Some("$HOME"), &BTreeMap::new());
+        assert_eq!("cd $HOME && ls", home);
+        let tilde = build_full_command("ls", Some("~/work"), &BTreeMap::new());
+        assert_eq!("cd ~/work && ls", tilde);
+    }
+
+    #[test]
+    fn build_full_command_without_cwd_has_no_prefix() {
+        assert_eq!(
+            "echo hi",
+            build_full_command("echo hi", None, &BTreeMap::new())
+        );
+    }
+
+    #[test]
+    fn omitted_cwd_inherits_the_visible_terminal_directory() {
+        assert_eq!(
+            Some("/data/v90_ai".to_string()),
+            inherit_cwd(None, Some("/data/v90_ai"))
+        );
+        assert_eq!(
+            Some("/data/v90_ai".to_string()),
+            inherit_cwd(Some("   "), Some("/data/v90_ai")),
+            "空白 cwd 视同省略"
+        );
+    }
+
+    #[test]
+    fn explicit_cwd_wins_over_the_visible_terminal_directory() {
+        assert_eq!(
+            Some("/tmp".to_string()),
+            inherit_cwd(Some("/tmp"), Some("/data/v90_ai"))
+        );
+        assert_eq!(
+            Some("$HOME".to_string()),
+            inherit_cwd(Some("$HOME"), Some("/data/v90_ai")),
+            "显式要求 shell 展开时不能被改写成绝对路径"
+        );
+    }
+
+    #[test]
+    fn missing_reported_cwd_leaves_the_default_directory_alone() {
+        assert_eq!(None, inherit_cwd(None, None));
+        assert_eq!(None, inherit_cwd(None, Some("  ")));
     }
 
     #[test]
@@ -595,6 +707,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exit_status_without_close_finishes_without_waiting_for_deadline() {
+        let store = RemoteCommandStore::default();
+        let (id, entry) = store.register_observed("ssh-1", "docker ps -a");
+        let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let mut channel = FakeSshChannel {
+            ops: Vec::new(),
+            events: VecDeque::from([
+                ChannelEvent::Data(b"CONTAINER ID\n".to_vec()),
+                ChannelEvent::ExitStatus(0),
+            ]),
+            hang_on_empty: true,
+        };
+
+        let started = std::time::Instant::now();
+        let result = run_exec_channel_with_cancel(
+            &mut channel,
+            "docker ps -a",
+            &BTreeMap::new(),
+            None,
+            &mut cancel_rx,
+            &entry,
+        )
+        .await
+        .expect("ExitStatus 之后应当收尾返回");
+
+        assert_eq!((RemoteCommandStatus::Exited, Some(0)), result);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "不该等满超时才返回（耗时 {:?}）",
+            started.elapsed()
+        );
+        assert_eq!(
+            "CONTAINER ID\n",
+            store
+                .output(&RemoteCommandOutputRequest {
+                    command_id: id,
+                    stdout_offset: 0,
+                    stderr_offset: 0,
+                    limit_bytes: None,
+                })
+                .expect("output")
+                .stdout
+        );
+    }
+
+    #[tokio::test]
     async fn structured_ssh_exec_closes_stdin_before_waiting_for_output() {
         let store = RemoteCommandStore::default();
         let (id, entry) = store.register_observed("ssh-1", "read value");
@@ -606,6 +764,7 @@ mod tests {
                 ChannelEvent::ExitStatus(0),
                 ChannelEvent::Eof,
             ]),
+            hang_on_empty: false,
         };
 
         let result = run_exec_channel_with_cancel(

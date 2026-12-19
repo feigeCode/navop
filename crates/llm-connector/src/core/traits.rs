@@ -725,7 +725,7 @@ impl<P: Protocol> Provider for GenericProvider<P> {
                 });
             }
 
-            if should_fallback_to_chat(status.as_u16(), &text) {
+            if !request.disable_chat_fallback && should_fallback_to_chat(status.as_u16(), &text) {
                 log::warn!(
                     "llm-connector responses path=fallback provider={} reason=endpoint_unsupported status={} body={}",
                     self.protocol.name(),
@@ -742,6 +742,13 @@ impl<P: Protocol> Provider for GenericProvider<P> {
                     Some(&text),
                 ));
             }
+        }
+
+        if request.disable_chat_fallback {
+            return Err(LlmConnectorError::UnsupportedOperation(format!(
+                "{} does not provide a direct Responses API endpoint",
+                self.protocol.name()
+            )));
         }
 
         log::info!(
@@ -837,7 +844,7 @@ impl<P: Protocol> Provider for GenericProvider<P> {
                 .await
                 .map_err(|e| LlmConnectorError::NetworkError(e.to_string()))?;
 
-            if should_fallback_to_chat(status.as_u16(), &text) {
+            if !request.disable_chat_fallback && should_fallback_to_chat(status.as_u16(), &text) {
                 log::warn!(
                     "llm-connector responses_stream path=fallback provider={} reason=endpoint_unsupported status={} body={}",
                     self.protocol.name(),
@@ -854,6 +861,13 @@ impl<P: Protocol> Provider for GenericProvider<P> {
                     Some(&text),
                 ));
             }
+        }
+
+        if request.disable_chat_fallback {
+            return Err(LlmConnectorError::UnsupportedOperation(format!(
+                "{} does not provide a direct Responses streaming endpoint",
+                self.protocol.name()
+            )));
         }
 
         log::info!(

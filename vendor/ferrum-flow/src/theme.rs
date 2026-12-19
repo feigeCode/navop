@@ -8,6 +8,7 @@
 //! (`FlowTheme { … }`, including with `..`). Prefer `FlowTheme::default()` and assign fields,
 //! or mutate `ctx.theme` in [`crate::plugin::Plugin::setup`](crate::plugin::Plugin::setup).
 
+use gpui::{Rgba, rgba};
 use serde::{Deserialize, Serialize};
 
 /// Default canvas chrome: node cards, grid, edges, selection marquee, snap guides.
@@ -39,6 +40,13 @@ pub struct FlowTheme {
     pub background: u32,
     /// Dot color for the background grid.
     pub background_grid_dot: u32,
+    /// Alpha applied to every canvas-owned background surface.
+    ///
+    /// Foreground, borders and grid dots remain opaque. Keeping the alpha
+    /// separate lets the host lower surface opacity without losing the RGB
+    /// contract used by every other theme field.
+    #[serde(default = "default_surface_alpha")]
+    pub surface_alpha: u8,
 
     /// Edge curve when not selected.
     pub edge_stroke: u32,
@@ -115,6 +123,7 @@ impl Default for FlowTheme {
             default_port_fill: 0x001A192B,
             background: 0x00F8F9FB,
             background_grid_dot: 0x009F9FA7,
+            surface_alpha: 255,
             edge_stroke: 0x00B1B1B8,
             edge_stroke_selected: 0x00FF7800,
             selection_rect_border: 0x0078A0FF,
@@ -145,9 +154,36 @@ impl Default for FlowTheme {
     }
 }
 
+fn default_surface_alpha() -> u8 {
+    u8::MAX
+}
+
 impl FlowTheme {
     /// Same as [`Default::default`]; kept for explicit call sites.
     pub fn light() -> Self {
         Self::default()
+    }
+
+    /// Converts an RGB theme surface into a color carrying the host surface alpha.
+    pub fn surface_color(&self, color: u32) -> Rgba {
+        rgba(((color & 0x00FF_FFFF) << 8) | u32::from(self.surface_alpha))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FlowTheme;
+
+    #[test]
+    fn legacy_theme_json_defaults_surface_alpha_to_opaque() {
+        let mut value = serde_json::to_value(FlowTheme::default()).expect("serialize theme");
+        value
+            .as_object_mut()
+            .expect("theme object")
+            .remove("surface_alpha");
+
+        let theme: FlowTheme = serde_json::from_value(value).expect("deserialize legacy theme");
+
+        assert_eq!(u8::MAX, theme.surface_alpha);
     }
 }

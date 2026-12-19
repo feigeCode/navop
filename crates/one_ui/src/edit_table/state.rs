@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::{Range, RangeInclusive},
     rc::Rc,
     time::Duration,
@@ -19,9 +19,9 @@ use gpui::{
     AnyElement, AppContext, Axis, Bounds, ClickEvent, ClipboardItem, Context, Div, DragMoveEvent,
     ElementId, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
     IsZero, ListSizingBehavior, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render,
-    ScrollStrategy, ScrollWheelEvent, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled, Subscription, Task, UniformListScrollHandle, Window, canvas, div,
-    prelude::FluentBuilder, px, uniform_list,
+    ScrollEvent, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement as _, Styled,
+    Subscription, Task, UniformListScrollHandle, Window, canvas, div, prelude::FluentBuilder, px,
+    uniform_list,
 };
 use gpui_component::list::{List, ListState};
 use gpui_component::scroll::ScrollbarHandle;
@@ -455,7 +455,7 @@ where
 
     fn handle_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -898,8 +898,12 @@ where
         self.selection.contains(row_ix, col_ix)
     }
 
+    fn row_has_selection(&self, row_ix: usize) -> bool {
+        self.selection.contains_row(row_ix)
+    }
+
     fn is_row_in_selection(&self, row_ix: usize) -> bool {
-        self.selection_state == SelectionState::Row && self.selection.contains_row(row_ix)
+        self.selection_state == SelectionState::Row && self.row_has_selection(row_ix)
     }
 
     /// 获取活动单元格
@@ -1059,6 +1063,15 @@ where
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 从一列切到另一列时，旧面板的实时勾选要先提交（下推到 SQL），
+        // 否则旧列筛选只留在本地过滤里，一换页就看不到命中行。
+        if self
+            .active_filter_col
+            .is_some_and(|open_ix| open_ix != col_ix)
+        {
+            self.close_filter_panel(cx);
+        }
+
         let filter_values = self.delegate.get_column_filter_values(col_ix, cx);
         let current_filter = self.filter_state.get_filter(col_ix);
         let values = filter_values
@@ -1073,11 +1086,16 @@ where
             .collect();
 
         let table_entity = cx.entity().clone();
-        let filter_panel = FilterPanel::new(values).on_toggle(move |value, window, cx| {
-            table_entity.update(cx, |table, cx| {
-                table.toggle_filter_value_realtime(col_ix, value, window, cx);
+        let active_keys = current_filter
+            .map(|filter| filter.selected_values.clone())
+            .unwrap_or_default();
+        let filter_panel = FilterPanel::new(values)
+            .with_active_custom_keys(&active_keys)
+            .on_toggle(move |value, window, cx| {
+                table_entity.update(cx, |table, cx| {
+                    table.toggle_filter_value_realtime(col_ix, value, window, cx);
+                });
             });
-        });
 
         self.filter_list =
             Some(cx.new(|cx| ListState::new(filter_panel, window, cx).searchable(true)));
@@ -1086,9 +1104,33 @@ where
     }
 
     pub fn close_filter_panel(&mut self, cx: &mut Context<Self>) {
+        // 关闭面板才算一次筛选「提交」：实时勾选只更新本地过滤，
+        // 把 SQL 查询留到面板收起时做一次，用户连续勾选不会每点一下都查库。
+        let had_open_panel = self.active_filter_col.is_some();
         self.active_filter_col = None;
         self.filter_list = None;
+        if had_open_panel {
+            let filters = self.committed_column_filters();
+            self.delegate.on_column_filter_committed(&filters, cx);
+        }
         cx.notify();
+    }
+
+    /// 当前筛选面板里最终生效的列筛选（列索引 → 选中值）。
+    ///
+    /// 只收集 `is_active` 的列：勾满一列时 `FilterState` 视为未筛选，
+    /// 这里也不能把它编译成 SQL 条件，否则语义和列头的筛选图标对不上。
+    fn committed_column_filters(&self) -> HashMap<usize, HashSet<FilterValueKey>> {
+        self.filter_state
+            .active_filter_columns()
+            .into_iter()
+            .filter_map(|col_ix| {
+                self.filter_state
+                    .get_filter(col_ix)
+                    .filter(|filter| filter.is_active && !filter.selected_values.is_empty())
+                    .map(|filter| (col_ix, filter.selected_values.clone()))
+            })
+            .collect()
     }
 
     pub fn toggle_filter_value_realtime(
@@ -1680,7 +1722,7 @@ where
         let multi_select_enabled = self.delegate.multi_select_enabled(cx);
         let is_row_number_col = self.delegate.row_number_enabled(cx) && col_ix == 0;
         let shift_pressed = e.modifiers().shift;
-        let ctrl_pressed = e.modifiers().secondary();
+        let ctrl_pressed = e.modifiers().secondary(cx);
 
         // 处理正在编辑的单元格
         if edit_enabled {
@@ -2874,7 +2916,7 @@ where
                     if is_row_number_col {
                         return;
                     }
-                    let add_to_selection = e.modifiers.secondary();
+                    let add_to_selection = e.modifiers.secondary(cx);
                     this.prepare_drag_selection(row_ix, col_ix, add_to_selection, cx);
                 }),
             )
@@ -3635,6 +3677,7 @@ where
         let horizontal_scroll_handle = self.horizontal_scroll_handle.clone();
         let is_stripe_row = self.options.stripe && row_ix % 2 != 0;
         let is_selected = self.is_row_in_selection(row_ix);
+        let row_has_selection = self.row_has_selection(row_ix);
         let is_row_deleted = self.delegate.is_row_deleted(row_ix, cx);
         let is_row_added = self.delegate.is_row_added(row_ix, cx);
         let _view = cx.entity().clone();
@@ -3665,11 +3708,17 @@ where
                 .when(is_row_added && !is_row_deleted, |this| {
                     this.bg(cx.theme().success.opacity(0.1))
                 })
+                // 单元格选择模式下，活动格可能已横向滚出视口；整行浅浅保留
+                // 选中底色，宽表里仍能一眼认出当前记录。整行选择模式继续由下方
+                // 的覆盖层绘制，避免同一底色叠加两次。
+                .when(row_has_selection && !is_selected, |this| {
+                    this.bg(cx.theme().table_active)
+                })
                 .refine_style(&style)
                 .hover(|this| {
                     if is_row_deleted {
                         this
-                    } else if is_selected || self.right_clicked_row == Some(row_ix) {
+                    } else if row_has_selection || self.right_clicked_row == Some(row_ix) {
                         this
                     } else {
                         this.bg(cx.theme().table_hover)
@@ -4090,6 +4139,39 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_cell_keeps_its_row_washed_while_scrolling() {
+        let source = include_str!("state.rs").replace("\r\n", "\n");
+        let implementation = source
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("tests 模块起始标记")
+            .0;
+
+        let row = slice_between(
+            implementation,
+            "fn render_table_row(",
+            "\n    fn render_vertical_scrollbar(",
+        );
+
+        // 单元格选择模式下整行也要保留选中底色：宽表横向滚动后，活动单元格
+        // 可能已经离开视口，只剩整行底色还能告诉用户当前在看哪条记录。
+        assert!(row.contains("let row_has_selection = self.row_has_selection(row_ix);"));
+        assert!(row.contains(".when(row_has_selection && !is_selected, |this| {"));
+        assert!(row.contains(".bg(cx.theme().table_active)"));
+
+        // hover 不能盖掉持久选中底色。
+        assert!(
+            row.contains("else if row_has_selection || self.right_clicked_row == Some(row_ix)")
+        );
+
+        let row_has_selection = slice_between(
+            implementation,
+            "fn row_has_selection(",
+            "\n    fn is_row_in_selection(",
+        );
+        assert!(row_has_selection.contains("self.selection.contains_row(row_ix)"));
+    }
+
+    #[test]
     fn table_scrollbars_use_their_overlay_layout_as_viewport() {
         let source = include_str!("state.rs");
 
@@ -4348,7 +4430,7 @@ where
 
         div()
             .size_full()
-            .on_scroll_wheel(cx.listener(Self::handle_scroll_wheel))
+            .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .children(loading_view)
             .when(!loading, |this| {
                 this.child(inner_table)

@@ -3,7 +3,8 @@ use crate::theme_provider::MarkdownEditorTheme;
 use crate::{DocumentDescriptor, DocumentFormat, NodeKind, NotesStorage, TreeRow, TreeState};
 use anyhow::{Context as _, bail};
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Window,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, SharedString,
+    Subscription, Window,
 };
 use gpui_component::input::InputState;
 use one_core::tab_container::TabContentEvent;
@@ -36,7 +37,16 @@ pub struct NotesView {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) standalone_markdown: bool,
     pub(crate) sidebar_collapsed: bool,
+    /// 目录是否由应用外壳挂载；切换宿主不会重建笔记视图或文档状态。
+    pub external_sidebar: bool,
+    /// 外部目录的折叠请求交给应用外壳处理，避免同一条目录出现两个折叠状态。
+    pub(crate) on_external_sidebar_toggle:
+        Option<std::rc::Rc<dyn Fn(&gpui::Window, &mut gpui::App)>>,
     pub(crate) editor_theme: Option<MarkdownEditorTheme>,
+    /// 应用主题（含窗口透明度）变化时刷新文档编辑器的宿主调色板。
+    ///
+    /// 显式 `editor_theme` 覆盖存在时由宿主自己推送，这里不抢方向盘。
+    _theme_subscription: Subscription,
     /// Cached, collapsible document outline for the active Markdown document.
     pub(crate) outline: crate::markdown_outline::MarkdownOutlineState,
 }
@@ -151,13 +161,50 @@ impl NotesView {
             focus_handle: cx.focus_handle(),
             standalone_markdown,
             sidebar_collapsed: false,
+            external_sidebar: false,
+            on_external_sidebar_toggle: None,
             editor_theme,
+            _theme_subscription: cx.observe_global::<gpui_component::Theme>(|this, cx| {
+                if this.editor_theme.is_none() {
+                    this.apply_editor_theme(cx);
+                }
+            }),
             outline: crate::markdown_outline::MarkdownOutlineState::default(),
         }
     }
 
+    /// 只切换目录宿主，保留当前选中路径、Markdown 会话和折叠状态。
+    pub fn set_external_sidebar(&mut self, external: bool) {
+        self.external_sidebar = external;
+    }
+
+    /// 页面自己画目录（外壳不接管）时，收起状态仍由顶部开关统一存放。
+    ///
+    /// 收起后只留编辑区，目录树不会销毁，重新展开还是原来那棵树和选中项。
+    pub fn set_sidebar_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        if self.sidebar_collapsed != collapsed {
+            self.sidebar_collapsed = collapsed;
+            cx.notify();
+        }
+    }
+
+    pub fn set_external_sidebar_toggle_handler(
+        &mut self,
+        handler: Option<std::rc::Rc<dyn Fn(&gpui::Window, &mut gpui::App)>>,
+    ) {
+        self.on_external_sidebar_toggle = handler;
+    }
+
     pub fn set_editor_theme(&mut self, theme: MarkdownEditorTheme, cx: &mut Context<Self>) {
-        self.editor_theme = Some(theme.clone());
+        self.editor_theme = Some(theme);
+        self.apply_editor_theme(cx);
+    }
+
+    /// 把当前生效的宿主调色板推给所有已打开的 Markdown 编辑器。
+    ///
+    /// 只替换 host services，不动文档内容、选区、历史和脏状态。
+    fn apply_editor_theme(&mut self, cx: &mut Context<Self>) {
+        let theme = self.resolved_editor_theme(cx);
         let host_services = markdown_editor::markdown_editor_host_services(
             crate::markdown_renderer::markdown_editor_theme(theme),
             crate::markdown_renderer::block_render_provider(cx),
@@ -321,6 +368,123 @@ mod external_markdown_tests {
                         .child(self.tabs.clone()),
                 )
         }
+    }
+
+    struct NotesExternalSidebarTestWindow {
+        notes: Entity<NotesView>,
+    }
+
+    impl Render for NotesExternalSidebarTestWindow {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.notes.update(cx, |notes, cx| {
+                div()
+                    .size_full()
+                    .child(notes.render_external_sidebar(px(260.), cx))
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn external_notes_sidebar_has_no_second_collapse_handle(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::init(cx);
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sidebar-toggle.md");
+        std::fs::write(&path, "# Notes").unwrap();
+        let window = cx.update(|cx| {
+            let window_bounds = Bounds::centered(None, size(px(1000.0), px(600.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(window_bounds)),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let notes = cx.new(|cx| NotesView::new_for_markdown_file(path, window, cx));
+                    notes.update(cx, |notes, _| {
+                        notes.external_sidebar = true;
+                        notes.standalone_markdown = false;
+                    });
+                    let test = cx.new(|_| NotesExternalSidebarTestWindow { notes });
+                    cx.new(|cx| Root::new(test, window, cx))
+                },
+            )
+            .expect("test window opens")
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("notes-sidebar-toggle-boundary").is_none(),
+            "笔记目录不再画第二个折叠把手，统一由顶部按钮控制"
+        );
+    }
+
+    struct NotesPageTestWindow {
+        notes: Entity<NotesView>,
+    }
+
+    impl Render for NotesPageTestWindow {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.notes.clone()
+        }
+    }
+
+    #[gpui::test]
+    fn shell_toggle_collapses_and_restores_the_page_sidebar(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::init(cx);
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("shell-toggle.md");
+        std::fs::write(&path, "# Notes").unwrap();
+        let opened: std::rc::Rc<std::cell::RefCell<Option<Entity<NotesView>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let handle = opened.clone();
+        let window = cx.update(|cx| {
+            let window_bounds = Bounds::centered(None, size(px(1000.0), px(600.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(window_bounds)),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let notes = cx.new(|cx| NotesView::new_for_markdown_file(path, window, cx));
+                    notes.update(cx, |notes, _| {
+                        notes.standalone_markdown = false;
+                        notes.external_sidebar = false;
+                    });
+                    *handle.borrow_mut() = Some(notes.clone());
+                    let test = cx.new(|_| NotesPageTestWindow { notes });
+                    cx.new(|cx| Root::new(test, window, cx))
+                },
+            )
+            .expect("test window opens")
+        });
+        let notes = opened.borrow().clone().expect("notes view opened");
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("notes-sidebar").is_some(),
+            "页面自己画目录时，目录面板必须真的挂在树上"
+        );
+
+        notes.update(&mut cx, |notes, cx| notes.set_sidebar_collapsed(true, cx));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("notes-sidebar").is_none(),
+            "顶部开关收起后目录面板要让位，只留编辑区"
+        );
+
+        notes.update(&mut cx, |notes, cx| notes.set_sidebar_collapsed(false, cx));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("notes-sidebar").is_some(),
+            "再次展开要恢复同一棵目录树，而不是重新建一个"
+        );
     }
 
     #[gpui::test]
@@ -1044,6 +1208,58 @@ mod external_markdown_tests {
             assert_eq!(before.2, editor.is_dirty());
             assert_eq!(before.3 + 1, editor.host_services_revision());
             assert!(editor.has_code_highlight_provider());
+        });
+    }
+
+    #[gpui::test]
+    fn window_opacity_refresh_reaches_open_markdown_editors(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::init(cx);
+            one_core::themes::load_bundled(cx);
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("opacity-refresh.md");
+        std::fs::write(&path, "alpha").unwrap();
+        let (window, view) = cx.update(|cx| {
+            let mut view = None;
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let entity =
+                        cx.new(|cx| NotesView::new_for_markdown_file(path.clone(), window, cx));
+                    view = Some(entity.clone());
+                    cx.new(|cx| Root::new(entity, window, cx))
+                })
+                .unwrap();
+            (window, view.unwrap())
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        let editor = view.read_with(&cx, |view, _| {
+            let document_id = view.active_document_id.as_ref().unwrap();
+            view.markdown_sessions
+                .get(document_id)
+                .unwrap()
+                .editor
+                .clone()
+        });
+        let before = editor.read_with(&cx, |editor, _| editor.host_services_revision());
+
+        cx.update(|_window, cx| {
+            let settings = one_core::settings::AppSettings {
+                window_opacity: 0.6,
+                ..Default::default()
+            };
+            one_core::themes::apply_appearance(&settings, cx);
+        });
+        cx.run_until_parked();
+
+        editor.read_with(&cx, |editor, _| {
+            assert!(
+                editor.host_services_revision() > before,
+                "window opacity changes must refresh the markdown host palette"
+            );
         });
     }
 

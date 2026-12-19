@@ -1,21 +1,25 @@
 //! 终端侧边栏服务器监控面板
 
 use anyhow::{Context as _, Result, anyhow};
+use async_trait::async_trait;
 use chrono::Utc;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task,
-    Window, div, linear_color_stop, linear_gradient, px,
+    AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    InteractiveElement, IntoElement, ListSizingBehavior, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window, div,
+    linear_color_stop, linear_gradient, px, uniform_list,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Sizable, StyledExt,
+    ActiveTheme, Disableable, Sizable, Size, StyledExt,
     button::Button,
     chart::{AreaChart, LineChart, PieChart},
     h_flex,
+    input::{InputEvent, InputState, NumberInputEvent, StepAction},
     progress::Progress,
     spinner::Spinner,
     switch::Switch,
+    tab::{Tab, TabBar},
     tooltip::Tooltip,
     v_flex,
 };
@@ -23,19 +27,29 @@ use one_assets::IconName;
 use one_core::gpui_tokio::Tokio;
 use one_core::storage::get_config_dir;
 use one_ui::{IconButton, IconButtonRole};
+use otp::OtpSecret;
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
-use ssh::{ChannelEvent, RusshChannel, SshChannel, SshSessionManager};
+use ssh::{
+    ChannelEvent, KeyboardInteractiveRequest, KeyboardInteractiveResponder,
+    KeyboardInteractiveTarget, RusshChannel, SshAuth, SshChannel, SshSessionManager,
+};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::sidebar::terminal_input::{TerminalInput, TerminalNumberInput};
 use crate::theme::TerminalColors;
 
 const REFRESH_INTERVAL_SECS: u64 = 3;
 const HISTORY_LIMIT: usize = 30;
 const MAX_HISTORY_X_AXIS_LABELS: usize = 6;
+const DEFAULT_PROCESS_DISPLAY_LIMIT: usize = 100;
+const MIN_PROCESS_DISPLAY_LIMIT: usize = 1;
+const MAX_PROCESS_DISPLAY_LIMIT: usize = 1000;
+const PROCESS_DISPLAY_LIMIT_STEP: usize = 10;
 const SERVER_MONITOR_PREFS_FILE: &str = "server-monitor.json";
 /// 旧版本曾把监控脚本写入该远端目录；启动监控时按 best-effort 清理，采集本身不再写入主机。
 const LEGACY_REMOTE_HELPER_DIR: &str = "$HOME/.onetcli-monitor";
@@ -66,6 +80,14 @@ emit_text() {
 
 emit_number() {
   printf '  %s: %s\n' "$1" "$2"
+}
+
+run_with_timeout() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 2 "$@"
+  else
+    "$@"
+  fi
 }
 
 supported=true
@@ -151,6 +173,9 @@ if df -kP -x tmpfs -x devtmpfs -x overlay >/dev/null 2>&1; then
 fi
 
 echo "network:"
+if [ -r /proc/uptime ]; then
+  emit_number "uptime" "$(cut -d' ' -f1 /proc/uptime)"
+fi
 echo "  interfaces:"
 if [ -d /sys/class/net ]; then
   for nic in /sys/class/net/*; do
@@ -173,7 +198,7 @@ emit_number "running" "$(ps -eo stat= | awk '$1 ~ /^R/ {c++} END {print c+0}')"
 emit_number "blocked" "$(ps -eo stat= | awk '$1 ~ /^D/ {c++} END {print c+0}')"
 emit_number "sleeping" "$(ps -eo stat= | awk '$1 ~ /^S/ {c++} END {print c+0}')"
 echo "  topsCostCpu:"
-ps -eo pid=,pcpu=,rss=,args= --sort=-pcpu | head -n 5 | awk '
+ps -eo pid=,pcpu=,rss=,args= --sort=-pcpu | awk '
   {
     pid=$1; cpu=$2; mem=$3; $1=""; $2=""; $3=""
     sub(/^ +/, "", $0)
@@ -182,7 +207,7 @@ ps -eo pid=,pcpu=,rss=,args= --sort=-pcpu | head -n 5 | awk '
   }
 '
 echo "  topsCostMemory:"
-ps -eo pid=,pcpu=,rss=,args= --sort=-rss | head -n 5 | awk '
+ps -eo pid=,pcpu=,rss=,args= --sort=-rss | awk '
   {
     pid=$1; cpu=$2; mem=$3; $1=""; $2=""; $3=""
     sub(/^ +/, "", $0)
@@ -190,6 +215,130 @@ ps -eo pid=,pcpu=,rss=,args= --sort=-rss | head -n 5 | awk '
     printf "    - pid: %s\n      cpu: %s\n      memory: %s\n      command: \"%s\"\n", pid, cpu, mem, $0
   }
 '
+
+echo "accelerators:"
+if command -v nvidia-smi >/dev/null 2>&1; then
+  nvidia_output="$(run_with_timeout nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null)" || nvidia_output=""
+  if [ -n "$nvidia_output" ]; then
+    printf '%s\n' "$nvidia_output" | awk -F',' '
+      function trim(value) {
+        gsub(/^[ \t]+|[ \t]+$/, "", value)
+        return value
+      }
+      function is_number(value) {
+        return value ~ /^-?[0-9]+([.][0-9]+)?$/
+      }
+      {
+        device_index = trim($1)
+        name = trim($2)
+        utilization = trim($3)
+        memory_used = trim($4)
+        memory_total = trim($5)
+        temperature = trim($6)
+        power = trim($7)
+        if (device_index !~ /^[0-9]+$/ || name == "") next
+        gsub(/\\/, "\\\\", name)
+        gsub(/"/, "\\\"", name)
+        printf "  - vendor: \"nvidia\"\n"
+        printf "    index: %s\n", device_index
+        printf "    name: \"%s\"\n", name
+        if (is_number(utilization)) printf "    utilizationPercent: %s\n", utilization
+        if (is_number(memory_used)) printf "    memoryUsedMiB: %s\n", memory_used
+        if (is_number(memory_total)) printf "    memoryTotalMiB: %s\n", memory_total
+        if (is_number(temperature)) printf "    temperatureC: %s\n", temperature
+        if (is_number(power)) printf "    powerWatts: %s\n", power
+      }
+    '
+  fi
+fi
+
+if command -v npu-smi >/dev/null 2>&1; then
+  npu_output="$(run_with_timeout npu-smi info 2>/dev/null)" || npu_output=""
+  if [ -n "$npu_output" ]; then
+    printf '%s\n' "$npu_output" | awk '
+      function trim(value) {
+        gsub(/^[ \t]+|[ \t]+$/, "", value)
+        return value
+      }
+      function first_number(value) {
+        if (match(value, /-?[0-9]+([.][0-9]+)?/)) return substr(value, RSTART, RLENGTH)
+        return ""
+      }
+      function last_number(value,    count, parts, idx, result) {
+        count = split(value, parts, /[ \t]+/)
+        result = ""
+        for (idx = 1; idx <= count; idx++) {
+          if (parts[idx] ~ /^-?[0-9]+([.][0-9]+)?$/) result = parts[idx]
+        }
+        return result
+      }
+      function emit_device() {
+        if (pending_index == "" || pending_name == "") return
+        gsub(/\\/, "\\\\", pending_name)
+        gsub(/"/, "\\\"", pending_name)
+        printf "  - vendor: \"ascend\"\n"
+        printf "    index: %s\n", pending_index
+        printf "    name: \"%s\"\n", pending_name
+        if (utilization != "") printf "    utilizationPercent: %s\n", utilization
+        if (memory_used != "") printf "    memoryUsedMiB: %s\n", memory_used
+        if (memory_total != "") printf "    memoryTotalMiB: %s\n", memory_total
+        if (pending_temperature != "") printf "    temperatureC: %s\n", pending_temperature
+        if (pending_power != "") printf "    powerWatts: %s\n", pending_power
+      }
+      BEGIN {
+        pending_index = ""
+        pending_name = ""
+        pending_power = ""
+        pending_temperature = ""
+        utilization = ""
+        memory_used = ""
+        memory_total = ""
+      }
+      /^\|/ {
+        line = $0
+        sub(/^\|/, "", line)
+        sub(/\|[ \t]*$/, "", line)
+        cell_count = split(line, cells, "|")
+        if (cell_count != 3) next
+        for (cell_index = 1; cell_index <= 3; cell_index++) cells[cell_index] = trim(cells[cell_index])
+
+        if (pending_index != "" && cells[2] ~ /^[0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}[.][0-9]+$/) {
+          metrics = cells[3]
+          utilization = first_number(metrics)
+          slash_count = split(metrics, slash_parts, "/")
+          if (slash_count >= 2) {
+            memory_used = last_number(slash_parts[slash_count - 1])
+            memory_total = first_number(slash_parts[slash_count])
+          }
+          emit_device()
+          pending_index = ""
+          pending_name = ""
+          pending_power = ""
+          pending_temperature = ""
+          utilization = ""
+          memory_used = ""
+          memory_total = ""
+          next
+        }
+
+        if (cells[1] ~ /^[0-9]+[ \t]+[^ \t]/) {
+          split(cells[1], device_parts, /[ \t]+/)
+          pending_index = device_parts[1]
+          pending_name = substr(cells[1], length(device_parts[1]) + 1)
+          pending_name = trim(pending_name)
+          pending_power = first_number(cells[3])
+          pending_temperature = ""
+          if (match(cells[3], /-?[0-9]+([.][0-9]+)?[ \t]+(-?[0-9]+([.][0-9]+)?)/)) {
+            temperature_match = substr(cells[3], RSTART, RLENGTH)
+            split(temperature_match, temperature_parts, /[ \t]+/)
+            pending_temperature = temperature_parts[2]
+          }
+          if (pending_name !~ /^Ascend /) pending_name = "Ascend " pending_name
+        }
+      }
+    '
+  fi
+fi
 "#;
 
 #[derive(Clone, Debug)]
@@ -288,6 +437,35 @@ impl MemoryStats {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcceleratorVendor {
+    Nvidia,
+    Ascend,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AcceleratorStats {
+    pub vendor: AcceleratorVendor,
+    pub index: u32,
+    pub name: String,
+    pub utilization_percent: Option<f64>,
+    pub memory_used_mib: Option<u64>,
+    pub memory_total_mib: Option<u64>,
+    pub temperature_c: Option<f64>,
+    pub power_watts: Option<f64>,
+}
+
+impl AcceleratorStats {
+    pub fn memory_percent(&self) -> Option<f64> {
+        let total = self.memory_total_mib?;
+        let used = self.memory_used_mib?;
+        if total == 0 {
+            return None;
+        }
+        Some(used as f64 * 100.0 / total as f64)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProcessEntry {
     pub pid: u32,
@@ -339,9 +517,46 @@ struct ProcessStats {
     top_memory: Vec<ProcessEntry>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+fn filtered_process_indices(entries: &[ProcessEntry], query: &str, limit: usize) -> Vec<usize> {
+    let query = query.trim();
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| process_matches_query(entry, query))
+        .map(|(index, _)| index)
+        .take(limit)
+        .collect()
+}
+
+fn process_matches_query(entry: &ProcessEntry, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let name_matches = entry
+        .command
+        .as_bytes()
+        .windows(query.len())
+        .any(|candidate| candidate.eq_ignore_ascii_case(query.as_bytes()));
+    name_matches
+        || (query.bytes().all(|byte| byte.is_ascii_digit())
+            && query.parse::<u32>().is_ok_and(|pid| pid == entry.pid))
+}
+
+fn normalized_process_limit(value: &str, current: usize) -> usize {
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return current;
+    }
+    value
+        .parse::<usize>()
+        .map(|limit| limit.clamp(MIN_PROCESS_DISPLAY_LIMIT, MAX_PROCESS_DISPLAY_LIMIT))
+        .unwrap_or(current)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NetworkTotals {
     interfaces: Vec<NetworkInterfaceTotal>,
+    sampled_at_uptime: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -363,7 +578,14 @@ impl NetworkTotals {
                     tx_total,
                 })
                 .collect(),
+            sampled_at_uptime: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_uptime(mut self, uptime: f64) -> Self {
+        self.sampled_at_uptime = Some(uptime);
+        self
     }
 }
 
@@ -389,10 +611,24 @@ struct ServerStats {
     cpu_snapshots: Vec<CpuSnapshot>,
     cpu_usage: Option<CpuUsageSample>,
     memory: Option<MemoryStats>,
+    accelerators: Vec<AcceleratorStats>,
     disks: Vec<DiskStats>,
     network_totals: Option<NetworkTotals>,
     network_rate: Option<NetworkRateSample>,
     process: Option<ProcessStats>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MonitorTab {
+    Overview,
+    Gpu,
+    Npu,
+}
+
+#[derive(Clone, Copy)]
+enum ProcessColumn {
+    Cpu,
+    Memory,
 }
 
 #[derive(Clone)]
@@ -456,12 +692,22 @@ pub struct ServerMonitorPanel {
     last_error: Option<String>,
     refresh_task: Option<Task<()>>,
     current_stats: Option<ServerStats>,
+    active_monitor_tab: MonitorTab,
     previous_cpu: Option<Vec<CpuSnapshot>>,
     previous_network: Option<NetworkTotals>,
     previous_timestamp: Option<i64>,
     cpu_history: Vec<f64>,
     rx_history: Vec<f64>,
     tx_history: Vec<f64>,
+    process_search_input_state: Entity<InputState>,
+    process_limit_input_state: Entity<InputState>,
+    process_query: String,
+    process_display_limit: usize,
+    filtered_cpu_indices: Vec<usize>,
+    filtered_memory_indices: Vec<usize>,
+    process_cpu_scroll_handle: UniformListScrollHandle,
+    process_memory_scroll_handle: UniformListScrollHandle,
+    _subscriptions: Vec<Subscription>,
     colors: TerminalColors,
 }
 
@@ -483,8 +729,21 @@ impl ServerMonitorPanel {
         session_manager: Arc<SshSessionManager>,
         auto_show: bool,
         colors: TerminalColors,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let process_search_input_state = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!("ServerMonitor.process_filter_placeholder"))
+        });
+        let process_limit_input_state = cx.new(|cx| {
+            InputState::new(window, cx).default_value(DEFAULT_PROCESS_DISPLAY_LIMIT.to_string())
+        });
+        let subscriptions = Self::subscribe_process_inputs(
+            &process_search_input_state,
+            &process_limit_input_state,
+            window,
+            cx,
+        );
         Self {
             connection_id,
             session_manager,
@@ -497,14 +756,123 @@ impl ServerMonitorPanel {
             last_error: None,
             refresh_task: None,
             current_stats: None,
+            active_monitor_tab: MonitorTab::Overview,
             previous_cpu: None,
             previous_network: None,
             previous_timestamp: None,
             cpu_history: Vec::new(),
             rx_history: Vec::new(),
             tx_history: Vec::new(),
+            process_search_input_state,
+            process_limit_input_state,
+            process_query: String::new(),
+            process_display_limit: DEFAULT_PROCESS_DISPLAY_LIMIT,
+            filtered_cpu_indices: Vec::new(),
+            filtered_memory_indices: Vec::new(),
+            process_cpu_scroll_handle: UniformListScrollHandle::new(),
+            process_memory_scroll_handle: UniformListScrollHandle::new(),
+            _subscriptions: subscriptions,
             colors,
         }
+    }
+
+    fn subscribe_process_inputs(
+        search: &Entity<InputState>,
+        limit: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        let search_entity = search.clone();
+        let search_subscription = cx.subscribe_in(
+            search,
+            window,
+            move |this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.process_query = search_entity.read(cx).value().to_string();
+                    this.refresh_process_filter();
+                    this.reset_process_scroll_positions();
+                    cx.notify();
+                }
+            },
+        );
+        let limit_entity = limit.clone();
+        let limit_change = cx.subscribe_in(
+            limit,
+            window,
+            move |this, _state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = limit_entity.read(cx).value().to_string();
+                    let parsed = value.trim().parse::<usize>().ok();
+                    let next = normalized_process_limit(&value, this.process_display_limit);
+                    this.set_process_display_limit(next);
+                    if parsed.is_some_and(|parsed| parsed != next) {
+                        limit_entity.update(cx, |state, cx| {
+                            state.set_value(next.to_string(), window, cx);
+                        });
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        let limit_entity = limit.clone();
+        let limit_step = cx.subscribe_in(
+            limit,
+            window,
+            move |this, _state, event: &NumberInputEvent, window, cx| {
+                let NumberInputEvent::Step(action) = event;
+                let next = match action {
+                    StepAction::Increment => this
+                        .process_display_limit
+                        .saturating_add(PROCESS_DISPLAY_LIMIT_STEP),
+                    StepAction::Decrement => this
+                        .process_display_limit
+                        .saturating_sub(PROCESS_DISPLAY_LIMIT_STEP),
+                };
+                let next = next.clamp(MIN_PROCESS_DISPLAY_LIMIT, MAX_PROCESS_DISPLAY_LIMIT);
+                this.set_process_display_limit(next);
+                limit_entity.update(cx, |state, cx| {
+                    state.set_value(next.to_string(), window, cx);
+                });
+                cx.notify();
+            },
+        );
+        vec![search_subscription, limit_change, limit_step]
+    }
+
+    fn set_process_display_limit(&mut self, limit: usize) {
+        if self.process_display_limit == limit {
+            return;
+        }
+        self.process_display_limit = limit;
+        self.refresh_process_filter();
+        self.reset_process_scroll_positions();
+    }
+
+    fn reset_process_scroll_positions(&mut self) {
+        self.process_cpu_scroll_handle = UniformListScrollHandle::new();
+        self.process_memory_scroll_handle = UniformListScrollHandle::new();
+    }
+
+    fn refresh_process_filter(&mut self) {
+        let Some(process) = self
+            .current_stats
+            .as_ref()
+            .and_then(|stats| stats.process.as_ref())
+        else {
+            self.filtered_cpu_indices.clear();
+            self.filtered_memory_indices.clear();
+            return;
+        };
+        self.filtered_cpu_indices = filtered_process_indices(
+            &process.top_cpu,
+            &self.process_query,
+            self.process_display_limit,
+        );
+        self.filtered_memory_indices = filtered_process_indices(
+            &process.top_memory,
+            &self.process_query,
+            self.process_display_limit,
+        );
     }
 
     pub fn set_colors(&mut self, colors: TerminalColors, cx: &mut Context<Self>) {
@@ -590,6 +958,7 @@ impl ServerMonitorPanel {
         self.preparing = false;
         self.in_flight = false;
         self.current_stats = None;
+        self.active_monitor_tab = MonitorTab::Overview;
         self.previous_cpu = None;
         self.previous_network = None;
         self.previous_timestamp = None;
@@ -715,6 +1084,13 @@ impl ServerMonitorPanel {
         }
 
         self.current_stats = Some(stats);
+        self.refresh_process_filter();
+        if !self
+            .available_monitor_tabs()
+            .contains(&self.active_monitor_tab)
+        {
+            self.active_monitor_tab = MonitorTab::Overview;
+        }
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -852,7 +1228,7 @@ impl ServerMonitorPanel {
         }
     }
 
-    fn render_preparing(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_preparing(&self) -> impl IntoElement {
         v_flex()
             .size_full()
             .items_center()
@@ -862,7 +1238,7 @@ impl ServerMonitorPanel {
             .child(
                 div()
                     .text_sm()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(self.colors.muted_foreground)
                     .child(t!("ServerMonitor.preparing")),
             )
     }
@@ -886,6 +1262,67 @@ impl ServerMonitorPanel {
                 .into_any_element(),
             None => div().into_any_element(),
         }
+    }
+
+    fn available_monitor_tabs(&self) -> Vec<MonitorTab> {
+        let has_gpu = self.current_stats.as_ref().is_some_and(|stats| {
+            stats
+                .accelerators
+                .iter()
+                .any(|device| device.vendor == AcceleratorVendor::Nvidia)
+        });
+        let has_npu = self.current_stats.as_ref().is_some_and(|stats| {
+            stats
+                .accelerators
+                .iter()
+                .any(|device| device.vendor == AcceleratorVendor::Ascend)
+        });
+
+        let mut tabs = vec![MonitorTab::Overview];
+        if has_gpu {
+            tabs.push(MonitorTab::Gpu);
+        }
+        if has_npu {
+            tabs.push(MonitorTab::Npu);
+        }
+        tabs
+    }
+
+    fn render_monitor_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tabs = self.available_monitor_tabs();
+        let selected_index = tabs
+            .iter()
+            .position(|tab| *tab == self.active_monitor_tab)
+            .unwrap_or(0);
+        let tabs_for_click = tabs.clone();
+
+        let mut tab_bar = TabBar::new("server-monitor-tabs")
+            .with_size(Size::Small)
+            .underline()
+            .selected_index(selected_index)
+            .on_click(cx.listener(move |this, index: &usize, _window, cx| {
+                if let Some(tab) = tabs_for_click.get(*index) {
+                    this.active_monitor_tab = *tab;
+                    cx.notify();
+                }
+            }));
+
+        for tab in tabs {
+            let label = match tab {
+                MonitorTab::Overview => t!("ServerMonitor.overview").to_string(),
+                MonitorTab::Gpu => t!("ServerMonitor.gpu").to_string(),
+                MonitorTab::Npu => t!("ServerMonitor.npu").to_string(),
+            };
+            tab_bar = tab_bar.child(Tab::new().label(label));
+        }
+
+        h_flex()
+            .w_full()
+            .px_3()
+            .border_b_1()
+            .border_color(self.colors.border)
+            .child(tab_bar)
+            .into_any_element()
     }
 
     fn render_metrics(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -951,6 +1388,142 @@ impl ServerMonitorPanel {
             ))
     }
 
+    fn render_active_monitor_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        match self.active_monitor_tab {
+            MonitorTab::Overview => self.render_metrics(cx).into_any_element(),
+            MonitorTab::Gpu => self.render_accelerator_tab(AcceleratorVendor::Nvidia, cx),
+            MonitorTab::Npu => self.render_accelerator_tab(AcceleratorVendor::Ascend, cx),
+        }
+    }
+
+    fn render_accelerator_tab(
+        &self,
+        vendor: AcceleratorVendor,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let devices = self
+            .current_stats
+            .as_ref()
+            .map(|stats| {
+                stats
+                    .accelerators
+                    .iter()
+                    .filter(|device| device.vendor == vendor)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        if devices.is_empty() {
+            return placeholder(t!("ServerMonitor.unavailable"), &self.colors);
+        }
+
+        v_flex()
+            .gap_3()
+            .children(
+                devices
+                    .into_iter()
+                    .map(|device| self.render_accelerator_device(device, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn render_accelerator_device(
+        &self,
+        device: AcceleratorStats,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let vendor_key = match device.vendor {
+            AcceleratorVendor::Nvidia => "gpu",
+            AcceleratorVendor::Ascend => "npu",
+        };
+        let device_id = format!("{vendor_key}-{}", device.index);
+        let utilization = device
+            .utilization_percent
+            .map(|value| value.clamp(0.0, 100.0));
+        let memory_percent = device.memory_percent().map(|value| value.clamp(0.0, 100.0));
+        let environment = accelerator_environment_text(&device);
+
+        v_flex()
+            .w_full()
+            .gap_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(self.colors.border)
+            .bg(self.colors.background)
+            .p_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(device.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.colors.muted_foreground)
+                                    .child(format!(
+                                        "{} · #{}",
+                                        match device.vendor {
+                                            AcceleratorVendor::Nvidia =>
+                                                t!("ServerMonitor.gpu").to_string(),
+                                            AcceleratorVendor::Ascend =>
+                                                t!("ServerMonitor.npu").to_string(),
+                                        },
+                                        device.index
+                                    )),
+                            ),
+                    )
+                    .when(!environment.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(self.colors.muted_foreground)
+                                .child(environment),
+                        )
+                    }),
+            )
+            .when_some(utilization, |this, utilization| {
+                this.child(render_accelerator_metric(
+                    format!("{device_id}-utilization"),
+                    t!("ServerMonitor.utilization").to_string(),
+                    format!("{utilization:.1}%"),
+                    utilization,
+                    cx.theme().chart_1,
+                ))
+            })
+            .when(
+                device.memory_used_mib.is_some()
+                    && device.memory_total_mib.is_some_and(|total| total > 0),
+                |this| {
+                    this.child(render_accelerator_metric(
+                        format!("{device_id}-memory"),
+                        t!("ServerMonitor.memory").to_string(),
+                        format!(
+                            "{} / {}",
+                            format_mib(device.memory_used_mib.unwrap_or_default()),
+                            format_mib(device.memory_total_mib.unwrap_or_default())
+                        ),
+                        memory_percent.unwrap_or_default(),
+                        cx.theme().chart_2,
+                    ))
+                },
+            )
+            .into_any_element()
+    }
+
     fn render_card(
         &self,
         title: impl Into<SharedString>,
@@ -984,7 +1557,7 @@ impl ServerMonitorPanel {
             .into_any_element()
     }
 
-    fn render_cpu_chart(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_cpu_chart(&self, _cx: &mut Context<Self>) -> AnyElement {
         let cpu_usage = self
             .current_stats
             .as_ref()
@@ -993,8 +1566,8 @@ impl ServerMonitorPanel {
         if self.cpu_history.is_empty() {
             return cpu_usage
                 .filter(|usage| !usage.cores.is_empty())
-                .map(|usage| render_cpu_core_grid(&usage.cores, cx))
-                .unwrap_or_else(|| placeholder(t!("ServerMonitor.awaiting_data"), cx));
+                .map(|usage| render_cpu_core_grid(&usage.cores, &self.colors))
+                .unwrap_or_else(|| placeholder(t!("ServerMonitor.awaiting_data"), &self.colors));
         }
 
         cpu_usage
@@ -1002,11 +1575,11 @@ impl ServerMonitorPanel {
             .map(|usage| {
                 v_flex()
                     .gap_3()
-                    .child(render_cpu_history_chart(&self.cpu_history, cx))
-                    .child(render_cpu_core_grid(&usage.cores, cx))
+                    .child(render_cpu_history_chart(&self.cpu_history, &self.colors))
+                    .child(render_cpu_core_grid(&usage.cores, &self.colors))
                     .into_any_element()
             })
-            .unwrap_or_else(|| render_cpu_history_chart(&self.cpu_history, cx))
+            .unwrap_or_else(|| render_cpu_history_chart(&self.cpu_history, &self.colors))
     }
 
     fn render_memory_chart(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1015,7 +1588,7 @@ impl ServerMonitorPanel {
             .as_ref()
             .and_then(|stats| stats.memory.as_ref())
         else {
-            return placeholder(t!("ServerMonitor.unavailable"), cx);
+            return placeholder(t!("ServerMonitor.unavailable"), &self.colors);
         };
 
         let segments = vec![
@@ -1047,7 +1620,7 @@ impl ServerMonitorPanel {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_color(self.colors.muted_foreground)
                                     .child(format!(
                                         "{} {}",
                                         segment.label,
@@ -1059,7 +1632,7 @@ impl ServerMonitorPanel {
             .into_any_element()
     }
 
-    fn render_disk_list(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_disk_list(&self, _cx: &mut Context<Self>) -> AnyElement {
         let disks = self
             .current_stats
             .as_ref()
@@ -1067,7 +1640,7 @@ impl ServerMonitorPanel {
             .unwrap_or_default();
 
         if disks.is_empty() {
-            return placeholder(t!("ServerMonitor.unavailable"), cx);
+            return placeholder(t!("ServerMonitor.unavailable"), &self.colors);
         }
 
         v_flex()
@@ -1083,7 +1656,7 @@ impl ServerMonitorPanel {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_color(self.colors.muted_foreground)
                                     .child(format!(
                                         "{:.0}% · {}",
                                         disk.percent,
@@ -1093,7 +1666,7 @@ impl ServerMonitorPanel {
                     )
                     .child(
                         Progress::new(SharedString::from(format!("disk-{mount}")))
-                            .color(cx.theme().chart_1)
+                            .color(self.colors.accent)
                             .value(disk.percent as f32),
                     )
             }))
@@ -1102,7 +1675,7 @@ impl ServerMonitorPanel {
 
     fn render_network_chart(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.rx_history.is_empty() || self.tx_history.is_empty() {
-            return placeholder(t!("ServerMonitor.awaiting_data"), cx);
+            return placeholder(t!("ServerMonitor.awaiting_data"), &self.colors);
         }
 
         let points = network_history_points(&self.rx_history, &self.tx_history);
@@ -1121,30 +1694,139 @@ impl ServerMonitorPanel {
             .into_any_element()
     }
 
+    fn render_process_controls(&self) -> AnyElement {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .w_full()
+            .child(
+                div().flex_1().min_w(px(0.0)).child(
+                    TerminalInput::new(&self.process_search_input_state, self.colors.clone())
+                        .xsmall()
+                        .cleanable(true),
+                ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(self.colors.muted_foreground)
+                    .child(t!("ServerMonitor.process_display_limit")),
+            )
+            .child(
+                div().w(px(104.0)).flex_shrink_0().child(
+                    TerminalNumberInput::new(&self.process_limit_input_state, self.colors.clone())
+                        .xsmall(),
+                ),
+            )
+            .into_any_element()
+    }
+
     fn render_process_lists(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(process) = self
             .current_stats
             .as_ref()
             .and_then(|stats| stats.process.as_ref())
         else {
-            return placeholder(t!("ServerMonitor.unavailable"), cx);
+            return placeholder(t!("ServerMonitor.unavailable"), &self.colors);
         };
 
-        h_flex()
-            .gap_4()
-            .items_start()
+        v_flex()
+            .gap_2()
             .w_full()
+            .child(self.render_process_controls())
+            .child(
+                h_flex()
+                    .gap_4()
+                    .items_start()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .child(self.render_process_column(
+                        ProcessColumn::Cpu,
+                        t!("ServerMonitor.by_cpu").to_string(),
+                        process.top_cpu.len(),
+                        cx,
+                    ))
+                    .child(self.render_process_column(
+                        ProcessColumn::Memory,
+                        t!("ServerMonitor.by_memory").to_string(),
+                        process.top_memory.len(),
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_process_column(
+        &self,
+        column: ProcessColumn,
+        title: String,
+        total: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (id, indices, scroll_handle) = match column {
+            ProcessColumn::Cpu => (
+                "server-monitor-process-cpu",
+                &self.filtered_cpu_indices,
+                &self.process_cpu_scroll_handle,
+            ),
+            ProcessColumn::Memory => (
+                "server-monitor-process-memory",
+                &self.filtered_memory_indices,
+                &self.process_memory_scroll_handle,
+            ),
+        };
+        let count = indices.len();
+        let summary = div()
+            .text_xs()
+            .text_color(self.colors.muted_foreground)
+            .child(format!("{count} / {total}"));
+        let rows = if count == 0 {
+            div()
+                .text_xs()
+                .text_color(self.colors.muted_foreground)
+                .child(t!("ServerMonitor.process_no_results"))
+                .into_any_element()
+        } else {
+            uniform_list(id, count, {
+                cx.processor(move |this, range: Range<usize>, _window, _cx| {
+                    let Some(process) = this
+                        .current_stats
+                        .as_ref()
+                        .and_then(|stats| stats.process.as_ref())
+                    else {
+                        return Vec::new();
+                    };
+                    let (entries, indices) = match column {
+                        ProcessColumn::Cpu => (&process.top_cpu, &this.filtered_cpu_indices),
+                        ProcessColumn::Memory => {
+                            (&process.top_memory, &this.filtered_memory_indices)
+                        }
+                    };
+                    range
+                        .map(|index| {
+                            render_process_entry(entries[indices[index]].clone(), &this.colors)
+                        })
+                        .collect()
+                })
+            })
+            .h(px(320.0))
+            .w_full()
+            .track_scroll(scroll_handle)
+            .with_sizing_behavior(ListSizingBehavior::Auto)
+            .into_any_element()
+        };
+        v_flex()
+            .flex_1()
             .min_w(px(0.0))
-            .child(render_process_column(
-                t!("ServerMonitor.by_cpu").to_string(),
-                process.top_cpu.clone(),
-                &self.colors,
-            ))
-            .child(render_process_column(
-                t!("ServerMonitor.by_memory").to_string(),
-                process.top_memory.clone(),
-                &self.colors,
-            ))
+            .gap_1()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(div().text_xs().font_semibold().child(title))
+                    .child(summary),
+            )
+            .child(rows)
             .into_any_element()
     }
 }
@@ -1159,11 +1841,16 @@ impl Focusable for ServerMonitorPanel {
 
 impl Render for ServerMonitorPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_tabs =
+            self.monitor_enabled && !self.preparing && self.available_monitor_tabs().len() > 1;
+        let tabs = show_tabs.then(|| self.render_monitor_tabs(cx));
+
         v_flex()
             .size_full()
             .bg(self.colors.background)
             .text_color(self.colors.foreground)
             .child(self.render_status_bar(cx))
+            .when_some(tabs, |this, tabs| this.child(tabs))
             .child(
                 div()
                     .id("server-monitor-scroll")
@@ -1176,9 +1863,9 @@ impl Render for ServerMonitorPanel {
                             .p_3()
                             .gap_3()
                             .child(if self.preparing {
-                                self.render_preparing(cx).into_any_element()
+                                self.render_preparing().into_any_element()
                             } else if self.monitor_enabled {
-                                self.render_metrics(cx).into_any_element()
+                                self.render_active_monitor_tab(cx)
                             } else {
                                 self.render_start_state(cx).into_any_element()
                             }),
@@ -1204,74 +1891,94 @@ impl MemorySegment {
     }
 }
 
-fn render_process_column(
-    title: String,
-    entries: Vec<ProcessEntry>,
-    colors: &TerminalColors,
-) -> AnyElement {
+fn render_process_entry(entry: ProcessEntry, colors: &TerminalColors) -> AnyElement {
     let foreground = colors.foreground;
     let muted = colors.muted;
     let muted_foreground = colors.muted_foreground;
     let accent = colors.accent;
 
+    let command = entry.command.clone();
+    let tooltip_command = command.clone();
+    let display_command = command.clone();
     v_flex()
-        .flex_1()
+        .id(SharedString::from(format!(
+            "process-{}-{}",
+            entry.pid, command
+        )))
+        .w_full()
         .min_w(px(0.0))
-        .gap_1()
-        .child(div().text_xs().font_semibold().child(title))
-        .children(entries.into_iter().map(|entry| {
-            let command = entry.command.clone();
-            let tooltip_command = command.clone();
-            let display_command = command.clone();
-            v_flex()
-                .id(SharedString::from(format!(
-                    "process-{}-{}",
-                    entry.pid, command
-                )))
+        .rounded_md()
+        .bg(muted)
+        .text_color(foreground)
+        .p_2()
+        .gap_0p5()
+        .cursor_pointer()
+        .hover(|style| style.bg(accent.opacity(0.16)))
+        .tooltip(move |window, cx| Tooltip::new(tooltip_command.clone()).build(window, cx))
+        .child(
+            h_flex()
+                .justify_between()
+                .child(div().text_xs().child(format!("#{}", entry.pid)))
+                .child(div().text_xs().text_color(muted_foreground).child(format!(
+                    "{:.1}% · {}",
+                    entry.cpu,
+                    format_kib(entry.memory)
+                ))),
+        )
+        .child(
+            div()
                 .w_full()
                 .min_w(px(0.0))
-                .rounded_md()
-                .bg(muted)
-                .text_color(foreground)
-                .p_2()
-                .gap_0p5()
-                .cursor_pointer()
-                .hover(|style| style.bg(accent.opacity(0.16)))
-                .tooltip(move |window, cx| Tooltip::new(tooltip_command.clone()).build(window, cx))
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .child(div().text_xs().child(format!("#{}", entry.pid)))
-                        .child(div().text_xs().text_color(muted_foreground).child(format!(
-                            "{:.1}% · {}",
-                            entry.cpu,
-                            format_kib(entry.memory)
-                        ))),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .text_xs()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(display_command),
-                )
-        }))
+                .text_xs()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(display_command),
+        )
         .into_any_element()
 }
 
-fn render_cpu_core_grid(
-    cores: &[CpuUsageCore],
-    cx: &mut Context<ServerMonitorPanel>,
+fn render_accelerator_metric(
+    id: String,
+    label: String,
+    value: String,
+    percent: f64,
+    color: Hsla,
 ) -> AnyElement {
+    v_flex()
+        .gap_1()
+        .child(
+            h_flex()
+                .justify_between()
+                .child(div().text_xs().text_color(color.opacity(0.9)).child(label))
+                .child(div().text_xs().font_semibold().child(value)),
+        )
+        .child(
+            Progress::new(SharedString::from(id))
+                .color(color)
+                .value(percent.clamp(0.0, 100.0) as f32),
+        )
+        .into_any_element()
+}
+
+fn accelerator_environment_text(device: &AcceleratorStats) -> String {
+    let mut values = Vec::new();
+    if let Some(temperature) = device.temperature_c {
+        values.push(format!("{temperature:.0}°C"));
+    }
+    if let Some(power) = device.power_watts {
+        values.push(format!("{power:.0} W"));
+    }
+    values.join(" · ")
+}
+
+fn render_cpu_core_grid(cores: &[CpuUsageCore], colors: &TerminalColors) -> AnyElement {
     v_flex()
         .gap_2()
         .child(
             div()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(colors.muted_foreground)
                 .child(t!("ServerMonitor.per_core").to_string()),
         )
         .child(
@@ -1292,13 +1999,13 @@ fn render_cpu_core_grid(
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .text_color(colors.muted_foreground)
                                         .child(format!("{value:.1}%")),
                                 ),
                         )
                         .child(
                             Progress::new(SharedString::from(format!("cpu-core-{label}")))
-                                .color(cx.theme().chart_1)
+                                .color(colors.accent)
                                 .value(value as f32),
                         )
                 })),
@@ -1306,30 +2013,31 @@ fn render_cpu_core_grid(
         .into_any_element()
 }
 
-fn render_cpu_history_chart(values: &[f64], cx: &App) -> AnyElement {
+fn render_cpu_history_chart(values: &[f64], colors: &TerminalColors) -> AnyElement {
     let points = history_points(values);
+    let stroke = colors.accent;
     div()
         .h(px(120.0))
         .child(
             AreaChart::new(points)
                 .x(|point| point.label.clone())
                 .y(|point| point.value)
-                .stroke(cx.theme().chart_1)
+                .stroke(stroke)
                 .fill(linear_gradient(
                     0.0,
-                    linear_color_stop(cx.theme().chart_1.opacity(0.35), 1.0),
-                    linear_color_stop(cx.theme().background.opacity(0.1), 0.0),
+                    linear_color_stop(stroke.opacity(0.35), 1.0),
+                    linear_color_stop(colors.background.opacity(0.1), 0.0),
                 ))
                 // Keep the Y axis stable at 0..100 so idle CPUs still render a visible chart.
                 .y(|point| point.ceiling)
-                .stroke(cx.theme().chart_1.opacity(0.0))
-                .fill(cx.theme().chart_1.opacity(0.0))
+                .stroke(stroke.opacity(0.0))
+                .fill(stroke.opacity(0.0))
                 .tick_margin(history_tick_margin(values.len())),
         )
         .into_any_element()
 }
 
-fn placeholder(message: impl Into<SharedString>, cx: &App) -> AnyElement {
+fn placeholder(message: impl Into<SharedString>, colors: &TerminalColors) -> AnyElement {
     let message: SharedString = message.into();
     div()
         .h(px(72.0))
@@ -1337,7 +2045,7 @@ fn placeholder(message: impl Into<SharedString>, cx: &App) -> AnyElement {
         .items_center()
         .justify_center()
         .text_xs()
-        .text_color(cx.theme().muted_foreground)
+        .text_color(colors.muted_foreground)
         .child(message)
         .into_any_element()
 }
@@ -1445,11 +2153,16 @@ pub fn sample_network_rates(
         }
     }
 
+    let interval_secs = if interval_secs > 0.0 {
+        interval_secs
+    } else {
+        1.0
+    };
     NetworkRateSample {
         rx_delta,
         tx_delta,
-        rx_bytes_per_sec: rx_delta as f64 / interval_secs.max(1.0),
-        tx_bytes_per_sec: tx_delta as f64 / interval_secs.max(1.0),
+        rx_bytes_per_sec: rx_delta as f64 / interval_secs,
+        tx_bytes_per_sec: tx_delta as f64 / interval_secs,
     }
 }
 
@@ -1594,6 +2307,7 @@ fn parse_server_stats(input: &str) -> Result<ServerStats> {
 
     let cpu_snapshots = parse_cpu_snapshots(sections.get("cpu"));
     let memory = sections.get("memory").and_then(parse_memory_stats);
+    let accelerators = parse_accelerators(sections.get("accelerators"));
     let disks = parse_disk_stats(sections.get("fsSize"));
     let network_totals = sections.get("network").map(parse_network_totals);
     let process = sections.get("process").and_then(parse_process_stats);
@@ -1605,6 +2319,7 @@ fn parse_server_stats(input: &str) -> Result<ServerStats> {
         cpu_snapshots,
         cpu_usage: None,
         memory,
+        accelerators,
         disks,
         network_totals,
         network_rate: None,
@@ -1643,6 +2358,48 @@ fn parse_memory_stats(section: &BTreeMap<String, String>) -> Option<MemoryStats>
     })
 }
 
+fn parse_accelerators(section: Option<&BTreeMap<String, String>>) -> Vec<AcceleratorStats> {
+    let Some(section) = section else {
+        return Vec::new();
+    };
+
+    parse_indexed("", section)
+        .into_iter()
+        .filter_map(|index| {
+            let vendor = match section.get(&format!("[{index}].vendor"))?.as_str() {
+                "nvidia" => AcceleratorVendor::Nvidia,
+                "ascend" => AcceleratorVendor::Ascend,
+                _ => return None,
+            };
+            let name = section.get(&format!("[{index}].name"))?.trim();
+            if name.is_empty() {
+                return None;
+            }
+
+            Some(AcceleratorStats {
+                vendor,
+                index: parse_u32(section.get(&format!("[{index}].index"))?)?,
+                name: name.to_string(),
+                utilization_percent: parse_optional_percent(
+                    section.get(&format!("[{index}].utilizationPercent")),
+                ),
+                memory_used_mib: section
+                    .get(&format!("[{index}].memoryUsedMiB"))
+                    .and_then(|value| parse_u64(value)),
+                memory_total_mib: section
+                    .get(&format!("[{index}].memoryTotalMiB"))
+                    .and_then(|value| parse_u64(value)),
+                temperature_c: section
+                    .get(&format!("[{index}].temperatureC"))
+                    .and_then(|value| parse_f64(value)),
+                power_watts: section
+                    .get(&format!("[{index}].powerWatts"))
+                    .and_then(|value| parse_f64(value)),
+            })
+        })
+        .collect()
+}
+
 fn parse_disk_stats(section: Option<&BTreeMap<String, String>>) -> Vec<DiskStats> {
     let Some(section) = section else {
         return Vec::new();
@@ -1678,6 +2435,7 @@ fn parse_network_totals(section: &BTreeMap<String, String>) -> NetworkTotals {
                 })
             })
             .collect(),
+        sampled_at_uptime: section.get("uptime").and_then(|value| parse_f64(value)),
     }
 }
 
@@ -1745,11 +2503,22 @@ fn parse_i64(value: &str) -> Option<i64> {
 }
 
 fn parse_f64(value: &str) -> Option<f64> {
-    value.trim_end_matches('%').parse::<f64>().ok()
+    value
+        .trim()
+        .trim_end_matches('%')
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
 }
 
 fn parse_percent(value: &str) -> Option<f64> {
     parse_f64(value)
+}
+
+fn parse_optional_percent(value: Option<&String>) -> Option<f64> {
+    value
+        .and_then(|value| parse_percent(value))
+        .filter(|value| *value >= 0.0)
 }
 
 async fn refresh_remote_stats_inner(
@@ -1803,6 +2572,447 @@ async fn collect_remote_stats(
     } else {
         Ok(output)
     }
+}
+
+/// 首页等非终端场景看到的一份远端资源占用快照。
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostResourceUsage {
+    pub os_name: Option<String>,
+    pub cpu_cores: Option<usize>,
+    pub cpu_percent: Option<f64>,
+    pub memory_total_kib: Option<u64>,
+    pub memory_percent: Option<f64>,
+    pub disk_total_kib: Option<u64>,
+    pub disk_percent: Option<f64>,
+    pub network_rx_bytes_per_sec: Option<f64>,
+    pub network_tx_bytes_per_sec: Option<f64>,
+}
+
+impl HostResourceUsage {
+    /// 生成卡片上的一行摘要；所有指标都拿不到时返回 None。
+    pub fn summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(cpu) = self.cpu_percent {
+            parts.push(format!("CPU {cpu:.0}%"));
+        }
+        if let Some(memory) = self.memory_percent {
+            parts.push(format!("内存 {memory:.0}%"));
+        }
+        if let Some(disk) = self.disk_percent {
+            parts.push(format!("磁盘 {disk:.0}%"));
+        }
+        if let (Some(rx), Some(tx)) = (self.network_rx_bytes_per_sec, self.network_tx_bytes_per_sec)
+        {
+            parts.push(format!(
+                "网速 ↑{} ↓{}",
+                format_bytes_per_sec(tx),
+                format_bytes_per_sec(rx)
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
+/// 监控页展示的单个挂载点信息。
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostDiskUsage {
+    pub filesystem: String,
+    pub mount: String,
+    pub size_kib: u64,
+    pub available_kib: u64,
+    pub percent: f64,
+}
+
+/// 监控页使用的一份完整远端资源快照。
+///
+/// 与首页的 [`HostResourceUsage`] 不同，这里保留内存构成、逐挂载点磁盘信息、
+/// 逻辑核心数和进程数，供独立监控页绘制多指标卡片。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostMonitorSnapshot {
+    pub os_name: Option<String>,
+    pub uptime_seconds: Option<f64>,
+    pub cpu_percent: Option<f64>,
+    pub cpu_cores: Vec<CpuUsageCore>,
+    pub memory_total_kib: Option<u64>,
+    pub memory_used_kib: Option<u64>,
+    pub memory_free_kib: Option<u64>,
+    pub memory_cached_kib: Option<u64>,
+    pub disks: Vec<HostDiskUsage>,
+    pub network_rx_bytes_per_sec: Option<f64>,
+    pub network_tx_bytes_per_sec: Option<f64>,
+    pub process_count: Option<u64>,
+    pub accelerators: Vec<AcceleratorStats>,
+}
+
+impl HostMonitorSnapshot {
+    pub fn memory_percent(&self) -> Option<f64> {
+        let total = self.memory_total_kib?;
+        let used = self.memory_used_kib?;
+        if total == 0 {
+            return None;
+        }
+        Some(used as f64 * 100.0 / total as f64)
+    }
+
+    pub fn cpu_core_count(&self) -> Option<usize> {
+        (!self.cpu_cores.is_empty()).then_some(self.cpu_cores.len())
+    }
+}
+
+/// 独立监控页使用的长连接采集会话。
+///
+/// 第一次采样会连续读取两次 CPU/网络计数，以便立即得到有意义的占用率；
+/// 后续采样复用同一 SSH 会话，并由调用方按页面刷新间隔驱动。
+pub struct HostMonitorSession {
+    session_manager: Arc<SshSessionManager>,
+    session_id: String,
+    previous_cpu: Option<Vec<CpuSnapshot>>,
+    previous_network: Option<NetworkTotals>,
+    prepared: bool,
+}
+
+impl HostMonitorSession {
+    pub fn new(mut config: crate::SshTerminalConfig, keyboard_interactive: bool) -> Self {
+        if keyboard_interactive {
+            let responder = HostMonitorMfaResponder {
+                target_password: password_from_ssh_auth(&config.ssh_config.auth),
+                jump_password: config
+                    .ssh_config
+                    .jump_server
+                    .as_ref()
+                    .and_then(|jump| password_from_ssh_auth(&jump.auth)),
+                otp: config.otp.clone(),
+            };
+            config.ssh_config.keyboard_interactive_responder =
+                Some(Arc::new(responder) as Arc<dyn KeyboardInteractiveResponder>);
+        }
+        Self {
+            session_manager: Arc::new(SshSessionManager::new(config.ssh_config)),
+            session_id: format!("host-monitor-{}", Utc::now().timestamp_millis()),
+            previous_cpu: None,
+            previous_network: None,
+            prepared: false,
+        }
+    }
+
+    pub async fn sample(&mut self) -> Result<HostMonitorSnapshot> {
+        if !self.prepared {
+            let first =
+                refresh_remote_stats(self.session_manager.clone(), &self.session_id, true).await?;
+            self.remember(&first);
+            self.prepared = true;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        let stats =
+            refresh_remote_stats(self.session_manager.clone(), &self.session_id, false).await?;
+        let cpu_usage = self
+            .previous_cpu
+            .as_ref()
+            .map(|previous| sample_cpu_usage(previous, &stats.cpu_snapshots));
+        let network_rate = match (
+            self.previous_network.as_ref(),
+            stats.network_totals.as_ref(),
+        ) {
+            (Some(previous), Some(current)) => network_sampling_interval(previous, current)
+                .map(|interval| sample_network_rates(previous, current, interval)),
+            _ => None,
+        };
+        let snapshot =
+            build_host_monitor_snapshot(&stats, cpu_usage.as_ref(), network_rate.as_ref());
+        self.remember(&stats);
+        Ok(snapshot)
+    }
+
+    pub async fn disconnect(&self) {
+        let _ = self.session_manager.disconnect().await;
+    }
+
+    fn remember(&mut self, stats: &ServerStats) {
+        if !stats.cpu_snapshots.is_empty() {
+            self.previous_cpu = Some(stats.cpu_snapshots.clone());
+        }
+        if let Some(network) = &stats.network_totals {
+            self.previous_network = Some(network.clone());
+        }
+    }
+}
+
+struct HostMonitorMfaResponder {
+    target_password: Option<String>,
+    jump_password: Option<String>,
+    otp: Option<OtpSecret>,
+}
+
+impl HostMonitorMfaResponder {
+    fn auto_answers(&self, request: &KeyboardInteractiveRequest) -> Option<Vec<String>> {
+        let password = match request.target {
+            KeyboardInteractiveTarget::JumpServer => self.jump_password.as_deref(),
+            KeyboardInteractiveTarget::TargetServer => self.target_password.as_deref(),
+        };
+        ssh::auto_answer_keyboard_interactive(
+            request,
+            self.otp.as_ref(),
+            password,
+            0,
+            otp::current_unix_seconds(),
+        )
+        .or_else(|| request.prompts.is_empty().then(Vec::new))
+        .or_else(|| {
+            let password = password?;
+            (!request.prompts.is_empty()
+                && request
+                    .prompts
+                    .iter()
+                    .all(|prompt| ssh::is_password_prompt(&prompt.prompt)))
+            .then(|| vec![password.to_string(); request.prompts.len()])
+        })
+    }
+}
+
+#[async_trait]
+impl KeyboardInteractiveResponder for HostMonitorMfaResponder {
+    async fn respond(&self, request: KeyboardInteractiveRequest) -> Result<Vec<String>> {
+        let answers = self.auto_answers(&request);
+        tracing::debug!(
+            target = ?request.target,
+            otp_configured = self.otp.is_some(),
+            password_configured = match request.target {
+                KeyboardInteractiveTarget::JumpServer => self.jump_password.is_some(),
+                KeyboardInteractiveTarget::TargetServer => self.target_password.is_some(),
+            },
+            prompts = ?request
+                .prompts
+                .iter()
+                .map(|prompt| prompt.prompt.as_str())
+                .collect::<Vec<_>>(),
+            auto_answered = answers.is_some(),
+            "host monitor keyboard-interactive request"
+        );
+        answers.ok_or_else(|| {
+            anyhow!("keyboard-interactive authentication requires unsupported manual input")
+        })
+    }
+}
+
+fn password_from_ssh_auth(auth: &SshAuth) -> Option<String> {
+    match auth {
+        SshAuth::Password(password) if !password.is_empty() => Some(password.clone()),
+        SshAuth::Chain(steps) => steps.iter().find_map(password_from_ssh_auth),
+        _ => None,
+    }
+}
+
+fn build_host_monitor_snapshot(
+    stats: &ServerStats,
+    cpu_usage: Option<&CpuUsageSample>,
+    network_rate: Option<&NetworkRateSample>,
+) -> HostMonitorSnapshot {
+    HostMonitorSnapshot {
+        os_name: stats.os.as_ref().map(|os| os.pretty_name.clone()),
+        uptime_seconds: stats.time.as_ref().and_then(|time| time.uptime_seconds),
+        cpu_percent: cpu_usage.map(|sample| sample.total_percent),
+        cpu_cores: cpu_usage
+            .map(|sample| sample.cores.clone())
+            .unwrap_or_default(),
+        memory_total_kib: stats.memory.as_ref().map(|memory| memory.total),
+        memory_used_kib: stats.memory.as_ref().map(|memory| memory.used),
+        memory_free_kib: stats.memory.as_ref().map(|memory| memory.free),
+        memory_cached_kib: stats.memory.as_ref().map(|memory| memory.buffcache),
+        disks: stats
+            .disks
+            .iter()
+            .map(|disk| HostDiskUsage {
+                filesystem: disk.fs.clone(),
+                mount: disk.mount.clone(),
+                size_kib: disk.size,
+                available_kib: disk.available,
+                percent: disk.percent,
+            })
+            .collect(),
+        network_rx_bytes_per_sec: network_rate.map(|rate| rate.rx_bytes_per_sec),
+        network_tx_bytes_per_sec: network_rate.map(|rate| rate.tx_bytes_per_sec),
+        process_count: stats.process.as_ref().map(|process| process.all),
+        accelerators: stats.accelerators.clone(),
+    }
+}
+
+#[derive(Default)]
+struct ProbeSample {
+    uptime: Option<f64>,
+    cpu_snapshots: Vec<CpuSnapshot>,
+    network_totals: NetworkTotals,
+}
+
+/// 用一次性后台 SSH 会话采集远端资源占用（#279）。
+///
+/// 采集结束后立即断开，不占用终端页签；失败时把错误原样返回，
+/// 由调用方决定是重试还是静默降级。
+pub async fn probe_host_resource_usage(
+    ssh_config: ssh::SshConnectConfig,
+) -> Result<HostResourceUsage> {
+    let session_manager = Arc::new(SshSessionManager::new(ssh_config));
+    let session_id = format!("host-metrics-{}", Utc::now().timestamp_millis());
+    let payload = collect_remote_stats(session_manager.clone(), &session_id).await;
+    let parsed = payload.and_then(|payload| parse_server_stats(&payload));
+    let stats = parsed?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let next_sample = collect_probe_sample(session_manager.clone())
+        .await
+        .ok()
+        .unwrap_or_default();
+    session_manager.disconnect().await.ok();
+    let cpu_percent = (stats.cpu_snapshots.iter().any(|item| item.name == "cpu")
+        && next_sample
+            .cpu_snapshots
+            .iter()
+            .any(|item| item.name == "cpu"))
+    .then(|| sample_cpu_usage(&stats.cpu_snapshots, &next_sample.cpu_snapshots).total_percent);
+    let network_rate = stats.network_totals.as_ref().and_then(|previous| {
+        network_sampling_interval(previous, &next_sample.network_totals).map(|interval_secs| {
+            sample_network_rates(previous, &next_sample.network_totals, interval_secs)
+        })
+    });
+    let disk_total_kib = stats
+        .disks
+        .iter()
+        .find(|disk| disk.mount == "/")
+        .map(|disk| disk.size)
+        .or_else(|| stats.disks.iter().map(|disk| disk.size).max());
+    Ok(HostResourceUsage {
+        os_name: stats.os.as_ref().map(|os| os.pretty_name.clone()),
+        cpu_cores: stats
+            .cpu_usage
+            .as_ref()
+            .map(|sample| sample.cores.len())
+            .filter(|cores| *cores > 0)
+            .or_else(|| {
+                let cores = stats
+                    .cpu_snapshots
+                    .iter()
+                    .filter(|snapshot| {
+                        snapshot.name != "cpu"
+                            && snapshot
+                                .name
+                                .strip_prefix("cpu")
+                                .is_some_and(|suffix| !suffix.is_empty())
+                    })
+                    .count();
+                (cores > 0).then_some(cores)
+            }),
+        cpu_percent,
+        memory_total_kib: stats.memory.as_ref().map(|memory| memory.total),
+        memory_percent: stats.memory.as_ref().map(|memory| memory.used_percent()),
+        disk_total_kib,
+        disk_percent: stats.disks.iter().map(|disk| disk.percent).reduce(f64::max),
+        network_rx_bytes_per_sec: network_rate.as_ref().map(|sample| sample.rx_bytes_per_sec),
+        network_tx_bytes_per_sec: network_rate.as_ref().map(|sample| sample.tx_bytes_per_sec),
+    })
+}
+
+async fn collect_probe_sample(session_manager: Arc<SshSessionManager>) -> Result<ProbeSample> {
+    let output = exec_capture(
+        &session_manager,
+        r#"
+if [ -r /proc/uptime ]; then
+  printf 'uptime %s\n' "$(cut -d' ' -f1 /proc/uptime)"
+fi
+awk '/^cpu[0-9]* / { total = $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9 + $10 + $11; print "cpu", $1, $2, $4, $5, total }' /proc/stat
+if [ -d /sys/class/net ]; then
+  for nic in /sys/class/net/*; do
+    name="$(basename "$nic")"
+    case "$name" in
+      lo|docker0|veth*|br-*) continue ;;
+    esac
+    [ -r "$nic/statistics/rx_bytes" ] || continue
+    printf 'network %s %s %s\n' "$name" "$(cat "$nic/statistics/rx_bytes")" "$(cat "$nic/statistics/tx_bytes")"
+  done
+fi
+"#,
+    )
+    .await?;
+    Ok(parse_probe_sample_output(&output))
+}
+
+fn parse_probe_sample_output(output: &str) -> ProbeSample {
+    let mut sample = ProbeSample::default();
+    for line in output.lines() {
+        let mut fields = line.split_whitespace();
+        match fields.next() {
+            Some("uptime") => {
+                sample.uptime = fields.next().and_then(|value| value.parse().ok());
+            }
+            Some("cpu") => {
+                let Some(name) = fields.next() else {
+                    continue;
+                };
+                let Some(load_user) = fields.next().and_then(|value| value.parse().ok()) else {
+                    continue;
+                };
+                let Some(load_system) = fields.next().and_then(|value| value.parse().ok()) else {
+                    continue;
+                };
+                let Some(load_idle) = fields.next().and_then(|value| value.parse().ok()) else {
+                    continue;
+                };
+                let Some(load_total) = fields.next().and_then(|value| value.parse().ok()) else {
+                    continue;
+                };
+                sample.cpu_snapshots.push(CpuSnapshot {
+                    name: name.to_string(),
+                    load_user,
+                    load_system,
+                    load_idle,
+                    load_total,
+                });
+            }
+            Some("network") => {
+                let Some(name) = fields.next() else {
+                    continue;
+                };
+                let Some(rx_total) = fields.next().and_then(|value| value.parse().ok()) else {
+                    continue;
+                };
+                let Some(tx_total) = fields.next().and_then(|value| value.parse().ok()) else {
+                    continue;
+                };
+                sample
+                    .network_totals
+                    .interfaces
+                    .push(NetworkInterfaceTotal {
+                        name: name.to_string(),
+                        rx_total,
+                        tx_total,
+                    });
+            }
+            _ => {}
+        }
+    }
+    sample.network_totals.sampled_at_uptime = sample.uptime;
+    sample
+}
+
+#[cfg(test)]
+fn parse_cpu_snapshot_output(output: &str) -> Vec<CpuSnapshot> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some(CpuSnapshot {
+                name: fields.next()?.to_string(),
+                load_user: fields.next()?.parse().ok()?,
+                load_system: fields.next()?.parse().ok()?,
+                load_idle: fields.next()?.parse().ok()?,
+                load_total: fields.next()?.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+fn network_sampling_interval(previous: &NetworkTotals, current: &NetworkTotals) -> Option<f64> {
+    let previous_uptime = previous.sampled_at_uptime?;
+    let current_uptime = current.sampled_at_uptime?;
+    (current_uptime > previous_uptime).then_some(current_uptime - previous_uptime)
 }
 
 /// 执行简单远端命令（不推送脚本），用于 legacy 清理等 best-effort 场景。
@@ -1900,6 +3110,10 @@ fn format_kib(value: u64) -> String {
     format_bytes(value * 1024)
 }
 
+fn format_mib(value: u64) -> String {
+    format_bytes(value.saturating_mul(1024 * 1024))
+}
+
 fn format_bytes(value: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
@@ -1923,10 +3137,263 @@ fn format_bytes_per_sec(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        CpuSnapshot, HistoryLimit, MemoryStats, NetworkTotals, ProcessEntry, build_collect_command,
-        build_legacy_cleanup_command, history_points, history_tick_margin, parse_server_stats,
-        push_history_point, sample_cpu_usage, sample_network_rates, split_sections,
+        AcceleratorVendor, CpuSnapshot, HistoryLimit, HostMonitorMfaResponder, HostResourceUsage,
+        MemoryStats, NetworkRateSample, NetworkTotals, ProcessEntry, REMOTE_MONITOR_SCRIPT,
+        build_collect_command, build_host_monitor_snapshot, build_legacy_cleanup_command,
+        filtered_process_indices, history_points, history_tick_margin, network_sampling_interval,
+        normalized_process_limit, parse_cpu_snapshot_output, parse_probe_sample_output,
+        parse_server_stats, push_history_point, sample_cpu_usage, sample_network_rates,
+        split_sections,
     };
+
+    #[test]
+    fn host_resource_usage_summary_skips_missing_metrics() {
+        assert_eq!(
+            HostResourceUsage {
+                os_name: None,
+                cpu_cores: None,
+                cpu_percent: Some(12.4),
+                memory_total_kib: None,
+                memory_percent: None,
+                disk_total_kib: None,
+                disk_percent: Some(51.6),
+                network_rx_bytes_per_sec: None,
+                network_tx_bytes_per_sec: None,
+            }
+            .summary()
+            .as_deref(),
+            Some("CPU 12% · 磁盘 52%")
+        );
+        assert_eq!(
+            HostResourceUsage {
+                os_name: None,
+                cpu_cores: None,
+                cpu_percent: None,
+                memory_total_kib: None,
+                memory_percent: None,
+                disk_total_kib: None,
+                disk_percent: None,
+                network_rx_bytes_per_sec: None,
+                network_tx_bytes_per_sec: None,
+            }
+            .summary(),
+            None
+        );
+    }
+
+    #[test]
+    fn host_resource_usage_summary_includes_network_rates() {
+        assert_eq!(
+            HostResourceUsage {
+                os_name: None,
+                cpu_cores: None,
+                cpu_percent: None,
+                memory_total_kib: None,
+                memory_percent: None,
+                disk_total_kib: None,
+                disk_percent: None,
+                network_rx_bytes_per_sec: Some(3_000.0),
+                network_tx_bytes_per_sec: Some(1_536.0),
+            }
+            .summary()
+            .as_deref(),
+            Some("网速 ↑1.5K/s ↓2.9K/s")
+        );
+    }
+
+    #[test]
+    fn host_monitor_snapshot_projects_rich_stats_for_dashboard() {
+        let stats = parse_server_stats(
+            r#"
+meta:
+  supported: true
+os:
+  type: Linux
+  prettyName: Ubuntu 24.04 LTS
+time:
+  timestamp: 100
+  uptimeSeconds: 7200
+cpu:
+  snapshot:
+    - name: "cpu"
+      loadUser: 130
+      loadSystem: 60
+      loadIdle: 910
+      loadTotal: 1100
+    - name: "cpu0"
+      loadUser: 70
+      loadSystem: 30
+      loadIdle: 450
+      loadTotal: 550
+memory:
+  total: 8192
+  free: 1024
+  used: 4096
+  buffcache: 3072
+  swapTotal: 0
+  swapUsed: 0
+  swapFree: 0
+fsSize:
+  - fs: "/dev/nvme0n1p2"
+    size: 1048576
+    available: 524288
+    percent: "50%"
+    mount: "/"
+  - fs: "/dev/nvme0n1p3"
+    size: 2097152
+    available: 419430
+    percent: "80%"
+    mount: "/data"
+network:
+  uptime: 7200
+  interfaces:
+    - name: "eth0"
+      rxBytesTotal: 9000
+      txBytesTotal: 7000
+process:
+  all: 142
+  running: 3
+  blocked: 1
+  sleeping: 138
+"#,
+        )
+        .expect("dashboard payload should parse");
+        let cpu = sample_cpu_usage(
+            &[
+                CpuSnapshot::new("cpu", 100, 40, 860, 1000),
+                CpuSnapshot::new("cpu0", 50, 20, 430, 500),
+            ],
+            &stats.cpu_snapshots,
+        );
+        let network = NetworkRateSample {
+            rx_delta: 2_000,
+            tx_delta: 1_000,
+            rx_bytes_per_sec: 2_000.0,
+            tx_bytes_per_sec: 1_000.0,
+        };
+
+        let snapshot = build_host_monitor_snapshot(&stats, Some(&cpu), Some(&network));
+
+        assert_eq!(snapshot.os_name.as_deref(), Some("Ubuntu 24.04 LTS"));
+        assert_eq!(snapshot.uptime_seconds, Some(7200.0));
+        assert_eq!(snapshot.cpu_percent, Some(50.0));
+        assert_eq!(snapshot.cpu_cores.len(), 1);
+        assert_eq!(snapshot.memory_total_kib, Some(8192));
+        assert_eq!(snapshot.memory_used_kib, Some(4096));
+        assert_eq!(snapshot.disks.len(), 2);
+        assert_eq!(snapshot.disks[1].mount, "/data");
+        assert_eq!(snapshot.disks[1].percent, 80.0);
+        assert_eq!(snapshot.network_rx_bytes_per_sec, Some(2_000.0));
+        assert_eq!(snapshot.network_tx_bytes_per_sec, Some(1_000.0));
+        assert_eq!(snapshot.process_count, Some(142));
+    }
+
+    #[test]
+    fn monitor_mfa_responder_auto_answers_password_and_totp() {
+        let responder = HostMonitorMfaResponder {
+            target_password: Some("tester-pass".to_string()),
+            jump_password: None,
+            otp: Some(
+                otp::OtpSecret::from_base32("JBSWY3DPEHPK3PXP")
+                    .expect("test OTP secret should parse"),
+            ),
+        };
+        let request = ssh::KeyboardInteractiveRequest {
+            target: ssh::KeyboardInteractiveTarget::TargetServer,
+            name: "Keyboard-interactive authentication".to_string(),
+            instructions: String::new(),
+            after_password_accepted: false,
+            prompts: vec![
+                ssh::KeyboardInteractivePrompt {
+                    prompt: "Password:".to_string(),
+                    echo: false,
+                },
+                ssh::KeyboardInteractivePrompt {
+                    prompt: "Verification code:".to_string(),
+                    echo: false,
+                },
+            ],
+        };
+
+        let answers = responder
+            .auto_answers(&request)
+            .expect("password + TOTP prompts should be answered automatically");
+
+        assert_eq!(answers[0], "tester-pass");
+        assert_eq!(answers[1].len(), 6);
+        assert!(answers[1].chars().all(|ch| ch.is_ascii_digit()));
+
+        let password_only = ssh::KeyboardInteractiveRequest {
+            target: ssh::KeyboardInteractiveTarget::TargetServer,
+            name: "Keyboard-interactive authentication".to_string(),
+            instructions: String::new(),
+            after_password_accepted: false,
+            prompts: vec![ssh::KeyboardInteractivePrompt {
+                prompt: "Password: ".to_string(),
+                echo: false,
+            }],
+        };
+        assert_eq!(
+            responder.auto_answers(&password_only),
+            Some(vec!["tester-pass".to_string()])
+        );
+
+        let continuation = ssh::KeyboardInteractiveRequest {
+            target: ssh::KeyboardInteractiveTarget::TargetServer,
+            name: "Keyboard-interactive authentication".to_string(),
+            instructions: String::new(),
+            after_password_accepted: false,
+            prompts: Vec::new(),
+        };
+        assert_eq!(responder.auto_answers(&continuation), Some(Vec::new()));
+    }
+
+    #[test]
+    fn host_metrics_cpu_snapshot_parser_reads_total_and_cores() {
+        let snapshots = parse_cpu_snapshot_output(
+            "cpu 100 40 860 1000\ncpu0 50 20 430 500\ncpu1 50 20 430 500\n",
+        );
+
+        assert_eq!(snapshots.len(), 3);
+        assert_eq!(snapshots[0].name, "cpu");
+        assert_eq!(snapshots[0].load_user, 100);
+        assert_eq!(snapshots[0].load_system, 40);
+        assert_eq!(snapshots[0].load_idle, 860);
+        assert_eq!(snapshots[0].load_total, 1000);
+    }
+
+    #[test]
+    fn probe_sample_parser_reads_cpu_network_and_remote_uptime() {
+        let sample = parse_probe_sample_output(
+            "uptime 123.25\ncpu cpu 100 40 860 1000\ncpu cpu0 50 20 430 500\nnetwork eth0 4000 5000\nnetwork ens5 8000 9000\n",
+        );
+
+        assert_eq!(sample.uptime, Some(123.25));
+        assert_eq!(sample.cpu_snapshots.len(), 2);
+        assert_eq!(sample.cpu_snapshots[0].name, "cpu");
+        assert_eq!(sample.network_totals.interfaces.len(), 2);
+        assert_eq!(sample.network_totals.interfaces[1].name, "ens5");
+        assert_eq!(sample.network_totals.interfaces[1].rx_total, 8000);
+        assert_eq!(sample.network_totals.interfaces[1].tx_total, 9000);
+        assert_eq!(sample.network_totals.sampled_at_uptime, Some(123.25));
+    }
+
+    #[test]
+    fn network_sampling_interval_uses_remote_uptime_fraction() {
+        let previous = NetworkTotals::new(vec![("eth0", 1_000, 2_000)]).with_uptime(10.25);
+        let current = NetworkTotals::new(vec![("eth0", 1_150, 2_300)]).with_uptime(10.5);
+
+        assert_eq!(network_sampling_interval(&previous, &current), Some(0.25));
+    }
+
+    #[test]
+    fn host_probe_samples_rediscover_network_totals_with_uptime() {
+        let source = include_str!("server_monitor_panel.rs");
+
+        assert!(REMOTE_MONITOR_SCRIPT.contains(r#"emit_number "uptime""#));
+        assert!(source.contains(r#"'network %s %s %s\n'"#));
+        assert!(source.contains("network_sampling_interval"));
+    }
 
     #[test]
     fn split_sections_parses_nested_monitor_document() {
@@ -1959,6 +3426,127 @@ process:
                 .and_then(|section| section.get("topsCostCpu[0].command")),
             Some(&"sshd".to_string())
         );
+    }
+
+    #[test]
+    fn remote_process_collection_does_not_truncate_ps_output() {
+        let process_script = REMOTE_MONITOR_SCRIPT
+            .split("echo \"process:\"")
+            .nth(1)
+            .and_then(|script| script.split("echo \"accelerators:\"").next())
+            .expect("process section should exist");
+
+        assert_eq!(
+            process_script
+                .matches("ps -eo pid=,pcpu=,rss=,args= --sort=")
+                .count(),
+            2
+        );
+        assert!(
+            !process_script.contains("| head"),
+            "CPU 和内存排行必须向解析层提供完整 ps 快照"
+        );
+    }
+
+    #[test]
+    fn parse_server_stats_keeps_every_process_entry_and_remote_order() {
+        use std::fmt::Write as _;
+
+        let mut payload = String::from(
+            "process:\n  all: 24\n  running: 2\n  blocked: 0\n  sleeping: 22\n  topsCostCpu:\n",
+        );
+        for index in 0..12 {
+            write!(
+                payload,
+                "    - pid: {}\n      cpu: {}.5\n      memory: {}\n      command: worker-{}\n",
+                100 + index,
+                index,
+                1024 + index,
+                index
+            )
+            .expect("CPU fixture should render");
+        }
+        payload.push_str("  topsCostMemory:\n");
+        for index in (0..12).rev() {
+            write!(
+                payload,
+                "    - pid: {}\n      cpu: {}.5\n      memory: {}\n      command: worker-{}\n",
+                100 + index,
+                index,
+                1024 + index,
+                index
+            )
+            .expect("memory fixture should render");
+        }
+
+        let stats = parse_server_stats(&payload).expect("process payload should parse");
+        let process = stats.process.expect("process section should parse");
+
+        assert_eq!(process.top_cpu.len(), 12);
+        assert_eq!(process.top_memory.len(), 12);
+        assert_eq!(
+            process.top_cpu[11],
+            ProcessEntry::new(111, 11.5, 1035, "worker-11")
+        );
+        assert_eq!(
+            process.top_memory[0],
+            ProcessEntry::new(111, 11.5, 1035, "worker-11")
+        );
+        assert_eq!(process.top_memory[11].pid, 100);
+    }
+
+    fn filter_fixture() -> Vec<ProcessEntry> {
+        vec![
+            ProcessEntry::new(12, 1.0, 10, "FireFox"),
+            ProcessEntry::new(112, 2.0, 20, "database"),
+            ProcessEntry::new(212, 3.0, 30, "FIREFOX-helper"),
+            ProcessEntry::new(13, 4.0, 40, "pid-12-helper"),
+            ProcessEntry::new(42, 5.0, 50, "服务进程"),
+        ]
+    }
+
+    #[test]
+    fn filtered_process_indices_matches_name_ascii_case_insensitively_and_exact_pid() {
+        let entries = filter_fixture();
+
+        assert_eq!(
+            filtered_process_indices(&entries, "firefox", 100),
+            vec![0, 2]
+        );
+        assert_eq!(filtered_process_indices(&entries, "12", 100), vec![0, 3]);
+        assert_eq!(filtered_process_indices(&entries, "0012", 100), vec![0]);
+        assert_eq!(filtered_process_indices(&entries, "服务", 100), vec![4]);
+        assert!(filtered_process_indices(&entries, "missing", 100).is_empty());
+    }
+
+    #[test]
+    fn filtered_process_indices_trims_query_and_honors_display_limits() {
+        let entries = filter_fixture();
+
+        assert_eq!(
+            filtered_process_indices(&entries, "  firefox  ", 100),
+            vec![0, 2]
+        );
+        assert!(filtered_process_indices(&entries, "", 0).is_empty());
+        assert_eq!(filtered_process_indices(&entries, "", 1), vec![0]);
+        assert_eq!(filtered_process_indices(&entries, "", 3), vec![0, 1, 2]);
+        assert_eq!(
+            filtered_process_indices(&entries, "", 100),
+            vec![0, 1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn normalized_process_limit_rejects_invalid_input_and_clamps_numeric_input() {
+        assert_eq!(normalized_process_limit("", 7), 7);
+        assert_eq!(normalized_process_limit("invalid", 7), 7);
+        assert_eq!(normalized_process_limit("-1", 7), 7);
+        assert_eq!(normalized_process_limit("+1", 7), 7);
+        assert_eq!(normalized_process_limit("999999999999999999999999", 7), 7);
+        assert_eq!(normalized_process_limit("0", 7), 1);
+        assert_eq!(normalized_process_limit("1", 7), 1);
+        assert_eq!(normalized_process_limit(" 25 ", 7), 25);
+        assert_eq!(normalized_process_limit("1001", 7), 1000);
     }
 
     #[test]
@@ -2042,6 +3630,121 @@ cpu:
     }
 
     #[test]
+    fn parse_server_stats_reads_per_device_gpu_metrics() {
+        let stats = parse_server_stats(
+            r#"
+accelerators:
+  - vendor: "nvidia"
+    index: 0
+    name: "NVIDIA A100-SXM4-40GB"
+    utilizationPercent: 42.5
+    memoryUsedMiB: 10240
+    memoryTotalMiB: 40960
+    temperatureC: 51
+    powerWatts: 120.5
+  - vendor: "nvidia"
+    index: 1
+    name: "NVIDIA A100-SXM4-40GB"
+    utilizationPercent: 0
+    memoryUsedMiB: 0
+    memoryTotalMiB: 40960
+"#,
+        )
+        .expect("GPU payload should parse");
+
+        assert_eq!(stats.accelerators.len(), 2);
+        let first = &stats.accelerators[0];
+        assert_eq!(first.vendor, AcceleratorVendor::Nvidia);
+        assert_eq!(first.index, 0);
+        assert_eq!(first.name, "NVIDIA A100-SXM4-40GB");
+        assert_eq!(first.utilization_percent, Some(42.5));
+        assert_eq!(first.memory_percent(), Some(25.0));
+        assert_eq!(first.temperature_c, Some(51.0));
+        assert_eq!(first.power_watts, Some(120.5));
+        assert_eq!(stats.accelerators[1].index, 1);
+    }
+
+    #[test]
+    fn parse_server_stats_reads_ascend_npu_metrics() {
+        let stats = parse_server_stats(
+            r#"
+accelerators:
+  - vendor: "ascend"
+    index: 3
+    name: "Ascend 910B2"
+    utilizationPercent: 81
+    memoryUsedMiB: 1221
+    memoryTotalMiB: 65536
+    temperatureC: 46
+    powerWatts: 69
+"#,
+        )
+        .expect("NPU payload should parse");
+
+        assert_eq!(stats.accelerators.len(), 1);
+        let npu = &stats.accelerators[0];
+        assert_eq!(npu.vendor, AcceleratorVendor::Ascend);
+        assert_eq!(npu.index, 3);
+        assert_eq!(npu.name, "Ascend 910B2");
+        assert_eq!(npu.utilization_percent, Some(81.0));
+        assert_eq!(npu.memory_used_mib, Some(1221));
+        assert_eq!(npu.memory_total_mib, Some(65536));
+    }
+
+    #[test]
+    fn malformed_accelerator_rows_do_not_break_other_server_stats() {
+        let stats = parse_server_stats(
+            r#"
+memory:
+  total: 2048
+  free: 512
+  used: 1024
+  buffcache: 512
+  swapTotal: 0
+  swapUsed: 0
+  swapFree: 0
+accelerators:
+  - vendor: "nvidia"
+    index: 0
+    name: ""
+  - vendor: "unknown"
+    index: 1
+    name: "Mystery device"
+  - vendor: "ascend"
+    index: nope
+    name: "Ascend 910B"
+"#,
+        )
+        .expect("malformed accelerator rows should be ignored");
+
+        assert!(stats.accelerators.is_empty());
+        assert_eq!(stats.memory.expect("memory should still parse").total, 2048);
+    }
+
+    #[test]
+    fn accelerator_collection_is_optional_and_time_bounded() {
+        assert!(REMOTE_MONITOR_SCRIPT.contains("command -v nvidia-smi"));
+        assert!(REMOTE_MONITOR_SCRIPT.contains("command -v npu-smi"));
+        assert!(
+            REMOTE_MONITOR_SCRIPT
+                .contains("run_with_timeout nvidia-smi --query-gpu=index,name,utilization.gpu")
+        );
+        assert!(REMOTE_MONITOR_SCRIPT.contains("run_with_timeout npu-smi info"));
+        assert!(REMOTE_MONITOR_SCRIPT.contains("if [ -n \"$nvidia_output\" ]"));
+        assert!(REMOTE_MONITOR_SCRIPT.contains("if [ -n \"$npu_output\" ]"));
+    }
+
+    #[test]
+    fn monitor_panel_exposes_gpu_and_npu_tabs() {
+        let source = include_str!("server_monitor_panel.rs");
+
+        assert!(source.contains("TabBar::new(\"server-monitor-tabs\")"));
+        assert!(source.contains("MonitorTab::Gpu"));
+        assert!(source.contains("MonitorTab::Npu"));
+        assert!(source.contains("render_active_monitor_tab"));
+    }
+
+    #[test]
     fn sample_network_rates_uses_interval_and_total_delta() {
         let previous = NetworkTotals::new(vec![("eth0", 1_000, 2_000), ("ens5", 2_000, 4_000)]);
         let current = NetworkTotals::new(vec![("eth0", 1_900, 2_300), ("ens5", 2_300, 5_200)]);
@@ -2052,6 +3755,17 @@ cpu:
         assert_eq!(sampled.tx_bytes_per_sec.round() as i32, 750);
         assert_eq!(sampled.rx_delta, 1_200);
         assert_eq!(sampled.tx_delta, 1_500);
+    }
+
+    #[test]
+    fn sample_network_rates_preserves_subsecond_probe_interval() {
+        let previous = NetworkTotals::new(vec![("eth0", 1_000, 2_000)]);
+        let current = NetworkTotals::new(vec![("eth0", 1_250, 2_500)]);
+
+        let sampled = sample_network_rates(&previous, &current, 0.25);
+
+        assert_eq!(sampled.rx_bytes_per_sec, 1_000.0);
+        assert_eq!(sampled.tx_bytes_per_sec, 2_000.0);
     }
 
     #[test]
@@ -2120,5 +3834,32 @@ cpu:
             "不得保留向远端部署 collect.sh 的写入逻辑"
         );
         assert!(source.contains("sh -s"), "采集必须走 sh -s 会话推送");
+    }
+
+    /// 监控面板是终端侧边栏的一部分，内联文字必须用终端配色：
+    /// 浅色应用主题 + 深色终端主题时，应用主题的 muted_foreground 会落在
+    /// 深色卡片上变成低对比度的灰字（用户反馈的「侧边栏主题色错乱」）。
+    #[test]
+    fn neutral_text_uses_terminal_colors() {
+        // 断言只看 UI 源码段，避免把测试里的字面量自身算成命中。
+        let source = include_str!("server_monitor_panel.rs");
+        let source = source.split("\nmod tests {").next().unwrap_or(source);
+        assert!(
+            !source.contains("text_color(cx.theme().muted_foreground)"),
+            "次要文字应使用 TerminalColors.muted_foreground"
+        );
+        assert!(
+            source.contains(
+                "fn placeholder(message: impl Into<SharedString>, colors: &TerminalColors)"
+            )
+        );
+        assert!(
+            source.contains(
+                "fn render_cpu_core_grid(cores: &[CpuUsageCore], colors: &TerminalColors)"
+            )
+        );
+        assert!(
+            source.contains("fn render_cpu_history_chart(values: &[f64], colors: &TerminalColors)")
+        );
     }
 }

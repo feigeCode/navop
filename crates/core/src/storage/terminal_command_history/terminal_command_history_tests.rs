@@ -194,3 +194,107 @@ fn suggestions_only_return_exact_prefix_completions_and_prefer_db_ranking() {
 fn commands(items: Vec<TerminalCommandHistory>) -> Vec<String> {
     items.into_iter().map(|item| item.command).collect()
 }
+
+#[test]
+fn import_shell_history_only_adds_unknown_commands() {
+    // issue #570：从远端 shell 历史文件导入时，只补库里没有的命令，
+    // 已存在的条目不能被改写（否则每次连接都会虚增 use_count）。
+    let repo = test_repository();
+    let scope = TerminalHistoryScope::ssh(7);
+
+    let existing = repo
+        .record_success(&scope, "git status", Some("/repo"), Some(0))
+        .unwrap()
+        .expect("known command is stored");
+    assert_eq!(existing.use_count, 1);
+
+    let imported = vec![
+        "git status".to_string(),
+        "cargo test".to_string(),
+        "  ".to_string(),
+    ];
+    let inserted = repo.import_shell_history(&scope, &imported).unwrap();
+    assert_eq!(inserted, 1, "只有 cargo test 是新的");
+
+    let commands = repo
+        .list(&scope, TerminalCommandHistorySort::Latest, None, 20)
+        .unwrap();
+    assert_eq!(commands.len(), 2);
+
+    let git_status = commands
+        .iter()
+        .find(|entry| entry.command == "git status")
+        .expect("existing command stays");
+    assert_eq!(git_status.use_count, 1, "导入不虚增计数");
+    assert_eq!(git_status.first_used_at, existing.first_used_at);
+
+    assert!(
+        commands.iter().any(|entry| entry.command == "cargo test"),
+        "新命令被导入"
+    );
+
+    // 再次导入同样内容不再插入。
+    assert_eq!(repo.import_shell_history(&scope, &imported).unwrap(), 0);
+}
+
+#[test]
+fn import_shell_history_drops_legacy_bash_epoch_markers() {
+    // bash 在 `HISTTIMEFORMAT` 生效时会把 `#<epoch>` 时间戳单独写成一行，
+    // 早期版本把它当成命令导入；这类脏数据删掉后下次连接还会被重新导入，
+    // 所以导入时顺手清理同一作用域的历史标记行，并拒绝继续导入标记行。
+    let repo = test_repository();
+    let scope = TerminalHistoryScope::ssh(11);
+
+    repo.record_success(&scope, "#1795775464", None, Some(0))
+        .unwrap()
+        .expect("旧版本导入的标记行已存在");
+    repo.record_success(&scope, "# 更新 yum 缓存（可选）", None, Some(0))
+        .unwrap()
+        .expect("以 # 开头的真实注释命令");
+
+    let changed = repo
+        .import_shell_history(&scope, &["#1795775467".to_string(), "codex".to_string()])
+        .unwrap();
+    assert_eq!(changed, 2, "1 条新命令入库 + 1 条旧标记行被清理");
+
+    let commands = repo
+        .list(&scope, TerminalCommandHistorySort::Latest, None, 20)
+        .unwrap();
+    assert!(
+        commands.iter().all(|entry| entry.command != "#1795775464"),
+        "旧的标记行被清理"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|entry| entry.command == "# 更新 yum 缓存（可选）"),
+        "以 # 开头的真实命令不能被误删"
+    );
+    assert!(commands.iter().any(|entry| entry.command == "codex"));
+}
+
+#[test]
+fn typed_commands_are_recorded_without_an_exit_code() {
+    let repo = test_repository();
+    let scope = TerminalHistoryScope::local();
+
+    let first = repo
+        .record_typed_command(&scope, "display version")
+        .expect("record typed command")
+        .expect("command should be recorded");
+    assert_eq!(first.use_count, 1);
+    assert_eq!(first.last_exit_code, None);
+
+    let second = repo
+        .record_typed_command(&scope, "display version")
+        .expect("record typed command again")
+        .expect("command should be recorded");
+    assert_eq!(second.use_count, 2);
+
+    // 空白命令不入库。
+    assert!(
+        repo.record_typed_command(&scope, "   ")
+            .expect("blank command")
+            .is_none()
+    );
+}

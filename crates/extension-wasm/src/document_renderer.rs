@@ -11,6 +11,10 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 #[derive(Clone, Debug, PartialEq)]
 pub struct DocumentRenderTheme {
     pub dark: bool,
+    /// Surface color as `0xAARRGGBB`.
+    ///
+    /// Renderers that predate surface transparency mask the value with
+    /// `0x00ff_ffff` and keep using an opaque background.
     pub background: u32,
     pub foreground: u32,
     pub border: u32,

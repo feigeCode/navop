@@ -1,6 +1,7 @@
 use super::*;
+use crate::quick_command_parameters::prompt_for_quick_command_parameters;
 use crate::view::command_bar_model::{
-    SelectionDirection, build_command_suggestions, command_inline_suffix,
+    CommandSuggestionKind, SelectionDirection, build_command_suggestions, command_inline_suffix,
     quick_command_for_shortcut,
 };
 use gpui::{AppContext, Context, KeyDownEvent, Keystroke, Window};
@@ -18,17 +19,39 @@ impl TerminalCommandBar {
     ) -> Self {
         let input_state = Self::create_input_state(window, cx);
         let quick_search_state = Self::create_quick_search_state(window, cx);
+        let quick_command_panel = cx.new(|cx| {
+            QuickCommandPanel::new(config.connection_id, config.colors.clone(), window, cx)
+        });
+        let quick_command_subscription = cx.subscribe_in(
+            &quick_command_panel,
+            window,
+            |this, _, event, window, cx| match event {
+                QuickCommandPanelEvent::Close => this.close_quick_commands(window, cx),
+                QuickCommandPanelEvent::ExecuteCommand(command) => {
+                    this.commit_chosen_command(command.clone(), window, cx);
+                }
+                QuickCommandPanelEvent::QuickCommandsChanged => {
+                    this.load_quick_commands(cx);
+                    this.settle_quick_commands_after_change();
+                    this.refresh_suggestions(cx);
+                    cx.notify();
+                }
+            },
+        );
         let subscriptions = vec![
             Self::subscribe_input(&input_state, window, cx),
             Self::subscribe_quick_search(&quick_search_state, window, cx),
+            quick_command_subscription,
             cx.observe(&config.terminal, |_, _, cx| cx.notify()),
         ];
         let mut this = Self {
             terminal: config.terminal,
             connection_id: config.connection_id,
             input_state,
+            quick_command_panel,
             quick_search_state,
             quick_group_scroll_handle: ScrollHandle::new(),
+            quick_bar_scroll: ScrollHandle::new(),
             quick_scroll_handle: VirtualListScrollHandle::new(),
             quick_commands: Vec::new(),
             suggestions: Vec::new(),
@@ -39,14 +62,11 @@ impl TerminalCommandBar {
             quick_group_filter: QuickGroupFilter::default(),
             selected_quick_command: None,
             quick_commands_open: false,
-            recording_controls_open: false,
             collapsed: true,
             input_height: COMMAND_BAR_INPUT_DEFAULT_HEIGHT,
             autocomplete_enabled: true,
             suggestion_popup_enabled: true,
             colors: config.colors,
-            recording_path_prompt_pending: false,
-            recording_control_error: None,
             _subscriptions: subscriptions,
         };
         this.load_quick_commands(cx);
@@ -72,6 +92,7 @@ impl TerminalCommandBar {
             |this, _state, event, window, cx| match event {
                 InputEvent::Change => this.handle_input_change(cx),
                 InputEvent::Focus => {
+                    this.hide_quick_commands();
                     this.load_quick_commands(cx);
                     this.refresh_suggestions(cx);
                 }
@@ -82,7 +103,9 @@ impl TerminalCommandBar {
     }
 
     pub(in crate::view) fn set_colors(&mut self, colors: TerminalColors, cx: &mut Context<Self>) {
-        self.colors = colors;
+        self.colors = colors.clone();
+        self.quick_command_panel
+            .update(cx, |panel, cx| panel.set_colors(colors, cx));
         cx.notify();
     }
 
@@ -115,21 +138,6 @@ impl TerminalCommandBar {
         cx.notify();
     }
 
-    pub(in crate::view) fn set_session_controls_state(
-        &mut self,
-        recording_path_prompt_pending: bool,
-        recording_control_error: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.recording_path_prompt_pending = recording_path_prompt_pending;
-        self.recording_control_error = recording_control_error;
-        cx.notify();
-    }
-
-    pub(in crate::view) fn refresh_session_controls(&mut self, cx: &mut Context<Self>) {
-        cx.notify();
-    }
-
     pub(in crate::view) fn load_quick_commands(&mut self, cx: &mut Context<Self>) {
         self.quick_commands = cx
             .try_global::<GlobalStorageState>()
@@ -138,6 +146,23 @@ impl TerminalCommandBar {
             .unwrap_or_default();
     }
 
+    pub(in crate::view) fn refresh_quick_command_panel(&mut self, cx: &mut Context<Self>) {
+        self.quick_command_panel
+            .update(cx, |panel, cx| panel.load_commands(cx));
+    }
+
+    pub(in crate::view) fn add_quick_command(
+        &mut self,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.quick_command_panel.update(cx, |panel, cx| {
+            panel.add_command_external(command, window, cx);
+        });
+    }
+
+    /// 重算输入框的建议列表；不改变快捷指令弹层的开合。
     pub(in crate::view) fn refresh_suggestions(&mut self, cx: &mut Context<Self>) {
         if !self.autocomplete_enabled {
             return;
@@ -149,7 +174,6 @@ impl TerminalCommandBar {
             .history_suggestions(&query, HISTORY_QUERY_LIMIT);
         self.suggestions = build_command_suggestions(&query, &self.quick_commands, &history);
         self.selected_suggestion = None;
-        self.quick_commands_open = false;
         let _ = command_inline_suffix(&query, &self.suggestions);
         cx.notify();
     }
@@ -165,18 +189,44 @@ impl TerminalCommandBar {
             return;
         }
         self.reset_history_navigation();
+        self.hide_quick_commands();
         self.refresh_suggestions(cx);
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self
             .selected_suggestion
-            .and_then(|index| self.suggestions.get(index))
-            .map(|item| item.command.clone());
-        let command = selected.unwrap_or_else(|| self.input_state.read(cx).value().to_string());
+            .and_then(|index| self.suggestions.get(index));
+        let (command, is_quick_command) = match selected {
+            Some(suggestion) => (
+                suggestion.command.clone(),
+                suggestion.kind == CommandSuggestionKind::QuickCommand,
+            ),
+            None => (self.input_state.read(cx).value().to_string(), false),
+        };
         if command.trim().is_empty() {
             return;
         }
+        if is_quick_command {
+            let command_bar = cx.entity();
+            if prompt_for_quick_command_parameters(
+                &command,
+                self.colors.muted_foreground,
+                window,
+                cx,
+                move |command, window, cx| {
+                    command_bar.update(cx, |command_bar, cx| {
+                        command_bar.submit_rendered(command, window, cx)
+                    });
+                },
+            ) {
+                return;
+            }
+        }
+        self.submit_rendered(command, window, cx);
+    }
+
+    fn submit_rendered(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
         self.input_state
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.suggestions.clear();
@@ -300,21 +350,12 @@ impl TerminalCommandBar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.key == "escape" && self.recording_controls_open {
-            self.close_recording_controls(window, cx);
-            cx.stop_propagation();
-            return;
-        }
         if !self.input_has_focus(window, cx) {
             return;
         }
         let handled = match event.keystroke.key.as_str() {
             "tab" if !self.suggestions.is_empty() => self.accept_selection(window, cx),
-            "escape"
-                if !self.suggestions.is_empty()
-                    || self.quick_commands_open
-                    || self.recording_controls_open =>
-            {
+            "escape" if !self.suggestions.is_empty() || self.quick_commands_open => {
                 self.reset_overlays(cx);
                 cx.notify();
                 true
@@ -333,43 +374,13 @@ impl TerminalCommandBar {
             .is_focused(window)
     }
 
-    pub(super) fn reset_overlays(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::view) fn reset_overlays(&mut self, cx: &mut Context<Self>) {
         self.quick_commands_open = false;
-        self.recording_controls_open = false;
         self.selected_quick_command = None;
         self.suggestions.clear();
         self.selected_suggestion = None;
         self.reset_history_navigation();
         self.clear_inline_completion(cx);
-    }
-
-    pub(super) fn toggle_recording_controls(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.recording_controls_open {
-            self.close_recording_controls(window, cx);
-            return;
-        }
-        self.recording_controls_open = true;
-        self.quick_commands_open = false;
-        self.selected_quick_command = None;
-        self.suggestions.clear();
-        self.selected_suggestion = None;
-        self.clear_inline_completion(cx);
-        cx.notify();
-    }
-
-    pub(super) fn close_recording_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.recording_controls_open = false;
-        if self.collapsed {
-            cx.emit(TerminalCommandBarEvent::FocusTerminal);
-            cx.notify();
-        } else {
-            self.focus_input(window, cx);
-            self.refresh_suggestions(cx);
-        }
     }
 
     pub(super) fn clear_inline_completion(&self, cx: &mut Context<Self>) {

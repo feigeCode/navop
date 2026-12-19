@@ -1,4 +1,7 @@
-use crate::search_shortcut::{DB_SEARCH_CONTEXT, FocusSearchInput, focus_search_input};
+use crate::search_shortcut::{
+    DB_SEARCH_CONTEXT, FocusSearchInput, RefreshDatabasePanel, SaveDatabaseChanges,
+    focus_search_input,
+};
 use futures::channel::oneshot;
 use gpui::prelude::*;
 use gpui::{
@@ -15,7 +18,7 @@ use gpui_component::{
     dialog::{DialogButtonProps, DialogFooter},
     form::{field, h_form},
     h_flex,
-    input::{Editor, EditorState, Input, InputEvent, InputState},
+    input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
     scroll::Scrollbar,
     select::{Select, SelectEvent, SelectItem, SelectState},
     spinner::Spinner,
@@ -40,7 +43,7 @@ use db::ipc::ExternalDatabasePlugin;
 use db::plugin::DatabasePlugin;
 use db::types::{
     CharsetInfo, CollationInfo, ColumnDefinition, ColumnInfo, IndexDefinition, IndexInfo,
-    ParsedColumnType, TableDesign, TableInfo, TableOptions,
+    LengthUnit, ParsedColumnType, TableDesign, TableInfo, TableOptions, parse_length_with_unit,
 };
 use gpui_component::select::SearchableVec;
 use one_core::gpui_tokio::Tokio;
@@ -52,7 +55,7 @@ use rust_i18n::t;
 const COLUMN_EDITOR_RESIZE_GRAB_PADDING: Pixels = px(4.0);
 /// 分隔线本身的宽度。
 const COLUMN_EDITOR_RESIZE_LINE_WIDTH: Pixels = px(1.0);
-const COLUMN_EDITOR_COLUMN_COUNT: usize = 7;
+const COLUMN_EDITOR_COLUMN_COUNT: usize = 8;
 const COLUMN_NAME_COL: usize = 0;
 const COLUMN_TYPE_COL: usize = 1;
 const COLUMN_LENGTH_COL: usize = 2;
@@ -60,6 +63,8 @@ const COLUMN_SCALE_COL: usize = 3;
 const COLUMN_NULLABLE_COL: usize = 4;
 const COLUMN_PRIMARY_KEY_COL: usize = 5;
 const COLUMN_AUTO_INCREMENT_COL: usize = 6;
+/// 默认值列紧跟在自增之后、注释之前，与各家设计器的习惯顺序一致。
+const COLUMN_DEFAULT_COL: usize = 7;
 const COLUMN_DRAG_HANDLE_WIDTH: Pixels = px(24.0);
 const COLUMN_EDITOR_DEFAULT_WIDTHS: [Pixels; COLUMN_EDITOR_COLUMN_COUNT] = [
     px(160.0),
@@ -69,6 +74,7 @@ const COLUMN_EDITOR_DEFAULT_WIDTHS: [Pixels; COLUMN_EDITOR_COLUMN_COUNT] = [
     px(50.0),
     px(50.0),
     px(50.0),
+    px(120.0),
 ];
 const COLUMN_EDITOR_MIN_WIDTHS: [Pixels; COLUMN_EDITOR_COLUMN_COUNT] = [
     px(96.0),
@@ -78,6 +84,7 @@ const COLUMN_EDITOR_MIN_WIDTHS: [Pixels; COLUMN_EDITOR_COLUMN_COUNT] = [
     px(42.0),
     px(42.0),
     px(42.0),
+    px(80.0),
 ];
 const COLUMN_EDITOR_MAX_WIDTHS: [Pixels; COLUMN_EDITOR_COLUMN_COUNT] = [
     px(360.0),
@@ -87,6 +94,7 @@ const COLUMN_EDITOR_MAX_WIDTHS: [Pixels; COLUMN_EDITOR_COLUMN_COUNT] = [
     px(120.0),
     px(120.0),
     px(140.0),
+    px(260.0),
 ];
 
 /// 列/索引行的选中底色透明度。
@@ -222,6 +230,11 @@ pub(crate) fn build_table_design_from_metadata(
     let mut options = TableOptions::default();
     if let Some(table_info) = table_info {
         options.comment = table_info.comment.clone().unwrap_or_default();
+        // issue #586：既有表的引擎/字符集/排序规则必须一起带进原始设计，
+        // 否则设计器只能看到默认值，保存时也无从判断表设置是否被改动。
+        options.engine = table_info.engine.clone();
+        options.charset = table_info.charset.clone();
+        options.collation = table_info.collation.clone();
     }
 
     TableDesign {
@@ -253,6 +266,7 @@ fn column_info_to_definition(
         name: col.name.clone(),
         data_type,
         length: parsed.length,
+        length_unit: parsed.length_unit,
         precision: None,
         scale: parsed.scale,
         is_nullable: col.is_nullable,
@@ -293,6 +307,7 @@ fn fallback_parse_column_type(data_type: &str) -> ParsedColumnType {
     ParsedColumnType {
         base_type,
         length,
+        length_unit: extract_length_unit_from_type_str(data_type),
         scale: extract_scale_from_type_str(data_type),
         enum_values: None,
         is_unsigned: data_type.to_uppercase().contains("UNSIGNED"),
@@ -306,14 +321,23 @@ fn parse_data_type(data_type: &str) -> (String, Option<u32>) {
             let base_type = data_type[..start].trim().to_string();
             let len_str = &data_type[start + 1..end];
             if let Some(comma) = len_str.find(',') {
-                let length = len_str[..comma].trim().parse().ok();
+                let (length, _) = parse_length_with_unit(&len_str[..comma]);
                 return (base_type, length);
             }
-            let length = len_str.trim().parse().ok();
+            let (length, _) = parse_length_with_unit(len_str);
             return (base_type, length);
         }
     }
     (data_type.to_string(), None)
+}
+
+/// 从 `VARCHAR(50 CHAR)` 里取出长度单位。
+fn extract_length_unit_from_type_str(data_type: &str) -> Option<LengthUnit> {
+    let start = data_type.find('(')?;
+    let end = data_type.find(')')?;
+    let params = &data_type[start + 1..end];
+    let length_params = params.split_once(',').map(|(length, _)| length).unwrap_or(params);
+    parse_length_with_unit(length_params).1
 }
 
 fn extract_scale_from_type_str(data_type: &str) -> Option<u32> {
@@ -370,7 +394,8 @@ pub struct TableDesigner {
     auto_increment_input: Entity<InputState>,
     columns_editor: Entity<ColumnsEditor>,
     indexes_editor: Entity<IndexesEditor>,
-    _charsets: Vec<CharsetInfo>,
+    engines: Vec<EngineSelectItem>,
+    charsets: Vec<CharsetInfo>,
     sql_preview_input: Entity<EditorState>,
     ddl_preview_input: Entity<EditorState>,
     preview_refresh_state: PreviewRefreshScheduleState,
@@ -472,6 +497,24 @@ impl StructureLoadState {
 }
 
 impl TableDesigner {
+    fn on_action_refresh_database_panel(
+        &mut self,
+        _: &RefreshDatabasePanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_structure(window, cx);
+    }
+
+    fn on_action_save_database_changes(
+        &mut self,
+        _: &SaveDatabaseChanges,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save(window, cx);
+    }
+
     pub fn new(
         title: impl Into<SharedString>,
         config: TableDesignerConfig,
@@ -514,7 +557,7 @@ impl TableDesigner {
             if engines.is_empty() {
                 SelectState::new(vec![], None, window, cx)
             } else {
-                SelectState::new(engines, Some(IndexPath::new(0)), window, cx)
+                SelectState::new(engines.clone(), Some(IndexPath::new(0)), window, cx)
             }
         });
 
@@ -649,7 +692,8 @@ impl TableDesigner {
             auto_increment_input,
             columns_editor,
             indexes_editor,
-            _charsets: charsets,
+            engines,
+            charsets,
             sql_preview_input,
             ddl_preview_input,
             preview_refresh_state: PreviewRefreshScheduleState::default(),
@@ -674,7 +718,7 @@ impl TableDesigner {
         designer.update_previews(window, cx);
 
         if designer.config.table_name.is_some() {
-            designer.load_table_structure(StructureLoadReason::InitialOpen, cx);
+            designer.load_table_structure(StructureLoadReason::InitialOpen, window, cx);
         }
 
         designer
@@ -718,20 +762,185 @@ impl TableDesigner {
             .cloned()
             .unwrap_or_else(|| "utf8mb4".to_string());
 
-        let collations = Self::get_collations(&self.config.database_type, &selected_charset, cx);
-        let collation_items: Vec<CollationSelectItem> = collations
-            .iter()
+        let mut collations =
+            Self::get_collations(&self.config.database_type, &selected_charset, cx);
+        // issue #586：回填表的排序规则时要能在字符集切换后保住它。观察者晚于
+        // 回填执行，若无条件选回字符集默认值，用户看到的仍是「默认」。
+        // 只有当前排序规则自成一个字符集（与选中字符集不兼容）时才退到默认值，
+        // 用户手动切换字符集正属于这种情况。
+        let current_collation = self
+            .collation_select
+            .read(cx)
+            .selected_value()
             .cloned()
+            .filter(|value| !value.is_empty());
+        if let Some(collation) = current_collation.as_deref() {
+            if Self::collation_belongs_to_charset(collation, &selected_charset)
+                && !collations.iter().any(|info| info.name == collation)
+            {
+                // 服务端扩展排序规则不在插件静态列表里，补进来才能保住它。
+                collations.insert(
+                    0,
+                    CollationInfo {
+                        name: collation.to_string(),
+                        charset: selected_charset.clone(),
+                        is_default: false,
+                    },
+                );
+            }
+        }
+        let collation_items: Vec<CollationSelectItem> = collations
+            .into_iter()
             .map(|info| CollationSelectItem { info })
             .collect();
         let default_idx = collation_items
             .iter()
             .position(|c| c.info.is_default)
             .unwrap_or(0);
+        let selected_idx = current_collation
+            .and_then(|collation| {
+                collation_items
+                    .iter()
+                    .position(|item| item.info.name == collation)
+            })
+            .unwrap_or(default_idx);
 
         self.collation_select.update(cx, |state, inner_cx| {
             state.set_items(collation_items, window, inner_cx);
-            state.set_selected_index(Some(IndexPath::new(default_idx)), window, inner_cx);
+            state.set_selected_index(Some(IndexPath::new(selected_idx)), window, inner_cx);
+        });
+    }
+
+    /// 排序规则名以字符集名为前缀（`utf8mb4_0900_ai_ci`），据此判断
+    /// 它是否属于当前字符集，避免切换字符集后还挂着上一个字符集的排序规则。
+    fn collation_belongs_to_charset(collation: &str, charset: &str) -> bool {
+        collation
+            .strip_prefix(charset)
+            .is_some_and(|rest| rest.starts_with('_'))
+    }
+
+    /// issue #586：把既有表的引擎/字符集/排序规则回填到选项栏，
+    /// 并让新增列默认继承这套表设置。
+    fn apply_loaded_table_options(
+        &mut self,
+        options: &TableOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(engine) = options.engine.as_deref().filter(|value| !value.is_empty()) {
+            // 引擎清单同样来自插件静态能力描述，服务端新引擎需要先补进列表。
+            if !self.engines.iter().any(|item| item.name == engine) {
+                self.engines.push(EngineSelectItem {
+                    name: engine.to_string(),
+                });
+                let items = self.engines.clone();
+                self.engine_select.update(cx, |state, cx| {
+                    state.set_items(items, window, cx);
+                });
+            }
+            if self
+                .engine_select
+                .read(cx)
+                .selected_value()
+                .map(String::as_str)
+                != Some(engine)
+            {
+                let engine = engine.to_string();
+                self.engine_select.update(cx, |state, cx| {
+                    state.set_selected_value(&engine, window, cx);
+                });
+            }
+        }
+
+        // 个别驱动只回传排序规则、不回传字符集；MySQL 的排序规则名本身
+        // 带字符集前缀，据此把字符集补回来，避免选项栏落回默认值。
+        let loaded_charset = options
+            .charset
+            .clone()
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                let collation = options
+                    .collation
+                    .as_deref()
+                    .filter(|value| !value.is_empty())?;
+                let charset = collation.split('_').next()?;
+                self.charsets
+                    .iter()
+                    .any(|info| info.name == charset)
+                    .then(|| charset.to_string())
+            });
+
+        if let Some(charset) = loaded_charset.as_deref() {
+            // 服务端可能返回插件静态字符集列表之外的字符集。此时必须补进
+            // 列表再选中，否则会落回第一项，保存时误改表字符集。
+            if !self.charsets.iter().any(|info| info.name == charset) {
+                self.charsets.push(CharsetInfo {
+                    name: charset.to_string(),
+                    description: charset.to_string(),
+                    default_collation: options.collation.clone().unwrap_or_default(),
+                });
+                let items: Vec<CharsetSelectItem> = self
+                    .charsets
+                    .iter()
+                    .cloned()
+                    .map(|info| CharsetSelectItem { info })
+                    .collect();
+                self.charset_select.update(cx, |state, cx| {
+                    state.set_items(items, window, cx);
+                });
+            }
+            let charset = charset.to_string();
+            self.charset_select.update(cx, |state, cx| {
+                state.set_selected_value(&charset, window, cx);
+            });
+            self.apply_loaded_charset_collations(
+                &charset,
+                options.collation.as_deref(),
+                window,
+                cx,
+            );
+        }
+
+        self.columns_editor.update(cx, |editor, cx| {
+            editor.set_table_defaults(loaded_charset, options.collation.clone());
+            cx.notify();
+        });
+    }
+
+    /// 按表字符集重建排序规则列表，并选中表自己的排序规则。
+    fn apply_loaded_charset_collations(
+        &mut self,
+        charset: &str,
+        collation: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut collations = Self::get_collations(&self.config.database_type, charset, cx);
+        if let Some(collation) = collation.filter(|value| !value.is_empty()) {
+            if !collations.iter().any(|info| info.name == collation) {
+                // 元数据里的排序规则可能不在插件的静态列表中，补进来才能显示真实值。
+                collations.insert(
+                    0,
+                    CollationInfo {
+                        name: collation.to_string(),
+                        charset: charset.to_string(),
+                        is_default: false,
+                    },
+                );
+            }
+        }
+        let items: Vec<CollationSelectItem> = collations
+            .into_iter()
+            .map(|info| CollationSelectItem { info })
+            .collect();
+        let selected_idx = collation
+            .and_then(|collation| items.iter().position(|item| item.info.name == collation))
+            .or_else(|| items.iter().position(|item| item.info.is_default))
+            .unwrap_or(0);
+
+        self.collation_select.update(cx, |state, cx| {
+            state.set_items(items, window, cx);
+            state.set_selected_index(Some(IndexPath::new(selected_idx)), window, cx);
         });
     }
 
@@ -1018,6 +1227,7 @@ impl TableDesigner {
                                         }
                                         designer.load_table_structure(
                                             StructureLoadReason::AfterSave,
+                                            window,
                                             cx,
                                         );
                                     }
@@ -1246,7 +1456,7 @@ impl TableDesigner {
             return;
         }
 
-        self.load_table_structure(StructureLoadReason::ManualRefresh, cx);
+        self.load_table_structure(StructureLoadReason::ManualRefresh, window, cx);
     }
 
     fn confirm_refresh_structure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1267,7 +1477,11 @@ impl TableDesigner {
                     .on_click(move |_, window, cx| {
                         window.close_dialog(cx);
                         refresh_entity.update(cx, |designer, cx| {
-                            designer.load_table_structure(StructureLoadReason::ManualRefresh, cx);
+                            designer.load_table_structure(
+                                StructureLoadReason::ManualRefresh,
+                                window,
+                                cx,
+                            );
                         });
                     })
                     .into_any_element(),
@@ -1282,11 +1496,17 @@ impl TableDesigner {
         });
     }
 
-    fn load_table_structure(&mut self, reason: StructureLoadReason, cx: &mut Context<Self>) {
+    fn load_table_structure(
+        &mut self,
+        reason: StructureLoadReason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(table_name) = self.config.table_name.clone() else {
             return;
         };
 
+        let window_handle = window.window_handle();
         self.metadata_load_seq += 1;
         let load_seq = self.metadata_load_seq;
         self.structure_load.begin(reason);
@@ -1358,12 +1578,10 @@ impl TableDesigner {
                         let message = t!("Table.load_structure_failed", error = error.to_string())
                             .to_string();
                         let _ = cx.update(|cx| {
-                            if let Some(window_id) = cx.active_window() {
-                                cx.update_window(window_id, |_entity, window, cx| {
-                                    window.push_notification(message.clone(), cx);
-                                })
-                                .ok();
-                            }
+                            cx.update_window(window_handle, |_entity, window, cx| {
+                                window.push_notification(message.clone(), cx);
+                            })
+                            .ok();
                         });
                         let _ = this.update(cx, |designer, cx| {
                             designer.finish_structure_load(cx);
@@ -1385,74 +1603,82 @@ impl TableDesigner {
             );
 
             let _ = cx.update(|cx| {
-                if let Some(window_id) = cx.active_window() {
-                    cx.update_window(window_id, |_entity, window, cx| {
-                        // 元数据读取失败时必须可见：否则设计器只剩表头，
-                        // 用户看到空网格却不知道发生了错误。
-                        let mut failures: Vec<String> = Vec::new();
-                        let columns = match columns_result {
-                            Ok(columns) => Some(columns),
-                            Err(error) => {
-                                failures.push(error.to_string());
-                                None
-                            }
-                        };
-                        let indexes = match indexes_result {
-                            Ok(indexes) => Some(indexes),
-                            Err(error) => {
-                                failures.push(error.to_string());
-                                None
-                            }
-                        };
-                        if !failures.is_empty() {
-                            window.push_notification(
-                                t!("Table.load_structure_failed", error = failures.join("; "))
-                                    .to_string(),
-                                cx,
-                            );
+                cx.update_window(window_handle, |_entity, window, cx| {
+                    // 元数据读取失败时必须可见：否则设计器只剩表头，
+                    // 用户看到空网格却不知道发生了错误。
+                    let mut failures: Vec<String> = Vec::new();
+                    let columns = match columns_result {
+                        Ok(columns) => Some(columns),
+                        Err(error) => {
+                            failures.push(error.to_string());
+                            None
                         }
-                        let table_info = tables_result.ok().and_then(|tables| {
-                            find_loaded_table_info(tables, &table_name, schema_name.as_deref())
-                        });
+                    };
+                    let indexes = match indexes_result {
+                        Ok(indexes) => Some(indexes),
+                        Err(error) => {
+                            failures.push(error.to_string());
+                            None
+                        }
+                    };
+                    if !failures.is_empty() {
+                        window.push_notification(
+                            t!("Table.load_structure_failed", error = failures.join("; "))
+                                .to_string(),
+                            cx,
+                        );
+                    }
+                    let table_info = tables_result.ok().and_then(|tables| {
+                        find_loaded_table_info(tables, &table_name, schema_name.as_deref())
+                    });
 
-                        if let Some(ref cols) = columns {
-                            columns_editor.update(cx, |editor, cx| {
-                                editor.load_columns(cols.clone(), window, cx);
+                    if let Some(ref cols) = columns {
+                        columns_editor.update(cx, |editor, cx| {
+                            editor.load_columns(cols.clone(), window, cx);
+                        });
+                        tracing::warn!(
+                            target: "table_designer_diag",
+                            requested_columns = cols.len(),
+                            "[table_designer_diag] columns editor update completed"
+                        );
+                    }
+
+                    if let Some(ref idxs) = indexes {
+                        indexes_editor.update(cx, |editor, cx| {
+                            editor.load_indexes(idxs.clone(), window, cx);
+                        });
+                        tracing::warn!(
+                            target: "table_designer_diag",
+                            requested_indexes = idxs.len(),
+                            "[table_designer_diag] indexes editor update completed"
+                        );
+                    }
+
+                    if let Some(ref info) = table_info {
+                        if let Some(comment) = &info.comment {
+                            table_comment_input.update(cx, |input, cx| {
+                                input.set_value(comment.clone(), window, cx);
                             });
                         }
+                    }
 
-                        if let Some(ref idxs) = indexes {
-                            indexes_editor.update(cx, |editor, cx| {
-                                editor.load_indexes(idxs.clone(), window, cx);
-                            });
-                        }
-
-                        if let Some(ref info) = table_info {
-                            if let Some(comment) = &info.comment {
-                                table_comment_input.update(cx, |input, cx| {
-                                    input.set_value(comment.clone(), window, cx);
-                                });
-                            }
-                        }
-
-                        let _ = this.update(cx, |designer, cx| {
-                            let original_design = designer.build_original_design(
-                                columns.unwrap_or_default(),
-                                indexes.unwrap_or_default(),
-                                table_info.as_ref(),
-                                cx,
-                            );
-                            designer.original_design = Some(original_design);
-                            designer.update_previews(window, cx);
-                            designer.finish_structure_load(cx);
-                        });
-                    })
-                } else {
                     let _ = this.update(cx, |designer, cx| {
+                        let original_design = designer.build_original_design(
+                            columns.unwrap_or_default(),
+                            indexes.unwrap_or_default(),
+                            table_info.as_ref(),
+                            cx,
+                        );
+                        // issue #586：表自己的引擎/字符集/排序规则要回填到
+                        // 选项栏，新增列也默认继承它们；否则编辑既有表时只
+                        // 能看到设计器的默认值。
+                        let loaded_options = original_design.options.clone();
+                        designer.original_design = Some(original_design);
+                        designer.apply_loaded_table_options(&loaded_options, window, cx);
+                        designer.update_previews(window, cx);
                         designer.finish_structure_load(cx);
                     });
-                    Err(anyhow::anyhow!("No active window"))
-                }
+                })
             });
         })
         .detach();
@@ -1791,6 +2017,10 @@ impl Render for TableDesigner {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .size_full()
+            .track_focus(&self.focus_handle)
+            .key_context(DB_SEARCH_CONTEXT)
+            .on_action(cx.listener(Self::on_action_refresh_database_panel))
+            .on_action(cx.listener(Self::on_action_save_database_changes))
             .child(self.render_toolbar(cx))
             .child(self.render_tabs(cx))
             .child(div().flex_1().w_full().overflow_hidden().child(
@@ -1918,6 +2148,94 @@ impl TabContent for TableDesigner {
     }
 }
 
+/// 批量新增列的一条定义：`name` 必填，类型与长度可选。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BatchColumnSpec {
+    name: String,
+    /// 用户输入的原始类型文本（可能带长度，如 `VARCHAR(64)`）。
+    type_text: Option<String>,
+    /// 类型基础名，如 `VARCHAR`。
+    data_type: Option<String>,
+    /// 括号里的长度/精度文本，如 `64` 或 `10,2`。
+    type_args: Option<String>,
+}
+
+impl BatchColumnSpec {
+    fn new(name: &str, type_text: Option<&str>) -> Self {
+        let type_text = type_text.map(str::trim).filter(|text| !text.is_empty());
+        let (data_type, type_args) = match type_text {
+            Some(text) => match (text.find('('), text.rfind(')')) {
+                (Some(start), Some(end)) if end > start => (
+                    Some(text[..start].trim().to_string()),
+                    Some(text[start + 1..end].trim().to_string()),
+                ),
+                _ => (Some(text.to_string()), None),
+            },
+            None => (None, None),
+        };
+        Self {
+            name: name.to_string(),
+            type_text: type_text.map(str::to_string),
+            data_type,
+            type_args,
+        }
+    }
+}
+
+/// 按换行或逗号切分批量列定义，但括号里的逗号（如 `DECIMAL(10,2)`）不切。
+fn split_batch_column_lines(input: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    for (index, ch) in input.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '\n' | ',' | '，' if depth == 0 => {
+                lines.push(&input[start..index]);
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    lines.push(&input[start..]);
+    lines
+}
+
+/// 解析「批量新增列」的输入：一行一条（也接受逗号分隔），
+/// 每条形如 `name` 或 `name TYPE(len)`，忽略空行，按列名大小写不敏感去重。
+fn parse_batch_column_specs(input: &str) -> Vec<BatchColumnSpec> {
+    let mut specs: Vec<BatchColumnSpec> = Vec::new();
+    for line in split_batch_column_lines(input) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (name, type_text) = match line.split_once(char::is_whitespace) {
+            Some((name, rest)) => (name.trim(), Some(rest.trim())),
+            None => (line, None),
+        };
+        if name.is_empty()
+            || specs
+                .iter()
+                .any(|existing| existing.name.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        specs.push(BatchColumnSpec::new(name, type_text));
+    }
+    specs
+}
+
+/// 只取列名的便捷包装（目前仅测试使用）。
+#[cfg(test)]
+fn parse_batch_column_names(input: &str) -> Vec<String> {
+    parse_batch_column_specs(input)
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect()
+}
+
 // === Columns Editor ===
 
 pub enum ColumnsEditorEvent {
@@ -1977,6 +2295,9 @@ pub struct ColumnsEditor {
     column_widths: [Pixels; COLUMN_EDITOR_COLUMN_COUNT],
     data_types: Vec<String>,
     charsets: Vec<CharsetInfo>,
+    /// 表级默认字符集/排序规则，新增列默认继承（issue #586）。
+    table_charset: Option<String>,
+    table_collation: Option<String>,
     database_type: DatabaseType,
     column_editor_capabilities: ColumnEditorCapabilities,
     scroll_handle: UniformListScrollHandle,
@@ -1992,6 +2313,8 @@ struct ColumnEditorRow {
     name_input: Entity<InputState>,
     type_select: Entity<SelectState<SearchableVec<String>>>,
     length_input: Entity<InputState>,
+    /// #697：长度的 BYTE/CHAR 单位，None 表示不写单位。
+    length_unit_select: Entity<SelectState<Vec<LengthUnitItem>>>,
     scale_input: Entity<InputState>,
     nullable: bool,
     is_pk: bool,
@@ -2024,6 +2347,10 @@ impl ColumnsEditor {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         let data_types = Self::get_data_types(&database_type, cx);
+        let mut column_widths = COLUMN_EDITOR_DEFAULT_WIDTHS;
+        if column_editor_capabilities.supports_length_unit {
+            column_widths[COLUMN_LENGTH_COL] = px(150.0);
+        }
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t!("Table.search_column").to_string())
         });
@@ -2043,9 +2370,11 @@ impl ColumnsEditor {
             can_refresh,
             columns: vec![],
             selected_index: None,
-            column_widths: COLUMN_EDITOR_DEFAULT_WIDTHS,
+            column_widths,
             data_types,
             charsets,
+            table_charset: None,
+            table_collation: None,
             database_type,
             column_editor_capabilities,
             scroll_handle: UniformListScrollHandle::default(),
@@ -2055,6 +2384,71 @@ impl ColumnsEditor {
             _search_subscription: search_sub,
             _subscriptions: vec![],
         }
+    }
+
+    /// issue #586：记录表级字符集/排序规则，之后新增的列默认继承它们。
+    fn set_table_defaults(&mut self, charset: Option<String>, collation: Option<String>) {
+        let charset = charset.filter(|value| !value.is_empty());
+        let collation = collation.filter(|value| !value.is_empty());
+        // 服务端可能返回插件静态字符集列表之外的字符集；补进列表新增列才选得中。
+        if let Some(charset) = charset.as_deref() {
+            if !self.charsets.iter().any(|info| info.name == charset) {
+                self.charsets.push(CharsetInfo {
+                    name: charset.to_string(),
+                    description: charset.to_string(),
+                    default_collation: collation.clone().unwrap_or_default(),
+                });
+            }
+        }
+        self.table_charset = charset;
+        self.table_collation = collation;
+    }
+
+    /// 新增列的字符集候选项：表默认字符集存在时直接选中它。
+    fn new_column_charset_selection(&self) -> (Vec<CharsetSelectItem>, usize) {
+        let items: Vec<CharsetSelectItem> = std::iter::once(CharsetSelectItem {
+            info: CharsetInfo {
+                name: "".to_string(),
+                description: t!("Table.default").to_string(),
+                default_collation: "".to_string(),
+            },
+        })
+        .chain(
+            self.charsets
+                .iter()
+                .cloned()
+                .map(|info| CharsetSelectItem { info }),
+        )
+        .collect();
+        let selected = self
+            .table_charset
+            .as_deref()
+            .and_then(|charset| items.iter().position(|item| item.info.name == charset))
+            .unwrap_or(0);
+        (items, selected)
+    }
+
+    /// 新增列的排序规则候选项：跟随表默认字符集，并选中表自己的排序规则。
+    fn new_column_collation_selection(&self, cx: &App) -> (Vec<CollationSelectItem>, usize) {
+        let Some(charset) = self.table_charset.as_deref() else {
+            return (
+                vec![CollationSelectItem {
+                    info: CollationInfo {
+                        name: "".to_string(),
+                        charset: "".to_string(),
+                        is_default: true,
+                    },
+                }],
+                0,
+            );
+        };
+        let global_state = cx.global::<GlobalDbState>();
+        let plugin = global_state.db_manager.get_plugin(&self.database_type).ok();
+        Self::build_existing_collation_selection(
+            plugin.as_deref(),
+            charset,
+            self.table_collation.as_deref(),
+        )
     }
 
     fn resize_column_width(
@@ -2188,6 +2582,133 @@ impl ColumnsEditor {
         data_types.len() - 1
     }
 
+    /// 批量新增列：逐行填列名，类型先在行内用默认值，后续再按需调整（issue #30 #7）。
+    fn open_batch_add_columns_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let names_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(t!("Table.batch_add_columns_placeholder").to_string())
+                .auto_grow(3, 10)
+        });
+        let designer = cx.entity();
+
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let names_input = names_input.clone();
+            let designer_ok = designer.clone();
+            dialog
+                .title(t!("Table.batch_add_columns").to_string())
+                .confirm()
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text(t!("Common.confirm").to_string())
+                        .cancel_text(t!("Common.cancel").to_string()),
+                )
+                .overlay_closable(false)
+                .child(
+                    v_flex().gap_2().child(Textarea::new(&names_input)).child(
+                        div()
+                            .text_xs()
+                            .child(t!("Table.batch_add_columns_hint").to_string()),
+                    ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let specs = parse_batch_column_specs(&names_input.read(cx).text().to_string());
+                    if specs.is_empty() {
+                        window
+                            .push_notification(t!("Table.batch_add_columns_empty").to_string(), cx);
+                        return false;
+                    }
+                    let ignored = designer_ok.update(cx, |designer, cx| {
+                        designer.add_columns_from_specs(&specs, window, cx)
+                    });
+                    if !ignored.is_empty() {
+                        window.push_notification(
+                            t!(
+                                "Table.batch_add_columns_unknown_type",
+                                types = ignored.join(", ")
+                            )
+                            .to_string(),
+                            cx,
+                        );
+                    }
+                    true
+                })
+        });
+    }
+
+    /// 按批量定义新增列，返回无法识别的类型文本（用于提示用户手动调整）。
+    fn add_columns_from_specs(
+        &mut self,
+        specs: &[BatchColumnSpec],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        let existing: Vec<String> = self
+            .columns
+            .iter()
+            .map(|column| column.name_input.read(cx).value().to_string())
+            .collect();
+        let mut ignored: Vec<String> = Vec::new();
+        for spec in specs {
+            if existing
+                .iter()
+                .any(|current| current.eq_ignore_ascii_case(&spec.name))
+            {
+                continue;
+            }
+            let index = self.columns.len();
+            self.add_column(window, cx);
+            let Some(row) = self.columns.get(index) else {
+                continue;
+            };
+            row.name_input.update(cx, |state, cx| {
+                state.set_value(spec.name.as_str(), window, cx)
+            });
+            let Some(type_text) = spec.type_text.clone() else {
+                continue;
+            };
+            let matched = spec.data_type.as_deref().and_then(|name| {
+                self.data_types
+                    .iter()
+                    .find(|candidate| candidate.eq_ignore_ascii_case(name))
+                    .cloned()
+            });
+            match matched {
+                Some(data_type) => {
+                    row.type_select.update(cx, |state, cx| {
+                        state.set_selected_value(&data_type, window, cx)
+                    });
+                    if let Some(args) = spec.type_args.as_deref() {
+                        let (length, scale) = match args.split_once(',') {
+                            Some((length, scale)) => (length.trim(), Some(scale.trim())),
+                            None => (args, None),
+                        };
+                        row.length_input
+                            .update(cx, |state, cx| state.set_value(length, window, cx));
+                        if let Some(scale) = scale {
+                            row.scale_input
+                                .update(cx, |state, cx| state.set_value(scale, window, cx));
+                        }
+                    }
+                }
+                None => ignored.push(type_text),
+            }
+        }
+        ignored
+    }
+
+    /// #697：长度单位下拉，默认（不写单位）或 CHAR。
+    fn build_length_unit_select(
+        &self,
+        current: Option<LengthUnit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SelectState<Vec<LengthUnitItem>>> {
+        let selected = usize::from(current == Some(LengthUnit::Char));
+        cx.new(|cx| {
+            SelectState::new(length_unit_items(), Some(IndexPath::new(selected)), window, cx)
+        })
+    }
+
     fn add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(t!("Table.column_name").to_string()));
@@ -2200,38 +2721,27 @@ impl ColumnsEditor {
         let scale_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t!("Table.decimal_places").to_string())
         });
+        let length_unit_select = self.build_length_unit_select(None, window, cx);
         let default_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t!("Table.default_value").to_string())
         });
         let comment_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("Table.comment").to_string()));
 
-        let charset_items: Vec<CharsetSelectItem> = std::iter::once(CharsetSelectItem {
-            info: CharsetInfo {
-                name: "".to_string(),
-                description: t!("Table.default").to_string(),
-                default_collation: "".to_string(),
-            },
-        })
-        .chain(
-            self.charsets
-                .iter()
-                .cloned()
-                .map(|info| CharsetSelectItem { info }),
-        )
-        .collect();
-        let charset_select =
-            cx.new(|cx| SelectState::new(charset_items, Some(IndexPath::new(0)), window, cx));
+        // issue #586：新增列默认继承表字符集/排序规则，而不是停在「默认」。
+        let (charset_items, charset_idx) = self.new_column_charset_selection();
+        let charset_select = cx.new(|cx| {
+            SelectState::new(charset_items, Some(IndexPath::new(charset_idx)), window, cx)
+        });
 
+        let (collation_items, collation_idx) = self.new_column_collation_selection(cx);
         let collation_select = cx.new(|cx| {
-            let items = vec![CollationSelectItem {
-                info: CollationInfo {
-                    name: "".to_string(),
-                    charset: "".to_string(),
-                    is_default: true,
-                },
-            }];
-            SelectState::new(items, Some(IndexPath::new(0)), window, cx)
+            SelectState::new(
+                collation_items,
+                Some(IndexPath::new(collation_idx)),
+                window,
+                cx,
+            )
         });
 
         let enum_values_input = cx.new(|cx| {
@@ -2263,6 +2773,13 @@ impl ColumnsEditor {
                 if let InputEvent::Change = event {
                     cx.emit(ColumnsEditorEvent::Changed);
                 }
+            },
+        );
+        let length_unit_sub = cx.subscribe_in(
+            &length_unit_select,
+            window,
+            |_this, _, _event: &SelectEvent<Vec<LengthUnitItem>>, _window, cx| {
+                cx.emit(ColumnsEditorEvent::Changed);
             },
         );
         let default_sub = cx.subscribe_in(
@@ -2327,6 +2844,7 @@ impl ColumnsEditor {
             name_sub,
             length_sub,
             scale_sub,
+            length_unit_sub,
             default_sub,
             comment_sub,
             type_sub,
@@ -2340,6 +2858,7 @@ impl ColumnsEditor {
             name_input,
             type_select,
             length_input,
+            length_unit_select,
             scale_input,
             nullable: true,
             is_pk: false,
@@ -2434,7 +2953,22 @@ impl ColumnsEditor {
                     .cloned()
                     .unwrap_or_else(|| "VARCHAR".to_string());
                 let length_str = row.length_input.read(cx).text().to_string();
-                let length = length_str.parse::<u32>().ok();
+                let (length, text_unit) = parse_length_with_unit(&length_str);
+                let selected_unit = row
+                    .length_unit_select
+                    .read(cx)
+                    .selected_value()
+                    .copied()
+                    .flatten();
+                // 长度单位只对字符类型有意义，避免 DECIMAL/NUMBER 等列拼出非法类型串。
+                let length_unit =
+                    if column_supports_length_unit(&self.column_editor_capabilities, &base_type) {
+                        selected_unit
+                            .or(text_unit)
+                            .filter(|unit| *unit != LengthUnit::Byte)
+                    } else {
+                        None
+                    };
                 let scale_str = row.scale_input.read(cx).text().to_string();
                 let scale = scale_str.parse::<u32>().ok();
 
@@ -2474,6 +3008,7 @@ impl ColumnsEditor {
                     name,
                     data_type,
                     length,
+                    length_unit,
                     precision: None,
                     scale,
                     is_nullable: row.nullable,
@@ -2608,6 +3143,8 @@ impl ColumnsEditor {
                 }
                 input
             });
+            let length_unit_select =
+                self.build_length_unit_select(parsed_type.length_unit, window, cx);
 
             let default_input = cx.new(|cx| {
                 let mut input =
@@ -2708,6 +3245,13 @@ impl ColumnsEditor {
                     }
                 },
             );
+            let length_unit_sub = cx.subscribe_in(
+                &length_unit_select,
+                window,
+                |_this, _, _event: &SelectEvent<Vec<LengthUnitItem>>, _window, cx| {
+                    cx.emit(ColumnsEditorEvent::Changed);
+                },
+            );
             let default_sub = cx.subscribe_in(
                 &default_input,
                 window,
@@ -2770,6 +3314,7 @@ impl ColumnsEditor {
                 name_sub,
                 length_sub,
                 scale_sub,
+                length_unit_sub,
                 default_sub,
                 comment_sub,
                 type_sub,
@@ -2783,6 +3328,7 @@ impl ColumnsEditor {
                 name_input,
                 type_select,
                 length_input,
+                length_unit_select,
                 scale_input,
                 nullable: col.is_nullable,
                 is_pk: col.is_primary_key,
@@ -2802,21 +3348,26 @@ impl ColumnsEditor {
         }
 
         self.update_filtered_indices(cx);
+        if !self.filtered_indices.is_empty() {
+            self.scroll_handle
+                .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        }
+        tracing::warn!(
+            target: "table_designer_diag",
+            loaded_columns = self.columns.len(),
+            filtered_columns = self.filtered_indices.len(),
+            "[table_designer_diag] columns editor loaded"
+        );
         cx.emit(ColumnsEditorEvent::Changed);
         cx.notify();
     }
 
     fn extract_length_from_type(data_type: &str) -> Option<u32> {
-        if let Some(start) = data_type.find('(') {
-            if let Some(end) = data_type.find(')') {
-                let len_str = &data_type[start + 1..end];
-                if let Some(comma) = len_str.find(',') {
-                    return len_str[..comma].trim().parse().ok();
-                }
-                return len_str.trim().parse().ok();
-            }
-        }
-        None
+        let start = data_type.find('(')?;
+        let end = data_type.find(')')?;
+        let params = &data_type[start + 1..end];
+        let length_params = params.split_once(',').map(|(length, _)| length).unwrap_or(params);
+        parse_length_with_unit(length_params).0
     }
 
     fn supports_unsigned_type(data_type: &str) -> bool {
@@ -2885,6 +3436,15 @@ impl ColumnsEditor {
                     .glyph_size(OneIconSize::Default)
                     .tooltip(t!("Table.add_column").to_string())
                     .on_click(cx.listener(|this, _, window, cx| this.add_column(window, cx))),
+            )
+            .child(
+                IconButton::new("add-cols-batch", IconName::ListChecks)
+                    .hit_size(Size::Small)
+                    .glyph_size(OneIconSize::Default)
+                    .tooltip(t!("Table.batch_add_columns").to_string())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_batch_add_columns_dialog(window, cx)
+                    })),
             )
             .child(
                 IconButton::new("remove-col", IconName::Minus)
@@ -2968,6 +3528,12 @@ impl ColumnsEditor {
                 COLUMN_AUTO_INCREMENT_COL,
                 t!("Table.auto_increment_column").to_string(),
                 true,
+                cx,
+            ))
+            .child(self.render_header_cell(
+                COLUMN_DEFAULT_COL,
+                t!("Table.default_value").to_string(),
+                false,
                 cx,
             ))
             .child(
@@ -3074,6 +3640,14 @@ impl ColumnsEditor {
     fn render_row(&self, idx: usize, row: &ColumnEditorRow, cx: &Context<Self>) -> AnyElement {
         let is_selected = self.selected_index == Some(idx);
         let name = row.name_input.read(cx).text().to_string();
+        let accepts_length_unit = column_supports_length_unit(
+            &self.column_editor_capabilities,
+            &row.type_select
+                .read(cx)
+                .selected_value()
+                .cloned()
+                .unwrap_or_default(),
+        );
         let drag_border_color = cx.theme().primary;
 
         h_flex()
@@ -3134,7 +3708,17 @@ impl ColumnsEditor {
             .child(
                 div()
                     .w(self.column_width(COLUMN_LENGTH_COL))
-                    .child(Input::new(&row.length_input).w_full()),
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(Input::new(&row.length_input).flex_1())
+                            .when(
+                                accepts_length_unit,
+                                |this| {
+                                    this.child(Select::new(&row.length_unit_select).w(px(72.0)))
+                                },
+                            ),
+                    ),
             )
             .child(
                 div()
@@ -3174,13 +3758,28 @@ impl ColumnsEditor {
             )
             .child(
                 div()
+                    .w(self.column_width(COLUMN_DEFAULT_COL))
+                    .child(Input::new(&row.default_input).w_full()),
+            )
+            .child(
+                div()
                     .flex_1()
                     .child(Input::new(&row.comment_input).w_full()),
             )
             .into_any_element()
     }
 
+    /// 详情面板只剩「列表行放不下」的字段：默认值已经在列表列里直接编辑，
+    /// 这里只留字符集、排序规则和枚举可选值。某个库三者都没有时（SQL Server、
+    /// Oracle 等）整个面板不渲染，避免底部留下一条空白带子挤压列表。
     fn render_detail_panel(&self, cx: &Context<Self>) -> AnyElement {
+        let has_detail_fields = self.column_editor_capabilities.show_charset_in_detail
+            || self.column_editor_capabilities.show_collation_in_detail
+            || self.column_editor_capabilities.supports_enum_values;
+        if !has_detail_fields {
+            return div().into_any_element();
+        }
+
         let Some(idx) = self.selected_index else {
             return v_flex()
                 .items_center()
@@ -3215,6 +3814,10 @@ impl ColumnsEditor {
             && self.is_enum_type(&selected_type, cx);
         let show_charset = self.column_editor_capabilities.show_charset_in_detail;
         let show_collation = self.column_editor_capabilities.show_collation_in_detail;
+        // 支持枚举值但当前类型不是 enum/set 时也没有可填的字段。
+        if !show_charset && !show_collation && !is_enum_or_set {
+            return div().into_any_element();
+        }
 
         v_flex()
             .w_full()
@@ -3226,19 +3829,6 @@ impl ColumnsEditor {
             .bg(cx.theme().background)
             .p_3()
             .gap_3()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(70.))
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("{}:", t!("Table.default_value"))),
-                    )
-                    .child(Input::new(&row.default_input).w(px(200.))),
-            )
             .when(show_charset, |this| {
                 this.child(
                     h_flex()
@@ -3697,6 +4287,55 @@ impl SelectItem for CharsetSelectItem {
     fn value(&self) -> &Self::Value {
         &self.info.name
     }
+}
+
+/// #697：长度单位下拉项，单位随列定义一起下发到驱动。
+#[derive(Clone, Debug)]
+pub struct LengthUnitItem {
+    pub unit: Option<LengthUnit>,
+}
+
+impl SelectItem for LengthUnitItem {
+    type Value = Option<LengthUnit>;
+
+    fn title(&self) -> SharedString {
+        match self.unit {
+            Some(LengthUnit::Char) => t!("Table.length_unit_char").to_string().into(),
+            _ => t!("Table.length_unit_default").to_string().into(),
+        }
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.unit
+    }
+}
+
+/// 长度单位（BYTE/CHAR）只适用于按长度声明的字符类型。
+fn column_supports_length_unit(
+    capabilities: &ColumnEditorCapabilities,
+    base_type: &str,
+) -> bool {
+    if !capabilities.supports_length_unit {
+        return false;
+    }
+    let normalized = base_type.trim().to_uppercase();
+    let base = normalized
+        .split(|c: char| c == '(' || c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    matches!(
+        base,
+        "VARCHAR" | "VARCHAR2" | "NVARCHAR" | "NVARCHAR2" | "CHAR" | "NCHAR" | "RAW"
+    )
+}
+
+fn length_unit_items() -> Vec<LengthUnitItem> {
+    vec![
+        LengthUnitItem { unit: None },
+        LengthUnitItem {
+            unit: Some(LengthUnit::Char),
+        },
+    ]
 }
 
 #[derive(Clone, Debug)]
@@ -4366,6 +5005,135 @@ mod tests {
         );
 
         assert_eq!("User table", design.options.comment);
+    }
+
+    /// issue #586：既有表的引擎/字符集/排序规则要一起进入原始设计。
+    ///
+    /// 只带表注释时，设计器的选项栏永远是默认值，保存时也无从判断表设置
+    /// 是否被改动（MySQL 的 ALTER 在 original 侧为 None 时会直接跳过表选项）。
+    #[test]
+    fn test_build_table_design_from_metadata_preserves_table_options() {
+        let table_info = TableInfo {
+            name: "users".to_string(),
+            object_type: db::TableObjectType::Table,
+            schema: Some("app".to_string()),
+            comment: Some("用户表".to_string()),
+            engine: Some("InnoDB".to_string()),
+            create_time: None,
+            charset: Some("utf8mb4".to_string()),
+            collation: Some("utf8mb4_0900_ai_ci".to_string()),
+        };
+
+        let design = build_table_design_from_metadata(
+            DatabaseType::MySQL,
+            "app".to_string(),
+            "users".to_string(),
+            &[],
+            &[],
+            Some(&table_info),
+            None,
+        );
+
+        assert_eq!(Some("InnoDB"), design.options.engine.as_deref());
+        assert_eq!(Some("utf8mb4"), design.options.charset.as_deref());
+        assert_eq!(
+            Some("utf8mb4_0900_ai_ci"),
+            design.options.collation.as_deref()
+        );
+    }
+
+    /// issue #586：新增列带上表字符集/排序规则时，ADD COLUMN 要显式写出
+    /// CHARACTER SET/COLLATE；表选项本身没变，ALTER 不应附带表级设置。
+    #[test]
+    fn batch_column_specs_parse_type_and_length() {
+        // issue #30 #7：批量加列时可以直接写「列名 类型(长度)」，逗号分隔也接受。
+        let specs = parse_batch_column_specs(
+            "email varchar(255), nick char(10)\ncreated_at DATETIME(6,2)\n  \nEMAIL text",
+        );
+        assert_eq!(3, specs.len());
+        assert_eq!("email", specs[0].name);
+        assert_eq!(Some("varchar"), specs[0].data_type.as_deref());
+        assert_eq!(Some("255"), specs[0].type_args.as_deref());
+        assert_eq!("nick", specs[1].name);
+        assert_eq!(Some("char"), specs[1].data_type.as_deref());
+        assert_eq!(Some("10"), specs[1].type_args.as_deref());
+        assert_eq!("created_at", specs[2].name);
+        assert_eq!(Some("6,2"), specs[2].type_args.as_deref());
+
+        // 没有类型的条目只带列名。
+        let specs = parse_batch_column_specs("plain_name");
+        assert_eq!(None, specs[0].data_type);
+        assert_eq!(None, specs[0].type_args);
+    }
+
+    #[test]
+    fn batch_column_names_ignore_blank_lines_and_duplicate_case_insensitively() {
+        // issue #30 #7：批量加列时一行一个列名，空白行与重复列名要跳过，
+        // 否则会一次性加出重复列，提交到数据库时才报错。
+        let names = parse_batch_column_names("  name \n\nemail\nName\n  \ncreated_at\n");
+        assert_eq!(vec!["name", "email", "created_at"], names);
+    }
+
+    #[test]
+    fn batch_add_columns_dialog_exposes_confirm_and_cancel_actions() {
+        let dialog = function_body(
+            include_str!("table_designer_tab.rs"),
+            "open_batch_add_columns_dialog",
+        );
+
+        assert!(dialog.contains(".confirm()"));
+        assert!(dialog.contains("DialogButtonProps::default()"));
+        assert!(dialog.contains("t!(\"Common.confirm\")"));
+        assert!(dialog.contains("t!(\"Common.cancel\")"));
+    }
+
+    #[test]
+    fn loading_columns_scrolls_the_list_back_to_the_first_row() {
+        let load_columns = function_body(include_str!("table_designer_tab.rs"), "load_columns");
+
+        assert!(load_columns.contains(".scroll_to_item(0, gpui::ScrollStrategy::Top)"));
+    }
+
+    #[test]
+    fn structure_load_updates_the_column_editor_from_loaded_metadata() {
+        let load_table_structure = function_body(
+            include_str!("table_designer_tab.rs"),
+            "load_table_structure",
+        );
+
+        assert!(load_table_structure.contains("editor.load_columns(cols.clone(), window, cx)"));
+        assert!(load_table_structure.contains("columns editor update completed"));
+        assert!(load_table_structure.contains("let window_handle = window.window_handle();"));
+        assert!(load_table_structure.contains("cx.update_window(window_handle"));
+        assert!(!load_table_structure.contains("cx.active_window()"));
+    }
+
+    #[test]
+    fn test_mysql_add_column_inherits_table_charset() {
+        let plugin = build_plugin(&DatabaseType::MySQL);
+        let mut original = build_design(vec![build_col("id")], vec!["id"]);
+        original.options.engine = Some("InnoDB".to_string());
+        original.options.charset = Some("utf8mb4".to_string());
+        original.options.collation = Some("utf8mb4_0900_ai_ci".to_string());
+
+        let mut added = build_col("nickname");
+        added.data_type = "VARCHAR".to_string();
+        added.length = Some(64);
+        added.is_nullable = true;
+        added.charset = Some("utf8mb4".to_string());
+        added.collation = Some("utf8mb4_0900_ai_ci".to_string());
+        let mut current = original.clone();
+        current.columns.push(added);
+
+        let sql = plugin.build_alter_table_sql(&original, &current);
+
+        assert!(sql.contains("ADD COLUMN"), "{sql}");
+        assert!(
+            sql.contains("VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci"),
+            "{sql}"
+        );
+        assert!(!sql.contains("DEFAULT CHARSET"), "{sql}");
+        assert!(!sql.contains("COLLATE=utf8mb4_0900_ai_ci"), "{sql}");
     }
 
     #[test]
@@ -5711,6 +6479,71 @@ mod tests {
         assert!(!armed_at_open);
     }
 
+    /// issue #586：回填表设置后，选项栏显示表自己的字符集/排序规则，
+    /// 之后新增的列默认继承它们，而不是停在「- 默认」/「(default)」。
+    #[gpui::test]
+    fn loaded_table_options_reach_the_options_bar_and_new_columns(cx: &mut gpui::TestAppContext) {
+        let (designer, _armed_at_open, visual) = designer_window(cx, None);
+        let options = TableOptions {
+            engine: Some("InnoDB".to_string()),
+            charset: Some("utf8mb4".to_string()),
+            collation: Some("utf8mb4_0900_ai_ci".to_string()),
+            ..TableOptions::default()
+        };
+
+        visual.update(|window, cx| {
+            let columns_editor = designer.read(cx).columns_editor.clone();
+            designer.update(cx, |designer, cx| {
+                designer.apply_loaded_table_options(&options, window, cx);
+            });
+            columns_editor.update(cx, |editor, cx| editor.add_column(window, cx));
+        });
+
+        visual.read(|cx| {
+            let designer = designer.read(cx);
+            assert_eq!(
+                Some("utf8mb4".to_string()),
+                designer.charset_select.read(cx).selected_value().cloned()
+            );
+            assert_eq!(
+                Some("utf8mb4_0900_ai_ci".to_string()),
+                designer.collation_select.read(cx).selected_value().cloned()
+            );
+
+            let column = designer
+                .columns_editor
+                .read(cx)
+                .get_columns(cx)
+                .pop()
+                .expect("新增列应当存在");
+            assert_eq!(Some("utf8mb4".to_string()), column.charset);
+            assert_eq!(Some("utf8mb4_0900_ai_ci".to_string()), column.collation);
+        });
+
+        // 只回传排序规则时，从排序规则名反推字符集，不能落回默认值。
+        let collation_only = TableOptions {
+            charset: None,
+            collation: Some("utf8mb4_unicode_ci".to_string()),
+            ..TableOptions::default()
+        };
+        visual.update(|window, cx| {
+            designer.update(cx, |designer, cx| {
+                designer.apply_loaded_table_options(&collation_only, window, cx);
+            });
+        });
+        visual.read(|cx| {
+            let designer = designer.read(cx);
+            assert_eq!(
+                Some("utf8mb4".to_string()),
+                designer.charset_select.read(cx).selected_value().cloned()
+            );
+            assert_eq!(
+                Some("utf8mb4_unicode_ci".to_string()),
+                designer.collation_select.read(cx).selected_value().cloned()
+            );
+        });
+    }
+
     /// 加载期间面板是加载中占位，而不是一片空白表单；加载结束后回到表单。
     ///
     /// 直接驱动加载态（不触发真实查询）：这里要验证的是渲染门控，
@@ -5998,6 +6831,46 @@ mod tests {
         }
     }
 
+    /// 列列表要能直接看到并改默认值（issue #477）：
+    /// 表头有默认值列、行里是可编辑输入框、详情面板不再重复渲染同一个输入。
+    #[test]
+    fn the_columns_list_shows_the_default_value_column() {
+        let source = include_str!("table_designer_tab.rs");
+
+        let header = function_body(source, "render_table_header");
+        let default_header = header
+            .find("COLUMN_DEFAULT_COL")
+            .expect("列列表表头要显示默认值列");
+        let comment_header = header.find("Table.comment").expect("表头要有注释列");
+        assert!(
+            default_header < comment_header,
+            "默认值列要排在注释列之前，和各家设计器的习惯顺序一致"
+        );
+
+        let row = function_body(source, "render_row");
+        assert!(
+            row.contains("column_width(COLUMN_DEFAULT_COL)"),
+            "列列表行要按默认值列的宽度渲染单元格"
+        );
+        assert!(
+            row.contains("Input::new(&row.default_input)"),
+            "默认值要在列列表里直接编辑"
+        );
+
+        // 同一个 InputState 渲染两处，两处都会画出焦点框和光标。
+        let detail = function_body(source, "render_detail_panel");
+        assert!(
+            !detail.contains("row.default_input"),
+            "详情面板不能再渲染默认值输入框，否则和列表行抢同一份输入状态"
+        );
+        assert!(
+            detail.contains("show_charset")
+                && detail.contains("show_collation")
+                && detail.contains("is_enum_or_set"),
+            "详情面板只保留字符集 / 排序规则 / 枚举可选值"
+        );
+    }
+
     /// 工具栏里复制按钮摆在「保存」左边，而不是预览区里单独占一行。
     #[test]
     fn the_copy_action_sits_next_to_the_save_button_in_the_toolbar() {
@@ -6046,12 +6919,22 @@ mod tests {
 
         let armed_at_open = Rc::new(Cell::new(false));
         let probe = armed_at_open.clone();
-        let (designer, visual) = cx.add_window_view(move |window, cx| {
-            let designer = TableDesigner::new("表设计器", config, window, cx);
-            probe.set(designer.structure_load.is_loading());
-            designer
+        let opened_designer: Rc<Cell<Option<Entity<TableDesigner>>>> = Rc::new(Cell::new(None));
+        let designer_slot = opened_designer.clone();
+        let (_root, visual) = cx.add_window_view(move |window, cx| {
+            let entity = cx.new(|cx| TableDesigner::new("表设计器", config, window, cx));
+            probe.set(entity.read(cx).structure_load.is_loading());
+            designer_slot.set(Some(entity.clone()));
+            // 真实窗口的最外层永远是 `Root`：通知、对话框、Sheet 这些窗口级状态
+            // 都由它托管。测试窗口不包 Root 时，加载失败分支里的
+            // `window.push_notification` 会直接 panic。
+            gpui_component::Root::new(entity, window, cx)
         });
 
-        (designer, armed_at_open.get(), visual)
+        (
+            opened_designer.take().expect("测试窗口应已创建表设计器"),
+            armed_at_open.get(),
+            visual,
+        )
     }
 }

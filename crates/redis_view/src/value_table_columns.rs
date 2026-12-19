@@ -5,7 +5,9 @@
 //! - 用户拖拽后的列宽由 [`ColumnWidths`] 保存，并按列独立生效；
 //! - 表头通过 [`render_column_resize_handles`] 提供拖拽分隔条。
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, AppContext, Context, Div, DragMoveEvent, EntityId, InteractiveElement, IntoElement,
@@ -220,10 +222,19 @@ pub(crate) fn columns_min_row_width(columns: &[ValueColumn], widths: &ColumnWidt
 }
 
 /// 正在拖拽的列宽分隔条。
+///
+/// 同一条列边界的左右两半抓取区都会收到 `on_drag_move`，两半必须算出同一个目标宽度，
+/// 否则同一帧里列宽会被叠加两次；目标宽度固定以「拖动起步时的列宽 + 指针相对起步位置的
+/// 位移」为准，不能拿当前列宽反复累加「指针 - 抓取区中心」——抓取区的 `bounds` 是上一帧
+/// 画出来的，一帧里到多个 mouse move 时会拿过期边界反复累加，列宽会来回抽动（issue #645）。
 #[derive(Clone)]
 struct ResizeValueColumn {
     entity_id: EntityId,
     column: ValueColumn,
+    /// 拖动起步时的列宽。
+    start_width: Pixels,
+    /// 拖动起步时指针的横坐标，由 `on_drag` 构造器在拖动真正开始时写入。
+    start_x: Rc<Cell<Option<Pixels>>>,
 }
 
 impl Render for ResizeValueColumn {
@@ -256,7 +267,7 @@ pub(crate) fn render_column_resize_handles<T, WidthFn, ResizeFn>(
 ) -> Vec<AnyElement>
 where
     T: 'static,
-    WidthFn: Fn(&T, ValueColumn) -> Pixels + Copy + 'static,
+    WidthFn: Fn(ValueColumn) -> Pixels + Copy,
     ResizeFn: Fn(&mut T, ValueColumn, Pixels) + Copy + 'static,
 {
     let trailing = columns
@@ -267,8 +278,8 @@ where
             column_resize_band(
                 format!("value-column-resize-{}", column.key()),
                 *column,
+                current_width(*column),
                 cx,
-                current_width,
                 resize_column,
             )
             .debug_selector(move || format!("value-column-resize-{}", column.key()))
@@ -296,8 +307,8 @@ where
             column_resize_band(
                 format!("value-column-resize-leading-{}", column.key()),
                 column,
+                current_width(column),
                 cx,
-                current_width,
                 resize_column,
             )
             .debug_selector(move || format!("value-column-resize-leading-{}", column.key()))
@@ -312,16 +323,18 @@ where
 }
 
 /// 一侧抓取区的交互核心（命中、光标、拖动）：位置与外观由调用方决定。
-fn column_resize_band<T, WidthFn, ResizeFn>(
+///
+/// `start_width` 是渲染这一帧时的列宽，也就是用户按下抓取区那一刻的列宽：拖动开始前没有
+/// 别的东西会改它，所以整段拖动都以它为基准，不会随拖动过程漂移。
+fn column_resize_band<T, ResizeFn>(
     id: String,
     column: ValueColumn,
+    start_width: Pixels,
     cx: &mut Context<T>,
-    current_width: WidthFn,
     resize_column: ResizeFn,
 ) -> Stateful<Div>
 where
     T: 'static,
-    WidthFn: Fn(&T, ValueColumn) -> Pixels + Copy + 'static,
     ResizeFn: Fn(&mut T, ValueColumn, Pixels) + Copy + 'static,
 {
     div()
@@ -340,9 +353,13 @@ where
                     return;
                 }
 
-                let width = current_width(this, column);
-                let delta = e.event.position.x - e.bounds.center().x;
-                resize_column(this, column, width + delta);
+                // 起步位置没写进来时不动列宽：宁可这一帧不响应，也不要用过期基准瞎算。
+                let Some(start_x) = drag.start_x.get() else {
+                    return;
+                };
+
+                let width = drag.start_width + (e.event.position.x - start_x);
+                resize_column(this, column, width);
                 cx.notify();
             },
         ))
@@ -350,8 +367,13 @@ where
             ResizeValueColumn {
                 entity_id: cx.entity_id(),
                 column,
+                start_width,
+                start_x: Rc::new(Cell::new(None)),
             },
-            |drag, _, _, cx| {
+            |drag, _, window, cx| {
+                // 拖动是在指针离开按下点超过阈值的那一刻才真正开始：把这一刻的指针位置
+                // 记为基准，之后列宽只跟指针走，和抓取区画在哪、上一帧边界在哪都无关。
+                drag.start_x.set(Some(window.mouse_position().x));
                 cx.stop_propagation();
                 cx.new(|_| drag.clone())
             },

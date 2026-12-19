@@ -165,6 +165,8 @@ pub struct ColumnEditorCapabilities {
     pub supports_unsigned: bool,
     /// 是否支持枚举/集合类型值编辑（MySQL ENUM/SET）
     pub supports_enum_values: bool,
+    /// 是否支持设置字符长度单位 BYTE/CHAR（达梦/Oracle，#697）
+    pub supports_length_unit: bool,
     /// 是否在详情面板显示字符集
     pub show_charset_in_detail: bool,
     /// 是否在详情面板显示排序规则
@@ -176,6 +178,7 @@ struct ManifestDatabaseViewPlugin {
     manifest: DatabaseUiManifest,
     capabilities: DatabaseCapabilities,
     external_driver: Option<IpcDriverManifest>,
+    supports_view_definition: bool,
 }
 
 impl ManifestDatabaseViewPlugin {
@@ -185,6 +188,7 @@ impl ManifestDatabaseViewPlugin {
             manifest: plugin.ui_manifest(),
             capabilities: plugin.capabilities(),
             external_driver: plugin.external_driver_manifest(),
+            supports_view_definition: plugin.supports_view_definition(),
         }
     }
 
@@ -1135,11 +1139,77 @@ pub fn build_context_menu_for(
     node_type: DbNodeType,
     cx: &impl AppContext,
 ) -> Vec<ContextMenuItem> {
-    let mut items = manifest_plugin(database_type, cx).build_context_menu(node_id, node_type);
+    let plugin = manifest_plugin(database_type, cx);
+    let supports_view_definition = plugin.supports_view_definition;
+    let mut items = plugin.build_context_menu(node_id, node_type);
+    append_view_definition_items(
+        &mut items,
+        node_id,
+        node_type,
+        supports_view_definition,
+    );
     append_query_directory_items(&mut items, node_id, node_type);
     append_er_diagram_item(&mut items, node_id, node_type);
     append_compare_items(&mut items, node_id, node_type);
     items
+}
+
+fn append_view_definition_items(
+    items: &mut Vec<ContextMenuItem>,
+    node_id: &str,
+    node_type: DbNodeType,
+    supported: bool,
+) {
+    if !supported
+        || !matches!(
+            node_type,
+            DbNodeType::View | DbNodeType::MaterializedView
+        )
+    {
+        return;
+    }
+
+    let after_open = items
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                ContextMenuItem::Item {
+                    event: ContextMenuEvent::TreeEvent(DbTreeViewEvent::OpenViewData { .. }),
+                    ..
+                }
+            )
+        })
+        .map(|index| index + 1);
+    let before_delete = items
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                ContextMenuItem::Item {
+                    event: ContextMenuEvent::TreeEvent(DbTreeViewEvent::DeleteView { .. }),
+                    ..
+                }
+            )
+        });
+    let insert_at = after_open.or(before_delete).unwrap_or(items.len());
+    let new_items = [
+        ContextMenuItem::item(
+            translate("View.view_definition"),
+            DbTreeViewEvent::ViewDefinition {
+                node_id: node_id.to_string(),
+            },
+        ),
+        ContextMenuItem::item(
+            translate("View.copy_ddl"),
+            DbTreeViewEvent::CopyViewDdl {
+                node_id: node_id.to_string(),
+            },
+        ),
+    ];
+    for (offset, item) in new_items.into_iter().enumerate() {
+        items.insert(insert_at + offset, item);
+    }
 }
 
 pub fn build_toolbar_buttons_for(
@@ -2251,5 +2321,70 @@ driver:
         ];
 
         assert_eq!(labels, expected);
+    }
+
+    #[test]
+    fn view_context_menu_adds_definition_and_copy_ddl_before_delete() {
+        let plugin = mysql_manifest_plugin();
+        assert!(plugin.supports_view_definition);
+        let mut items = plugin.build_context_menu("view-1", DbNodeType::View);
+        append_view_definition_items(&mut items, "view-1", DbNodeType::View, true);
+
+        let labels: Vec<String> = items
+            .iter()
+            .map(|item| match item {
+                ContextMenuItem::Item { label, .. } => label.clone(),
+                ContextMenuItem::Separator => "---".to_string(),
+                ContextMenuItem::Submenu { label, .. } => format!("submenu:{label}"),
+            })
+            .collect();
+        let open = labels
+            .iter()
+            .position(|label| label == &translate("View.view_data"))
+            .expect("查看视图数据入口");
+        let definition = labels
+            .iter()
+            .position(|label| label == &translate("View.view_definition"))
+            .expect("视图定义入口");
+        let copy_ddl = labels
+            .iter()
+            .position(|label| label == &translate("View.copy_ddl"))
+            .expect("复制 DDL 入口");
+        let delete = labels
+            .iter()
+            .position(|label| label == &translate("View.delete_view"))
+            .expect("删除视图入口");
+
+        assert!(open < definition);
+        assert!(definition < copy_ddl);
+        assert!(copy_ddl < delete);
+    }
+
+    #[test]
+    fn view_definition_items_require_driver_support_and_view_nodes() {
+        let mut unsupported = Vec::new();
+        append_view_definition_items(
+            &mut unsupported,
+            "view-1",
+            DbNodeType::View,
+            false,
+        );
+        assert!(unsupported.is_empty());
+
+        let mut table = Vec::new();
+        append_view_definition_items(&mut table, "table-1", DbNodeType::Table, true);
+        assert!(table.is_empty());
+
+        let mut materialized = Vec::new();
+        append_view_definition_items(
+            &mut materialized,
+            "mv-1",
+            DbNodeType::MaterializedView,
+            true,
+        );
+        assert!(has_label(
+            &materialized,
+            &translate("View.view_definition")
+        ));
     }
 }

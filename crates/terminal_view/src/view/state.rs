@@ -140,10 +140,10 @@ impl TerminalView {
             && !terminal.is_locked()
     }
 
-    /// 粘贴路径的实时终端模式。
+    /// 输入事件（粘贴、鼠标上报等）的实时终端模式。
     ///
     /// 代理到 `resolve_live_term_mode`（见 helpers.rs），集中维护
-    /// 「实时读取 + 快照回退」语义，避免各粘贴入口散落 try_lock。
+    /// 「实时读取 + 快照回退」语义，避免各输入入口散落 try_lock。
     pub(super) fn live_term_mode(&self, cx: &App) -> TermMode {
         resolve_live_term_mode(
             self.terminal.read(cx).term(),
@@ -200,6 +200,8 @@ pub(super) struct MouseState {
     pub(super) selecting: bool,
     pub(super) block_selecting: bool,
     pub(super) pending_sgr_left_press: Option<PendingSgrMousePress>,
+    /// 鼠标报告模式下这次按下已经用来打开链接：松开时不再向 TUI 补发 release。
+    pub(super) link_press_consumed: bool,
     pub(super) last_click_point: Option<AlacPoint>,
     pub(super) click_count: u32,
     pub(super) last_click_time: Option<std::time::Instant>,

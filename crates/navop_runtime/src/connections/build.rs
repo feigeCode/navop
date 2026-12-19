@@ -61,7 +61,8 @@ fn build_database(input: &Value) -> Result<StoredConnection, ToolError> {
 fn build_ssh(input: &Value) -> Result<StoredConnection, ToolError> {
     let values = required_object(input, "values")?;
     let password = optional_value_str(values, "password").map(str::to_string);
-    let params = SshParams {
+    let params = SshParams { otp: None,
+        isolate_session: None,
         remote_file: None,
         sftp_default_directory: None,
         disabled_jump_server: None,
@@ -94,6 +95,7 @@ fn build_ssh(input: &Value) -> Result<StoredConnection, ToolError> {
         icon: None,
         icon_file_path: None,
         account_expect: Default::default(),
+        proxy_command: None,
     };
     Ok(with_common_fields(
         StoredConnection::new_ssh(

@@ -29,7 +29,7 @@ impl TerminalView {
         let Some(connection_kind) = terminal.live_connection_kind() else {
             return false;
         };
-        history_prompt_available(
+        !self.sensitive_input() && history_prompt_available(
             self.autocomplete_enabled,
             connection_kind,
             self.terminal_frame_snapshot.mode,
@@ -194,6 +194,9 @@ impl TerminalView {
                             );
                         }
 
+                        if !this.history_prompt_enabled(cx) || !this.history_prompt.dropdown_visible() {
+                            return;
+                        }
                         if let Some(current_query) = this.current_cd_completion_query(cx) {
                             if current_query.parent_dir == parent_dir {
                                 if let Some(directory_names) =

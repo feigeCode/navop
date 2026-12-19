@@ -5,8 +5,9 @@ use sftp::DirectoryConflictPolicy;
 use ssh::{HostKeyVerifier, SshAuth, SshConnectConfig, SshSessionManager};
 
 use super::super::{
-    SftpConnectionIdentity, SftpDeleteRemoteRequest, SftpDownloadRequest, SftpRemoteDeleteEntry,
-    SftpTransferExecutor, SftpTransferId, SftpUploadConnection, SftpUploadRequest,
+    SftpArchiveDownloadRequest, SftpArchiveEntry, SftpConnectionIdentity, SftpDeleteRemoteRequest,
+    SftpDownloadRequest, SftpRemoteDeleteEntry, SftpTransferExecutor, SftpTransferId,
+    SftpUploadConnection, SftpUploadRequest,
 };
 
 mod provider;
@@ -53,6 +54,36 @@ pub(super) fn download_request(
     }
 }
 
+pub(super) fn archive_download_request(
+    connection: SftpConnectionIdentity,
+    name: &str,
+) -> SftpArchiveDownloadRequest {
+    SftpArchiveDownloadRequest {
+        connection,
+        connection_source: SftpUploadConnection::Config(test_config()),
+        remote_dir: "/remote".to_string(),
+        entries: vec![
+            SftpArchiveEntry {
+                remote_path: "/remote/note.txt".to_string(),
+                archive_path: "note.txt".to_string(),
+                size: 5,
+                is_dir: false,
+            },
+            SftpArchiveEntry {
+                remote_path: "/remote/folder".to_string(),
+                archive_path: "folder".to_string(),
+                size: 0,
+                is_dir: true,
+            },
+        ],
+        local_path: PathBuf::from(format!("/tmp/{name}.tar.gz")),
+        display_name: format!("{name}.tar.gz"),
+        title: format!("Download archive {name}").into(),
+        task_group: Some("Test SFTP".into()),
+        task_key: None,
+    }
+}
+
 pub(super) fn delete_remote_request(
     connection: SftpConnectionIdentity,
     name: &str,
@@ -90,6 +121,7 @@ fn upload_request_with_source(
         remote_path: format!("/remote/{name}"),
         is_dir: false,
         directory_conflict_policy: DirectoryConflictPolicy::Merge,
+        overwrite_confirmed: false,
         display_name: name.to_string(),
         title: format!("Upload {name}").into(),
         task_group: Some("Test SFTP".into()),
@@ -164,5 +196,6 @@ fn test_config() -> SshConnectConfig {
         allow_legacy_algorithms: false,
         forward_agent: false,
         agent_identities: Vec::new(),
+        proxy_command: None,
     }
 }

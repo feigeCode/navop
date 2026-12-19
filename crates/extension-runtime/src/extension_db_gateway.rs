@@ -9,6 +9,8 @@ use extension_component::{
 
 use crate::extension_db_gateway_conversion::sql_results_to_row_batch;
 
+mod catalog;
+
 pub struct ExtensionDbGateway {
     extension_id: String,
     permissions: PermissionSet,
@@ -63,21 +65,63 @@ impl ExtensionDbGateway {
     }
 
     pub async fn execute(&self, request: ExecuteSqlRequest) -> Result<RowBatch, DbError> {
-        self.ensure_db_permission(request.access(), &request.connection_id)?;
-        let results = self
-            .db_state
-            .execute_session(
-                request.session_id,
-                request.sql,
-                Some(db_exec_options(request.options)),
-            )
-            .await
-            .map_err(|error| DbError::query_failed(error.to_string()))?;
+        let results = self.run_sql(request, false).await?;
         sql_results_to_row_batch(results)
     }
 
+    fn request_access(&self, request: &ExecuteSqlRequest) -> Result<SqlAccess, DbError> {
+        let access = request.access();
+        if access != SqlAccess::Read {
+            return Ok(access);
+        }
+        let config = self.db_state.get_config(&request.connection_id)
+            .ok_or_else(|| DbError::connection_not_found(&request.connection_id))?;
+        let driver = self.db_state.get_plugin(&config.database_type)
+            .map_err(|error| DbError::query_failed(error.to_string()))?;
+        if driver.is_read_only_query_script(&request.sql) {
+            Ok(SqlAccess::Read)
+        } else {
+            Ok(SqlAccess::Write)
+        }
+    }
+
+    pub fn validate_access(&self, request: &ExecuteSqlRequest) -> Result<SqlAccess, DbError> {
+        let access = self.request_access(request)?;
+        self.ensure_db_permission(access, &request.connection_id)?;
+        Ok(access)
+    }
+
+    async fn run_sql(
+        &self,
+        request: ExecuteSqlRequest,
+        transactional: bool,
+    ) -> Result<Vec<db::SqlResult>, DbError> {
+        self.validate_access(&request)?;
+        let mut options = db_exec_options(request.options);
+        options.transactional = transactional;
+        self.db_state
+            .execute_session(request.session_id, request.sql, Some(options))
+            .await
+            .map_err(|error| DbError::query_failed(error.to_string()))
+    }
+
+    pub async fn execute_script(
+        &self,
+        request: ExecuteSqlRequest,
+        transactional: bool,
+    ) -> Result<Vec<RowBatch>, DbError> {
+        self.run_sql(request, transactional)
+            .await?
+            .into_iter()
+            .map(|result| match result {
+                db::SqlResult::Error(error) if transactional => Err(DbError::query_failed(error.message)),
+                result => sql_results_to_row_batch(vec![result]),
+            })
+            .collect()
+    }
+
     pub async fn list_databases(&self, connection_id: String) -> Result<Vec<String>, DbError> {
-        self.ensure_db_permission(SqlAccess::Schema, &connection_id)?;
+        self.ensure_metadata(&connection_id)?;
         self.db_state
             .list_databases_direct(connection_id)
             .await
@@ -89,9 +133,85 @@ impl ExtensionDbGateway {
         connection_id: String,
         database: String,
     ) -> Result<Vec<String>, DbError> {
-        self.ensure_db_permission(SqlAccess::Schema, &connection_id)?;
+        self.ensure_metadata(&connection_id)?;
         self.db_state
             .list_schemas_direct(connection_id, database)
+            .await
+            .map_err(|error| DbError::query_failed(error.to_string()))
+    }
+
+    /// 连接配置里的默认库（调用方已通过权限检查后才用）。
+    fn configured_database(&self, connection_id: &str) -> Option<String> {
+        self.db_state
+            .list_connection_summaries()
+            .into_iter()
+            .find(|summary| summary.id == connection_id)
+            .and_then(|summary| summary.database)
+    }
+
+    /// 把可选的 `database` 解析成实际库名（缺省回落到连接配置）。
+    fn resolve_database(
+        &self,
+        connection_id: &str,
+        database: Option<String>,
+    ) -> Result<String, DbError> {
+        database
+            .or_else(|| self.configured_database(connection_id))
+            .ok_or_else(|| {
+                DbError::invalid_resource(format!(
+                    "连接 {connection_id} 没有默认库，请显式传 database"
+                ))
+            })
+    }
+
+    /// 列出库里的表/视图。
+    pub async fn list_tables(
+        &self,
+        connection_id: String,
+        database: Option<String>,
+        schema: Option<String>,
+    ) -> Result<Vec<db::types::TableInfo>, DbError> {
+        self.ensure_metadata(&connection_id)?;
+        let database = self.resolve_database(&connection_id, database)?;
+        self.db_state
+            .list_tables_direct(&connection_id, &database, schema)
+            .await
+            .map_err(|error| DbError::query_failed(error.to_string()))
+    }
+
+    /// 描述一张表：列、索引、外键（一次会话取全）。
+    pub async fn describe_table(
+        &self,
+        connection_id: String,
+        database: Option<String>,
+        schema: Option<String>,
+        table: String,
+    ) -> Result<db::types::DirectTableMetadata, DbError> {
+        self.ensure_metadata(&connection_id)?;
+        let database = self.resolve_database(&connection_id, database)?;
+        self.db_state
+            .load_table_metadata_direct(db::types::DirectTableMetadataRequest {
+                connection_id,
+                database,
+                schema,
+                table,
+                include_table_metadata: true,
+            })
+            .await
+            .map_err(|error| DbError::query_failed(error.to_string()))
+    }
+
+    /// 列出库里的函数/过程（只读元数据）。
+    pub async fn list_functions(
+        &self,
+        connection_id: String,
+        database: Option<String>,
+        schema: Option<String>,
+    ) -> Result<Vec<db::types::FunctionInfo>, DbError> {
+        self.ensure_metadata(&connection_id)?;
+        let database = self.resolve_database(&connection_id, database)?;
+        self.db_state
+            .list_functions_in_schema_direct(&connection_id, &database, schema)
             .await
             .map_err(|error| DbError::query_failed(error.to_string()))
     }
@@ -119,6 +239,13 @@ impl ExtensionDbGateway {
             return Err(DbError::invalid_resource("closed session resource"));
         }
         Ok(())
+    }
+
+    fn ensure_metadata(&self, id: &str) -> Result<(), DbError> {
+        self.permissions
+            .allows_metadata(id)
+            .then_some(())
+            .ok_or_else(|| DbError::permission_denied(format!("db:metadata:{id}")))
     }
 
     fn ensure_db_permission(&self, access: SqlAccess, connection_id: &str) -> Result<(), DbError> {

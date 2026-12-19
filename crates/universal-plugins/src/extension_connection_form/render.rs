@@ -284,7 +284,7 @@ mod tests {
             icon_path: None,
             runtime_id: "main".to_string(),
             resource_type: "middleware".to_string(),
-            shell_view_id: None,
+            route: None,
             terminal: None,
             form: ResourceConnectionForm {
                 tabs: vec![
@@ -324,6 +324,7 @@ mod tests {
         let (_form, cx) = cx.add_window_view(|window, cx| {
             ExtensionConnectionForm::new(
                 ExtensionConnectionFormConfig {
+                    initial_workspace_id: None,
                     contribution: two_tab_contribution(),
                     editing_connection: None,
                     workspaces: Vec::new(),

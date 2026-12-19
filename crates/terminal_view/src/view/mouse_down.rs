@@ -8,6 +8,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let accepts_live_input = self.accepts_live_terminal_input(cx);
+        self.mouse_state.link_press_consumed = false;
         if !self.has_blocking_auth_prompt(cx) {
             window.focus(&self.focus_handle, cx);
         }
@@ -25,7 +26,9 @@ impl TerminalView {
             cx.notify();
             return;
         }
-        let mode = self.terminal_frame_snapshot.mode;
+        // 鼠标报告模式也可能在 TUI 退出时立刻翻转；渲染快照滞后会把
+        // SGR press/release 当成普通输入发给 shell（表现为 `0;62;21M`）。
+        let mode = self.live_term_mode(cx);
         if accepts_live_input && should_defer_sgr_left_press(event.button, event.modifiers, mode) {
             self.mouse_state.pending_sgr_left_press = Some(PendingSgrMousePress {
                 point: self.pixel_to_point(event.position, self.terminal_bounds, cx),
@@ -34,9 +37,17 @@ impl TerminalView {
             });
             return;
         }
-        // SGR 鼠标模式下把按钮按下事件交给 TUI，跳过 selection/URL/dismiss
-        if self.try_report_sgr_mouse_button(event.button, event.position, event.modifiers, true, cx)
+        // 鼠标报告模式下，平台修饰键 + 单击留给终端自己打开链接/本地路径：这类点击
+        // 否则会原样报给 tmux、vim 等程序，链接永远点不开。没命中链接时照常报告。
+        if mouse_reporting_enabled(mode)
+            && is_link_click(event.button, event.modifiers)
+            && self.open_link_at(event.position, event.modifiers, cx)
         {
+            self.mouse_state.link_press_consumed = true;
+            return;
+        }
+        // 鼠标报告模式下把按钮按下事件交给 TUI，跳过 selection/URL/dismiss
+        if self.try_report_mouse_button(event.button, event.position, event.modifiers, true, cx) {
             return;
         }
         tracing::debug!(
@@ -72,27 +83,7 @@ impl TerminalView {
             return;
         }
 
-        let screen_line = point.line.0 as usize;
-        let column = point.column.0;
-        let line_text = self.get_addon_line_text(screen_line, column, cx);
-        let is_local =
-            self.terminal.read(cx).live_connection_kind() == Some(TerminalConnectionKind::Local);
-        let consumed = {
-            let mut open_url = |url: &str| cx.open_url(url);
-            let mut context = TerminalAddonMouseContext::new(
-                line_text.screen_line,
-                line_text.column,
-                &line_text.text,
-                event.modifiers,
-                event.position,
-                is_local,
-                self.local_working_dir.as_deref(),
-                &mut open_url,
-            );
-            self.addon_manager.dispatch_mouse_down(&mut context)
-        };
-
-        if consumed {
+        if self.open_link_at(event.position, event.modifiers, cx) {
             if cleared_block_selection {
                 cx.notify();
             }
@@ -134,6 +125,33 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// 把按下交给链接类 addon：平台修饰键 + 单击命中链接或本地路径时打开它，返回是否命中。
+    fn open_link_at(
+        &mut self,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let point = self.pixel_to_point(position, self.terminal_bounds, cx);
+        let screen_line = point.line.0 as usize;
+        let column = point.column.0;
+        let line_text = self.get_addon_line_text(screen_line, column, cx);
+        let is_local =
+            self.terminal.read(cx).live_connection_kind() == Some(TerminalConnectionKind::Local);
+        let mut open_url = |url: &str| cx.open_url(url);
+        let mut context = TerminalAddonMouseContext::new(
+            line_text.screen_line,
+            line_text.column,
+            &line_text.text,
+            modifiers,
+            position,
+            is_local,
+            self.local_working_dir.as_deref(),
+            &mut open_url,
+        );
+        self.addon_manager.dispatch_mouse_down(&mut context)
+    }
+
     pub(super) fn handle_middle_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -143,8 +161,8 @@ impl TerminalView {
         if !self.accepts_live_terminal_input(cx) {
             return;
         }
-        // SGR 鼠标模式下中键按下走 TUI 报告而不是 middle-click paste
-        if self.try_report_sgr_mouse_button(
+        // 鼠标报告模式下中键按下走 TUI 报告而不是 middle-click paste
+        if self.try_report_mouse_button(
             MouseButton::Middle,
             event.position,
             event.modifiers,
@@ -156,11 +174,10 @@ impl TerminalView {
         if !self.middle_click_paste {
             return;
         }
-        if let Some(clipboard) = cx.read_from_clipboard() {
-            if let Some(text) = clipboard.text() {
-                self.paste_text(&text, window, cx);
-            }
-        }
+        // 中键粘贴也必须先识别剪贴板图片。直接读取 `clipboard.text()` 会在
+        // 剪贴板同时包含图片和文件路径文本时，把本地临时路径当普通文本粘贴到
+        // 远端，而不是走图片上传流程。
+        self.paste(&Paste, window, cx);
     }
 
     pub(super) fn handle_right_mouse_down(

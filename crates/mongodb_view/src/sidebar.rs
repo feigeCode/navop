@@ -62,12 +62,24 @@ impl MongoSidebar {
 
         let mut subs = Vec::new();
 
+        // 面板除了「关闭」还会发 TurnStarted / TurnFinished / 子代理详情等事件，那些由
+        // 工作台外壳处理。这里以前对任何事件都收起侧栏，用户一发消息（TurnStarted）AI
+        // 面板就自己消失了。
         subs.push(cx.subscribe(
             &ai_chat_panel,
-            |this, _, _event: &DefaultAgentChatPanelEvent, cx| {
-                this.active_panel = None;
-                cx.emit(MongoSidebarEvent::PanelChanged);
-                cx.notify();
+            |this, _, event: &DefaultAgentChatPanelEvent, cx| match event {
+                DefaultAgentChatPanelEvent::Close => {
+                    this.set_active_panel(None, cx);
+                }
+                // MongoDB 侧栏固定在页签内，没有「移动到另一侧」的去处。
+                DefaultAgentChatPanelEvent::MoveTo(_)
+                | DefaultAgentChatPanelEvent::TurnStarted { .. }
+                | DefaultAgentChatPanelEvent::TurnFinished { .. }
+                | DefaultAgentChatPanelEvent::RestoreTurn { .. }
+                | DefaultAgentChatPanelEvent::OpenFileInReview { .. }
+                | DefaultAgentChatPanelEvent::OpenTurnReview { .. }
+                | DefaultAgentChatPanelEvent::SubagentDetailRequested { .. }
+                | DefaultAgentChatPanelEvent::SubagentDetailUpdated { .. } => {}
             },
         ));
 
@@ -93,10 +105,17 @@ impl MongoSidebar {
 
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         let became_active = active && !self.is_active;
+        let became_inactive = !active && self.is_active;
         self.is_active = active;
         if became_active && self.active_panel == Some(SidebarPanel::AiChat) {
             self.ai_chat_panel.update(cx, |panel, cx| {
                 panel.on_sidebar_shown(cx);
+            });
+        }
+        // 整个侧栏隐藏时 AI 面板也不可见了，释放它持有的 ACP 连接。
+        if became_inactive && self.active_panel == Some(SidebarPanel::AiChat) {
+            self.ai_chat_panel.update(cx, |panel, cx| {
+                panel.deactivate(cx);
             });
         }
         cx.notify();
@@ -104,7 +123,14 @@ impl MongoSidebar {
 
     pub fn set_active_panel(&mut self, panel: Option<SidebarPanel>, cx: &mut Context<Self>) {
         if self.active_panel != panel {
+            let was_ai_chat = self.active_panel == Some(SidebarPanel::AiChat);
             self.active_panel = panel;
+            // 离开 AI 面板时释放内层视图，连带关闭它持有的 ACP 连接与 agent 进程。
+            if was_ai_chat && panel != Some(SidebarPanel::AiChat) {
+                self.ai_chat_panel.update(cx, |panel, cx| {
+                    panel.deactivate(cx);
+                });
+            }
             if self.is_active && panel == Some(SidebarPanel::AiChat) {
                 self.ai_chat_panel.update(cx, |panel, cx| {
                     panel.on_sidebar_shown(cx);
@@ -132,6 +158,11 @@ impl MongoSidebar {
             self.active_panel = Some(SidebarPanel::AiChat);
         }
 
+        // 面板可能刚被关闭过（视图已释放），先让它进入展示态：视图为 None
+        // 时会触发重建，消息暂存到 pending_message 后再送达。
+        self.ai_chat_panel.update(cx, |panel, cx| {
+            panel.on_sidebar_shown(cx);
+        });
         self.ai_chat_panel.update(cx, |panel, cx| {
             panel.send_external_message(message, cx);
         });

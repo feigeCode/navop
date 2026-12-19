@@ -333,9 +333,21 @@ fn slice_output(
     limit: usize,
 ) -> OutputSlice {
     let stream_end = base_offset.saturating_add(buffer.len());
-    let start_offset = requested_offset.clamp(base_offset, stream_end);
+    let mut start_offset = requested_offset.clamp(base_offset, stream_end);
+    // 偏移不能落在 UTF-8 多字节字符中间：否则 `from_utf8_lossy` 会把半个
+    // 汉字变成 U+FFFD。起点向后挪到字符边界，终点同样退回到边界（下一轮
+    // 从边界重新读，不丢字节）。
+    while start_offset > base_offset && start_offset < stream_end {
+        if !is_utf8_continuation(buffer[start_offset - base_offset]) {
+            break;
+        }
+        start_offset = start_offset.saturating_add(1);
+    }
     let start = start_offset.saturating_sub(base_offset);
-    let end = start.saturating_add(limit).min(buffer.len());
+    let mut end = start.saturating_add(limit).min(buffer.len());
+    while end > start && buffer.get(end).is_some_and(|byte| is_utf8_continuation(*byte)) {
+        end -= 1;
+    }
     let missed_evicted_output = requested_offset < base_offset;
     let has_more_buffered_output = end < buffer.len();
     OutputSlice {
@@ -344,6 +356,11 @@ fn slice_output(
         next_offset: base_offset.saturating_add(end),
         truncated: missed_evicted_output || has_more_buffered_output,
     }
+}
+
+/// `0b10xx_xxxx`：UTF-8 多字节字符的后续字节。
+fn is_utf8_continuation(byte: u8) -> bool {
+    byte & 0b1100_0000 == 0b1000_0000
 }
 
 /// 进程级 background 命令注册表。由启动命令的执行桥写入，由 MCP 工具读取/取消。
@@ -856,5 +873,53 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn output_window_never_splits_utf8_characters() {
+        let store = RemoteCommandStore::default();
+        let (id, entry) = store.register_observed("ssh-1", "cat");
+        entry.push_stdout("你好世界".as_bytes());
+
+        let first = store
+            .output(&RemoteCommandOutputRequest {
+                command_id: id.clone(),
+                stdout_offset: 0,
+                stderr_offset: 0,
+                limit_bytes: Some(7),
+            })
+            .expect("first window");
+        assert_eq!("你好", first.stdout, "不能在汉字中间截断");
+        assert_eq!(6, first.next_stdout_offset);
+        assert!(first.truncated);
+
+        let second = store
+            .output(&RemoteCommandOutputRequest {
+                command_id: id,
+                stdout_offset: first.next_stdout_offset,
+                stderr_offset: 0,
+                limit_bytes: None,
+            })
+            .expect("second window");
+        assert_eq!("世界", second.stdout, "从字符边界续读不丢字节");
+        assert!(!second.truncated);
+    }
+
+    #[test]
+    fn requested_offset_inside_a_character_moves_to_the_next_boundary() {
+        let store = RemoteCommandStore::default();
+        let (id, entry) = store.register_observed("ssh-1", "cat");
+        entry.push_stdout("你好".as_bytes());
+
+        let result = store
+            .output(&RemoteCommandOutputRequest {
+                command_id: id,
+                stdout_offset: 1,
+                stderr_offset: 0,
+                limit_bytes: None,
+            })
+            .expect("window");
+        assert_eq!("好", result.stdout);
+        assert_eq!(3, result.stdout_start_offset);
     }
 }

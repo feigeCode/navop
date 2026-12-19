@@ -18,8 +18,16 @@ use one_assets::IconName;
 use rust_i18n::t;
 use std::path::{Path, PathBuf};
 
+/// 左栏表头与右侧 Markdown 工具栏共用这一个高度。
+///
+/// 两侧面板的分隔线要落在同一像素上，就不能让一边靠内边距凑、另一边写死
+/// `h_9()`：字体行高稍有变化，两条线就会错开。
+pub(crate) const NOTES_PANEL_HEADER_HEIGHT: gpui::Pixels = px(36.0);
+
 const NOTES_SIDEBAR_EXPANDED_WIDTH: gpui::Pixels = px(248.0);
 const NOTES_SIDEBAR_COLLAPSED_WIDTH: gpui::Pixels = px(28.0);
+const NOTES_EXTERNAL_SIDEBAR_MIN_WIDTH: gpui::Pixels = px(220.0);
+const NOTES_EXTERNAL_SIDEBAR_MAX_WIDTH: gpui::Pixels = px(360.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarContextTarget {
@@ -31,6 +39,7 @@ enum SidebarContextTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarMenuAction {
     NewMarkdown,
+    NewText,
     NewFolder,
     RevealInFileManager,
     Refresh,
@@ -43,12 +52,14 @@ fn sidebar_menu_actions(target: SidebarContextTarget) -> Vec<SidebarMenuAction> 
     match target {
         SidebarContextTarget::Background => vec![
             SidebarMenuAction::NewMarkdown,
+            SidebarMenuAction::NewText,
             SidebarMenuAction::NewFolder,
             SidebarMenuAction::RevealInFileManager,
             SidebarMenuAction::Refresh,
         ],
         SidebarContextTarget::Directory => vec![
             SidebarMenuAction::NewMarkdown,
+            SidebarMenuAction::NewText,
             SidebarMenuAction::NewFolder,
             SidebarMenuAction::RevealInFileManager,
             SidebarMenuAction::Rename,
@@ -56,6 +67,7 @@ fn sidebar_menu_actions(target: SidebarContextTarget) -> Vec<SidebarMenuAction> 
         ],
         SidebarContextTarget::MarkdownDocument => vec![
             SidebarMenuAction::NewMarkdown,
+            SidebarMenuAction::NewText,
             SidebarMenuAction::NewFolder,
             SidebarMenuAction::RevealInFileManager,
             SidebarMenuAction::Export,
@@ -67,7 +79,7 @@ fn sidebar_menu_actions(target: SidebarContextTarget) -> Vec<SidebarMenuAction> 
 
 impl NotesView {
     fn render_ready(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        if self.standalone_markdown {
+        if self.standalone_markdown || self.external_sidebar || self.sidebar_collapsed {
             return self.render_editor(cx);
         }
         v_flex()
@@ -91,6 +103,36 @@ impl NotesView {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let collapsed = self.sidebar_collapsed;
+        let width = if collapsed {
+            NOTES_SIDEBAR_COLLAPSED_WIDTH
+        } else {
+            NOTES_SIDEBAR_EXPANDED_WIDTH
+        };
+        self.render_sidebar_with_width(width, collapsed, cx)
+    }
+
+    /// 在同一 NotesView 上为应用外壳渲染目录，避免复制文档与选中状态。
+    pub fn render_external_sidebar(
+        &mut self,
+        width: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        self.render_sidebar_with_width(
+            width.clamp(
+                NOTES_EXTERNAL_SIDEBAR_MIN_WIDTH,
+                NOTES_EXTERNAL_SIDEBAR_MAX_WIDTH,
+            ),
+            false,
+            cx,
+        )
+    }
+
+    fn render_sidebar_with_width(
+        &self,
+        width: gpui::Pixels,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let view = cx.entity();
         let rows = self
             .rows
@@ -99,12 +141,10 @@ impl NotesView {
             .collect::<Vec<_>>();
         let rows_are_empty = rows.is_empty();
         v_flex()
+            .debug_selector(|| "notes-sidebar".to_owned())
             .relative()
-            .w(if collapsed {
-                NOTES_SIDEBAR_COLLAPSED_WIDTH
-            } else {
-                NOTES_SIDEBAR_EXPANDED_WIDTH
-            })
+            .bg(cx.theme().sidebar)
+            .w(width)
             .flex_shrink_0()
             .h_full()
             .min_h_0()
@@ -193,52 +233,6 @@ impl NotesView {
                         ),
                 )
             })
-            .child(
-                div()
-                    .absolute()
-                    .right_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(24.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .occlude()
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|view, _, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                            view.sidebar_collapsed = !view.sidebar_collapsed;
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .id("notes-sidebar-toggle")
-                            .w(px(18.0))
-                            .h(px(52.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(9.0))
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().background)
-                            .shadow_sm()
-                            .hover(|this| this.bg(cx.theme().muted))
-                            .child(
-                                Icon::new(if collapsed {
-                                    IconName::ChevronRight
-                                } else {
-                                    IconName::ChevronLeft
-                                })
-                                .with_size(Size::Small)
-                                .text_color(cx.theme().muted_foreground),
-                            ),
-                    ),
-            )
             .into_any_element()
     }
 
@@ -266,7 +260,8 @@ impl NotesView {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             .w_full()
-            .p_2()
+            .h(NOTES_PANEL_HEADER_HEIGHT)
+            .px_2()
             .gap_1()
             .border_b_1()
             .border_color(cx.theme().border)
@@ -293,6 +288,16 @@ impl NotesView {
                             window,
                             cx,
                         )
+                    })),
+            )
+            .child(
+                Button::new("new_note_text")
+                    .icon(IconName::File)
+                    .ghost()
+                    .xsmall()
+                    .tooltip(t!("Notes.new_text_document").to_string())
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.start_create(CreateKind::Document(DocumentFormat::Text), window, cx)
                     })),
             )
             .child(
@@ -330,6 +335,7 @@ impl NotesView {
             (NodeKind::Document, _, Some(DocumentFormat::Markdown)) => {
                 IconName::MarkdownColor.color()
             }
+            (NodeKind::Document, _, Some(DocumentFormat::Text)) => Icon::new(IconName::File),
             (NodeKind::Document, _, None) => Icon::new(IconName::File),
         };
         let disclosure = if kind == NodeKind::Directory {
@@ -350,13 +356,13 @@ impl NotesView {
                 "notes-row-{}",
                 row.relative_path.display()
             )))
-            .h(px(28.0))
+            .h(one_ui::theme_geometry().tree.row_height)
             .w_full()
             .relative()
             .pl(indent)
             .pr_2()
             .gap_1()
-            .cursor_pointer()
+            .cursor_default()
             .text_sm()
             .text_color(cx.theme().sidebar_foreground)
             .when(selected, |this| {
@@ -455,6 +461,21 @@ fn build_sidebar_context_menu(
                             view.start_create_in(
                                 directory.clone(),
                                 CreateKind::Document(DocumentFormat::Markdown),
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+            }
+            SidebarMenuAction::NewText => {
+                let directory = directory.clone();
+                menu.item(
+                    PopupMenuItem::new(t!("Notes.new_text_document").to_string())
+                        .icon(IconName::File)
+                        .on_click(window.listener_for(&view, move |view, _, window, cx| {
+                            view.start_create_in(
+                                directory.clone(),
+                                CreateKind::Document(DocumentFormat::Text),
                                 window,
                                 cx,
                             );
@@ -569,6 +590,44 @@ mod tests {
     use super::{SidebarContextTarget, SidebarMenuAction, sidebar_menu_actions};
 
     #[test]
+    fn both_panels_share_one_header_height() {
+        let sidebar_source = include_str!("notes_render.rs");
+        let editor_source = include_str!("markdown_render.rs");
+        let sidebar = sidebar_source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("sidebar body before its tests");
+
+        let toolbar_start = sidebar.find("fn render_toolbar").expect("sidebar toolbar");
+        let toolbar_end = sidebar[toolbar_start..]
+            .find("fn render_row")
+            .map(|offset| toolbar_start + offset)
+            .expect("row renderer after the toolbar");
+        let toolbar = &sidebar[toolbar_start..toolbar_end];
+
+        assert!(
+            sidebar.contains("pub(crate) const NOTES_PANEL_HEADER_HEIGHT"),
+            "表头高度要有一个共享常量，否则两侧各写各的又会漂"
+        );
+        assert!(
+            toolbar.contains(".h(NOTES_PANEL_HEADER_HEIGHT)"),
+            "左栏表头必须钉在共享高度上"
+        );
+        assert!(
+            !toolbar.contains(".p_2()"),
+            "表头高度由内边距凑出来时会和右侧固定的工具栏高度对不齐"
+        );
+        assert!(
+            editor_source.contains(".h(crate::notes_render::NOTES_PANEL_HEADER_HEIGHT)"),
+            "右侧 Markdown 工具栏也要用同一个高度常量"
+        );
+        assert!(
+            !editor_source.contains(".h_9()"),
+            "工具栏高度不能再写死 h_9()，它和左侧表头不是同一个来源"
+        );
+    }
+
+    #[test]
     fn notes_content_is_bounded_by_the_active_tab_width() {
         let source = include_str!("notes_render.rs");
 
@@ -613,11 +672,113 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_collapse_follows_the_shell_toggle() {
+        let view = include_str!("notes_view.rs");
+        let setter_start = view
+            .find(
+                "pub fn set_sidebar_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>)",
+            )
+            .expect("笔记目录折叠位 setter");
+        let setter_end = view[setter_start..]
+            .find("\n    }\n")
+            .map(|offset| setter_start + offset)
+            .expect("setter end");
+        let setter = &view[setter_start..setter_end];
+
+        assert!(setter.contains("if self.sidebar_collapsed != collapsed"));
+        assert!(setter.contains("self.sidebar_collapsed = collapsed;"));
+        assert!(
+            setter.contains("cx.notify()"),
+            "折叠位变化必须通知重绘，否则顶部开关点了页面没反应"
+        );
+        for forbidden in ["self.sessions.remove", "self.rows.clear", "Self::base"] {
+            assert!(
+                !setter.contains(forbidden),
+                "收起目录只是不画它，不能销毁目录树或选中项"
+            );
+        }
+
+        let source = include_str!("notes_render.rs");
+        assert!(
+            source.contains(".debug_selector(|| \"notes-sidebar\".to_owned())"),
+            "目录面板需要稳定的调试选择器，测试才能判断它在不在"
+        );
+        let ready = source
+            .split("fn render_ready")
+            .nth(1)
+            .and_then(|rest| rest.split("fn render_sidebar").next())
+            .expect("ready renderer");
+        assert!(ready.contains("self.sidebar_collapsed"), "收起后只留编辑区");
+    }
+
+    #[test]
+    fn external_sidebar_owner_api_only_switches_the_host() {
+        let source = include_str!("notes_view.rs");
+
+        assert!(
+            source.contains("pub external_sidebar: bool"),
+            "the shell must be able to inspect the sidebar owner"
+        );
+        assert!(
+            source.contains("external_sidebar: false,"),
+            "NotesView must keep its original internal sidebar by default"
+        );
+
+        let setter_start = source
+            .find("pub fn set_external_sidebar(&mut self, external: bool)")
+            .expect("external sidebar setter");
+        let setter_end = source[setter_start..]
+            .find("\n    }")
+            .map(|offset| setter_start + offset)
+            .expect("external sidebar setter end");
+        let setter = &source[setter_start..setter_end];
+        assert!(setter.contains("self.external_sidebar = external;"));
+        for forbidden in [
+            "markdown_sessions",
+            "selected_sidebar_path",
+            "sidebar_collapsed",
+            "Self::base",
+        ] {
+            assert!(
+                !setter.contains(forbidden),
+                "switching sidebar hosts must not reset or rebuild `{forbidden}`"
+            );
+        }
+    }
+
+    #[test]
+    fn external_sidebar_guard_prevents_duplicate_trees_and_supports_collapse() {
+        let source = include_str!("notes_render.rs");
+        let ready_start = source.find("fn render_ready").expect("ready renderer");
+        let ready_end = source[ready_start..]
+            .find("fn render_sidebar")
+            .map(|offset| ready_start + offset)
+            .expect("sidebar renderer");
+        let ready = &source[ready_start..ready_end];
+        assert!(
+            ready.contains("self.standalone_markdown || self.external_sidebar"),
+            "an externally owned sidebar must leave only the editor in NotesView"
+        );
+        assert!(source.contains("pub fn render_external_sidebar("));
+        assert!(source.contains("width: gpui::Pixels"));
+        assert!(source.contains("cx: &mut Context<Self>"));
+        assert!(source.contains("width.clamp("));
+        assert!(source.contains("px(220.0)"));
+        assert!(source.contains("px(360.0)"));
+        let implementation = source.split("#[cfg(test)]").next().unwrap();
+        assert!(!implementation.contains("notes-sidebar-toggle-boundary"));
+        assert!(!implementation.contains("notes-sidebar-toggle"));
+        assert!(!implementation.contains("view.external_sidebar = false;"));
+        assert!(!implementation.contains("view.sidebar_collapsed = true;"));
+    }
+
+    #[test]
     fn background_menu_exposes_create_file_manager_and_refresh_actions() {
         assert_eq!(
             sidebar_menu_actions(SidebarContextTarget::Background),
             vec![
                 SidebarMenuAction::NewMarkdown,
+                SidebarMenuAction::NewText,
                 SidebarMenuAction::NewFolder,
                 SidebarMenuAction::RevealInFileManager,
                 SidebarMenuAction::Refresh,
@@ -631,6 +792,7 @@ mod tests {
             sidebar_menu_actions(SidebarContextTarget::Directory),
             vec![
                 SidebarMenuAction::NewMarkdown,
+                SidebarMenuAction::NewText,
                 SidebarMenuAction::NewFolder,
                 SidebarMenuAction::RevealInFileManager,
                 SidebarMenuAction::Rename,
@@ -645,6 +807,7 @@ mod tests {
             sidebar_menu_actions(SidebarContextTarget::MarkdownDocument),
             vec![
                 SidebarMenuAction::NewMarkdown,
+                SidebarMenuAction::NewText,
                 SidebarMenuAction::NewFolder,
                 SidebarMenuAction::RevealInFileManager,
                 SidebarMenuAction::Export,

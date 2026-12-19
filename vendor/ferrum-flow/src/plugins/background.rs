@@ -17,6 +17,7 @@ struct BitmapKey {
     height: u32,
     bg_color: u32,
     dot_color: u32,
+    bg_alpha: u8,
 }
 
 fn generate_fullscreen_bitmap(
@@ -27,6 +28,7 @@ fn generate_fullscreen_bitmap(
     start_y: f32,
     bg_color: u32,
     dot_color: u32,
+    bg_alpha: u8,
 ) -> Option<Arc<RenderImage>> {
     let w = width as usize;
     let h = height as usize;
@@ -35,7 +37,7 @@ fn generate_fullscreen_bitmap(
         ((bg_color >> 16) & 0xFF) as u8,
         ((bg_color >> 8) & 0xFF) as u8,
         (bg_color & 0xFF) as u8,
-        255u8,
+        bg_alpha,
     ];
     let dot = [
         ((dot_color >> 16) & 0xFF) as u8,
@@ -50,7 +52,7 @@ fn generate_fullscreen_bitmap(
         data[p] = bg[0];
         data[p + 1] = bg[1];
         data[p + 2] = bg[2];
-        data[p + 3] = 255;
+        data[p + 3] = bg[3];
     }
 
     let mut x = start_x;
@@ -131,6 +133,7 @@ impl BackgroundPlugin {
             height,
             bg_color: ctx.theme.background,
             dot_color: ctx.theme.background_grid_dot,
+            bg_alpha: ctx.theme.surface_alpha,
         };
 
         if self.bitmap_key == Some(key) {
@@ -146,6 +149,7 @@ impl BackgroundPlugin {
             oy_mod,
             ctx.theme.background,
             ctx.theme.background_grid_dot,
+            ctx.theme.surface_alpha,
         );
     }
 }
@@ -170,7 +174,7 @@ impl Plugin for BackgroundPlugin {
                     .id("background")
                     .absolute()
                     .size_full()
-                    .bg(gpui::rgb(ctx.theme.background))
+                    .bg(ctx.theme.surface_color(ctx.theme.background))
                     .into_any(),
             );
         };
@@ -199,5 +203,20 @@ impl Plugin for BackgroundPlugin {
                 .child(el)
                 .into_any(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_fullscreen_bitmap;
+
+    #[test]
+    fn generated_background_uses_surface_alpha() {
+        let bitmap = generate_fullscreen_bitmap(8, 8, 100.0, 0.0, 0.0, 0x112233, 0x445566, 128)
+            .expect("bitmap");
+        let bytes = bitmap.as_bytes(0).expect("bitmap bytes");
+        let non_grid_pixel_alpha = (5 * 8 + 5) * 4 + 3;
+
+        assert_eq!(128, bytes[non_grid_pixel_alpha]);
     }
 }

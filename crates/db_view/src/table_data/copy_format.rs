@@ -81,6 +81,21 @@ impl TableMetadata {
         }
     }
 
+    /// 把主键列补进选区列索引。
+    ///
+    /// UPDATE/DELETE 的 WHERE 只能由主键列生成，而用户常常只选中某个非主键单元格
+    /// 再执行「复制为 → UPDATE」，此时选区里没有主键，生成结果是空字符串。
+    /// 这里在保持选区列顺序的前提下追加缺失的主键列（SET 仍只包含选区列）。
+    pub fn indices_with_primary_keys(&self, indices: &[usize]) -> Vec<usize> {
+        let mut extended = indices.to_vec();
+        for index in &self.primary_key_indices {
+            if !extended.contains(index) {
+                extended.push(*index);
+            }
+        }
+        extended
+    }
+
     pub fn for_columns(&self, columns: &[SharedString]) -> Self {
         let mut used = vec![false; self.column_names.len()];
         let indices = columns
@@ -230,6 +245,30 @@ impl CopyFormatter {
             CopyFormat::Markdown => Self::format_markdown(context),
             _ => copy_sql_format::format(format, context),
         }
+    }
+
+    /// 格式化一条记录为 JSON 对象，供记录阅读视图使用。
+    ///
+    /// 与批量 JSON 复制保持同一套标量判断：严格数字和布尔值保留类型，
+    /// 其余文本保持字符串，二进制值使用 `base64:` 表示。
+    pub fn record_json_value(
+        context: CopyFormatContext<'_>,
+        row_index: usize,
+    ) -> Option<serde_json::Value> {
+        let row = context.data.get(row_index)?;
+        let mut object = serde_json::Map::with_capacity(row.len());
+        for column_index in 0..row.len() {
+            let name = context
+                .columns
+                .get(column_index)
+                .map_or("_", SharedString::as_ref);
+            let value = Self::to_json_value(context.cell(row_index, column_index));
+            object.insert(
+                name.to_string(),
+                serde_json::from_str(&value).expect("record JSON value is valid JSON"),
+            );
+        }
+        Some(serde_json::Value::Object(object))
     }
 
     fn format_tsv(context: CopyFormatContext<'_>) -> String {

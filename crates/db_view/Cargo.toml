@@ -18,6 +18,7 @@ serde_yaml.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 chrono.workspace = true
+jiff = "1"
 tracing.workspace = true
 futures.workspace = true
 smol.workspace = true

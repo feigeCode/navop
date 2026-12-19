@@ -842,6 +842,10 @@ impl DbConnection for MssqlDbConnection {
                 debug!("[MSSQL] No statements to execute");
                 return Ok(results);
             }
+            if options.is_cancelled() {
+                results.push(options.cancelled_result(non_empty_statements[0]));
+                return Ok(results);
+            }
 
             let batch_sql = format!(
                 "SET XACT_ABORT ON;\nBEGIN TRANSACTION;\n{}\nCOMMIT;",
@@ -886,6 +890,10 @@ impl DbConnection for MssqlDbConnection {
                 if sql.is_empty() {
                     continue;
                 }
+                if options.is_cancelled() {
+                    results.push(options.cancelled_result(sql));
+                    break;
+                }
 
                 debug!(
                     "[MSSQL] Executing statement {}/{}",
@@ -925,10 +933,9 @@ impl DbConnection for MssqlDbConnection {
         let client = guard.as_mut().ok_or(DbError::NotConnected)?;
         debug!("[MSSQL] Lock acquired");
 
-        debug!(
-            "[MSSQL] Executing query: {}",
-            &query[..query.len().min(100)]
-        );
+        // 按字节硬切会在预算落进汉字内部时让 `&str` panic，日志预览同样要夹边界。
+        let preview = &query[..query.floor_char_boundary(100.min(query.len()))];
+        debug!("[MSSQL] Executing query: {preview}");
         Self::execute_single(client, query).await
     }
 

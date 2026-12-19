@@ -41,6 +41,58 @@ impl TerminalView {
         );
     }
 
+    /// 本地终端没有可上传的远端，改为把剪贴板图片落到临时目录并粘贴本地路径，
+    /// 这样 `nvim`、`xdg-open` 这类本地命令能直接拿到文件（#529）。
+    pub(super) fn paste_clipboard_image_to_local_cli(
+        &mut self,
+        image: Image,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if image.bytes.is_empty() {
+            window.push_notification(
+                Notification::error(t!("TerminalView.clipboard_image_empty").to_string())
+                    .autohide(true),
+                cx,
+            );
+            return;
+        }
+
+        // macOS 剪贴板图片常是 TIFF，本地编辑器未必认识；统一转成 PNG 再落盘。
+        let image = remote_image_preview::normalize_clipboard_image(image);
+        let directory = std::env::temp_dir().join(LOCAL_PASTE_IMAGE_DIR);
+        let path = local_clipboard_image_path(&directory, image.format, current_timestamp_millis());
+        let write_result =
+            std::fs::create_dir_all(&directory).and_then(|_| std::fs::write(&path, &image.bytes));
+
+        match write_result {
+            Ok(()) => {
+                let path = path.to_string_lossy().to_string();
+                self.paste_text(&path, window, cx);
+                window.push_notification(
+                    Notification::info(
+                        t!("TerminalView.clipboard_image_saved_locally", path = path).to_string(),
+                    )
+                    .autohide(true),
+                    cx,
+                );
+            }
+            Err(error) => {
+                window.push_notification(
+                    Notification::error(
+                        t!(
+                            "TerminalView.clipboard_image_save_local_failed",
+                            error = error.to_string()
+                        )
+                        .to_string(),
+                    )
+                    .autohide(true),
+                    cx,
+                );
+            }
+        }
+    }
+
     pub(super) fn spawn_clipboard_image_upload(
         &mut self,
         ssh_config: ssh::SshConnectConfig,
@@ -51,12 +103,14 @@ impl TerminalView {
         if !self.is_live_ssh_terminal(cx) {
             return;
         }
-        let remote_path = remote_clipboard_image_path(image.format, current_timestamp_millis());
-        let bytes = image.bytes;
         let window_handle = window.window_handle();
         let task = Tokio::spawn(cx, async move {
+            // macOS 剪贴板图片是 TIFF，远端 CLI 通常读不了；先统一转成 PNG
+            // 再决定远端文件名，保证扩展名与实际字节一致。
+            let image = remote_image_preview::normalize_clipboard_image(image);
+            let remote_path = remote_clipboard_image_path(image.format, current_timestamp_millis());
             let mut client = RusshSftpClient::connect(ssh_config).await?;
-            client.write_file(&remote_path, &bytes).await?;
+            client.write_file(&remote_path, &image.bytes).await?;
             Ok::<_, anyhow::Error>(remote_path)
         });
 

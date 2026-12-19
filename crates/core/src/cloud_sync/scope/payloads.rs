@@ -196,12 +196,45 @@ pub struct LlmProviderPlainData {
     pub api_key: Option<String>,
     pub api_base: Option<String>,
     pub api_version: Option<String>,
+    #[serde(default)]
+    pub extra_headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub proxy: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub api_mode: Option<String>,
     pub model: String,
     pub models: Vec<String>,
     pub max_tokens: Option<i32>,
     pub temperature_milli: Option<i64>,
     pub enabled: bool,
     pub is_default: bool,
+}
+
+impl From<&crate::llm::types::ProviderConfig> for LlmProviderPlainData {
+    fn from(provider: &crate::llm::types::ProviderConfig) -> Self {
+        Self {
+            format_version: PAYLOAD_FORMAT_VERSION,
+            name: provider.name.clone(),
+            provider_type: provider.provider_type.as_str().to_string(),
+            api_key: provider.api_key.clone(),
+            api_base: provider.api_base.clone(),
+            api_version: provider.api_version.clone(),
+            extra_headers: provider.extra_headers.clone(),
+            proxy: provider.proxy.clone(),
+            reasoning_effort: provider
+                .reasoning_effort
+                .map(|effort| effort.as_str().to_string()),
+            api_mode: Some(provider.api_mode.as_str().to_string()),
+            model: provider.model.clone(),
+            models: provider.models.clone(),
+            max_tokens: provider.max_tokens,
+            temperature_milli: provider.temperature.map(|v| (v * 1000.0).round() as i64),
+            enabled: provider.enabled,
+            is_default: provider.is_default,
+        }
+    }
 }
 
 impl LlmProviderPlainData {
@@ -267,6 +300,10 @@ mod tests {
             api_key: None,
             api_base: None,
             api_version: None,
+            extra_headers: Vec::new(),
+            proxy: None,
+            reasoning_effort: None,
+            api_mode: None,
             model: String::new(),
             models: Vec::new(),
             max_tokens: None,
@@ -282,6 +319,51 @@ mod tests {
             ..builtin.clone()
         };
         assert!(!custom.is_builtin());
+    }
+
+    #[test]
+    fn llm_provider_payload_preserves_advanced_config() {
+        use crate::llm::types::{ApiMode, ProviderConfig, ReasoningEffort};
+
+        let provider = ProviderConfig {
+            name: "gateway".to_string(),
+            provider_type: crate::llm::types::ProviderType::OpenAICompatible,
+            extra_headers: vec![("x-api-token".to_string(), "secret".to_string())],
+            proxy: Some("http://127.0.0.1:7890".to_string()),
+            reasoning_effort: Some(ReasoningEffort::High),
+            api_mode: ApiMode::Responses,
+            ..ProviderConfig::default()
+        };
+
+        let plain = LlmProviderPlainData::from(&provider);
+        assert_eq!(provider.extra_headers, plain.extra_headers);
+        assert_eq!(provider.proxy, plain.proxy);
+        assert_eq!(Some("high".to_string()), plain.reasoning_effort);
+        assert_eq!(Some("responses".to_string()), plain.api_mode);
+    }
+
+    #[test]
+    fn legacy_llm_provider_payload_defaults_advanced_config() {
+        let value = serde_json::json!({
+            "format_version": PAYLOAD_FORMAT_VERSION,
+            "name": "legacy",
+            "provider_type": "openai",
+            "api_key": null,
+            "api_base": null,
+            "api_version": null,
+            "model": "gpt-4o-mini",
+            "models": ["gpt-4o-mini"],
+            "max_tokens": null,
+            "temperature_milli": null,
+            "enabled": true,
+            "is_default": false
+        });
+
+        let plain: LlmProviderPlainData = serde_json::from_value(value).expect("legacy payload");
+        assert!(plain.extra_headers.is_empty());
+        assert_eq!(None, plain.proxy);
+        assert_eq!(None, plain.reasoning_effort);
+        assert_eq!(None, plain.api_mode);
     }
 
     #[test]

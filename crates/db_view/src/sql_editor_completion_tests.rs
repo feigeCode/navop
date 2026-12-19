@@ -2253,6 +2253,23 @@ mod statement_scope_provider_tests {
             .with_table_columns("logs", [("id", ""), ("message", "")])
     }
 
+    fn subquery_fixture() -> SqlSchema {
+        SqlSchema::default()
+            .with_tables([("fee_payment_list", ""), ("fee_payment", "")])
+            .with_table_columns(
+                "fee_payment_list",
+                [("tenant_id", "BIGINT"), ("payment_id", "BIGINT")],
+            )
+            .with_table_columns(
+                "fee_payment",
+                [
+                    ("id", "BIGINT"),
+                    ("tenant_id", "BIGINT"),
+                    ("bill_id", "BIGINT"),
+                ],
+            )
+    }
+
     async fn completion_labels(
         tasks: Vec<Task<anyhow::Result<CompletionResponse>>>,
     ) -> anyhow::Result<Vec<Vec<String>>> {
@@ -2347,6 +2364,71 @@ mod statement_scope_provider_tests {
         assert!(
             !stale_alias.iter().any(|label| label == "message"),
             "上一条语句的别名不应在当前语句里解析出字段，实际 {stale_alias:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn subqueries_complete_tables_and_columns(cx: &mut gpui::TestAppContext) {
+        let provider = DefaultSqlCompletionProvider::new(subquery_fixture());
+
+        let handle = cx.update(|cx| {
+            cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                cx.set_global(Theme::default());
+                let input = cx.new(|cx| InputState::new(window, cx));
+                cx.new(|_| Root(input))
+            })
+            .unwrap()
+        });
+
+        let labels = handle
+            .update(cx, |root, window, cx| {
+                let input = root.0.clone();
+                let mut run = |sql: &str| {
+                    let rope = Rope::from_str(sql);
+                    let end = rope.len();
+                    input.update(cx, |_state, cx| {
+                        let trigger = CompletionContext {
+                            trigger_kind: CompletionTriggerKind::INVOKED,
+                            trigger_character: None,
+                        };
+                        provider.completions(&rope, end, trigger, window, cx)
+                    })
+                };
+                let in_table = run("SELECT * FROM fee_payment_list WHERE payment_id IN \
+                     (SELECT id FROM fee");
+                let in_column = run("SELECT * FROM fee_payment_list WHERE payment_id IN \
+                     (SELECT id FROM fee_payment WHERE tenant");
+                let exists_table = run("SELECT * FROM fee_payment_list pl WHERE EXISTS \
+                     (SELECT 1 FROM fee");
+                let exists_column = run("SELECT * FROM fee_payment_list pl WHERE EXISTS \
+                     (SELECT 1 FROM fee_payment p WHERE p.tenant_id = '219194' AND ");
+                let tasks = vec![in_table, in_column, exists_table, exists_column];
+                cx.spawn(async move |_, _| completion_labels(tasks).await)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let [in_table, in_column, exists_table, exists_column] =
+            <[Vec<String>; 4]>::try_from(labels).expect("应返回 4 组候选");
+
+        assert!(
+            in_table.iter().any(|label| label == "fee_payment"),
+            "IN 子查询的 FROM 应提示表名，实际 {in_table:?}"
+        );
+        assert!(
+            in_column.iter().any(|label| label.ends_with("tenant_id")),
+            "IN 子查询的 WHERE 应提示字段，实际 {in_column:?}"
+        );
+        assert!(
+            exists_table.iter().any(|label| label == "fee_payment"),
+            "EXISTS 子查询的 FROM 应提示表名，实际 {exists_table:?}"
+        );
+        assert!(
+            exists_column
+                .iter()
+                .any(|label| label.ends_with("tenant_id") || label.ends_with("bill_id")),
+            "EXISTS 子查询的 AND 后应提示字段，实际 {exists_column:?}"
         );
     }
 }

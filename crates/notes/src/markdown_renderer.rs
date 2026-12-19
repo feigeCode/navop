@@ -41,7 +41,7 @@ fn extension_request(
         source: request.source,
         theme: extension_runtime::DocumentRenderTheme {
             dark: request.background.l < 0.5,
-            background: color_u32(request.background),
+            background: color_u32_with_alpha(request.background),
             foreground: color_u32(request.foreground),
             border: color_u32(request.border),
             muted: color_u32(request.muted),
@@ -68,4 +68,26 @@ fn map_artifact(
 fn color_u32(color: gpui::Hsla) -> u32 {
     let rgb: gpui::Rgba = color.into();
     ((rgb.r * 255.) as u32) << 16 | ((rgb.g * 255.) as u32) << 8 | (rgb.b * 255.) as u32
+}
+
+/// Renderer themes reserve the high byte for surface alpha. Older extensions
+/// mask with `0x00ff_ffff`, so they still receive the same RGB color and simply
+/// keep rendering an opaque background until they opt into the alpha channel.
+fn color_u32_with_alpha(color: gpui::Hsla) -> u32 {
+    let alpha = (color.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (alpha << 24) | color_u32(color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{color_u32, color_u32_with_alpha};
+
+    #[test]
+    fn renderer_background_keeps_surface_alpha_in_the_high_byte() {
+        let color: gpui::Hsla = gpui::rgba(0x11223380).into();
+        let packed = color_u32_with_alpha(color);
+
+        assert_eq!(0x80, packed >> 24);
+        assert_eq!(color_u32(color) & 0x00ff_ffff, packed & 0x00ff_ffff);
+    }
 }

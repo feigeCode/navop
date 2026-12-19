@@ -1,5 +1,5 @@
 [workspace]
-default-members = ["main"]
+default-members = ["apps/navop"]
 members = [
     "crates/ai_chat_view",
     "crates/llm-connector",
@@ -19,6 +19,13 @@ members = [
     "crates/extension-component",
     "crates/extension-wasm",
     "crates/tool_runtime",
+    "crates/domain_api",
+    "crates/mcp_host",
+    "crates/mcp_approval",
+    "crates/app_kit",
+    "crates/data_domain",
+    "crates/shell_domain",
+    "crates/ssh_form",
     "crates/universal-plugins",
     "crates/navop_runtime",
     "crates/er_flow",
@@ -43,7 +50,33 @@ members = [
     "crates/one-assets",
     "tools/gpui-rdp-smoke",
     "tools/windows-rdp-probe",
-    "main", "crates/ssh", "crates/x11_forwarding", "crates/sftp", "crates/ftp", "crates/sftp_transfer", "crates/sftp_view", "crates/one_ui", "crates/redis-runtime", "crates/mongodb-runtime", "crates/redis_view", "crates/license_tool", "crates/mongodb_view", "crates/remote_file_editor", "crates/remote_image_preview", "crates/resource_view", "crates/embedded_terminal"]
+    "crates/navop_app",
+    "apps/navop",
+    "apps/navop-shell",
+    "apps/navop-data",
+    "crates/ssh",
+    "crates/otp",
+    "crates/x11_forwarding",
+    "crates/x11_component",
+    "crates/sftp",
+    "crates/scp",
+    "crates/ftp",
+    "crates/sftp_transfer",
+    "crates/sftp_view",
+    "crates/one_ui",
+    "crates/redis-runtime",
+    "crates/runtime_core",
+    "crates/runtime_database",
+    "crates/runtime_redis",
+    "crates/runtime_sftp",
+    "crates/mongodb-runtime",
+    "crates/redis_view",
+    "crates/license_tool",
+    "crates/mongodb_view",
+    "crates/remote_file_editor",
+    "crates/remote_image_preview",
+    "crates/embedded_terminal",
+]
 resolver = "2"
 
 [workspace.package]
@@ -57,15 +90,26 @@ edition = "2024"
 # (`gpui_component`, `gpui_base`, `gpui_shell`, ...).
 # navop 强制 gpui-fast：所有 gpui-kit 系 crate 统一带 features = ["gpui-fast"]，
 # 经 feature 统一把整套 UI 栈切到 GPUI Fast 后端（外部 crate 名 gpui-fast-*）。
-gpui-component = { git = "https://github.com/feigeCode/gpui-kit", rev = "c43fe63395ce135cbc1a087e1d303318e0bcbfd7", features = ["gpui-fast"] }
-gpui-component-assets = { package = "gpui-kit-assets", git = "https://github.com/feigeCode/gpui-kit", rev = "c43fe63395ce135cbc1a087e1d303318e0bcbfd7", features = ["gpui-fast"] }
-gpui-base = { git = "https://github.com/feigeCode/gpui-kit", rev = "c43fe63395ce135cbc1a087e1d303318e0bcbfd7", features = ["gpui-fast"] }
-gpui-shell = { git = "https://github.com/feigeCode/gpui-kit", rev = "c43fe63395ce135cbc1a087e1d303318e0bcbfd7", features = ["gpui-fast"] }
-gpui-component-shell = { git = "https://github.com/feigeCode/gpui-kit", rev = "c43fe63395ce135cbc1a087e1d303318e0bcbfd7", features = ["gpui-fast"] }
+gpui-component = { git = "https://github.com/feigeCode/gpui-kit", rev = "6280be264e85150ca0ea98899e9c8aa10ab65a8e", features = ["gpui-fast"] }
+gpui-component-assets = { package = "gpui-kit-assets", git = "https://github.com/feigeCode/gpui-kit", rev = "6280be264e85150ca0ea98899e9c8aa10ab65a8e", features = ["gpui-fast"] }
+gpui-base = { git = "https://github.com/feigeCode/gpui-kit", rev = "6280be264e85150ca0ea98899e9c8aa10ab65a8e", features = ["gpui-fast"] }
 # gpui-webview（原 gpui-wry）强制 GPUI Fast；#3398 后它依赖
-# gpui-pre-util =0.3.8 的版本要求与下面的 fork 快照天然一致（同一 snapshot 0.3.126）。
-gpui-webview = { git = "https://github.com/feigeCode/gpui-kit", rev = "c43fe63395ce135cbc1a087e1d303318e0bcbfd7" }
-gpui-kit = { git = "https://github.com/feigeCode/gpui-kit", rev = "c43fe63395ce135cbc1a087e1d303318e0bcbfd7", features = ["gpui-fast"] }
+# gpui-pre-util 的版本要求与下面的 fork 快照天然一致（同一 snapshot 0.3.126）。
+gpui-webview = { git = "https://github.com/feigeCode/gpui-kit", rev = "6280be264e85150ca0ea98899e9c8aa10ab65a8e" }
+gpui-kit = { git = "https://github.com/feigeCode/gpui-kit", rev = "6280be264e85150ca0ea98899e9c8aa10ab65a8e", features = ["gpui-fast"] }
+
+# nsh GPUI 后端（AppView）：扩展 UI 平面迁往 nsh 宿主形态（方案见
+# docs/extension-resource-plugins/nsh-migration-plan.md）。钉到 fork 的
+# navop/gpui-0.1.14 分支，并通过同一 [patch.crates-io] 块对齐 gpui-fast 0.1.14，
+# 只开 js（QuickJS 引擎），不带 webview/video 等重组件。
+nsh-platform-gpui = { git = "https://github.com/feigeCode/nsh", branch = "navop/gpui-0.1.14", default-features = false, features = ["js"] }
+# 能力声明（Capabilities）解析用；nsh-platform-gpui 不重导出它。
+nsh-core = { git = "https://github.com/feigeCode/nsh", branch = "navop/gpui-0.1.14" }
+# 能力面的 UI set 要连同 `nsh/base` 一起装（`set_ui_sets` 整表替换）。
+nsh-base = { git = "https://github.com/feigeCode/nsh", branch = "navop/gpui-0.1.14", default-features = false }
+# `host.call` 的分发表：`HostChannel` / `HostCall` 只在 nsh-engine 里，
+# nsh-platform-gpui 的 `AppView::host()` 返回它们但不重导出。
+nsh-engine = { git = "https://github.com/feigeCode/nsh", branch = "navop/gpui-0.1.14", default-features = false, features = ["js"] }
 
 gpui = { package = "gpui-fast", version = "0.1" }
 gpui_platform = { package = "gpui-fast-platform", version = "0.1", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
@@ -122,7 +166,7 @@ reqwest_client = { package = "gpui-pre-reqwest-client", version = "0.3.99" }
 agent_runtime = { path = "crates/agent_runtime" }
 ai_chat_view = { path = "crates/ai_chat_view", default-features = false }
 html-preview = { path = "crates/html-preview" }
-agent-client-protocol = "0.14.0"
+agent-client-protocol = "2.2.0"
 public_mcp = { path = "crates/public_mcp" }
 tool_runtime = { path = "crates/tool_runtime" }
 universal-plugins = { path = "crates/universal-plugins" }
@@ -132,12 +176,24 @@ connection-import-protocol = { path = "crates/connection-import-protocol" }
 db_view = { path = "crates/db_view" }
 redis_view = { path = "crates/redis_view" }
 redis-runtime = { path = "crates/redis-runtime" }
+runtime_core = { path = "crates/runtime_core" }
+runtime_database = { path = "crates/runtime_database" }
+runtime_redis = { path = "crates/runtime_redis" }
+runtime_sftp = { path = "crates/runtime_sftp" }
 mongodb-runtime = { path = "crates/mongodb-runtime" }
 one-ui = { path = "crates/one_ui" }
 one-assets = { path = "crates/one-assets" }
 ssh = { path = "crates/ssh" }
 x11_forwarding = { path = "crates/x11_forwarding" }
+x11_component = { path = "crates/x11_component" }
+http_client = { package = "gpui-pre-http-client", version = "0.3.99" }
+ed25519-dalek = "2.2.0"
+fs2 = "0.4.3"
+libloading = "0.8.9"
+libc = "0.2"
+zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
 sftp = { path = "crates/sftp" }
+scp = { path = "crates/scp" }
 ftp = { path = "crates/ftp" }
 sftp_transfer = { path = "crates/sftp_transfer" }
 terminal = { path = "crates/terminal" }
@@ -153,8 +209,15 @@ remote_desktop_view = { path = "crates/remote_desktop_view" }
 windows_rdp_host = { path = "crates/windows_rdp_host" }
 sftp_view = { path = "crates/sftp_view" }
 one-core = { path = "crates/core" }
+domain_api = { path = "crates/domain_api" }
+mcp_host = { path = "crates/mcp_host" }
+mcp_approval = { path = "crates/mcp_approval" }
+app_kit = { path = "crates/app_kit" }
+data_domain = { path = "crates/data_domain" }
+shell_domain = { path = "crates/shell_domain" }
+ssh_form = { path = "crates/ssh_form" }
 mongodb_view = {path = "crates/mongodb_view"}
-navop_runtime = { path = "crates/navop_runtime" }
+navop_runtime = { path = "crates/navop_runtime", default-features = false }
 remote_file_editor = { path = "crates/remote_file_editor" }
 remote_image_preview = { path = "crates/remote_image_preview" }
 notes = { path = "crates/notes" }
@@ -166,8 +229,7 @@ er_flow = { path = "crates/er_flow" }
 extension-protocol = { path = "crates/extension-protocol" }
 extension-host = { path = "crates/extension-host" }
 extension-plugin-adapter = { path = "crates/extension-plugin-adapter" }
- resource_view = { path = "crates/resource_view" }
-embedded_terminal = { path = "crates/embedded_terminal" }
+ embedded_terminal = { path = "crates/embedded_terminal" }
 extension-driver = { path = "crates/extension-driver" }
 extension-runtime = { path = "crates/extension-runtime", default-features = false }
 extension_view = { path = "crates/extension_view" }
@@ -217,6 +279,7 @@ dashmap = "5.5.3"
 moka = { version = "0.12", features = ["sync"] }
 thiserror="2.0.14"
 llm-connector = { path = "crates/llm-connector", features = ["streaming"] }
+otp = { path = "crates/otp" }
 # `use_tls` 会拼出 `rediss://` URL，必须启用 rustls 的异步 TLS 支持（tokio-rustls-comp
 # 隐含 tokio-comp 与 tls-rustls），否则 `Client::open` 直接返回
 # `InvalidClientConfig("can't connect with TLS, the feature is not enabled")`。
@@ -232,8 +295,8 @@ redis_client = { package = "redis", version = "0.27", features = [
 
 # SSH and SFTP
 # dsa feature enables verifying/offering the legacy ssh-dss host-key algorithm.
-russh = { version = "0.63.3", features = ["dsa"] }
-russh-sftp = "3.0.0"
+russh = { version = "0.65.4", features = ["dsa"] }
+russh-sftp = "4.0.0"
 tokio-socks = "0.5"
 async_ftp = "6.0.0"
 
@@ -241,6 +304,7 @@ async_ftp = "6.0.0"
 aes-gcm = "0.10"
 rand = "0.8"
 base64 = "0.22"
+sha1 = "0.10"
 sha2 = "0.10"
 security-framework = "3.7.0"
 subtle = "2.6"
@@ -346,61 +410,69 @@ xml5ever = { opt-level = 3 }
 
 # >>> local gpui patch (generated by script/patch-local-gpui-pre.py) >>>
 #
-# SELF-MAINTAINED: gpui-fast v0.1.8 快照自含全部 leaf crate，并在快照内提供
+# SELF-MAINTAINED: gpui-fast v0.1.14 快照自含全部 leaf crate，并在快照内提供
 # 全套 gpui-pre-* shim（pub use gpui_fast::* 转发）。gpui-pre fork 不再参与
-# 解析；gpui-kit 的 ^0.3.8 与 navop 的 ^0.3.99 均由 0.3.126 shim 满足。
+# 解析；gpui-kit 的 ^0.3.11 与 navop 的 ^0.3.99 均由 0.3.126 shim 满足。
 [patch.crates-io]
-gpui-pre                = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-apple          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-bench-metrics          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-collections          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-derive-refineable          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-http-client          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-http-client-tls          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-linux          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-macos          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-macros          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-platform          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-refineable          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-reqwest-client          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-scheduler          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-shared-string          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-sum-tree          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-util          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-web          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-wgpu          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-windows          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-zlog          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-ztracing          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-pre-ztracing-macro          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-fast          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-fast-apple          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-fast-linux          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-fast-macros          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-fast-macos          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-fast-platform          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-fast-web          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-fast-wgpu          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
-gpui-fast-windows          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.8" }
+gpui-pre                = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-apple          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-bench-metrics          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-collections          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-derive-refineable          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-http-client          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-http-client-tls          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-linux          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-macos          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-macros          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-platform          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-refineable          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-reqwest-client          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-scheduler          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-shared-string          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-sum-tree          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-util          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-web          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-wgpu          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-windows          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-zlog          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-ztracing          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-pre-ztracing-macro          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-fast          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-fast-apple          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-fast-linux          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-fast-macros          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-fast-macos          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-fast-platform          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-fast-web          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-fast-wgpu          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
+gpui-fast-windows          = { git = "https://github.com/feigeCode/gpui-fast.git", branch = "release/v0.1.14" }
 # <<< local gpui patch <<<
 
-# gpui-shell binds quickjs via the `quickjs-jit` fork directly, while
-# `quickjs-jit-stdlib` and the LLRT crates depend on the crates.io `rquickjs`
-# bindings. Without this patch both versions coexist in the graph and their
-# types (ModuleDef / Ctx / Error) never unify (E0277/E0308). The patch MUST
-# live in this root manifest: [patch] sections inside the gpui-component
-# workspace are ignored by cargo. Mirrors the same entry in gpui-component's
-# workspace root, pinned to the same revision as the gpui dependencies above.
-rquickjs = { git = "https://github.com/feigeCode/gpui-kit", rev = "c43fe63395ce135cbc1a087e1d303318e0bcbfd7" }
-
 # navop 全量 gpui-fast 后，整套 gpui-fast-* 都进编译图；同名源已在上面
-# [patch.crates-io] 块内统一钉到 release/v0.1.5-navop.2，此处不再重复声明。
+# [patch.crates-io] 块内统一钉到 release/v0.1.14，此处不再重复声明。
 
-# Legacy devices (e.g. Huawei VRP gear) put redundant leading `0x00` bytes in the
-# RSA exponent/modulus of their `ssh-rsa` host key, which RFC 4251 § 5 forbids but
-# OpenSSH tolerates when reading a peer's message. Without this patch the whole
-# host key fails to parse and the connection dies with
-# `SshKey: \`mpint\` encoding invalid`. Fork of RustCrypto/SSH carrying tag
-# `ssh-encoding/v0.3.0-navop.1`; drop once the change lands upstream.
+# Legacy devices (e.g. Huawei VRP gear) send non-canonical `mpint` values in
+# their `ssh-rsa` host key: redundant leading `0x00` bytes, or a missing `0x00`
+# sign byte when the MSB is set (so the value looks negative). RFC 4251 § 5
+# forbids both, but OpenSSH-style clients read the payload as an unsigned
+# magnitude. Without this patch the host key fails to parse and the connection
+# dies with `SshKey: \`mpint\` encoding invalid`.
+# Fork of RustCrypto/SSH carrying tag `ssh-encoding/v0.3.0-navop.3`: backports
+# the tolerant `mpint` decoding from upstream #622 to the 0.3 release line, plus
+# legacy sign-padding tolerance; drop once 0.4 is released and russh follows.
 # Regression test: crates/ssh/tests/legacy_hostkey_mpint.rs
-ssh-encoding = { git = "https://github.com/feigeCode/SSH.git", tag = "ssh-encoding/v0.3.0-navop.1" }
+ssh-encoding = { git = "https://github.com/feigeCode/SSH.git", tag = "ssh-encoding/v0.3.0-navop.3" }
+
+# russh 上游（v0.65.2 起）与 ssh-key 0.7.0-rc.12 都钉 `rsa = "0.10"`
+# （即 ^0.10.0，排除预发布版），而 quickjs-jit-stdlib 0.14.2（nsh 宿主的
+# quickjs crypto 模块，当前最新版）要求 `rsa/sha2` 等特性；该特性只有
+# rsa 0.10.0-rc.19 仍保留为可选依赖，rc.20 起被改为非可选、0.10.0 正式版
+# 已移除，于是 quickjs 必须用 rc.19、russh 必须用正式版，二者无法共存。
+# Fork of warp-tech/russh carrying tag `v0.65.4-navop.1`：基于上游 v0.65.4
+# 最新发布（含 agent / banner / channel 修复），仅将 rsa 钉
+# `=0.10.0-rc.19`、pkcs1 钉 `=0.8.0-rc.5`、ssh-key 回退 `=0.7.0-rc.11`，
+# 附 pkcs1 rc.5 的 `RsaPrivateKeyRef` 兼容修复、rsa rc.19 的
+# `RsaPrivateKey` 别名适配与对应证书解析测试，并删 CI workflows。
+# 等 quickjs-jit-stdlib 跟进 rsa 0.10 正式版后可删除。
+# 验证：cargo check -p ssh 与 crates/ssh 全量测试（含 legacy hostkey 回归）。
+russh = { git = "https://github.com/feigeCode/russh.git", tag = "v0.65.4-navop.1" }

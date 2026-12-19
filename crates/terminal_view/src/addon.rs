@@ -342,9 +342,15 @@ impl AddonManager {
 
         for id in &self.load_order {
             if let Some(addon) = self.addons.get_mut(id) {
+                if exclusive_id.is_some() {
+                    // 前序独占 addon（如 WebLinksAddon）已命中，直接短路后续 addon，
+                    // 避免 FilePathAddon 在 UI 线程对 URL 子串做无效的文件系统探测。
+                    changed |= addon.clear_hover();
+                    continue;
+                }
                 let update = addon.on_mouse_move(context);
                 changed |= update.changed;
-                if update.hovered && update.exclusive && exclusive_id.is_none() {
+                if update.hovered && update.exclusive {
                     exclusive_id = Some(*id);
                 }
             }
@@ -353,7 +359,7 @@ impl AddonManager {
         if let Some(exclusive_id) = exclusive_id {
             for id in &self.load_order {
                 if *id == exclusive_id {
-                    continue;
+                    break;
                 }
                 if let Some(addon) = self.addons.get_mut(id) {
                     changed |= addon.clear_hover();
@@ -469,6 +475,33 @@ struct CustomHighlightMatch {
 // Built-in Addons
 // ============================================================================
 
+/// 链接/路径的点击提示：按平台写出实际的修饰键（Windows/Linux 是 Ctrl，macOS 是 ⌘）。
+fn link_click_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘ + Click"
+    } else {
+        "Ctrl + Click"
+    }
+}
+
+pub(crate) fn link_modifier(modifiers: Modifiers) -> bool {
+    if cfg!(target_os = "macos") { modifiers.platform } else { modifiers.control }
+}
+
+// Keep paired parentheses in paths, but exclude surrounding prose.
+fn url_in_prose(raw: &str) -> &str {
+    let mut depth = 0;
+    for (i, c) in raw.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return url_in_prose(&raw[..i]),
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    raw.trim_end_matches(['.', ',', ';', '!', '\'', ':'])
+}
+
 /// WebLinks Addon - Detect and handle URLs
 pub struct WebLinksAddon {
     url_regex: regex::Regex,
@@ -486,7 +519,7 @@ impl WebLinksAddon {
     pub fn new() -> Self {
         Self {
             url_regex: regex::Regex::new(
-                r"(?i)(https?://|file://|mailto:|git://|ssh://)[^\s<>\[\]{}|\\^`\x00-\x1f\x7f]+",
+                r#"(?i)(https?://|file://|mailto:|git://|ssh://)[^\s<>\[\]{}|\\^`\x00-\x1f\x7f"（）。，；！？、：“”‘’【】《》]+"#,
             )
             .expect("Invalid URL regex"),
             hovered_link: None,
@@ -513,11 +546,12 @@ impl WebLinksAddon {
 
         for mat in self.url_regex.find_iter(line_text) {
             let start_col = line_text[..mat.start()].chars().count();
-            let end_col = line_text[..mat.end()].chars().count();
+            let url = url_in_prose(mat.as_str());
+            let end_col = start_col + url.chars().count();
 
             if col >= start_col && col < end_col {
                 self.hovered_link = Some(HoveredLink {
-                    url: mat.as_str().to_string(),
+                    url: url.to_string(),
                     line: screen_line,
                     col_range: start_col..end_col,
                 });
@@ -552,7 +586,7 @@ impl TerminalAddon for WebLinksAddon {
     }
 
     fn on_mouse_down(&mut self, context: &mut TerminalAddonMouseContext) -> bool {
-        if !context.modifiers.platform {
+        if !link_modifier(context.modifiers) {
             return false;
         }
 
@@ -579,7 +613,7 @@ impl TerminalAddon for WebLinksAddon {
 
     fn tooltip(&self) -> Option<TerminalAddonTooltip> {
         self.hovered_link.as_ref().map(|link| TerminalAddonTooltip {
-            action_hint: "⌘ + Click",
+            action_hint: link_click_hint(),
             action_text: "to open the link",
             display_text: link.url.clone(),
             display_color: rgb(0x66ccff).into(),
@@ -614,12 +648,102 @@ impl TerminalAddon for WebLinksAddon {
     }
 }
 
+/// 日志与终端搜索的匹配选项。普通搜索默认按字面文本、忽略大小写。
+///
+/// `whole_word` 只在字面模式生效：正则模式下边界由用户自己写（搜索条也会
+/// 把 `W` 置灰），这里不会悄悄改写用户的正则。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TerminalSearchOptions {
+    pub(crate) match_case: bool,
+    pub(crate) whole_word: bool,
+    pub(crate) regex: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TerminalSearchToggle {
+    MatchCase,
+    WholeWord,
+    Regex,
+}
+
+impl TerminalSearchOptions {
+    pub(crate) fn is_on(self, toggle: TerminalSearchToggle) -> bool {
+        match toggle {
+            TerminalSearchToggle::MatchCase => self.match_case,
+            TerminalSearchToggle::WholeWord => self.whole_word,
+            TerminalSearchToggle::Regex => self.regex,
+        }
+    }
+
+    pub(crate) fn toggled(self, toggle: TerminalSearchToggle) -> Self {
+        let mut next = self;
+        match toggle {
+            TerminalSearchToggle::MatchCase => next.match_case = !self.match_case,
+            TerminalSearchToggle::WholeWord => next.whole_word = !self.whole_word,
+            TerminalSearchToggle::Regex => next.regex = !self.regex,
+        }
+        next
+    }
+}
+
+/// 字面搜索的正则源码：转义后按需补整词边界。
+///
+/// 终端搜索走 alacritty 的字节级 regex（unicode 关闭），`(?-u:\b)` 只认
+/// ASCII 词字符。因此边界只在「模式首/尾确实是 ASCII 词字符」的那一侧添加：
+/// 无条件包裹会让 `中文`、`-flag` 这类模式永远匹配不到。
+fn literal_search_source(pattern: &str, escaped: String, whole_word: bool) -> String {
+    fn is_ascii_word(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
+    if !whole_word {
+        return escaped;
+    }
+    let left = pattern
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| is_ascii_word(*byte));
+    let right = pattern
+        .as_bytes()
+        .last()
+        .is_some_and(|byte| is_ascii_word(*byte));
+    match (left, right) {
+        (true, true) => format!(r"(?-u:\b)(?:{escaped})(?-u:\b)"),
+        (true, false) => format!(r"(?-u:\b)(?:{escaped})"),
+        (false, true) => format!(r"(?:{escaped})(?-u:\b)"),
+        (false, false) => escaped,
+    }
+}
+
+fn compile_terminal_search_pattern(
+    pattern: &str,
+    options: TerminalSearchOptions,
+) -> Result<Option<RegexSearch>, regex::Error> {
+    if pattern.is_empty() {
+        return Ok(None);
+    }
+    let source = if options.regex {
+        pattern.to_string()
+    } else {
+        literal_search_source(pattern, regex::escape(pattern), options.whole_word)
+    };
+    let source = if options.match_case {
+        format!("(?-i){source}")
+    } else {
+        format!("(?i){source}")
+    };
+    RegexSearch::new(&source)
+        .map(Some)
+        .map_err(|error| regex::Error::Syntax(error.to_string()))
+}
+
 /// Search Addon - Text search functionality
 pub struct SearchAddon {
     regex: Option<RegexSearch>,
     current_match: Option<RangeInclusive<AlacPoint>>,
     visible_decorations: Vec<DecorationSpan>,
     pattern: String,
+    options: TerminalSearchOptions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -632,6 +756,7 @@ pub(crate) struct TerminalSearchRequest {
     pub(crate) regex: RegexSearch,
     pub(crate) current_match: Option<RangeInclusive<AlacPoint>>,
     pub(crate) pattern: String,
+    pub(crate) options: TerminalSearchOptions,
 }
 
 pub(crate) fn find_terminal_search_match(
@@ -673,25 +798,38 @@ impl SearchAddon {
             current_match: None,
             visible_decorations: Vec::new(),
             pattern: String::new(),
+            options: TerminalSearchOptions::default(),
         }
     }
 
     /// Set search pattern
     pub fn set_pattern(&mut self, pattern: &str) -> Result<(), regex::Error> {
-        if pattern.is_empty() {
-            self.regex = None;
-            self.current_match = None;
-            self.visible_decorations.clear();
-            self.pattern.clear();
-            return Ok(());
-        }
+        self.pattern = pattern.to_string();
+        self.rebuild()
+    }
 
-        let regex = RegexSearch::new(pattern).map_err(|e| regex::Error::Syntax(e.to_string()))?;
-        self.regex = Some(regex);
+    pub(crate) fn set_options(
+        &mut self,
+        options: TerminalSearchOptions,
+    ) -> Result<(), regex::Error> {
+        self.options = options;
+        self.rebuild()
+    }
+
+    fn rebuild(&mut self) -> Result<(), regex::Error> {
+        self.regex = None;
         self.current_match = None;
         self.visible_decorations.clear();
-        self.pattern = pattern.to_string();
+        self.regex = compile_terminal_search_pattern(&self.pattern, self.options)?;
         Ok(())
+    }
+
+    pub(crate) fn options(&self) -> TerminalSearchOptions {
+        self.options
+    }
+
+    pub(crate) fn has_invalid_regex(&self) -> bool {
+        self.options.regex && !self.pattern.is_empty() && self.regex.is_none()
     }
 
     /// Get current pattern
@@ -709,16 +847,21 @@ impl SearchAddon {
             regex: self.regex.clone()?,
             current_match: self.current_match.clone(),
             pattern: self.pattern.clone(),
+            options: self.options,
         })
     }
 
     pub(crate) fn apply_search_result(
         &mut self,
         pattern: &str,
+        options: TerminalSearchOptions,
         previous_match: &Option<RangeInclusive<AlacPoint>>,
         result: Option<RangeInclusive<AlacPoint>>,
     ) -> bool {
-        if self.pattern != pattern || &self.current_match != previous_match {
+        if self.pattern != pattern
+            || self.options != options
+            || &self.current_match != previous_match
+        {
             return false;
         }
         let Some(result) = result else {
@@ -1319,12 +1462,15 @@ impl FilePathAddon {
         }
 
         let candidate = mat.as_str();
-        if candidate.starts_with("file://") {
+        if is_within_url_scheme(line_text, mat.start(), candidate) {
             return false;
         }
 
         let (path_part, _line_number, _column_number) = split_path_line_column(candidate);
         let cleaned_path = trim_trailing_punctuation(&path_part);
+        if is_unc_network_path(&cleaned_path) {
+            return false;
+        }
         let path_end_col = start_col + cleaned_path.chars().count();
         if column >= path_end_col {
             return false;
@@ -1414,7 +1560,7 @@ impl TerminalAddon for FilePathAddon {
     }
 
     fn on_mouse_down(&mut self, context: &mut TerminalAddonMouseContext) -> bool {
-        if !context.is_local || !context.modifiers.platform {
+        if !context.is_local || !link_modifier(context.modifiers) {
             return false;
         }
 
@@ -1449,7 +1595,7 @@ impl TerminalAddon for FilePathAddon {
 
     fn tooltip(&self) -> Option<TerminalAddonTooltip> {
         self.hovered_path.as_ref().map(|path| TerminalAddonTooltip {
-            action_hint: "⌘ + Click",
+            action_hint: link_click_hint(),
             action_text: "to open the path",
             display_text: path.display.clone(),
             display_color: rgb(0x9be58e).into(),
@@ -1581,8 +1727,37 @@ fn is_cwd_entry_token_char(char: char) -> bool {
         )
 }
 
+/// 判断路径是否为 Windows SMB/UNC 网络共享路径（`//host/share` 或 `\\host\share`）。
+///
+/// 在 Windows 上对 UNC 路径同步调用 `Path::exists()` 会触发 `CreateFileW` 网络探测，
+/// 主机不可达或非 SMB 域名（例如从 URL 误截出的 `//github.com/...`）会直接阻塞 UI 线程。
+fn is_unc_network_path(path: &str) -> bool {
+    path.starts_with("//") || path.starts_with(r"\\")
+}
+
+/// 判断正则命中片段是否处于 URL scheme（如 `https://...`、`ssh://...`、`file://...`）内部。
+fn is_within_url_scheme(line_text: &str, match_start: usize, candidate: &str) -> bool {
+    if candidate.contains("://") {
+        return true;
+    }
+
+    let prefix = &line_text[..match_start];
+    if prefix.ends_with(':') && candidate.starts_with("//") {
+        return true;
+    }
+
+    let token_start = prefix
+        .rfind(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '(' | '[' | '{')
+        })
+        .map(|idx| idx + prefix[idx..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    let token_prefix = &prefix[token_start..];
+    token_prefix.contains("://")
+}
+
 fn resolve_path(raw_path: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
-    if raw_path.is_empty() {
+    if raw_path.is_empty() || is_unc_network_path(raw_path) {
         return None;
     }
 
@@ -1639,7 +1814,7 @@ fn file_path_to_url(path: &Path) -> Option<String> {
 mod tests {
     use super::{
         AddonManager, CustomHighlightAddon, CwdEntryCache, FilePathAddon, SearchAddon,
-        TerminalAddon, TerminalAddonFrameContext, TerminalDamageHint,
+        TerminalAddon, TerminalAddonFrameContext, TerminalDamageHint, TerminalSearchOptions,
         compile_custom_highlight_rules, register_default_addons,
     };
     use crate::settings::TerminalHighlightRule;
@@ -1892,6 +2067,180 @@ mod tests {
     }
 
     #[test]
+    fn search_options_literal_mode_escapes_regex_and_ignores_case() {
+        let term = test_term_with_content(b"foo.bar\r\nfooXbar\r\nFOO.BAR");
+        let mut addon = SearchAddon::new();
+        addon
+            .set_pattern("foo.bar")
+            .expect("literal should compile");
+        addon.on_frame(&TerminalAddonFrameContext {
+            term: &term,
+            visible_lines: 0..term.screen_lines(),
+            display_offset: term.grid().display_offset(),
+            is_local: false,
+            base_dir: None,
+            damage: TerminalDamageHint::Full,
+        });
+
+        let decorations =
+            addon.provide_decorations(0..term.screen_lines(), term.grid().display_offset());
+        assert_eq!(2, decorations.len(), "{decorations:?}");
+    }
+
+    #[test]
+    fn search_options_match_case_only_accepts_exact_case() {
+        let term = test_term_with_content(b"foo Foo FOO");
+        let mut addon = SearchAddon::new();
+        addon
+            .set_options(TerminalSearchOptions {
+                match_case: true,
+                ..TerminalSearchOptions::default()
+            })
+            .expect("options should compile");
+        addon.set_pattern("Foo").expect("pattern should compile");
+        addon.on_frame(&TerminalAddonFrameContext {
+            term: &term,
+            visible_lines: 0..term.screen_lines(),
+            display_offset: term.grid().display_offset(),
+            is_local: false,
+            base_dir: None,
+            damage: TerminalDamageHint::Full,
+        });
+
+        assert_eq!(
+            1,
+            addon
+                .provide_decorations(0..term.screen_lines(), term.grid().display_offset())
+                .len()
+        );
+    }
+
+    #[test]
+    fn search_options_whole_word_does_not_match_inside_identifiers() {
+        let term = test_term_with_content(b"foo foo_bar foo-bar FOO");
+        let mut addon = SearchAddon::new();
+        addon
+            .set_options(TerminalSearchOptions {
+                whole_word: true,
+                ..TerminalSearchOptions::default()
+            })
+            .expect("options should compile");
+        addon.set_pattern("foo").expect("pattern should compile");
+        addon.on_frame(&TerminalAddonFrameContext {
+            term: &term,
+            visible_lines: 0..term.screen_lines(),
+            display_offset: term.grid().display_offset(),
+            is_local: false,
+            base_dir: None,
+            damage: TerminalDamageHint::Full,
+        });
+
+        assert_eq!(
+            3,
+            addon
+                .provide_decorations(0..term.screen_lines(), term.grid().display_offset())
+                .len()
+        );
+    }
+
+    /// 整词匹配不能把非 ASCII 文本变成「永远搜不到」。
+    ///
+    /// `(?-u:\b)` 只认 ASCII 词字符，若无条件加在 `中文` 两侧，字节级 regex
+    /// 会在任何位置都不满足词边界。这里钉住：CJK 模式在 `W` 打开时仍按字面匹配。
+    #[test]
+    fn search_options_whole_word_still_matches_cjk_literals() {
+        let term = test_term_with_content("中文 abc中文".as_bytes());
+        let mut addon = SearchAddon::new();
+        addon
+            .set_options(TerminalSearchOptions {
+                whole_word: true,
+                ..TerminalSearchOptions::default()
+            })
+            .expect("options should compile");
+        addon.set_pattern("中文").expect("pattern should compile");
+        addon.on_frame(&TerminalAddonFrameContext {
+            term: &term,
+            visible_lines: 0..term.screen_lines(),
+            display_offset: term.grid().display_offset(),
+            is_local: false,
+            base_dir: None,
+            damage: TerminalDamageHint::Full,
+        });
+
+        assert_eq!(
+            2,
+            addon
+                .provide_decorations(0..term.screen_lines(), term.grid().display_offset())
+                .len()
+        );
+    }
+
+    /// 正则模式下 `W` 被忽略是显式契约：边界该由用户自己的正则表达。
+    #[test]
+    fn search_options_regex_mode_ignores_whole_word_toggle() {
+        let term = test_term_with_content(b"foo fooA FOO fao");
+        let mut addon = SearchAddon::new();
+        addon
+            .set_options(TerminalSearchOptions {
+                match_case: true,
+                whole_word: true,
+                regex: true,
+            })
+            .expect("options should compile");
+        addon.set_pattern("f.o").expect("regex should compile");
+        addon.on_frame(&TerminalAddonFrameContext {
+            term: &term,
+            visible_lines: 0..term.screen_lines(),
+            display_offset: term.grid().display_offset(),
+            is_local: false,
+            base_dir: None,
+            damage: TerminalDamageHint::Full,
+        });
+
+        // `fooA` 里的 `foo` 也算命中——整词开关不会改写用户的正则。
+        let decorations =
+            addon.provide_decorations(0..term.screen_lines(), term.grid().display_offset());
+        assert_eq!(3, decorations.len(), "{decorations:?}");
+    }
+
+    #[test]
+    fn invalid_regex_is_reported_without_leaving_stale_highlights() {
+        let mut addon = SearchAddon::new();
+        addon.set_pattern("foo").expect("literal should compile");
+        addon
+            .set_options(TerminalSearchOptions {
+                regex: true,
+                ..TerminalSearchOptions::default()
+            })
+            .expect("regex option should compile");
+
+        assert!(addon.set_pattern("[").is_err());
+        assert!(addon.has_invalid_regex());
+        assert!(!addon.is_active());
+        assert!(addon.current_match().is_none());
+        assert!(addon.search_request().is_none());
+    }
+
+    #[test]
+    fn changing_search_options_recompiles_and_resets_current_match() {
+        let mut term = test_term_with_content(b"foo Foo");
+        let mut addon = SearchAddon::new();
+        addon.set_pattern("foo").expect("pattern should compile");
+        assert!(addon.find_last(&mut term).is_some());
+        let options = TerminalSearchOptions {
+            match_case: true,
+            ..TerminalSearchOptions::default()
+        };
+
+        addon.set_options(options).expect("options should compile");
+
+        assert!(addon.current_match().is_none());
+        assert_eq!(options, addon.options());
+        let request = addon.search_request().expect("request should exist");
+        assert_eq!(options, request.options);
+    }
+
+    #[test]
     fn async_search_result_requires_the_exact_request_snapshot() {
         use alacritty_terminal::index::{Column, Line, Point};
 
@@ -1909,25 +2258,41 @@ mod tests {
         let next = Point::new(Line(0), Column(4))..=Point::new(Line(0), Column(6));
         assert!(addon.apply_search_result(
             &request.pattern,
+            request.options,
             &request.current_match,
             Some(next.clone()),
         ));
         assert_eq!(Some(&next), addon.current_match());
 
         let stale_pattern_result = Point::new(Line(1), Column(4))..=Point::new(Line(1), Column(6));
-        assert!(
-            !addon.apply_search_result("bar", &Some(next.clone()), Some(stale_pattern_result),)
-        );
+        assert!(!addon.apply_search_result(
+            "bar",
+            request.options,
+            &Some(next.clone()),
+            Some(stale_pattern_result),
+        ));
         assert_eq!(Some(&next), addon.current_match());
 
         assert!(!addon.apply_search_result(
             "foo",
+            request.options,
             &Some(first),
             Some(Point::new(Line(1), Column(4))..=Point::new(Line(1), Column(6))),
         ));
         assert_eq!(Some(&next), addon.current_match());
 
-        assert!(!addon.apply_search_result("foo", &Some(next.clone()), None));
+        assert!(!addon.apply_search_result("foo", request.options, &Some(next.clone()), None));
+        assert_eq!(Some(&next), addon.current_match());
+
+        assert!(!addon.apply_search_result(
+            "foo",
+            TerminalSearchOptions {
+                match_case: true,
+                ..request.options
+            },
+            &request.current_match,
+            Some(next.clone()),
+        ));
         assert_eq!(Some(&next), addon.current_match());
     }
 
@@ -2032,6 +2397,209 @@ mod tests {
         assert!(addon.hovered_path().is_none());
 
         _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_path_hover_rejects_url_substrings_and_unc_network_paths() {
+        let dir = unique_temp_dir("reject-url-and-unc");
+        fs::create_dir_all(&dir).expect("temp dir should be created");
+        let mut addon = FilePathAddon::new();
+
+        // 1. HTTPS URL（回归现场：//github.com/feigeCode/navop/pull/593 不能被当成 UNC 路径探测）
+        let url_line = "PR: https://github.com/feigeCode/navop/pull/593";
+        for needle in ["//github.com", "github.com", "navop/pull/593"] {
+            let col = char_column(url_line, url_line.find(needle).expect("needle present"));
+            assert!(
+                !addon.detect_path_at(url_line, col, 0, Some(Path::new(&dir))),
+                "URL substring '{needle}' must not match FilePathAddon"
+            );
+            assert!(addon.hovered_path().is_none());
+        }
+
+        // 2. 单独出现的 //host/share/file 与 \\host\share\file UNC 路径
+        let slash_unc = "open //host/share/file.txt now";
+        let slash_col = char_column(slash_unc, slash_unc.find("//host").expect("unc present"));
+        assert!(!addon.detect_path_at(slash_unc, slash_col, 0, Some(Path::new(&dir))));
+        assert!(addon.hovered_path().is_none());
+
+        let backslash_unc = r"open \\host\share\file.txt now";
+        let backslash_col = char_column(
+            backslash_unc,
+            backslash_unc.find(r"\\host").expect("unc present"),
+        );
+        assert!(!addon.detect_path_at(backslash_unc, backslash_col, 0, Some(Path::new(&dir))));
+        assert!(addon.hovered_path().is_none());
+
+        // 3. resolve_path 兜底拒绝 UNC 路径
+        assert!(super::resolve_path("//github.com/feigeCode/navop/pull/593", Some(&dir)).is_none());
+        assert!(super::resolve_path(r"\\host\share\file.txt", Some(&dir)).is_none());
+
+        _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dispatch_mouse_move_short_circuits_subsequent_addons_after_exclusive_hit() {
+        use super::{HoverUpdate, TerminalAddonMouseContext, WebLinksAddon};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingAddon {
+            move_calls: std::sync::Arc<AtomicUsize>,
+            clear_calls: std::sync::Arc<AtomicUsize>,
+        }
+
+        impl TerminalAddon for CountingAddon {
+            fn id(&self) -> &'static str {
+                "counting_after_web_links"
+            }
+
+            fn on_mouse_move(&mut self, _context: &mut TerminalAddonMouseContext) -> HoverUpdate {
+                self.move_calls.fetch_add(1, Ordering::SeqCst);
+                HoverUpdate::default()
+            }
+
+            fn clear_hover(&mut self) -> bool {
+                self.clear_calls.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+        }
+
+        let move_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let clear_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut manager = AddonManager::new();
+        manager.load(Box::new(WebLinksAddon::new()));
+        manager.load(Box::new(CountingAddon {
+            move_calls: move_calls.clone(),
+            clear_calls: clear_calls.clone(),
+        }));
+
+        let line = "See https://github.com/feigeCode/navop/pull/593 for details";
+        let col = char_column(line, line.find("github.com").expect("url present"));
+        let mut opened = Vec::new();
+        let mut open_url = |url: &str| opened.push(url.to_string());
+        let mut ctx = TerminalAddonMouseContext::new(
+            0,
+            col,
+            line,
+            gpui::Modifiers::default(),
+            gpui::Point::default(),
+            true,
+            None,
+            &mut open_url,
+        );
+
+        assert!(manager.dispatch_mouse_move(&mut ctx));
+        assert_eq!(
+            move_calls.load(Ordering::SeqCst),
+            0,
+            "exclusive WebLinksAddon hit must short-circuit subsequent addons' on_mouse_move"
+        );
+        assert_eq!(
+            clear_calls.load(Ordering::SeqCst),
+            1,
+            "short-circuited subsequent addons should still clear stale hover state"
+        );
+    }
+
+    #[test]
+    fn link_boundaries_preserve_balanced_paths() {
+        let mut addon = super::WebLinksAddon::new();
+        for tail in ["）后文", "),", "。", "，下一项", "】", "."] {
+            let url = "https://example.org/a_(b)?q=1&x=2";
+            let line = format!("{url}{tail}");
+            assert!(addon.detect_url_at(&line, 0, 0));
+            assert_eq!(addon.hovered_link().unwrap().url, url);
+            assert!(!addon.detect_url_at(&line, url.len(), 0));
+        }
+    }
+
+    #[test]
+    fn default_addons_open_a_hovered_link_on_platform_click() {
+        use super::{TerminalAddonMouseContext, link_click_hint};
+        use gpui::Modifiers;
+
+        let mut manager = AddonManager::new();
+        register_default_addons(&mut manager);
+
+        let line = "See https://github.com/feigeCode/navop/pull/593 for details";
+        let col = char_column(line, line.find("github.com").expect("url present"));
+        let platform = Modifiers {
+            platform: cfg!(target_os = "macos"),
+            control: !cfg!(target_os = "macos"),
+            ..Default::default()
+        };
+        let mut opened = Vec::new();
+        let (hover_changed, tooltip_hint, plain_click) = {
+            let mut open_url = |url: &str| opened.push(url.to_string());
+            let mut ctx = TerminalAddonMouseContext::new(
+                0,
+                col,
+                line,
+                Modifiers::default(),
+                gpui::Point::default(),
+                true,
+                None,
+                &mut open_url,
+            );
+            let hover_changed = manager.dispatch_mouse_move(&mut ctx);
+            let tooltip_hint = manager.tooltip().map(|tooltip| tooltip.action_hint);
+            let plain_click = manager.dispatch_mouse_down(&mut ctx);
+            (hover_changed, tooltip_hint, plain_click)
+        };
+        let opened_after_plain = opened.len();
+        let platform_click = {
+            let mut open_url = |url: &str| opened.push(url.to_string());
+            let mut ctx = TerminalAddonMouseContext::new(
+                0,
+                col,
+                line,
+                platform,
+                gpui::Point::default(),
+                true,
+                None,
+                &mut open_url,
+            );
+            manager.dispatch_mouse_down(&mut ctx)
+        };
+
+        assert!(hover_changed, "悬停到 URL 上必须回报变化");
+        assert_eq!(
+            link_click_hint(),
+            if cfg!(target_os = "macos") {
+                "⌘ + Click"
+            } else {
+                "Ctrl + Click"
+            }
+        );
+        assert_eq!(tooltip_hint, Some(link_click_hint()));
+        // 普通单击不归链接处理，留给终端自己的选区/鼠标报告。
+        assert!(!plain_click);
+        assert_eq!(opened_after_plain, 0);
+        assert!(platform_click);
+        assert_eq!(opened, ["https://github.com/feigeCode/navop/pull/593"]);
+    }
+
+    #[test]
+    fn link_tooltips_use_the_platform_modifier_hint() {
+        let implementation = include_str!("addon.rs")
+            .split("\nmod tests {\n")
+            .next()
+            .expect("addon.rs should keep its tests at the end");
+        assert_eq!(
+            implementation
+                .matches("action_hint: link_click_hint()")
+                .count(),
+            2,
+            "链接和本地路径两个提示都要按平台显示修饰键"
+        );
+        assert!(!implementation.contains("action_hint: \""));
     }
 
     fn char_column(text: &str, byte_index: usize) -> usize {

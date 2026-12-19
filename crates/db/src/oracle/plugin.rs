@@ -12,8 +12,8 @@ use crate::QueryResult;
 use crate::connection::{DbConnection, DbError};
 use crate::executor::SqlResult;
 use crate::import_export::{
-    ExportConfig, ExportProgressSender, ExportResult, ImportConfig, ImportProgressSender,
-    ImportResult,
+    ExportConfig, ExportProgressSender, ExportResult, ImportAtomicity, ImportConfig,
+    ImportProgressSender, ImportResult,
 };
 use crate::manifest_helpers::{
     DatabaseActionDescriptorExt, action, action_with_scope, field, option,
@@ -87,6 +87,27 @@ impl OraclePlugin {
     fn normalize_export_ddl(sql: &str) -> Option<String> {
         let sql = sql.trim().trim_end_matches(';').trim_end();
         (!sql.is_empty()).then(|| sql.to_string())
+    }
+
+    fn view_definition_sql(schema: Option<&str>, view: &str, materialized: bool) -> String {
+        let object_type = if materialized {
+            "MATERIALIZED_VIEW"
+        } else {
+            "VIEW"
+        };
+        let view = Self::sql_literal(view);
+        match schema.map(str::trim).filter(|schema| !schema.is_empty()) {
+            Some(owner) => format!(
+                "SELECT DBMS_METADATA.GET_DDL('{}', {}, {}) FROM DUAL",
+                object_type,
+                view,
+                Self::sql_literal(owner)
+            ),
+            None => format!(
+                "SELECT DBMS_METADATA.GET_DDL('{}', {}) FROM DUAL",
+                object_type, view
+            ),
+        }
     }
 
     // 导出 DDL 加载器整体消费多列行数据（表/列注释、索引 DDL），由调用方按
@@ -610,6 +631,7 @@ fn build_oracle_ui_manifest() -> DatabaseUiManifest {
     DatabaseUiManifest {
         capabilities: DatabaseUiCapabilities {
             uses_schema_as_database: true,
+            supports_multi_row_values: false,
             supports_users: true,
             supports_user_create: true,
             supports_user_edit: true,
@@ -1096,6 +1118,10 @@ fn oracle_action_manifest() -> DatabaseActionManifest {
 
 #[async_trait::async_trait]
 impl DatabasePlugin for OraclePlugin {
+    fn import_atomicity(&self) -> ImportAtomicity {
+        ImportAtomicity::Partial
+    }
+
     fn name(&self) -> DatabaseType {
         DatabaseType::Oracle
     }
@@ -1107,6 +1133,7 @@ impl DatabasePlugin for OraclePlugin {
     fn capabilities(&self) -> DatabaseCapabilities {
         DatabaseUiCapabilities {
             uses_schema_as_database: true,
+            supports_multi_row_values: false,
             supports_sequences: true,
             supports_functions: true,
             supports_procedures: true,
@@ -2033,6 +2060,60 @@ impl DatabasePlugin for OraclePlugin {
         })
     }
 
+    async fn list_foreign_keys(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<String>,
+        table: &str,
+    ) -> Result<Vec<ForeignKeyDefinition>> {
+        let owner = match schema
+            .as_deref()
+            .map(str::trim)
+            .filter(|owner| !owner.is_empty())
+        {
+            Some(owner) => owner.to_string(),
+            None if !database.trim().is_empty() => database.trim().to_string(),
+            None => connection
+                .current_database()
+                .await
+                .map_err(|error| anyhow::anyhow!("Failed to resolve Oracle owner: {error}"))?
+                .filter(|owner| !owner.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Oracle table owner is required to list foreign keys")
+                })?,
+        };
+        let sql = format!(
+            r#"
+            SELECT
+                c.constraint_name,
+                cc.column_name,
+                r.owner AS referenced_owner,
+                r.table_name AS referenced_table,
+                rcc.column_name AS referenced_column,
+                c.delete_rule
+            FROM all_constraints c
+            JOIN all_cons_columns cc
+                ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name
+            JOIN all_constraints r
+                ON r.owner = c.r_owner AND r.constraint_name = c.r_constraint_name
+            JOIN all_cons_columns rcc
+                ON rcc.owner = r.owner
+               AND rcc.constraint_name = r.constraint_name
+               AND rcc.position = cc.position
+            WHERE c.constraint_type = 'R'
+              AND c.owner = {}
+              AND c.table_name = {}
+            ORDER BY c.constraint_name, cc.position
+            "#,
+            Self::sql_literal(&owner),
+            Self::sql_literal(table)
+        );
+
+        let rows = Self::export_query_rows(connection, &sql, "Oracle foreign keys query").await?;
+        Ok(parse_oracle_foreign_keys(rows))
+    }
+
     async fn list_views(
         &self,
         connection: &dyn DbConnection,
@@ -2080,6 +2161,28 @@ impl DatabasePlugin for OraclePlugin {
         } else {
             Ok(vec![])
         }
+    }
+
+    fn supports_view_definition(&self) -> bool {
+        true
+    }
+
+    async fn view_definition(
+        &self,
+        connection: &dyn DbConnection,
+        _database: &str,
+        schema: Option<&str>,
+        view: &str,
+        materialized: bool,
+    ) -> Result<String> {
+        let sql = Self::view_definition_sql(schema, view, materialized);
+        let rows = Self::export_query_rows(connection, &sql, "Oracle view DDL query").await?;
+        rows.into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next())
+            .flatten()
+            .and_then(|definition| Self::normalize_export_ddl(&definition))
+            .ok_or_else(|| anyhow::anyhow!("view definition is unavailable for {view}"))
     }
 
     async fn list_views_view(
@@ -2771,6 +2874,25 @@ ORDER BY username;"#
         }
     }
 
+    /// 结构同步不得隐式级联删除约束：依赖的外键由计划先行删除，
+    /// 仍有引用时应让语句失败而不是静默级联。
+    fn drop_table_for_schema_sync(
+        &self,
+        _database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> String {
+        if let Some(schema) = schema {
+            format!(
+                "DROP TABLE {}.{}",
+                self.quote_identifier(schema),
+                self.quote_identifier(table)
+            )
+        } else {
+            format!("DROP TABLE {}", self.quote_identifier(table))
+        }
+    }
+
     fn rename_table(&self, _database: &str, old_name: &str, new_name: &str) -> String {
         format!(
             "ALTER TABLE {} RENAME TO {}",
@@ -3131,6 +3253,49 @@ ORDER BY username;"#
     }
 }
 
+fn parse_oracle_foreign_keys(rows: Vec<Vec<Option<String>>>) -> Vec<ForeignKeyDefinition> {
+    let mut foreign_keys: Vec<ForeignKeyDefinition> = Vec::new();
+    for row in rows {
+        let value = |index: usize| {
+            row.get(index)
+                .and_then(|value| value.as_deref())
+                .unwrap_or_default()
+        };
+        let name = value(0);
+        if name.is_empty() {
+            continue;
+        }
+        let on_delete = match value(5).trim().to_ascii_uppercase().as_str() {
+            "CASCADE" => "CASCADE".to_string(),
+            "SET NULL" => "SET NULL".to_string(),
+            _ => "NO ACTION".to_string(),
+        };
+        let index = match foreign_keys
+            .iter()
+            .position(|foreign_key| foreign_key.name == name)
+        {
+            Some(index) => index,
+            None => {
+                foreign_keys.push(ForeignKeyDefinition {
+                    name: name.to_string(),
+                    columns: Vec::new(),
+                    ref_table: value(3).to_string(),
+                    ref_schema: Some(value(2).to_string()).filter(|schema| !schema.is_empty()),
+                    ref_columns: Vec::new(),
+                    on_delete,
+                    // Oracle 不支持 ON UPDATE 子句。
+                    on_update: "NO ACTION".to_string(),
+                });
+                foreign_keys.len() - 1
+            }
+        };
+
+        foreign_keys[index].columns.push(value(1).to_string());
+        foreign_keys[index].ref_columns.push(value(4).to_string());
+    }
+    foreign_keys
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3236,6 +3401,15 @@ mod tests {
                         Some("Order identifier".to_string()),
                     ],
                 ]
+            } else if query.contains("all_constraints c") {
+                vec![vec![
+                    Some("ORDERS_CUSTOMER_FK".to_string()),
+                    Some("CUSTOMER_ID".to_string()),
+                    Some("APP".to_string()),
+                    Some("CUSTOMERS".to_string()),
+                    Some("ID".to_string()),
+                    Some("CASCADE".to_string()),
+                ]]
             } else if query.contains("GET_DDL('INDEX'") {
                 vec![vec![Some(
                     "CREATE INDEX \"APP\".\"IDX_ORDERS_CUSTOMER\" ON \"APP\".\"ORDERS\" (\"CUSTOMER_ID\") TABLESPACE \"USERS\";"
@@ -3560,6 +3734,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_foreign_keys_maps_referenced_columns_and_actions() {
+        let connection = ExportDdlConnection::new();
+        let foreign_keys = create_plugin()
+            .list_foreign_keys(&connection, "APP", Some("APP".to_string()), "ORDERS")
+            .await
+            .expect("Oracle foreign keys should load");
+
+        assert_eq!(1, foreign_keys.len());
+        let foreign_key = &foreign_keys[0];
+        assert_eq!("ORDERS_CUSTOMER_FK", foreign_key.name);
+        assert_eq!(vec!["CUSTOMER_ID"], foreign_key.columns);
+        assert_eq!(Some("APP"), foreign_key.ref_schema.as_deref());
+        assert_eq!("CUSTOMERS", foreign_key.ref_table);
+        assert_eq!(vec!["ID"], foreign_key.ref_columns);
+        assert_eq!("CASCADE", foreign_key.on_delete);
+        assert_eq!("NO ACTION", foreign_key.on_update);
+    }
+
+    #[tokio::test]
     async fn export_table_create_sql_preserves_oracle_metadata() {
         let connection = ExportDdlConnection::new();
         let ddl = create_plugin()
@@ -3681,6 +3874,14 @@ mod tests {
     fn test_capabilities_support_sequences() {
         let plugin = create_plugin();
         assert!(plugin.capabilities().supports_sequences);
+    }
+
+    #[test]
+    fn test_capabilities_do_not_support_multi_row_values() {
+        let plugin = create_plugin();
+
+        assert!(!plugin.capabilities().supports_multi_row_values);
+        assert!(!plugin.ui_manifest().capabilities.supports_multi_row_values);
     }
 
     #[test]
@@ -4639,5 +4840,14 @@ mod tests {
                 .iter()
                 .any(|(f, _)| f.starts_with("SYS_GUID"))
         );
+    }
+
+    #[test]
+    fn view_definition_uses_dbms_metadata_with_typed_object_kind() {
+        let view = OraclePlugin::view_definition_sql(Some("APP"), "V'1", false);
+        assert!(view.contains("DBMS_METADATA.GET_DDL('VIEW', 'V''1', 'APP')"));
+        let materialized = OraclePlugin::view_definition_sql(None, "MV1", true);
+        assert!(materialized.contains("DBMS_METADATA.GET_DDL('MATERIALIZED_VIEW', 'MV1')"));
+        assert!(create_plugin().supports_view_definition());
     }
 }

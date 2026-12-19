@@ -35,6 +35,7 @@ impl TerminalHighlightRule {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TerminalSettings {
     pub font_size: f32,
+    pub line_height_scale: f32,
     #[serde(default = "default_terminal_font_family")]
     pub font_family: String,
     #[serde(default = "default_terminal_theme")]
@@ -62,6 +63,11 @@ pub struct TerminalSettings {
     /// 左边距展示行号
     #[serde(default)]
     pub show_line_numbers: bool,
+    /// 是否启用 tmux 控制通道集成。
+    pub tmux_integration: bool,
+    /// 自定义 tmux socket 路径；空值表示默认 socket。
+    #[serde(default)]
+    pub tmux_socket: String,
     /// 在 alt-screen TUI(vim/less/man 等)中把鼠标滚轮事件转为方向键发送给 PTY,
     /// 让 vim 等程序不开启鼠标报告也能滚动,同时保留终端原生选区/复制能力。
     #[serde(default = "default_vim_scroll_to_arrow_keys")]
@@ -102,6 +108,9 @@ impl TerminalSettings {
     fn from_parts(app_settings: &AppSettings, local_settings: &TerminalLocalSettings) -> Self {
         Self {
             font_size: app_settings.terminal_font_size as f32,
+            line_height_scale: AppSettings::normalize_terminal_line_height_scale(
+                app_settings.terminal_line_height_scale,
+            ),
             font_family: normalize_terminal_primary_font(&app_settings.terminal_font_family),
             theme: app_settings.terminal_theme.clone(),
             scrollback_lines: app_settings.terminal_scrollback_lines,
@@ -122,6 +131,8 @@ impl TerminalSettings {
             selection_highlight: app_settings.terminal_selection_highlight,
             show_line_timestamps: app_settings.terminal_show_timestamps,
             show_line_numbers: app_settings.terminal_show_line_numbers,
+            tmux_integration: app_settings.terminal_tmux_integration,
+            tmux_socket: app_settings.terminal_tmux_socket.clone(),
             vim_scroll_to_arrow_keys: local_settings.vim_scroll_to_arrow_keys,
             builtin_highlights_initialized: local_settings.builtin_highlights_initialized,
             custom_highlights: local_settings.custom_highlights.clone(),
@@ -255,6 +266,21 @@ pub fn update_settings<T>(
     Some(next)
 }
 
+/// 从 `App` 侧（例如设置页）修改「vim/TUI 滚轮映射为方向键」。
+///
+/// 这个开关存在本地 settings 文件里而不是 `AppSettings`，所以设置页需要一个
+/// 直接接受 `&mut App` 的入口；终端侧边栏只改当前会话，不动这里。
+pub fn update_vim_scroll_to_arrow_keys(cx: &mut App, enabled: bool) {
+    let Some(global) = cx.try_global::<GlobalTerminalLocalSettings>().cloned() else {
+        return;
+    };
+    global.0.update(cx, |store, cx| {
+        let mut next = store.snapshot();
+        next.vim_scroll_to_arrow_keys = enabled;
+        store.replace(next, cx);
+    });
+}
+
 fn terminal_settings_path() -> anyhow::Result<PathBuf> {
     let config_dir = get_config_dir()?;
     if !config_dir.exists() {
@@ -314,6 +340,7 @@ fn update_app_settings<T>(
 
     AppSettings::update_and_save(cx, |settings| {
         settings.terminal_font_size = next.font_size as f64;
+        settings.terminal_line_height_scale = next.line_height_scale;
         settings.terminal_font_family = next.font_family.clone();
         settings.terminal_theme = next.theme.clone();
         settings.terminal_scrollback_lines = next.scrollback_lines;
@@ -332,11 +359,14 @@ fn update_app_settings<T>(
         settings.terminal_selection_highlight = next.selection_highlight;
         settings.terminal_show_timestamps = next.show_line_timestamps;
         settings.terminal_show_line_numbers = next.show_line_numbers;
+        settings.terminal_tmux_integration = next.tmux_integration;
+        settings.terminal_tmux_socket = next.tmux_socket.clone();
     });
 }
 
 fn terminal_app_fields_equal(left: &TerminalSettings, right: &TerminalSettings) -> bool {
     left.font_size == right.font_size
+        && left.line_height_scale == right.line_height_scale
         && left.font_family == right.font_family
         && left.theme == right.theme
         && left.scrollback_lines == right.scrollback_lines
@@ -355,6 +385,8 @@ fn terminal_app_fields_equal(left: &TerminalSettings, right: &TerminalSettings) 
         && left.selection_highlight == right.selection_highlight
         && left.show_line_timestamps == right.show_line_timestamps
         && left.show_line_numbers == right.show_line_numbers
+        && left.tmux_integration == right.tmux_integration
+        && left.tmux_socket == right.tmux_socket
 }
 
 #[cfg(test)]
@@ -451,6 +483,28 @@ mod tests {
     }
 
     #[test]
+    fn terminal_settings_reads_line_height_scale_from_app_settings() {
+        let app_settings = AppSettings {
+            terminal_line_height_scale: 1.75,
+            ..AppSettings::default()
+        };
+
+        let settings =
+            TerminalSettings::from_parts(&app_settings, &TerminalLocalSettings::default());
+
+        assert_eq!(1.75, settings.line_height_scale);
+    }
+
+    #[test]
+    fn terminal_line_height_scale_is_an_app_settings_field() {
+        let left = TerminalSettings::default();
+        let mut right = left.clone();
+        right.line_height_scale = 1.6;
+
+        assert!(!terminal_app_fields_equal(&left, &right));
+    }
+
+    #[test]
     fn terminal_settings_reads_theme_from_app_settings() {
         let app_settings = AppSettings {
             terminal_theme: "ocean".to_string(),
@@ -483,6 +537,30 @@ mod tests {
             TerminalSettings::from_parts(&app_settings, &TerminalLocalSettings::default());
 
         assert!(settings.right_click_paste);
+    }
+
+    #[test]
+    fn terminal_settings_reads_tmux_integration_from_app_settings() {
+        let app_settings = AppSettings {
+            terminal_tmux_integration: false,
+            terminal_tmux_socket: "/tmp/navop.sock".to_string(),
+            ..AppSettings::default()
+        };
+
+        let settings =
+            TerminalSettings::from_parts(&app_settings, &TerminalLocalSettings::default());
+
+        assert!(!settings.tmux_integration);
+        assert_eq!(settings.tmux_socket, "/tmp/navop.sock");
+    }
+
+    #[test]
+    fn tmux_socket_participates_in_app_settings_equality() {
+        let left = TerminalSettings::default();
+        let mut right = left.clone();
+        right.tmux_socket = "/tmp/other.sock".to_string();
+
+        assert!(!terminal_app_fields_equal(&left, &right));
     }
 
     #[test]

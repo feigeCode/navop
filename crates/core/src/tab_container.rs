@@ -1,5 +1,6 @@
 use crate::background_task_panel::BackgroundTaskPanel;
 use crate::layout::TOOLBAR_WIDTH;
+use crate::settings::{AppSettings, TabDoubleClickAction};
 use crate::sidebar_contribution::{
     SidebarContribution, SidebarPanelChrome, SidebarPanelId, SidebarPanelPolicy, SidebarPlacement,
     sidebar_panel_renders_header,
@@ -10,7 +11,11 @@ use crate::tab_actions::{
 };
 use crate::tab_navigation::{ActiveTabSlot, tab_number_target};
 use crate::tab_switcher::{TabSwitcherEntry, open_tab_switcher_dialog};
-use gpui::KeyBinding;
+#[path = "terminal_status.rs"]
+mod terminal_status;
+pub use terminal_status::CommandPhase;
+use terminal_status::TerminalStatus;
+use gpui::{Animation, AnimationExt, KeyBinding};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Bounds, Context, Decorations, Div, Element,
@@ -48,6 +53,17 @@ const TAB_CHAR_WIDTH_BUDGET: f32 = 12.0;
 /// 标签中除标题外的固定 UI 预算：序号 + 图标 + 状态标 + 关闭按钮 +
 /// gap_2 间距 + px_3 内边距。宽裕估算，确保上限不误伤正常标题。
 const TAB_CHROME_BUDGET: f32 = 160.0;
+/// 每个运行中标签的图标底色采用稳定哈希，保证同一窗口切换前后颜色一致。
+const TAB_IDENTITY_COLOR_SEED: u32 = 0x811c_9dc5;
+const TAB_IDENTITY_COLOR_PRIME: u32 = 0x0100_0193;
+const TAB_ICON_BADGE_SIZE: Pixels = px(20.0);
+const TAB_ICON_BADGE_RADIUS: Pixels = px(4.0);
+const TAB_ICON_ACTIVE_BG_OPACITY: f32 = 0.28;
+const TAB_ICON_INACTIVE_BG_OPACITY: f32 = 0.12;
+const TAB_ICON_ACTIVE_BORDER_OPACITY: f32 = 0.75;
+const TAB_ICON_INACTIVE_BORDER_OPACITY: f32 = 0.32;
+
+type TabIdentityPalette = [gpui::Hsla; 6];
 
 #[derive(Clone, Copy)]
 struct TitlebarPlatform {
@@ -116,6 +132,64 @@ fn render_tab_title(title: SharedString, text_color: gpui::Hsla) -> AnyElement {
         .text_color(text_color)
         .text_ellipsis()
         .child(title)
+        .into_any_element()
+}
+
+fn tab_identity_color_index(tab_id: &str, palette_len: usize) -> usize {
+    if palette_len == 0 {
+        return 0;
+    }
+    let mut hash = TAB_IDENTITY_COLOR_SEED;
+    for byte in tab_id.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(TAB_IDENTITY_COLOR_PRIME);
+    }
+    hash as usize % palette_len
+}
+
+fn tab_identity_palette(theme: &gpui_component::Theme) -> TabIdentityPalette {
+    [
+        theme.blue,
+        theme.cyan,
+        theme.green,
+        theme.yellow,
+        theme.magenta,
+        theme.red,
+    ]
+}
+
+fn tab_identity_color(palette: &TabIdentityPalette, tab_id: &str) -> gpui::Hsla {
+    palette[tab_identity_color_index(tab_id, palette.len())]
+}
+
+/// 给运行中的标签图标加一层稳定的主题色底片，当前标签再增强一档。
+/// 这样多窗口/多标签时即使图标本身相同，也能一眼区分并定位当前所在标签。
+fn render_tab_icon(
+    icon: Icon,
+    tab_id: &str,
+    is_active: bool,
+    palette: &TabIdentityPalette,
+) -> AnyElement {
+    let accent = tab_identity_color(palette, tab_id);
+    div()
+        .flex_shrink_0()
+        .size(TAB_ICON_BADGE_SIZE)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(TAB_ICON_BADGE_RADIUS)
+        .bg(accent.opacity(if is_active {
+            TAB_ICON_ACTIVE_BG_OPACITY
+        } else {
+            TAB_ICON_INACTIVE_BG_OPACITY
+        }))
+        .border_1()
+        .border_color(accent.opacity(if is_active {
+            TAB_ICON_ACTIVE_BORDER_OPACITY
+        } else {
+            TAB_ICON_INACTIVE_BORDER_OPACITY
+        }))
+        .child(icon)
         .into_any_element()
 }
 
@@ -188,6 +262,18 @@ fn status_badge(id: String, icon: IconName, tooltip_text: String) -> AnyElement 
         .into_any_element()
 }
 
+/// 只有存在标题时才渲染标题 tooltip：无标题标签（如固定首页标签，标题为空串）
+/// 悬停时不应弹出空白提示；重命名期间由输入框接管，同样不显示。
+fn tab_shows_title_tooltip(is_renaming: bool, title: &str) -> bool {
+    !is_renaming && !title.trim().is_empty()
+}
+
+/// 标签栏放不下时，非活动标签按 flex 收缩到 `TAB_MIN_WIDTH`（类似 SecureCRT）；
+/// 活动标签与正在重命名的标签始终保持完整宽度。
+fn tab_keeps_full_width(is_active: bool, is_renaming: bool) -> bool {
+    is_active || is_renaming
+}
+
 fn tab_width_bounds(tab_max_width: Pixels, is_renaming: bool) -> (Pixels, Pixels) {
     if !is_renaming {
         return (TAB_MIN_WIDTH, tab_max_width);
@@ -252,6 +338,105 @@ pub(crate) fn sidebar_panel_blocks_exclusive_target(
         && sidebar_panel_uses_exclusive_slot(chrome)
 }
 
+/// 终端或子视图上报的需要用户关注的通知语义类别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabAttentionKind {
+    /// 需要用户审批、确认或输入（例如 CLI 工具的 `Needs approval`）。
+    Approval,
+    /// 任务或回合已完成（例如 `Agent finished` / `Task complete`）。
+    Completed,
+    /// 其他通用提醒（例如未知正文的 OSC 9/777 或终端响铃 BEL）。
+    Info,
+}
+
+/// 挂载在标签页上的待查看通知。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabAttention {
+    pub kind: TabAttentionKind,
+    pub title: Option<SharedString>,
+    pub message: SharedString,
+}
+
+impl TabAttention {
+    /// 从终端通知文本推导语义类别（审批/输入 vs 已完成 vs 通用）。
+    ///
+    /// 注意优先判断明确的“已完成”信号（例如 `"Agent finished"`、`"Task complete"`、
+    /// `"Done — waiting for your input"` 或含 `"completed"` 的消息），避免像
+    /// `"Task complete, waiting for next input"` / `"Finished, ready for input"` 这类
+    /// 带有 `waiting for` / `input` 尾缀的完成通知被误归类为 `Approval`。
+    /// 明确的审批/权限请求（`approval` / `approve` / `permission` / `confirm` /
+    /// `question` / `审批` / `授权` / `权限` / `确认`）始终归为 `Approval`。
+    pub fn classify(title: Option<&str>, body: &str) -> TabAttentionKind {
+        let combined = match title {
+            Some(title) if !title.trim().is_empty() => {
+                format!("{} {}", title.trim(), body.trim()).to_ascii_lowercase()
+            }
+            _ => body.trim().to_ascii_lowercase(),
+        };
+
+        let is_explicit_approval = combined.contains("approval")
+            || combined.contains("approve")
+            || combined.contains("permission")
+            || combined.contains("confirm")
+            || combined.contains("question")
+            || combined.contains("审批")
+            || combined.contains("授权")
+            || combined.contains("权限")
+            || combined.contains("确认");
+
+        if is_explicit_approval {
+            return TabAttentionKind::Approval;
+        }
+
+        let is_completed = combined.contains("finished")
+            || combined.contains("complete")
+            || combined.contains("done")
+            || combined.contains("succeeded")
+            || combined.contains("ready")
+            || combined.contains("已完成")
+            || combined.contains("完成");
+
+        if is_completed {
+            return TabAttentionKind::Completed;
+        }
+
+        let is_waiting_input = combined.contains("needs your")
+            || combined.contains("need your")
+            || combined.contains("waiting for")
+            || combined.contains("input")
+            || combined.contains("等待输入")
+            || combined.contains("等待你的");
+
+        if is_waiting_input {
+            TabAttentionKind::Approval
+        } else {
+            TabAttentionKind::Info
+        }
+    }
+
+    pub fn from_notification(title: Option<String>, body: String) -> Self {
+        let title = title
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let body = body.trim().to_string();
+        let kind = Self::classify(title.as_deref(), &body);
+        Self {
+            kind,
+            title: title.map(SharedString::from),
+            message: SharedString::from(body),
+        }
+    }
+
+    /// 供标签页悬停 tooltip 展示的摘要文本。
+    pub fn tooltip_summary(&self) -> String {
+        match (&self.title, self.message.as_ref()) {
+            (Some(title), message) if !message.is_empty() => format!("{title}: {message}"),
+            (Some(title), _) => title.to_string(),
+            (None, message) => message.to_string(),
+        }
+    }
+}
+
 /// Events emitted by TabContent
 #[derive(Clone)]
 pub enum TabContentEvent {
@@ -259,6 +444,9 @@ pub enum TabContentEvent {
     StateChanged,
     /// Tab content changed while it may be inactive.
     ContentChanged,
+    /// Tab emitted an explicit user-facing attention notification (e.g. OSC 9 / 777 / BEL).
+    Attention(TabAttention),
+    Command(EntityId, CommandPhase),
     /// Update the source identifier used to associate this content with its owner.
     SourceChanged { from: SharedString },
     /// Ask the owning container to close this content through its normal
@@ -273,6 +461,10 @@ impl std::fmt::Debug for TabContentEvent {
         match self {
             Self::StateChanged => formatter.write_str("StateChanged"),
             Self::ContentChanged => formatter.write_str("ContentChanged"),
+            Self::Command(_, phase) => formatter.debug_tuple("Command").field(phase).finish(),
+            Self::Attention(attention) => {
+                formatter.debug_tuple("Attention").field(attention).finish()
+            }
             Self::SourceChanged { from } => formatter
                 .debug_struct("SourceChanged")
                 .field("from", from)
@@ -298,6 +490,21 @@ pub enum TabContainerEvent {
     TabClosed { id: String },
     /// The application navigation sidebar visibility was toggled.
     NavigationSidebarToggled { expanded: bool },
+    /// 主页应用菜单的折叠状态被标签栏里的开关切换。
+    HomeMenuToggled { expanded: bool },
+    /// AI 工作台会话导航栏的折叠状态被标签栏里的开关切换。
+    WorkbenchNavToggled { expanded: bool },
+    /// A tab was created by duplicating another tab. Emitted after the copy is
+    /// inserted so the host can attach content-specific event handling.
+    TabDuplicated { id: String },
+    /// A tab emitted an attention notification; host can bridge it to OS notifications.
+    TabAttention {
+        tab_id: String,
+        tab_title: SharedString,
+        tab_is_active: bool,
+        window_is_active: bool,
+        attention: TabAttention,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -441,6 +648,12 @@ pub trait TabContent: EventEmitter<TabContentEvent> + Render + Focusable {
     /// Get the tab title
     fn title(&self, cx: &App) -> SharedString;
 
+    /// Optional detailed text shown on tab hover (for example a local terminal's
+    /// full shell title or current working directory when the tab title is kept concise).
+    fn title_tooltip(&self, cx: &App) -> Option<SharedString> {
+        None
+    }
+
     /// Get optional icon for the tab
     fn icon(&self, cx: &App) -> Option<Icon> {
         None
@@ -476,6 +689,26 @@ pub trait TabContent: EventEmitter<TabContentEvent> + Render + Focusable {
         None
     }
 
+    /// Whether the tab can open the same connection in the SFTP dual-pane view.
+    fn can_open_sftp(&self, cx: &App) -> bool {
+        false
+    }
+
+    /// Open the tab's connection in the SFTP dual-pane view.
+    fn open_sftp(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        false
+    }
+
+    /// Whether this tab can disconnect its live connection without closing.
+    fn can_disconnect(&self, cx: &App) -> bool {
+        false
+    }
+
+    /// Disconnect the tab's live connection while keeping the tab open.
+    fn disconnect(&mut self, cx: &mut Context<Self>) -> bool {
+        false
+    }
+
     /// Build a new content view for a duplicated tab.
     fn duplicate(
         &mut self,
@@ -484,6 +717,9 @@ pub trait TabContent: EventEmitter<TabContentEvent> + Render + Focusable {
     ) -> Option<Arc<dyn TabContentView>> {
         None
     }
+
+    /// 内容激活前切换主资源宿主，业务实现只改原实体状态。
+    fn set_external_primary_sidebar(&mut self, external: bool, cx: &mut Context<Self>) {}
 
     /// Called when tab becomes active
     fn on_activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {}
@@ -557,6 +793,23 @@ pub trait TabContent: EventEmitter<TabContentEvent> + Render + Focusable {
     fn unlock_session(&mut self, password_hash: &str, cx: &mut Context<Self>) -> bool {
         false
     }
+
+    /// 尝试把拖到本标签页上的另一个标签合并为当前窗口内的分屏。
+    /// 返回 `Ok(())` 表示已合并（调用方不再归还源标签）；返回 `Err(tab)` 表示不支持合并，交由调用方继续常规排序。
+    fn try_merge_tab_as_split(
+        &mut self,
+        tab: TabItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), TabItem> {
+        Err(tab)
+    }
+
+    /// 退出前为重启恢复捕获一份轻量内容快照（例如终端最近的纯文本输出）。
+    /// 返回 `None` 表示该标签不需要或当前不适合保存内容快照。
+    fn capture_session_snapshot(&self, cx: &App) -> Option<String> {
+        None
+    }
 }
 
 // ============================================================================
@@ -570,6 +823,9 @@ pub trait TabContentView: 'static + Send + Sync {
     fn content_key(&self, cx: &App) -> &'static str;
     fn content_id(&self, cx: &App) -> EntityId;
     fn title(&self, cx: &App) -> SharedString;
+    fn title_tooltip(&self, cx: &App) -> Option<SharedString> {
+        None
+    }
     fn icon(&self, cx: &App) -> Option<Icon>;
     fn closeable(&self, cx: &App) -> bool;
     fn can_rename(&self, cx: &App) -> bool;
@@ -578,6 +834,10 @@ pub trait TabContentView: 'static + Send + Sync {
     fn can_duplicate(&self, cx: &App) -> bool;
     fn duplicate(&self, window: &mut Window, cx: &mut App) -> Option<Arc<dyn TabContentView>>;
     fn copy_label(&self, cx: &App) -> Option<String>;
+    fn can_open_sftp(&self, cx: &App) -> bool;
+    fn open_sftp(&self, window: &mut Window, cx: &mut App) -> bool;
+    fn can_disconnect(&self, cx: &App) -> bool;
+    fn disconnect(&self, cx: &mut App) -> bool;
     fn on_activate(&self, window: &mut Window, cx: &mut App);
     fn on_deactivate(&self, window: &mut Window, cx: &mut App);
     fn set_presentation_obscured(&self, obscured: bool, cx: &mut App);
@@ -587,6 +847,8 @@ pub trait TabContentView: 'static + Send + Sync {
     fn view(&self) -> AnyView;
     fn dump(&self, cx: &App) -> serde_json::Value;
     fn sidebar_contributions(&self, cx: &App) -> Vec<SidebarContribution>;
+    /// 在内容构造前切换主资源宿主，避免内部树与外壳树共存一帧。
+    fn set_external_primary_sidebar(&self, external: bool, cx: &mut App) {}
     fn subscribe_events(&self, window: &mut Window, cx: &mut Context<TabContainer>)
     -> Subscription;
 
@@ -619,6 +881,19 @@ pub trait TabContentView: 'static + Send + Sync {
     fn unlock_session(&self, password_hash: &str, cx: &mut App) -> bool {
         false
     }
+
+    fn try_merge_tab_as_split(
+        &self,
+        tab: TabItem,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<(), TabItem> {
+        Err(tab)
+    }
+
+    fn capture_session_snapshot(&self, cx: &App) -> Option<String> {
+        None
+    }
 }
 
 /// Blanket implementation: Entity<T: TabContent> automatically implements TabContentView
@@ -633,6 +908,10 @@ impl<T: TabContent> TabContentView for Entity<T> {
 
     fn title(&self, cx: &App) -> SharedString {
         self.read(cx).title(cx)
+    }
+
+    fn title_tooltip(&self, cx: &App) -> Option<SharedString> {
+        self.read(cx).title_tooltip(cx)
     }
 
     fn icon(&self, cx: &App) -> Option<Icon> {
@@ -661,6 +940,22 @@ impl<T: TabContent> TabContentView for Entity<T> {
 
     fn copy_label(&self, cx: &App) -> Option<String> {
         self.read(cx).copy_label(cx)
+    }
+
+    fn can_open_sftp(&self, cx: &App) -> bool {
+        self.read(cx).can_open_sftp(cx)
+    }
+
+    fn open_sftp(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.update(cx, |this, cx| this.open_sftp(window, cx))
+    }
+
+    fn can_disconnect(&self, cx: &App) -> bool {
+        self.read(cx).can_disconnect(cx)
+    }
+
+    fn disconnect(&self, cx: &mut App) -> bool {
+        self.update(cx, |this, cx| this.disconnect(cx))
     }
 
     fn duplicate(&self, window: &mut Window, cx: &mut App) -> Option<Arc<dyn TabContentView>> {
@@ -704,6 +999,12 @@ impl<T: TabContent> TabContentView for Entity<T> {
         self.read(cx).sidebar_contributions(cx)
     }
 
+    fn set_external_primary_sidebar(&self, external: bool, cx: &mut App) {
+        self.update(cx, |this, cx| {
+            this.set_external_primary_sidebar(external, cx)
+        });
+    }
+
     fn lockable(&self, cx: &App) -> bool {
         self.read(cx).lockable(cx)
     }
@@ -736,6 +1037,19 @@ impl<T: TabContent> TabContentView for Entity<T> {
     fn unlock_session(&self, password_hash: &str, cx: &mut App) -> bool {
         let password_hash = password_hash.to_string();
         self.update(cx, |this, cx| this.unlock_session(&password_hash, cx))
+    }
+
+    fn try_merge_tab_as_split(
+        &self,
+        tab: TabItem,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<(), TabItem> {
+        self.update(cx, |this, cx| this.try_merge_tab_as_split(tab, window, cx))
+    }
+
+    fn capture_session_snapshot(&self, cx: &App) -> Option<String> {
+        self.read(cx).capture_session_snapshot(cx)
     }
 
     fn subscribe_events(
@@ -791,6 +1105,20 @@ impl TabItem {
         }
     }
 
+    /// 用已擦除的 `TabContentView` 构造 tab，供领域注册表按 `TabIntent` 返回。
+    pub fn from_dyn(
+        id: impl Into<String>,
+        from: impl Into<String>,
+        content: Arc<dyn TabContentView>,
+    ) -> Self {
+        Self {
+            id: SharedString::from(id.into()),
+            from: SharedString::from(from.into()),
+            metadata: HashMap::new(),
+            content,
+        }
+    }
+
     pub fn with_metadata(mut self, metadata: HashMap<String, String>) -> Self {
         self.metadata = metadata;
         self
@@ -827,6 +1155,21 @@ impl TabItem {
                 .map(String::as_str),
             self.content().title(cx),
         )
+    }
+
+    pub fn title_tooltip(&self, cx: &App) -> SharedString {
+        let display_title = self.title(cx);
+        let Some(detail) = self.content().title_tooltip(cx) else {
+            return display_title;
+        };
+        let detail = detail.trim();
+        if detail.is_empty() || detail == display_title.trim() {
+            return display_title;
+        }
+        if display_title.trim().is_empty() {
+            return SharedString::from(detail.to_string());
+        }
+        SharedString::from(format!("{display_title}\n{detail}"))
     }
 
     fn set_title_override(&mut self, title: &str) -> bool {
@@ -1075,11 +1418,17 @@ pub struct TabContainer {
     active_tab_bg_color: Option<gpui::Hsla>,
     inactive_tab_hover_color: Option<gpui::Hsla>,
     inactive_tab_bg_color: Option<gpui::Hsla>,
+    inactive_tab_border_color: Option<gpui::Hsla>,
     tab_text_color: Option<gpui::Hsla>,
     tab_close_button_color: Option<gpui::Hsla>,
     left_padding: Option<gpui::Pixels>,
     top_padding: Option<gpui::Pixels>,
     navigation_sidebar_expanded: Option<bool>,
+    /// 主页应用菜单是否展开；`Some` 时复用资源栏开关位渲染菜单开关。
+    home_menu_expanded: Option<bool>,
+    /// AI 工作台会话导航栏是否展开；`Some` 时同一个开关位转去驱动工作台。
+    workbench_nav: Option<bool>,
+    resource_sidebar_toggle_visible: Option<bool>,
     reserve_navigation_sidebar_toggle: bool,
     home_active: Option<bool>,
     on_home: Option<Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>,
@@ -1087,9 +1436,13 @@ pub struct TabContainer {
     tab_quick_open: Option<crate::tab_switcher::QuickOpenResolver>,
     /// 全局设置按钮回调，由上层注入；为 None 时不渲染右上角设置入口。
     on_settings: Option<Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>,
+    /// 右上角 GitHub 开源仓库入口回调，由上层注入；为 None 时不渲染该入口。
+    on_github: Option<Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>,
     tab_bar_scroll_handle: ScrollHandle,
     closing_tabs: HashSet<SharedString>,
     activity_tabs: HashSet<String>,
+    command_tabs: HashMap<String, TerminalStatus>,
+    attention_tabs: HashMap<String, TabAttention>,
     tab_content_subscriptions: Vec<Subscription>,
     renaming_tab_id: Option<SharedString>,
     rename_input: Option<Entity<InputState>>,
@@ -1125,6 +1478,7 @@ pub struct TabContainer {
     sidebar_bounds: Bounds<Pixels>,
     /// 全局后台任务面板入口，渲染在标签栏最右侧（dropdown 之后、窗口控件之前）。
     background_task_panel: Entity<BackgroundTaskPanel>,
+    external_primary_sidebar: bool,
 }
 
 impl EventEmitter<TabContainerEvent> for TabContainer {}
@@ -1143,20 +1497,27 @@ impl TabContainer {
             active_tab_bg_color: None,
             inactive_tab_hover_color: None,
             inactive_tab_bg_color: None,
+            inactive_tab_border_color: None,
             tab_text_color: None,
             tab_close_button_color: None,
             left_padding: None,
             top_padding: None,
             navigation_sidebar_expanded: None,
+            home_menu_expanded: None,
+            workbench_nav: None,
+            resource_sidebar_toggle_visible: None,
             reserve_navigation_sidebar_toggle: false,
             home_active: None,
             on_home: None,
             on_add_tab: None,
             tab_quick_open: None,
             on_settings: None,
+            on_github: None,
             tab_bar_scroll_handle: ScrollHandle::new(),
             closing_tabs: HashSet::new(),
             activity_tabs: HashSet::new(),
+            command_tabs: HashMap::new(),
+            attention_tabs: HashMap::new(),
             tab_content_subscriptions: Vec::new(),
             renaming_tab_id: None,
             rename_input: None,
@@ -1181,6 +1542,7 @@ impl TabContainer {
             sidebar_resizing: None,
             sidebar_bounds: Bounds::default(),
             background_task_panel: cx.new(|cx| BackgroundTaskPanel::new(cx)),
+            external_primary_sidebar: false,
         }
     }
 
@@ -1228,6 +1590,14 @@ impl TabContainer {
     pub fn with_macos_titlebar_inset(mut self, inset: bool) -> Self {
         self.macos_titlebar_inset = inset;
         self
+    }
+
+    /// 主窗口左侧已有应用导航时，由该导航独立避让系统按钮。
+    pub fn set_macos_titlebar_inset(&mut self, inset: bool, cx: &mut Context<Self>) {
+        if self.macos_titlebar_inset != inset {
+            self.macos_titlebar_inset = inset;
+            cx.notify();
+        }
     }
 
     pub fn with_top_padding(mut self, padding: gpui::Pixels) -> Self {
@@ -1320,6 +1690,16 @@ impl TabContainer {
         self
     }
 
+    /// 在标签栏最右侧（设置入口之后、窗口控件之前）渲染 GitHub 开源仓库入口。
+    /// 点击回调由上层注入；未注入时不渲染该按钮。
+    pub fn with_github_button(
+        mut self,
+        on_github: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>,
+    ) -> Self {
+        self.on_github = Some(on_github);
+        self
+    }
+
     pub fn set_tab_content_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.show_tab_content != visible {
             self.show_tab_content = visible;
@@ -1328,8 +1708,18 @@ impl TabContainer {
     }
 
     pub fn set_navigation_sidebar_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
-        if self.navigation_sidebar_expanded != Some(expanded) {
-            self.navigation_sidebar_expanded = Some(expanded);
+        let visible = self.resource_sidebar_toggle_visible.unwrap_or(true);
+        let expanded = Some(expanded && visible);
+        if self.navigation_sidebar_expanded != expanded {
+            self.navigation_sidebar_expanded = expanded;
+            cx.notify();
+        }
+    }
+
+    /// 资源栏的展开状态全局保留，但当前标签没有可挂载资源时不显示无效按钮。
+    pub fn set_resource_sidebar_toggle_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.resource_sidebar_toggle_visible != Some(visible) {
+            self.resource_sidebar_toggle_visible = Some(visible);
             cx.notify();
         }
     }
@@ -1341,6 +1731,23 @@ impl TabContainer {
     ) {
         if self.navigation_sidebar_expanded != expanded {
             self.navigation_sidebar_expanded = expanded;
+            cx.notify();
+        }
+    }
+
+    /// 主页布局下应用菜单的展开状态：`Some` 时在资源栏开关位上显示菜单开关。
+    /// 折叠后仍要能再次展开，所以 `Some(false)` 与 `None`（不显示）必须区分。
+    pub fn set_home_menu_toggle(&mut self, expanded: Option<bool>, cx: &mut Context<Self>) {
+        if self.home_menu_expanded != expanded {
+            self.home_menu_expanded = expanded;
+            cx.notify();
+        }
+    }
+
+    /// AI 工作台标签下，标签栏开关用来收起/展开工作台自己的会话导航栏。
+    pub fn set_workbench_nav_toggle(&mut self, expanded: Option<bool>, cx: &mut Context<Self>) {
+        if self.workbench_nav != expanded {
+            self.workbench_nav = expanded;
             cx.notify();
         }
     }
@@ -1580,6 +1987,9 @@ impl TabContainer {
         self.deactivate_active_content(window, cx);
         self.active_pinned_index = Some(index);
         if let Some(pinned) = self.pinned_tabs.get(index) {
+            pinned
+                .content()
+                .set_external_primary_sidebar(self.external_primary_sidebar, cx);
             pinned.content().on_activate(window, cx);
             pinned
                 .content()
@@ -1621,6 +2031,28 @@ impl TabContainer {
         cx.notify();
     }
 
+    /// 非活动 Tab 的底色：默认透明，Tab 会和 Tab 栏糊在一起，
+    /// 外壳需要给它们一层浅色胶囊底来区分。
+    pub fn set_inactive_tab_bg_color(
+        &mut self,
+        color: impl Into<Option<gpui::Hsla>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.inactive_tab_bg_color = color.into();
+        cx.notify();
+    }
+
+    /// 非活动 Tab 的描边：外壳用一条与 Tab 栏同族的细线把每个 Tab 勾出来，
+    /// 单靠底色在深色主题下仍然偏弱。
+    pub fn set_inactive_tab_border_color(
+        &mut self,
+        color: impl Into<Option<gpui::Hsla>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.inactive_tab_border_color = color.into();
+        cx.notify();
+    }
+
     pub fn set_inactive_tab_hover_color(
         &mut self,
         color: impl Into<Option<gpui::Hsla>>,
@@ -1635,6 +2067,20 @@ impl TabContainer {
         self.tabs.push(tab);
         cx.emit(TabContainerEvent::LayoutChanged);
         cx.notify();
+    }
+
+    /// 按 id 激活已有 Tab；不存在时返回 false，由调用方决定是否新建。
+    pub fn activate_tab_by_id(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id() == id) else {
+            return false;
+        };
+        self.set_active_index(index, window, cx);
+        true
     }
 
     pub fn add_tab_with_mode(
@@ -1678,6 +2124,21 @@ impl TabContainer {
                 if self.mark_content_activity(content_id, cx) {
                     cx.notify();
                 }
+            }
+            TabContentEvent::Command(pane, phase) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.content().content_id(cx) == content_id) {
+                    let id = self.tabs[index].id().to_string();
+                    let active = self.regular_tab_is_active(index) && window.is_window_active();
+                    if matches!(phase, CommandPhase::Started) {
+                        self.attention_tabs.remove(&id);
+                        self.activity_tabs.remove(&id);
+                    }
+                    self.command_tabs.entry(id).or_default().update(*pane, *phase, active);
+                    cx.notify();
+                }
+            }
+            TabContentEvent::Attention(attention) => {
+                self.handle_content_attention(content_id, attention.clone(), window, cx);
             }
             TabContentEvent::SourceChanged { from } => {
                 if self.update_content_source(content_id, from.clone(), cx) {
@@ -1726,6 +2187,49 @@ impl TabContainer {
         mark_tab_activity(&mut self.activity_tabs, &tab_id, tab_is_active)
     }
 
+    fn handle_content_attention(
+        &mut self,
+        content_id: EntityId,
+        attention: TabAttention,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.content().content_id(cx) == content_id)
+        else {
+            return;
+        };
+        let tab_id = self.tabs[index].id().to_string();
+        let tab_title = self.tabs[index].title(cx);
+        let tab_is_active = self.regular_tab_is_active(index);
+        let window_is_active = window.is_window_active();
+
+        if !tab_is_active {
+            if attention.kind == TabAttentionKind::Info
+                && self.attention_tabs.get(&tab_id).is_some_and(|old| old.kind == TabAttentionKind::Approval)
+            {
+                return;
+            }
+            self.attention_tabs
+                .insert(tab_id.clone(), attention.clone());
+            cx.notify();
+        }
+
+        cx.emit(TabContainerEvent::TabAttention {
+            tab_id,
+            tab_title,
+            tab_is_active,
+            window_is_active,
+            attention,
+        });
+    }
+
+    pub fn tab_attention(&self, tab_id: &str) -> Option<&TabAttention> {
+        self.attention_tabs.get(tab_id)
+    }
+
     fn regular_tab_is_active(&self, index: usize) -> bool {
         self.active_pinned_index.is_none() && index == self.active_index
     }
@@ -1733,6 +2237,15 @@ impl TabContainer {
     fn active_pinned_tab(&self) -> Option<&TabItem> {
         self.active_pinned_index
             .and_then(|index| self.pinned_tabs.get(index))
+    }
+
+    /// 外壳读取稳定内容键和原业务 View，仅改变宿主，不替换标签内容。
+    pub fn active_content_snapshot(&self) -> Option<Arc<dyn TabContentView>> {
+        self.active_content()
+    }
+
+    pub fn pinned_tabs(&self) -> &[TabItem] {
+        &self.pinned_tabs
     }
 
     fn active_content(&self) -> Option<Arc<dyn TabContentView>> {
@@ -1756,8 +2269,8 @@ impl TabContainer {
     /// 背后是空白页，切回该标签页还是空白。这个布尔量要表达的只有「GPUI 主内容真的盖住了
     /// 呈现」，浮层让位不该走撤销会话这条路。
     fn recompute_active_presentation_obscured(&mut self, cx: &mut Context<Self>) {
-        let obscured =
-            self.presentation_obscured_by_main_content || self.presentation_obscured_by_legacy_caller;
+        let obscured = self.presentation_obscured_by_main_content
+            || self.presentation_obscured_by_legacy_caller;
         if self.presentation_obscured == obscured {
             return;
         }
@@ -1801,6 +2314,8 @@ impl TabContainer {
     /// Add a new tab and activate it
     pub fn add_and_activate_tab(&mut self, tab: TabItem, cx: &mut Context<Self>) {
         let id = tab.id().to_string();
+        tab.content()
+            .set_external_primary_sidebar(self.external_primary_sidebar, cx);
         self.tabs.push(tab);
         self.active_index = self.tabs.len() - 1;
         self.active_pinned_index = None;
@@ -1865,6 +2380,8 @@ impl TabContainer {
     ) {
         let id = tab.id().to_string();
         let focus_handle = tab.content.focus_handle(cx);
+        tab.content()
+            .set_external_primary_sidebar(self.external_primary_sidebar, cx);
         self.deactivate_active_content(window, cx);
         self.subscribe_tab_content(&tab, window, cx);
         self.tabs.push(tab);
@@ -1953,6 +2470,8 @@ impl TabContainer {
             self.tabs.remove(index);
             self.closing_tabs.remove(&removed_tab_id);
             clear_tab_activity(&mut self.activity_tabs, removed_tab_id.as_ref());
+            self.command_tabs.remove(removed_tab_id.as_ref());
+            self.attention_tabs.remove(removed_tab_id.as_ref());
 
             let mut activated_regular = None;
             if self.tabs.is_empty() {
@@ -1984,6 +2503,8 @@ impl TabContainer {
                 new_tab.content().focus_handle(cx).focus(window, cx);
                 let new_tab_id = new_tab.id().to_string();
                 clear_tab_activity(&mut self.activity_tabs, &new_tab_id);
+                self.attention_tabs.remove(&new_tab_id);
+                if let Some(status) = self.command_tabs.get_mut(&new_tab_id) { status.exit = None; }
                 activated_regular = Some((self.active_index, new_tab_id));
             }
 
@@ -2484,6 +3005,11 @@ impl TabContainer {
             self.tab_bar_scroll_handle.scroll_to_item(index);
             let new_tab = &self.tabs[index];
             if switching_content {
+                new_tab
+                    .content()
+                    .set_external_primary_sidebar(self.external_primary_sidebar, cx);
+            }
+            if switching_content {
                 new_tab.content().on_activate(window, cx);
                 new_tab
                     .content()
@@ -2492,6 +3018,8 @@ impl TabContainer {
             new_tab.content().focus_handle(cx).focus(window, cx);
             let tab_id = new_tab.id().to_string();
             clear_tab_activity(&mut self.activity_tabs, &tab_id);
+            self.attention_tabs.remove(&tab_id);
+            if let Some(status) = self.command_tabs.get_mut(&tab_id) { status.exit = None; }
 
             cx.emit(TabContainerEvent::TabActivated { index, id: tab_id });
             if switching_content {
@@ -2543,6 +3071,15 @@ impl TabContainer {
 
     pub fn active_index(&self) -> usize {
         self.active_index
+    }
+
+    /// 启动当前活动普通标签页的内联重命名（固定标签页不支持重命名）。
+    pub fn start_rename_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_pinned_tab_active() {
+            return;
+        }
+        let index = self.active_index;
+        self.start_rename_tab(index, window, cx);
     }
 
     fn start_rename_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2612,6 +3149,44 @@ impl TabContainer {
         cx.notify();
     }
 
+    /// Duplicates the active tab (what the tab menu does); pinned tabs are not duplicable.
+    pub fn duplicate_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_pinned_tab_active() {
+            return;
+        }
+        self.duplicate_tab(self.active_index, window, cx);
+    }
+
+    pub fn handle_tab_double_click(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if self.renaming_tab_id.as_ref() == Some(&tab.id()) {
+            return;
+        }
+        let action = cx
+            .try_global::<AppSettings>()
+            .map(|settings| settings.tab_double_click_action)
+            .unwrap_or_default();
+        match action {
+            TabDoubleClickAction::None => {}
+            TabDoubleClickAction::DuplicateTab => {
+                self.duplicate_tab(index, window, cx);
+            }
+            TabDoubleClickAction::RenameTab => {
+                self.start_rename_tab(index, window, cx);
+            }
+            TabDoubleClickAction::CloseTab => {
+                self.close_tab(index, window, cx).detach();
+            }
+        }
+    }
+
     fn duplicate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
@@ -2657,6 +3232,25 @@ impl TabContainer {
         }
         self.tabs.insert(insert_index, duplicate);
         self.set_active_index(insert_index, window, cx);
+        cx.emit(TabContainerEvent::TabDuplicated { id: duplicate_id });
+    }
+
+    fn open_sftp_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if !tab.content().open_sftp(window, cx) {
+            tracing::warn!("当前标签页无法打开 SFTP 文件视图");
+        }
+    }
+
+    fn disconnect_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if !tab.content().disconnect(cx) {
+            tracing::warn!("当前标签页无法断开连接");
+        }
     }
 
     pub fn dump(&self, cx: &App) -> TabContainerState {
@@ -2722,6 +3316,8 @@ impl TabContainer {
     ) {
         self.tabs.clear();
         self.activity_tabs.clear();
+        self.command_tabs.clear();
+        self.attention_tabs.clear();
 
         for tab_state in &state.tabs {
             if let Some(content) = registry.build(tab_state, window, cx) {
@@ -2799,6 +3395,8 @@ impl TabContainer {
         let was_active = self.regular_tab_is_active(index);
         let tab = self.tabs.remove(index);
         clear_tab_activity(&mut self.activity_tabs, tab.id().as_ref());
+        self.command_tabs.remove(tab.id().as_ref());
+        self.attention_tabs.remove(tab.id().as_ref());
 
         if self.tabs.is_empty() {
             self.active_index = 0;
@@ -2864,6 +3462,46 @@ impl TabContainer {
             Size::Medium => px(140.0),
             Size::Large => px(180.0),
         }
+    }
+
+    /// 应用外壳借用业务对象树；右侧 AI 工具等贡献仍由原工作区承载。
+    pub fn application_resource_view(&self, cx: &App) -> Option<gpui::AnyView> {
+        self.active_sidebar_contributions(cx)
+            .into_iter()
+            .find(|panel| {
+                panel.default_placement == SidebarPlacement::Left
+                    && matches!(
+                        panel.id.local_id,
+                        "database.tree" | "redis.tree" | "mongodb.tree"
+                    )
+            })
+            .map(|panel| panel.view)
+    }
+
+    pub fn set_external_primary_sidebar(&mut self, external: bool, cx: &mut Context<Self>) {
+        if self.external_primary_sidebar != external {
+            self.external_primary_sidebar = external;
+            if let Some(content) = self.active_content_snapshot() {
+                content.set_external_primary_sidebar(external, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// 折叠/展开前同步切换原业务树宿主，不能等下一次外壳绘制再恢复内嵌树。
+    pub fn prepare_external_primary_sidebar(&self, external: bool, cx: &mut App) {
+        if let Some(content) = self.active_content_snapshot() {
+            content.set_external_primary_sidebar(external, cx);
+        }
+    }
+
+    /// A 的外壳承载主对象树，B 保留原工作区树。
+    pub fn set_layout_mode(&mut self, cx: &mut Context<Self>) {
+        let external = crate::settings::AppSettings::global(cx).app_layout
+            == crate::settings::AppLayout::GlobalNavigation
+            && self.navigation_sidebar_expanded.unwrap_or(false);
+        // 必须同步原业务实体，不能只改过滤标志，否则切布局后 External 树没有宿主。
+        self.set_external_primary_sidebar(external, cx);
     }
 
     fn active_sidebar_contributions(&self, cx: &App) -> Vec<SidebarContribution> {
@@ -3698,7 +4336,15 @@ impl TabContainer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let layout = one_ui::theme_geometry().layout;
-        let panels = self.resolved_sidebar_panels(cx);
+        let mut panels = self.resolved_sidebar_panels(cx);
+        if self.external_primary_sidebar {
+            panels.retain(|panel| {
+                !matches!(
+                    panel.contribution.id.local_id,
+                    "database.tree" | "redis.tree" | "mongodb.tree"
+                )
+            });
+        }
         let left = Self::sidebar_panels_for(&panels, SidebarPlacement::Left);
         let right = Self::sidebar_panels_for(&panels, SidebarPlacement::Right);
         let bottom = Self::sidebar_panels_for(&panels, SidebarPlacement::Bottom);
@@ -3846,8 +4492,7 @@ impl TabContainer {
             .iter()
             .any(|panel| panel.visible || (!panel.visible && panel.contribution.policy.hideable));
         let active_view = active_tab.map(|tab| tab.content().view());
-
-        div()
+        let content_root = div()
             .id("tab-content")
             .debug_selector(|| "tab-content".to_owned())
             .flex_1()
@@ -3855,13 +4500,76 @@ impl TabContainer {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .flex()
+            .items_stretch()
             .when(!has_sidebar_layout, |el| {
                 el.child(Self::render_active_tab_view(active_view.clone()))
             })
             .when(has_sidebar_layout, |el| {
                 let content = Self::render_active_tab_view(active_view);
                 el.child(self.render_content_with_sidebars(content, cx))
-            })
+            });
+
+        // 外壳可只取 Tab 内容、把 Tab 栏放到另一行。此时必须保留原 Render
+        // 的焦点、快捷键、绝对定位内容宿主和尺寸约束，不能只借一棵裸 View。
+        let focus_handle = self.focus_handle(cx);
+        let content_host = div()
+            .id("tab-container-content-host")
+            .track_focus(&focus_handle)
+            .key_context(TAB_CONTAINER_CONTEXT)
+            .relative()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                v_flex()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .left_0()
+                    .min_w_0()
+                    .min_h_0()
+                    .items_stretch()
+                    .overflow_hidden()
+                    .child(content_root),
+            );
+        self.with_tab_number_actions(content_host, cx)
+    }
+
+    fn with_tab_number_actions<E>(&self, element: E, cx: &mut Context<Self>) -> E
+    where
+        E: InteractiveElement,
+    {
+        element
+            .on_action(cx.listener(|this, _: &SwitchToTab1, window, cx| {
+                this.activate_tab_number(1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchToTab2, window, cx| {
+                this.activate_tab_number(2, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchToTab3, window, cx| {
+                this.activate_tab_number(3, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchToTab4, window, cx| {
+                this.activate_tab_number(4, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchToTab5, window, cx| {
+                this.activate_tab_number(5, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchToTab6, window, cx| {
+                this.activate_tab_number(6, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchToTab7, window, cx| {
+                this.activate_tab_number(7, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchToTab8, window, cx| {
+                this.activate_tab_number(8, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchToTab9, window, cx| {
+                this.activate_tab_number(9, window, cx);
+            }))
     }
 
     fn tab_switcher_entries(&self, cx: &App) -> Vec<TabSwitcherEntry> {
@@ -3915,26 +4623,44 @@ impl TabContainer {
         let view = cx.entity();
 
         let theme = cx.theme();
-        let bg_color = self.tab_bar_bg_color.unwrap_or(theme.tab);
+        let tab_identity_palette = tab_identity_palette(theme);
+        let bg_color = self.tab_bar_bg_color.unwrap_or(theme.tab_bar);
         let border_color = self.tab_bar_border_color.unwrap_or(theme.border);
-        let active_tab_color = self.active_tab_bg_color.unwrap_or(theme.tab_active);
-        let hover_tab_color = self
-            .inactive_tab_hover_color
-            .unwrap_or(theme.tab.opacity(0.8));
-        let inactive_tab_color = self.inactive_tab_bg_color.unwrap_or(theme.tab.opacity(0.5));
-        let text_color = self.tab_text_color.unwrap_or(theme.tab_foreground);
+        let active_tab_color = self.active_tab_bg_color.unwrap_or(theme.background);
+        let hover_tab_color = self.inactive_tab_hover_color.unwrap_or(theme.list_hover);
+        let inactive_tab_color = self
+            .inactive_tab_bg_color
+            .unwrap_or(gpui::transparent_black());
+        // 活动页签的前景取主题专门给 tab 留的 active 前景（缺失时才回落到
+        // foreground），它一定比 tab.foreground 亮；Navop Dark 里
+        // tab.foreground 与 muted.foreground 同为 #98a3b3，若仍用它，
+        // 选中页签的文字和非活动页签一模一样。
+        let text_color = self.tab_text_color.unwrap_or(theme.tab_active_foreground);
+        let inactive_text_color = theme.muted_foreground;
         let close_btn_color = self
             .tab_close_button_color
             .unwrap_or(theme.muted_foreground);
         let close_btn_hover_color = theme.secondary_hover;
-        let activity_color = theme.success;
-        let inactive_tab_border_color = border_color.opacity(0.65);
-        let active_tab_border_color = theme.primary.opacity(0.85);
+        use crate::settings::TabLight;
+        let settings = cx.try_global::<AppSettings>();
+        let lights_enabled = settings.is_none_or(|s| s.tab_lights_enabled);
+        let [running, approval, completed, failed, activity, info] =
+            TabLight::ALL.map(|kind| kind.color(settings, theme));
+        // 外壳可以覆盖非活动页签描边；没覆盖时沿用主题边框的淡描边。
+        let inactive_tab_border_color = self
+            .inactive_tab_border_color
+            .unwrap_or(border_color.opacity(0.65));
+        // 活动页签用选中描边色（list.active.border，主题里即 accent 蓝）勾一圈：
+        // 与非活动页签同用中性 border 时，选中态只剩一两档底色亮度差，
+        // 深色主题下几乎看不出哪个是当前页签。
+        let active_tab_border_color = theme.list_active_border;
         let drag_border_color = theme.drag_border;
         let active_index = self.active_index;
         let mut left_padding = self.left_padding.unwrap_or(px(8.0));
         let pinned_tab_count = self.pinned_tabs.len();
         let navigation_sidebar_expanded = self.navigation_sidebar_expanded;
+        let home_menu_expanded = self.home_menu_expanded;
+        let workbench_nav = self.workbench_nav;
         let home_active = self.home_active;
         let on_home = self.on_home.clone();
         let titlebar_platform = self.titlebar_platform();
@@ -3942,19 +4668,10 @@ impl TabContainer {
         let tab_bar_height = layout.tab_bar;
         let tab_item_height = layout.tab_item;
 
-        // On macOS reserve the title-bar area occupied by the traffic-light
-        // controls only when this is the main tab bar spanning the full
-        // window width and the sidebar is collapsed (or Legacy Home-only
-        // tab bar). Embedded tab containers (database tabs etc.) do not sit
-        // at the window's top-left corner and must never take the inset.
-        // When the navigation sidebar is expanded it owns the left edge
-        // itself and the tab bar starts to its right, so an extra
-        // reservation would double-indent the toggle and Home buttons.
+        // macOS 红绿灯避让由当前窗口最左侧的实际导航持有者决定。
+        // 主 Tab 栏不在窗口左上角时必须关闭 macos_titlebar_inset，不能随资源栏展开状态改变。
         let macos_titlebar_inset = self.macos_titlebar_inset;
-        if titlebar_platform.is_macos
-            && macos_titlebar_inset
-            && navigation_sidebar_expanded != Some(true)
-        {
+        if titlebar_platform.is_macos && macos_titlebar_inset {
             left_padding = layout.macos_title_bar_content_padding;
         }
 
@@ -4020,21 +4737,35 @@ impl TabContainer {
             .self_stretch()
             .bg(bg_color)
             .items_center()
-            .border_b_1()
-            .border_color(border_color)
             .child(left_window_drag_region)
-            .when(self.reserve_navigation_sidebar_toggle || navigation_sidebar_expanded.is_some(), |this| {
-                let expanded = navigation_sidebar_expanded.unwrap_or_default();
+            .when(
+                self.reserve_navigation_sidebar_toggle
+                    || navigation_sidebar_expanded.is_some()
+                    || home_menu_expanded.is_some()
+                    || workbench_nav.is_some(),
+                |this| {
+                // 资源栏与主页应用菜单共用这个开关位：有主页菜单状态时优先表达菜单。
+                let expanded = workbench_nav
+                    .or(home_menu_expanded)
+                    .or(navigation_sidebar_expanded)
+                    .unwrap_or_default();
                 this.child(
                     div()
                         .id("navigation-sidebar-toggle-boundary")
+                        .debug_selector(|| "navigation-sidebar-toggle".to_owned())
                         // Keep the button's measured width when Home hides the control.
-                        .when(navigation_sidebar_expanded.is_none(), |this| this.invisible())
+                        .when(
+                            navigation_sidebar_expanded.is_none()
+                                && home_menu_expanded.is_none()
+                                && workbench_nav.is_none(),
+                            |this| this.invisible(),
+                        )
                         .flex_shrink_0()
                         .h_full()
                         .flex()
                         .items_center()
-                        .px_1()
+                        .pl_3()
+                        .pr_2()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             Button::new("navigation-sidebar-toggle")
@@ -4051,11 +4782,25 @@ impl TabContainer {
                                     t!("Sidebar.show_navigation").to_string()
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let expanded =
-                                        !this.navigation_sidebar_expanded.unwrap_or_default();
-                                    this.navigation_sidebar_expanded = Some(expanded);
-                                    cx.emit(TabContainerEvent::NavigationSidebarToggled {
-                                        expanded});
+                                    if let Some(expanded) = this.workbench_nav {
+                                        let expanded = !expanded;
+                                        this.workbench_nav = Some(expanded);
+                                        cx.emit(TabContainerEvent::WorkbenchNavToggled {
+                                            expanded,
+                                        });
+                                    } else if let Some(expanded) = this.home_menu_expanded {
+                                        let expanded = !expanded;
+                                        this.home_menu_expanded = Some(expanded);
+                                        cx.emit(TabContainerEvent::HomeMenuToggled { expanded });
+                                    } else {
+                                        let expanded = !this
+                                            .navigation_sidebar_expanded
+                                            .unwrap_or_default();
+                                        this.navigation_sidebar_expanded = Some(expanded);
+                                        cx.emit(TabContainerEvent::NavigationSidebarToggled {
+                                            expanded,
+                                        });
+                                    }
                                     cx.notify();
                                 })),
                         ),
@@ -4089,6 +4834,7 @@ impl TabContainer {
                     .enumerate()
                     .map(|(pinned_index, pinned)| {
                         let pinned_title = pinned.title(cx);
+                        let show_title_tooltip = tab_shows_title_tooltip(false, &pinned_title);
                         let tooltip_title = pinned_title.clone();
                         let pinned_icon = pinned.content().icon(cx);
                         let pinned_connection_status = pinned.content().connection_status(cx);
@@ -4098,6 +4844,11 @@ impl TabContainer {
                         let top_padding = self.top_padding;
                         let display_number =
                             tab_display_number(ActiveTabSlot::Pinned(pinned_index), 0);
+                        let tab_text_color = if is_pinned_active {
+                            text_color
+                        } else {
+                            inactive_text_color
+                        };
 
                         div()
                             .id(SharedString::from(format!("pinned-tab-{pinned_index}")))
@@ -4110,8 +4861,8 @@ impl TabContainer {
                             .items_center()
                             .gap_2()
                             .h(tab_item_height)
-                            .px_3()
-                            .when(pinned_index + 1 < pinned_tab_count, |el| el.mr_1())
+                            .px_2p5()
+                            .when(pinned_index + 1 < pinned_tab_count, |el| el.mr(px(5.0)))
                             .when_some(top_padding, |el, padding| el.mt(padding))
                             .rounded(px(6.0))
                             .border_1()
@@ -4125,15 +4876,18 @@ impl TabContainer {
                                     .bg(inactive_tab_color)
                             })
                             .cursor_pointer()
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(tooltip_title.clone()).build(window, cx)
+                            .when(show_title_tooltip, |el| {
+                                el.tooltip(move |window, cx| {
+                                    Tooltip::new(tooltip_title.clone()).build(window, cx)
+                                })
                             })
                             .on_click(move |_, window, cx| {
                                 view_for_pinned.update(cx, |this, cx| {
                                     this.activate_pinned_tab_at(pinned_index, window, cx);
                                 });
                             })
-                            .child(render_tab_display_number(display_number, text_color))
+                            .child(render_tab_display_number(display_number, tab_text_color))
+                            .text_color(tab_text_color)
                             .when_some(pinned_icon, |el, icon| {
                                 el.child(div().flex_shrink_0().flex().items_center().child(icon))
                             })
@@ -4142,7 +4896,7 @@ impl TabContainer {
                                 pinned_is_locked,
                                 &format!("pinned-status-{pinned_index}"),
                             ))
-                            .child(render_tab_title(pinned_title, text_color))
+                            .child(render_tab_title(pinned_title, tab_text_color))
                     }),
             )
             .when(!self.pinned_tabs.is_empty(), |this| {
@@ -4167,7 +4921,7 @@ impl TabContainer {
                     .overflow_x_scroll()
                     .when_some(self.top_padding, |div, padding| div.pt(padding))
                     .pr_2()
-                    .gap_1()
+                    .gap(px(5.0))
                     .track_scroll(&self.tab_bar_scroll_handle)
                     .drag_over::<DragTab>(move |el, drag, _, _| {
                         if drag.is_external() {
@@ -4210,8 +4964,26 @@ impl TabContainer {
                         let title_clone = title.clone();
                         let tab_max_width = self.get_tab_max_width(tab, cx);
                         let tab_id = tab.id();
+                        let tab_attention = if is_active {
+                            None
+                        } else {
+                            self.attention_tabs.get(tab_id.as_ref()).cloned()
+                        };
                         let has_activity =
-                            !is_active && self.activity_tabs.contains(tab_id.as_ref());
+                            !is_active && tab_attention.is_none() && self.activity_tabs.contains(tab_id.as_ref());
+                        let status = self.command_tabs.get(tab_id.as_ref());
+                        let elapsed = status.and_then(TerminalStatus::elapsed);
+                        let exit = status.and_then(|status| status.exit).filter(|_| !is_active);
+                        let dot = match tab_attention.as_ref().map(|a| a.kind) {
+                            _ if !lights_enabled => None,
+                            Some(TabAttentionKind::Approval) => Some((approval, false)),
+                            Some(TabAttentionKind::Completed) => Some((completed, false)),
+                            Some(TabAttentionKind::Info) => Some((info, false)),
+                            None if elapsed.is_some() => Some((running, true)),
+                            None if exit == Some(0) => Some((completed, false)),
+                            None if exit.is_some() => Some((failed, false)),
+                            None => has_activity.then_some((activity, false)),
+                        };
                         let display_number =
                             tab_display_number(ActiveTabSlot::Regular(idx), pinned_tab_count);
                         let rename_input_for_tab = self
@@ -4221,23 +4993,51 @@ impl TabContainer {
                             .and_then(|_| self.rename_input.clone());
                         let (tab_min_width, tab_max_width) =
                             tab_width_bounds(tab_max_width, rename_input_for_tab.is_some());
-                        let show_title_tooltip = rename_input_for_tab.is_none() && !title.is_empty();
-                        let tooltip_title = title.clone();
+                        let tooltip_base = tab.title_tooltip(cx);
+                        let tooltip_text: SharedString = match &tab_attention {
+                            Some(attention) => {
+                                let summary = attention.tooltip_summary();
+                                if summary.is_empty() {
+                                    tooltip_base.clone()
+                                } else if tooltip_base.trim().is_empty() {
+                                    SharedString::from(summary)
+                                } else {
+                                    SharedString::from(format!("{tooltip_base}\n{summary}"))
+                                }
+                            }
+                            None if elapsed.is_some() => format!("{tooltip_base} · ▶ {}s", elapsed.unwrap_or_default()).into(),
+                            None if exit.is_some() => format!("{tooltip_base} · Exit {}", exit.unwrap_or_default()).into(),
+                            None => tooltip_base,
+                        };
+                        let show_title_tooltip = tab_shows_title_tooltip(
+                            rename_input_for_tab.is_some(),
+                            &tooltip_text,
+                        );
+                        let keep_full_width = tab_keeps_full_width(
+                            is_active,
+                            rename_input_for_tab.is_some(),
+                        );
+                        let tab_text_color = if is_active {
+                            text_color
+                        } else {
+                            inactive_text_color
+                        };
 
                         div()
                             .id(idx)
                             .debug_selector(move || format!("tab-container.tab-{idx}"))
                             .flex()
                             .relative()
-                            .flex_shrink_0()
+                            .when(keep_full_width, |el| el.flex_shrink_0())
+                            .when(!keep_full_width, |el| el.flex_shrink_1())
                             .overflow_hidden()
                             .items_center()
                             .gap_2()
                             .h(tab_item_height)
                             .min_w(tab_min_width)
                             .max_w(tab_max_width)
-                            .px_3()
-                            .rounded(px(6.0))
+                            .px_2p5()
+                            .rounded(px(5.0))
                             .border_1()
                             .border_color(inactive_tab_border_color)
                             .when(is_active, |el| {
@@ -4248,22 +5048,24 @@ impl TabContainer {
                                 el.hover(move |style| style.bg(hover_tab_color))
                                     .bg(inactive_tab_color)
                             })
+                            .text_color(tab_text_color)
                             .when(show_title_tooltip, |el| {
                                 el.tooltip(move |window, cx| {
-                                    Tooltip::new(tooltip_title.clone()).build(window, cx)
+                                    Tooltip::new(tooltip_text.clone()).build(window, cx)
                                 })
                             })
-                            .when(has_activity, |el| {
-                                el.child(
-                                    div()
-                                        .id(SharedString::from(format!("tab-activity-{idx}")))
-                                        .absolute()
-                                        .top(px(5.0))
-                                        .left(px(6.0))
-                                        .size(px(7.0))
-                                        .rounded_full()
-                                        .bg(activity_color),
-                                )
+                            .when_some(dot, |el, (color, pulse)| {
+                                let indicator = div().absolute().top(px(5.0)).left(px(6.0))
+                                    .size(px(8.0)).rounded_full();
+                                if pulse {
+                                    el.child(indicator.bg(color).with_animation(
+                                        SharedString::from(format!("tab-pulse-{tab_id}")),
+                                        Animation::new(std::time::Duration::from_secs(3)).repeat(),
+                                        |dot, delta| dot.opacity(0.7 + 0.3 * (delta * std::f32::consts::TAU).cos()),
+                                    ))
+                                } else {
+                                    el.child(indicator.bg(color))
+                                }
                             })
                             .map(|el| {
                                 el.cursor_grab()
@@ -4314,13 +5116,56 @@ impl TabContainer {
                                                     source.take_tab(from_idx, window, cx)
                                                 });
                                                 if let Some(tab) = moved {
-                                                    this.subscribe_tab_content(&tab, window, cx);
-                                                    this.tabs.insert(to_idx, tab);
-                                                    this.set_active_index(to_idx, window, cx);
-                                                    cx.emit(TabContainerEvent::LayoutChanged);
-                                                    cx.notify();
+                                                    if let Some(target_content) = this
+                                                        .tabs
+                                                        .get(to_idx)
+                                                        .map(|t| t.content().clone())
+                                                    {
+                                                        match target_content
+                                                            .try_merge_tab_as_split(
+                                                                tab, window, cx,
+                                                            ) {
+                                                            Ok(()) => {
+                                                                this.set_active_index(
+                                                                    to_idx, window, cx,
+                                                                );
+                                                                cx.emit(
+                                                                    TabContainerEvent::LayoutChanged,
+                                                                );
+                                                                cx.notify();
+                                                                return;
+                                                            }
+                                                            Err(returned_tab) => {
+                                                                this.subscribe_tab_content(
+                                                                    &returned_tab,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                                this.tabs
+                                                                    .insert(to_idx, returned_tab);
+                                                                this.set_active_index(
+                                                                    to_idx, window, cx,
+                                                                );
+                                                                cx.emit(
+                                                                    TabContainerEvent::LayoutChanged,
+                                                                );
+                                                                cx.notify();
+                                                            }
+                                                        }
+                                                    } else {
+                                                        this.subscribe_tab_content(
+                                                            &tab, window, cx,
+                                                        );
+                                                        this.tabs.insert(to_idx, tab);
+                                                        this.set_active_index(to_idx, window, cx);
+                                                        cx.emit(TabContainerEvent::LayoutChanged);
+                                                        cx.notify();
+                                                    }
                                                 }
                                             } else if from_idx != to_idx {
+                                                // Dropping on a tab in the same bar always reorders.
+                                                // Terminal tabs split through their content drop zones or
+                                                // when transferred from another tab container.
                                                 this.move_tab(from_idx, to_idx, cx);
                                                 this.set_active_index(to_idx, window, cx);
                                             } else {
@@ -4329,9 +5174,12 @@ impl TabContainer {
                                         },
                                     ))
                             })
-                            .on_click(cx.listener(move |this, _event, window, cx| {
+                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                                 window.prevent_default();
                                 this.set_active_index(idx, window, cx);
+                                if event.click_count() == 2 {
+                                    this.handle_tab_double_click(idx, window, cx);
+                                }
                             }))
                             // 中键关闭沿用浏览器惯例：悬停标签任意位置即可关闭，不必对准 ×。
                             // closeable / locked 判断交给 close_tab 自身，避免渲染层重复一套守卫。
@@ -4342,9 +5190,14 @@ impl TabContainer {
                                     this.close_tab(idx, window, cx).detach();
                                 });
                             })
-                            .child(render_tab_display_number(display_number, text_color))
+                            .child(render_tab_display_number(display_number, tab_text_color))
                             .when_some(icon, |el, icon| {
-                                el.child(div().flex_shrink_0().flex().items_center().child(icon))
+                                el.child(render_tab_icon(
+                                    icon,
+                                    tab_id.as_ref(),
+                                    is_active,
+                                    &tab_identity_palette,
+                                ))
                             })
                             .child(render_connection_status_badges(
                                 connection_status,
@@ -4357,7 +5210,7 @@ impl TabContainer {
                                     .min_w_0()
                                     .child(Input::new(&input).small().w_full())
                                     .into_any_element(),
-                                None => render_tab_title(title_clone, text_color)})
+                                None => render_tab_title(title_clone, tab_text_color)})
                             .when(closeable && !is_locked, |el| {
                                 let view_clone = view_clone.clone();
                                 el.child(
@@ -4402,6 +5255,18 @@ impl TabContainer {
                                     .tabs
                                     .get(idx)
                                     .map(|tab| tab.content().can_duplicate(cx))
+                                    .unwrap_or(false);
+                                let can_open_sftp = view_for_menu
+                                    .read(cx)
+                                    .tabs
+                                    .get(idx)
+                                    .map(|tab| tab.content().can_open_sftp(cx))
+                                    .unwrap_or(false);
+                                let can_disconnect = view_for_menu
+                                    .read(cx)
+                                    .tabs
+                                    .get(idx)
+                                    .map(|tab| tab.content().can_disconnect(cx))
                                     .unwrap_or(false);
                                 let closeable = view_for_menu
                                     .read(cx)
@@ -4460,6 +5325,40 @@ impl TabContainer {
                                         ),
                                     ),
                                 )
+                                .map(|menu| {
+                                    if !can_open_sftp {
+                                        return menu;
+                                    }
+                                    menu.item(
+                                        PopupMenuItem::new(
+                                            t!("TabContextMenu.open_sftp").to_string(),
+                                        )
+                                        .icon(IconName::FolderOpen)
+                                        .on_click(window.listener_for(
+                                            &view_for_menu,
+                                            move |this, _, window, cx| {
+                                                this.open_sftp_tab(idx, window, cx);
+                                            },
+                                        )),
+                                    )
+                                })
+                                .map(|menu| {
+                                    if !can_disconnect {
+                                        return menu;
+                                    }
+                                    menu.item(
+                                        PopupMenuItem::new(
+                                            t!("TabContextMenu.disconnect_session").to_string(),
+                                        )
+                                        .icon(IconName::StatusDisconnected)
+                                        .on_click(window.listener_for(
+                                            &view_for_menu,
+                                            move |this, _, _window, cx| {
+                                                this.disconnect_tab(idx, cx);
+                                            },
+                                        )),
+                                    )
+                                })
                                 .map(|menu| match copy_label {
                                     Some(label) => menu.item(
                                         PopupMenuItem::new(t!("TabContextMenu.copy_label", label = label.as_str()).to_string())
@@ -4610,6 +5509,28 @@ impl TabContainer {
                     }),
             )
             .child(
+                div()
+                    .id("tab-bar-actions-drag")
+                    .debug_selector(|| "tab-bar-actions-drag".to_owned())
+                    .w(px(16.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .when(enable_titlebar_interactions, |this| {
+                        with_tab_bar_window_drag(this, &drag_state, window)
+                    })
+                    .when(enable_titlebar_interactions, |this| {
+                        this.when(is_linux, |this| {
+                            this.on_double_click(|_, window, _| window.zoom_window())
+                        })
+                        .when(is_macos, |this| {
+                            this.on_double_click(|_, window, _| window.titlebar_double_click())
+                        })
+                    })
+                    .when(show_window_controls, |this| {
+                        this.window_control_area(WindowControlArea::Drag)
+                    }),
+            )
+            .child(
                 Button::new("tab-dropdown-btn")
                     .debug_selector(|| "tab-dropdown-btn".to_owned())
                     .flex_shrink_0()
@@ -4649,6 +5570,22 @@ impl TabContainer {
                                 .compact()
                                 .tooltip(t!("Common.settings").to_string())
                                 .on_click(move |_, window, cx| (on_settings)(window, cx)),
+                        ),
+                )
+            })
+            .when_some(self.on_github.clone(), |this, on_github| {
+                this.child(
+                    div()
+                        .id("tab-bar-github-entry")
+                        .debug_selector(|| "tab-bar-github-entry".to_owned())
+                        .flex_shrink_0()
+                        .child(
+                            Button::new("tab-bar-github")
+                                .icon(IconName::GitHub)
+                                .ghost()
+                                .compact()
+                                .tooltip(t!("Common.github").to_string())
+                                .on_click(move |_, window, cx| (on_github)(window, cx)),
                         ),
                 )
             })
@@ -4993,7 +5930,7 @@ impl Render for TabContainer {
             })
             .when(self.show_tab_content, |this| {
                 this.child(
-                    v_flex()
+                    div()
                         .absolute()
                         .top(if show_tab_bar {
                             tab_bar_height
@@ -5005,7 +5942,6 @@ impl Render for TabContainer {
                         .left_0()
                         .min_w_0()
                         .min_h_0()
-                        .items_stretch()
                         .overflow_hidden()
                         .child(self.render_tab_content(window, cx)),
                 )
@@ -5203,6 +6139,54 @@ mod tests {
         tab_container: Entity<TabContainer>,
     }
 
+    struct SplitTabWindow {
+        tab_container: Entity<TabContainer>,
+        show_resource: bool,
+    }
+
+    impl Render for SplitTabWindow {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (tab_bar, tab_content) = self.tab_container.update(cx, |tabs, cx| {
+                (
+                    tabs.render_tab_bar(window, cx).into_any_element(),
+                    tabs.render_tab_content(window, cx).into_any_element(),
+                )
+            });
+            v_flex()
+                .size_full()
+                .child(
+                    div()
+                        .id("split-tab-bar-slot")
+                        .debug_selector(|| "split-tab-bar-slot".to_owned())
+                        .h(one_ui::theme_geometry().layout.tab_bar)
+                        .w_full()
+                        .flex_shrink_0()
+                        .child(tab_bar),
+                )
+                .child(
+                    h_flex()
+                        .id("split-tab-body-slot")
+                        .debug_selector(|| "split-tab-body-slot".to_owned())
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .when(self.show_resource, |this| {
+                            this.child(div().w(px(260.)).h_full().flex_shrink_0())
+                        })
+                        .child(
+                            div()
+                                .id("split-tab-content-slot")
+                                .debug_selector(|| "split-tab-content-slot".to_owned())
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .h_full()
+                                .child(tab_content),
+                        ),
+                )
+        }
+    }
+
     impl Render for TestWindow {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             div()
@@ -5323,6 +6307,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn home_menu_toggle_shares_the_navigation_toggle_slot(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let container = cx.new(|cx| TabContainer::new(window, cx));
+                // 没有主页时开关位留给资源栏，不显示菜单开关。
+                assert_eq!(None, container.read(cx).home_menu_expanded);
+
+                container.update(cx, |container, cx| {
+                    container.set_home_menu_toggle(Some(false), cx);
+                });
+                assert_eq!(Some(false), container.read(cx).home_menu_expanded);
+
+                // 折叠后仍要能再次展开：Some(false) 与 None 必须区分。
+                container.update(cx, |container, cx| {
+                    container.set_home_menu_toggle(Some(true), cx);
+                });
+                assert_eq!(Some(true), container.read(cx).home_menu_expanded);
+
+                container.update(cx, |container, cx| {
+                    container.set_home_menu_toggle(None, cx);
+                });
+                assert_eq!(None, container.read(cx).home_menu_expanded);
+                container
+            })
+            .expect("window opens");
+        });
+    }
+
+    #[gpui::test]
     fn home_button_state_can_be_configured_updated_and_removed(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
@@ -5359,13 +6374,11 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_navigation_sidebar_reserves_macos_titlebar_controls() {
+    fn macos_titlebar_controls_do_not_depend_on_resource_expansion() {
         let source = include_str!("tab_container.rs");
         let implementation = source.split("mod tests").next().unwrap();
-        // Only a collapsed (or toggle-less Legacy) tab bar spans the full
-        // window width and must clear the traffic-light strip; an expanded
-        // sidebar owns the left edge and must not double-indent the buttons.
-        assert!(implementation.contains("navigation_sidebar_expanded != Some(true)"));
+        assert!(implementation.contains("pub fn set_macos_titlebar_inset("));
+        assert!(!implementation.contains("navigation_sidebar_expanded != Some(true)"));
         // The Home button leads the tab bar, so the reservation must clear
         // the full traffic-light strip instead of the compact padding.
         assert!(implementation.contains("left_padding = layout.macos_title_bar_content_padding"));
@@ -5397,6 +6410,19 @@ mod tests {
     }
 
     #[test]
+    fn tab_context_menu_opens_sftp_only_for_capable_tabs() {
+        let source = include_str!("tab_container.rs");
+        let implementation = source.split("mod tests").next().unwrap();
+        assert!(implementation.contains("fn can_open_sftp(&self, cx: &App) -> bool"));
+        assert!(implementation.contains("tab.content().can_open_sftp(cx)"));
+        assert!(implementation.contains("TabContextMenu.open_sftp"));
+        assert!(implementation.contains("this.open_sftp_tab(idx, window, cx)"));
+        assert!(implementation.contains("fn can_disconnect(&self, cx: &App) -> bool"));
+        assert!(implementation.contains("TabContextMenu.disconnect_session"));
+        assert!(implementation.contains("this.disconnect_tab(idx, cx)"));
+    }
+
+    #[test]
     fn core_locales_only_use_rust_i18n_percent_placeholders() {
         // rust-i18n 只替换 `%{name}`；写成 `{{name}}` 会原样渲染到界面上。
         let locales = include_str!("../locales/core.yml");
@@ -5410,8 +6436,36 @@ mod tests {
     #[test]
     fn tab_titles_expose_full_text_on_hover() {
         let source = include_str!("tab_container.rs");
-        let tooltip_builder = ["Tool", "tip::new(tool", "tip_title.clone())"].concat();
-        assert!(source.matches(&tooltip_builder).count() >= 2);
+        let implementation = source.split("mod tests").next().unwrap();
+        let pinned_tooltip_builder = ["Tool", "tip::new(tool", "tip_title.clone())"].concat();
+        let regular_tooltip_builder = ["Tool", "tip::new(tool", "tip_text.clone())"].concat();
+        assert!(implementation.contains(&pinned_tooltip_builder));
+        assert!(implementation.contains(&regular_tooltip_builder));
+    }
+
+    #[test]
+    fn tabs_without_titles_skip_title_tooltips() {
+        // 固定首页标签的标题是空串（只显示编号与图标），悬停时不能弹出空白 tooltip。
+        assert!(!tab_shows_title_tooltip(false, ""));
+        assert!(!tab_shows_title_tooltip(false, "   "));
+        assert!(tab_shows_title_tooltip(false, "主页"));
+        // 重命名期间由输入框接管，也不显示标题 tooltip。
+        assert!(!tab_shows_title_tooltip(true, "主页"));
+
+        let source = include_str!("tab_container.rs");
+        let implementation = source.split("mod tests").next().unwrap();
+        // 固定标签与普通标签两条渲染路径都必须按“有标题”判断是否挂 tooltip。
+        assert!(implementation.contains("tab_shows_title_tooltip(false, &pinned_title)"));
+        assert!(
+            implementation.contains("tab_shows_title_tooltip(\n")
+                && implementation.contains("rename_input_for_tab.is_some(),")
+                && implementation.contains("&tooltip_text,")
+        );
+        assert_eq!(
+            implementation.matches("tab_shows_title_tooltip(").count(),
+            3,
+            "one definition + two render call sites"
+        );
     }
 
     #[test]
@@ -5429,6 +6483,17 @@ mod tests {
     }
 
     #[test]
+    fn inactive_tabs_shrink_before_tab_bar_scrolls() {
+        assert!(tab_keeps_full_width(true, false));
+        assert!(tab_keeps_full_width(false, true));
+        assert!(!tab_keeps_full_width(false, false));
+
+        let source = include_str!("tab_container.rs");
+        assert!(source.contains(".when(keep_full_width, |el| el.flex_shrink_0())"));
+        assert!(source.contains(".when(!keep_full_width, |el| el.flex_shrink_1())"));
+    }
+
+    #[test]
     fn renaming_tab_reserves_readable_input_width() {
         assert_eq!(
             (TAB_RENAME_MIN_WIDTH, TAB_RENAME_MIN_WIDTH),
@@ -5438,6 +6503,18 @@ mod tests {
             (TAB_RENAME_MIN_WIDTH, px(320.0)),
             tab_width_bounds(px(320.0), true)
         );
+    }
+
+    #[gpui::test]
+    fn tab_item_from_dyn_wraps_erased_tab_content(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let tab = cx.new(|cx| TestTab::new("dyn", cx));
+            let item = TabItem::from_dyn("dyn-tab", "test", Arc::new(tab));
+
+            assert_eq!("dyn-tab", item.id().as_ref());
+            assert_eq!("test", item.from().as_ref());
+            assert_eq!("TestTab", item.content().content_key(cx));
+        });
     }
 
     #[gpui::test]
@@ -5665,7 +6742,11 @@ mod tests {
                             format!("activated:{index}:{id}")
                         }
                         TabContainerEvent::LayoutChanged => "layout".to_string(),
-                        TabContainerEvent::NavigationSidebarToggled { .. } => return,
+                        TabContainerEvent::NavigationSidebarToggled { .. }
+                        | TabContainerEvent::HomeMenuToggled { .. }
+                        | TabContainerEvent::WorkbenchNavToggled { .. }
+                        | TabContainerEvent::TabDuplicated { .. }
+                        | TabContainerEvent::TabAttention { .. } => return,
                     };
                     events_for_subscription
                         .lock()
@@ -5970,6 +7051,135 @@ mod tests {
         assert!(
             cx.debug_bounds("background-task-entry").is_none(),
             "nested tab containers must not render the background task entry"
+        );
+    }
+
+    #[gpui::test]
+    fn split_tab_bar_and_content_preserve_a_real_sized_content_host(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+        });
+        let window = cx.update(|cx| {
+            let window_bounds = Bounds::centered(None, size(px(1000.0), px(600.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(window_bounds)),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let tab = cx.new(|cx| TestTab::new("terminal", cx));
+                    let tabs = cx.new(|cx| TabContainer::new(window, cx));
+                    tabs.update(cx, |tabs, cx| {
+                        tabs.add_and_activate_tab_with_focus(
+                            TabItem::new("terminal", "test", tab),
+                            window,
+                            cx,
+                        );
+                    });
+                    let root = cx.new(|_| SplitTabWindow {
+                        tab_container: tabs,
+                        show_resource: true,
+                    });
+                    cx.new(|cx| Root::new(root, window, cx))
+                },
+            )
+            .expect("split tab test window opens")
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let slot = cx
+            .debug_bounds("split-tab-content-slot")
+            .expect("split content slot");
+        let host = cx
+            .debug_bounds("tab-content")
+            .expect("real Tab content host");
+        let terminal = cx
+            .debug_bounds("test-tab-root")
+            .expect("terminal-like content");
+        assert!(slot.size.width > px(700.), "slot={slot:?}");
+        assert!(slot.size.height > px(500.), "slot={slot:?}");
+        assert_eq!(host.size, slot.size, "host={host:?} slot={slot:?}");
+        assert_eq!(
+            terminal.size, slot.size,
+            "terminal={terminal:?} slot={slot:?}"
+        );
+        assert_eq!(
+            cx.debug_bounds("tab-bar").map(|it| it.size.height),
+            Some(one_ui::theme_geometry().layout.tab_bar),
+            "拆分模式只渲染一份 36px Tab 栏"
+        );
+        assert_eq!(
+            cx.debug_bounds("split-tab-bar-slot")
+                .expect("explicit external Tab bar")
+                .size
+                .height,
+            one_ui::theme_geometry().layout.tab_bar
+        );
+    }
+
+    #[gpui::test]
+    fn home_sidebar_visibility_does_not_move_or_resize_the_tab_bar(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+        });
+        let (window, root) = cx.update(|cx| {
+            let window_bounds = Bounds::centered(None, size(px(1000.), px(600.)), cx);
+            let mut root = None;
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(window_bounds)),
+                        ..Default::default()
+                    },
+                    |window, cx| {
+                        let tab = cx.new(|cx| TestTab::new("home", cx));
+                        let tabs = cx.new(|cx| TabContainer::new(window, cx));
+                        tabs.update(cx, |tabs, cx| {
+                            tabs.add_and_activate_tab_with_focus(
+                                TabItem::new("home", "test", tab),
+                                window,
+                                cx,
+                            );
+                        });
+                        let root_entity = cx.new(|_| SplitTabWindow {
+                            tab_container: tabs,
+                            show_resource: true,
+                        });
+                        root = Some(root_entity.clone());
+                        cx.new(|cx| Root::new(root_entity, window, cx))
+                    },
+                )
+                .expect("safe home sidebar fixture opens");
+            (window, root.expect("root entity"))
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let before = cx.debug_bounds("split-tab-bar-slot").expect("home tab bar");
+        assert_eq!(
+            cx.debug_bounds("tab-bar").map(|it| it.origin),
+            Some(before.origin)
+        );
+        cx.update(|window, cx| {
+            root.update(cx, |root, _| root.show_resource = false);
+            window.refresh();
+        });
+        cx.run_until_parked();
+        let after = cx
+            .debug_bounds("split-tab-bar-slot")
+            .expect("workspace tab bar");
+        assert_eq!(after.origin, before.origin, "Tab 栏不能随侧栏显隐移动");
+        assert_eq!(after.size, before.size, "Tab 栏始终贯通窗口");
+        assert!(
+            cx.debug_bounds("split-tab-body-slot")
+                .expect("body")
+                .size
+                .width
+                > after.size.width - px(1.)
         );
     }
 
@@ -6557,5 +7767,87 @@ mod tests {
                 .map(|tab| tab.id().to_string()))
                 .as_deref()
         );
+    }
+
+    #[gpui::test]
+    fn double_click_action_setting_controls_tab_double_click_behavior(cx: &mut TestAppContext) {
+        let (window, container) =
+            open_middle_click_window(cx, &["first", "second"], &[], &["home"]);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            let mut settings = AppSettings::default();
+            settings.tab_double_click_action = TabDoubleClickAction::None;
+            cx.set_global(settings);
+            window.refresh();
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            container.update(cx, |tabs, cx| tabs.handle_tab_double_click(0, window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            vec!["first".to_string(), "second".to_string()],
+            regular_tab_ids(&container, &mut cx)
+        );
+        assert!(cx.update(|_, cx| container.read(cx).renaming_tab_id.is_none()));
+
+        cx.update(|window, cx| {
+            let mut settings = AppSettings::default();
+            settings.tab_double_click_action = TabDoubleClickAction::RenameTab;
+            cx.set_global(settings);
+            container.update(cx, |tabs, cx| tabs.handle_tab_double_click(0, window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            Some("first"),
+            cx.update(|_, cx| container
+                .read(cx)
+                .renaming_tab_id
+                .as_deref()
+                .map(str::to_string))
+                .as_deref()
+        );
+
+        cx.update(|window, cx| {
+            container.update(cx, |tabs, cx| {
+                tabs.commit_rename_tab_by_id("first", "first".to_string(), window, cx);
+            });
+            let mut settings = AppSettings::default();
+            settings.tab_double_click_action = TabDoubleClickAction::CloseTab;
+            cx.set_global(settings);
+            container.update(cx, |tabs, cx| tabs.handle_tab_double_click(1, window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            vec!["first".to_string()],
+            regular_tab_ids(&container, &mut cx)
+        );
+    }
+
+    #[test]
+    fn tab_identity_color_is_stable_and_distinguishes_six_common_window_tabs() {
+        let ids = [
+            "terminal-6",
+            "terminal-3",
+            "terminal-2",
+            "terminal-1",
+            "terminal-15",
+            "terminal-7",
+        ];
+        let colors: Vec<_> = ids
+            .iter()
+            .map(|id| tab_identity_color_index(id, 6))
+            .collect();
+        let unique: HashSet<_> = colors.iter().copied().collect();
+
+        assert_eq!(6, unique.len(), "六个标签应命中六个不同色阶");
+        for id in ids {
+            assert_eq!(
+                tab_identity_color_index(id, 6),
+                tab_identity_color_index(id, 6),
+                "同一个窗口的图标标识色在重排/切换后必须保持不变"
+            );
+        }
     }
 }

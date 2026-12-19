@@ -8,14 +8,17 @@ mod server_copy;
 mod server_copy_auth;
 mod server_copy_command;
 mod server_copy_direct;
+mod transfer_safety;
 mod upload_batch;
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use ssh::SshConnectConfig;
+use std::path::{Component, Path};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
+pub use transfer_safety::{OverwritePolicy, RemoteReplaceError, TransferCapabilities};
 
 pub use file_operations::{
     calculate_directory_size, remote_path_is_same_or_descendant, total_file_size,
@@ -100,7 +103,63 @@ impl std::fmt::Display for TransferCancelled {
 
 impl std::error::Error for TransferCancelled {}
 
+/// 后端无法原子替换目标，而调用方没有显式允许覆盖时的拒绝错误。
+///
+/// 与「传输被取消」「发布失败」都不同：这里没有发生任何写入，原目标完好。
+/// 调用方（UI）应据此提示用户选择保留两者或显式确认覆盖。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverwriteDenied {
+    /// 已存在的目标路径。
+    pub target: String,
+    /// 后端不能原子替换的原因（协议语义），供提示展示。
+    pub reason: String,
+}
+
+impl std::fmt::Display for OverwriteDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Refusing to overwrite {} without explicit confirmation: {}",
+            self.target, self.reason
+        )
+    }
+}
+
+impl std::error::Error for OverwriteDenied {}
+
 pub type ProgressCallback = Box<dyn Fn(TransferProgress) + Send + Sync + 'static>;
+
+/// 服务端返回的单个目录项名是否可以当作「一层远程路径」使用。
+///
+/// SFTP 服务端完全控制 `SSH_FXP_NAME` 里的 filename 字节，恶意服务端可以返回
+/// `../outside.txt` 这类值，所以这里只接受单层名称：非空、不是 `.` / `..`、
+/// 不含 `/`、`\`、NUL。
+///
+/// 这个判断必须与客户端操作系统无关：`c:`、`a:b` 在 Linux 服务器上是合法
+/// 文件名，用 Windows 的路径语义去判会把整个目录判成不可读。
+/// 需要拼成本地路径时改用 [`is_valid_local_file_name`]。
+pub fn is_valid_remote_entry_name(name: &str) -> bool {
+    !(name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0'))
+}
+
+/// 远程名字拼接到本地目录后，是否仍然只解析出「父目录下的一个普通文件名」。
+///
+/// Windows 上 `base.join("c:")` 会变成盘符相对路径、`base.join("c:foo")`
+/// 会丢掉整段基路径，所以真正落盘前必须额外拒绝盘符前缀形态；
+/// 其他平台上这个判断与 [`is_valid_remote_entry_name`] 等价。
+pub fn is_valid_local_file_name(name: &str) -> bool {
+    if !is_valid_remote_entry_name(name) {
+        return false;
+    }
+
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
 
 pub(crate) fn validate_read_size(file_size: usize, max_bytes: usize) -> Result<()> {
     if file_size > max_bytes {
@@ -197,6 +256,22 @@ pub trait RemoteFileClient: Send + Sync {
     fn is_reusable(&self) -> bool {
         true
     }
+
+    /// 覆盖已有目标时的发布能力。默认声明「暂存 + 原子 rename」：SFTP 与
+    /// SCP 都在同目录写暂存文件后用一次 rename 发布，rename 失败时原目标
+    /// 不受影响。无法保证这一点的后端（FTP 的 RNTO 语义由服务端决定）
+    /// 必须覆盖为 [`TransferCapabilities::UNRELIABLE`]，上层据此在覆盖前
+    /// 做二次确认，而不是悄悄退化成「先删后写」。
+    fn transfer_capabilities(&self) -> TransferCapabilities {
+        TransferCapabilities::ATOMIC
+    }
+
+    /// 调用方是否已显式确认覆盖已有目标。
+    ///
+    /// 默认无操作：能原子替换的后端不需要确认。不能原子替换的后端（FTP）
+    /// 在未确认时拒绝覆盖已存在的目标，并在每次传输结束后清除确认，
+    /// 避免一次确认被同一连接上后续无关的传输沿用。
+    fn set_overwrite_confirmed(&mut self, _confirmed: bool) {}
 }
 
 /// SSH 专属的远程文件客户端：在 [`RemoteFileClient`] 之上增加基于
@@ -319,7 +394,9 @@ impl<T: RemoteFileClient + ?Sized + Send + Sync> RemoteFileClient for Box<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileEntry, validate_read_size};
+    use super::{
+        FileEntry, is_valid_local_file_name, is_valid_remote_entry_name, validate_read_size,
+    };
     use std::time::SystemTime;
 
     fn file_entry(user: Option<&str>, uid: Option<u32>) -> FileEntry {
@@ -347,6 +424,96 @@ mod tests {
     fn validate_read_size_rejects_files_larger_than_limit() {
         let error = validate_read_size(1025, 1024).expect_err("应拒绝超限文件");
         assert!(error.to_string().contains("exceeds max readable size"));
+    }
+
+    #[test]
+    fn remote_entry_name_validation_accepts_one_normal_component() {
+        for name in ["notes.txt", "folder", "archive.tar.gz", "文件名.txt"] {
+            assert!(
+                is_valid_remote_entry_name(name),
+                "{name:?} should be a safe single path component"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_entry_name_validation_rejects_path_traversal_and_separators() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../outside.txt",
+            "folder/../../outside.txt",
+            "/tmp/outside.txt",
+            "..\\outside.txt",
+            "folder\\outside.txt",
+            "nul\0byte",
+        ] {
+            assert!(
+                !is_valid_remote_entry_name(name),
+                "{name:?} must be rejected as a server-controlled path component"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_entry_name_validation_accepts_posix_names_with_colons() {
+        // Linux 服务器上的 `c:`、`c:foo` 是合法文件名：远程列举绝不能
+        // 因为客户端跑在 Windows 上就把它们判成非法。
+        for name in ["c:", "c:foo", "a:b"] {
+            assert!(
+                is_valid_remote_entry_name(name),
+                "{name:?} is a legal POSIX file name and must stay listable"
+            );
+        }
+    }
+
+    #[test]
+    fn local_file_name_validation_accepts_ordinary_names() {
+        for name in ["notes.txt", "folder", "archive.tar.gz", "文件名.txt"] {
+            assert!(
+                is_valid_local_file_name(name),
+                "{name:?} must be safe to join onto a local directory"
+            );
+        }
+    }
+
+    #[test]
+    fn local_file_name_validation_rejects_traversal() {
+        for name in ["", ".", "..", "../outside.txt", "a/b", "..\\outside.txt"] {
+            assert!(
+                !is_valid_local_file_name(name),
+                "{name:?} must not be joined onto a local directory"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_file_name_validation_rejects_windows_drive_prefixes() {
+        // Windows 上 `join("c:")` 会解析成盘符相对路径，落盘前必须拒绝。
+        for name in ["c:", "C:", "c:outside.txt", "C:outside.txt"] {
+            assert!(
+                is_valid_remote_entry_name(name),
+                "{name:?} can still be listed as a remote entry"
+            );
+            assert!(
+                !is_valid_local_file_name(name),
+                "{name:?} must not be used as a local file name on Windows"
+            );
+        }
+        assert!(!is_valid_local_file_name(r"\\server\share\outside.txt"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn local_file_name_validation_accepts_colons_outside_windows() {
+        for name in ["c:", "c:foo", "a:b"] {
+            assert!(
+                is_valid_local_file_name(name),
+                "{name:?} cannot escape the parent directory on this platform"
+            );
+        }
     }
 
     #[test]

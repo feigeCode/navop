@@ -29,6 +29,10 @@ Sftp:
     en: Automatic public key authentication failed
     zh-CN: 自动公钥认证失败
     zh-HK: 自動公鑰認證失敗
+  auth_none_failed:
+    en: The server rejected no-authentication login
+    zh-CN: 服务器拒绝了无认证登录
+    zh-HK: 伺服器拒絕了無認證登入
   auth_no_local_identity:
     en: No available local SSH identity was detected
     zh-CN: 未检测到可用的本地 SSH 身份
@@ -45,6 +49,10 @@ Sftp:
     en: MFA/keyboard-interactive authentication failed
     zh-CN: MFA/keyboard-interactive 二次认证失败
     zh-HK: MFA/keyboard-interactive 二次認證失敗
+  auth_keyboard_interactive_no_prompt:
+    en: The server rejected keyboard-interactive without sending any prompt; it may require the password step at the bastion first
+    zh-CN: 服务器没有下发任何 MFA 提示就直接拒绝了 keyboard-interactive，可能要求先在堡垒机侧完成密码认证
+    zh-HK: 伺服器沒有下發任何 MFA 提示就直接拒絕了 keyboard-interactive，可能要求先在堡壘機側完成密碼認證
   auth_keyboard_interactive_cancelled:
     en: MFA/keyboard-interactive authentication was cancelled
     zh-CN: 已取消 MFA/keyboard-interactive 二次认证

@@ -1,0 +1,393 @@
+_version: 2
+
+# 更新相关文案（app_kit 提供，供三产品共用）
+Update:
+  title:
+    en: New version available
+    zh-CN: 发现新版本
+    zh-HK: 发现新版本
+  available_title:
+    en: A new version of Navop is available
+    zh-CN: Navop 新版本已发布
+    zh-HK: Navop 新版本已發佈
+  simulation_available_title:
+    en: Navop local update simulation
+    zh-CN: Navop 本地更新模拟
+    zh-HK: Navop 本地更新模擬
+  beta_title:
+    en: Beta update available
+    zh-CN: 发现测试版更新
+    zh-HK: 發現測試版更新
+  beta_badge:
+    en: Beta
+    zh-CN: 测试版
+    zh-HK: 測試版
+  message:
+    en: "Navop %{latest} is available. You are currently using %{current}. Download it now?"
+    zh-CN: "Navop %{latest} 可供下载，您现在的版本是 %{current}。要现在下载吗？"
+    zh-HK: "Navop %{latest} 可供下載，您現在的版本是 %{current}。要現在下載嗎？"
+  simulation_message:
+    en: "Local fixture %{latest} is ready (current %{current}). Start the safe download simulation?"
+    zh-CN: "本地模拟版本 %{latest} 已就绪（当前 %{current}）。要开始安全的下载模拟吗？"
+    zh-HK: "本地模擬版本 %{latest} 已就緒（目前 %{current}）。要開始安全的下載模擬嗎？"
+  action_download:
+    en: Download Update
+    zh-CN: 下载更新
+    zh-HK: 下載更新
+  action_install:
+    en: Update Now
+    zh-CN: 立即更新
+    zh-HK: 立即更新
+  simulation_action:
+    en: Start Simulation
+    zh-CN: 开始模拟
+    zh-HK: 開始模擬
+  action_downloading:
+    en: Downloading...
+    zh-CN: 下载中...
+    zh-HK: 下載中...
+  action_applying:
+    en: Updating...
+    zh-CN: 更新中...
+    zh-HK: 更新中...
+  later:
+    en: Later
+    zh-CN: 稍后再说
+    zh-HK: 稍后再说
+  remind_later:
+    en: Remind Me Later
+    zh-CN: 稍后提醒我
+    zh-HK: 稍後提醒我
+  skip_version:
+    en: Skip This Version
+    zh-CN: 跳过这个版本
+    zh-HK: 跳過這個版本
+  auto_download:
+    en: Automatically check for updates
+    zh-CN: 自动检查更新
+    zh-HK: 自動檢查更新
+  cancel:
+    en: Cancel
+    zh-CN: 取消
+    zh-HK: 取消
+  close:
+    en: Close
+    zh-CN: 关闭
+    zh-HK: 關閉
+  release_notes:
+    en: Release Notes
+    zh-CN: 更新内容
+    zh-HK: 更新内容
+  release_notes_unavailable:
+    en: No release notes are available yet. See the release page for details.
+    zh-CN: 暂无更新说明，请前往发布页面查看详情。
+    zh-HK: 暫無更新說明，請前往發佈頁面查看詳情。
+  ready:
+    en: Ready to download the update.
+    zh-CN: 准备开始下载更新。
+    zh-HK: 準備開始下載更新。
+  downloading:
+    en: Downloading the update. Please wait...
+    zh-CN: 正在下载更新，请稍候...
+    zh-HK: 正在下載更新，請稍候...
+  downloading_title:
+    en: Updating Navop
+    zh-CN: 正在更新 Navop
+    zh-HK: 正在更新 Navop
+  simulation_title:
+    en: Simulating Navop Update
+    zh-CN: 正在模拟 Navop 更新
+    zh-HK: 正在模擬 Navop 更新
+  downloading_heading:
+    en: Downloading update...
+    zh-CN: 正在下载更新…
+    zh-HK: 正在下載更新…
+  cancelling:
+    en: Cancelling download...
+    zh-CN: 正在取消下载…
+    zh-HK: 正在取消下載…
+  cancelled:
+    en: Download cancelled.
+    zh-CN: 已取消下载。
+    zh-HK: 已取消下載。
+  download_complete:
+    en: Download complete. Click "Update Now" to start installing.
+    zh-CN: 下载完成，请点击“立即更新”开始安装。
+    zh-HK: 下載完成，請點擊「立即更新」開始安裝。
+  download_complete_heading:
+    en: Update downloaded
+    zh-CN: 更新已下载
+    zh-HK: 更新已下載
+  simulation_complete:
+    en: Local update simulation completed. The current application was not modified.
+    zh-CN: 本地更新模拟已完成，当前应用未被修改。
+    zh-HK: 本地更新模擬已完成，目前應用程式未被修改。
+  simulation_complete_heading:
+    en: Simulation complete
+    zh-CN: 模拟完成
+    zh-HK: 模擬完成
+  applying:
+    en: Installing the update. Please wait...
+    zh-CN: 正在安装更新，请稍候...
+    zh-HK: 正在安裝更新，請稍候...
+  applying_heading:
+    en: Installing update...
+    zh-CN: 正在安装更新…
+    zh-HK: 正在安裝更新…
+  download_failed:
+    en: Download failed. Please try again.
+    zh-CN: 下载失败，请重试。
+    zh-HK: 下載失敗，請重試。
+  apply_failed:
+    en: Update failed. Please try again later.
+    zh-CN: 更新失败，请稍后重试。
+    zh-HK: 更新失敗，請稍後重試。
+  error_prefix:
+    en: Error
+    zh-CN: 错误
+    zh-HK: 錯誤
+  missing_download_url:
+    en: Download URL is missing. The update cannot continue.
+    zh-CN: 缺少下载地址，无法更新。
+    zh-HK: 缺少下載地址，無法更新。
+  missing_download_file:
+    en: Downloaded file was not found. Please download the update again.
+    zh-CN: 未找到下载文件，请重新下载后再更新。
+    zh-HK: 未找到下載文件，請重新下載後再更新。
+  downloading_blocked:
+    en: Update download is in progress. Please close this later.
+    zh-CN: 正在下载更新，请稍后关闭。
+    zh-HK: 正在下載更新，請稍後關閉。
+  network_check_failed:
+    en: Network check failed
+    zh-CN: 网络检查失败
+    zh-HK: 網絡檢查失敗
+  network_unreachable:
+    en: Unable to connect to the update server. Please check your network connection.
+    zh-CN: 无法连接到更新服务器，请检查网络连接。
+    zh-HK: 無法連接到更新伺服器，請檢查網絡連接。
+  github_service_unavailable:
+    en: GitHub service is temporarily unavailable, please try again later.
+    zh-CN: GitHub 服务暂时不可用，请稍后重试。
+    zh-HK: GitHub 服務暫時不可用，請稍後重試。
+  already_up_to_date:
+    en: You are already on the latest version.
+    zh-CN: 当前已经是最新版本。
+    zh-HK: 當前已經是最新版本。
+  check_failed:
+    en: Update check failed
+    zh-CN: 检查更新失败
+    zh-HK: 檢查更新失敗
+  check_timeout:
+    en: Update check timed out. Please try again later.
+    zh-CN: 检查更新超时，请稍后重试。
+    zh-HK: 檢查更新超時，請稍後重試。
+  open_release_page:
+    en: Open release page to download manually
+    zh-CN: 打开发布页面手动下载
+    zh-HK: 打開發布頁面手動下載
+
+Settings:
+  About:
+    Update:
+      group_title:
+        en: Update
+        zh-CN: 更新
+        zh-HK: 更新
+      auto_update:
+        en: Auto Update Check
+        zh-CN: 自动检查更新
+        zh-HK: 自動檢查更新
+      auto_update_desc:
+        en: Automatically check for updates when the application starts
+        zh-CN: 应用启动时自动检查新版本
+        zh-HK: 應用啟動時自動檢查新版本
+      check_now:
+        en: Check for Updates
+        zh-CN: 检查更新
+        zh-HK: 檢查更新
+      check_now_desc:
+        en: Manually check
+        zh-CN: 立即手动检查
+        zh-HK: 立即手動檢查
+      last_check:
+        en: "Last check: %{time} · %{result}"
+        zh-CN: "上次检查：%{time} · %{result}"
+        zh-HK: "上次檢查：%{time} · %{result}"
+      result_up_to_date:
+        en: already up to date
+        zh-CN: 已是最新版本
+        zh-HK: 已是最新版本
+      result_available:
+        en: "new version %{version} found"
+        zh-CN: "发现新版本 %{version}"
+        zh-HK: "發現新版本 %{version}"
+      result_failed:
+        en: check failed
+        zh-CN: 检查失败
+        zh-HK: 檢查失敗
+      result_timeout:
+        en: timed out
+        zh-CN: 检查超时
+        zh-HK: 檢查超時
+
+# 新建连接向导（app_kit 提供，三产品共用）
+NewConnection:
+  title_new:
+    en: New Connection
+    zh-CN: 新建连接
+    zh-HK: 新建連線
+  title_edit:
+    en: Edit Connection
+    zh-CN: 编辑连接
+    zh-HK: 編輯連線
+  title_duplicate:
+    en: Duplicate Connection
+    zh-CN: 复制连接
+    zh-HK: 複製連線
+  window_title:
+    en: Connection
+    zh-CN: 连接
+    zh-HK: 連線
+  cancel:
+    en: Cancel
+    zh-CN: 取消
+    zh-HK: 取消
+  next:
+    en: Next
+    zh-CN: 下一步
+    zh-HK: 下一步
+  previous:
+    en: Back
+    zh-CN: 上一步
+    zh-HK: 上一步
+  select_type_title:
+    en: Select Connection Type
+    zh-CN: 选择连接类型
+    zh-HK: 選擇連線類型
+  select_type_hint:
+    en: Click to select, then click Next; or double-click to open the form directly.
+    zh-CN: 单击选择后点击下一步，或双击直接进入连接表单。
+    zh-HK: 單擊選擇後點擊下一步，或雙擊直接進入連線表單。
+  empty:
+    en: No connection types are available in this product.
+    zh-CN: 当前产品没有可用的连接类型。
+    zh-HK: 當前產品沒有可用的連線類型。
+  category_all:
+    en: All
+    zh-CN: 全部
+    zh-HK: 全部
+  category_database:
+    en: Database
+    zh-CN: 数据库
+    zh-HK: 資料庫
+  category_domestic_database:
+    en: Domestic Database
+    zh-CN: 国产数据库
+    zh-HK: 國產資料庫
+  category_time_series:
+    en: Time Series
+    zh-CN: 时序数据库
+    zh-HK: 時序資料庫
+  category_middleware:
+    en: Middleware
+    zh-CN: 中间件
+    zh-HK: 中介軟體
+  category_terminal:
+    en: Terminal
+    zh-CN: 终端
+    zh-HK: 終端
+  more_connections:
+    en: "More Connections"
+    zh-CN: "更多连接"
+    zh-HK: "更多連線"
+  more_middleware:
+    en: "More middleware"
+    zh-CN: "更多中间件"
+    zh-HK: "更多中介軟體"
+  more_time_series:
+    en: "More time series"
+    zh-CN: "更多时序数据库"
+    zh-HK: "更多時序資料庫"
+  description_database:
+    en: Relational database connection
+    zh-CN: 关系型数据库连接
+    zh-HK: 關聯式資料庫連線
+  description_more_connections:
+    en: Find more connection drivers in Extensions
+    zh-CN: 前往扩展市场发现更多连接类型
+    zh-HK: 前往擴展市場探索更多連線類型
+  description_redis:
+    en: Redis standalone, sentinel or cluster connection
+    zh-CN: Redis 单机、哨兵或集群连接
+    zh-HK: Redis 單機、哨兵或叢集連線
+  description_mongodb:
+    en: MongoDB database connection
+    zh-CN: MongoDB 数据库连接
+    zh-HK: MongoDB 資料庫連線
+  description_ssh:
+    en: Remote server terminal and file connection
+    zh-CN: 远程服务器终端与文件连接
+    zh-HK: 遠端伺服器終端與檔案連線
+  description_ftp:
+    en: Standalone FTP / FTPS file transfer connection
+    zh-CN: 独立 FTP / FTPS 文件传输连接
+    zh-HK: 獨立 FTP / FTPS 檔案傳輸連線
+  description_serial:
+    en: Serial device connection
+    zh-CN: 串口设备连接
+    zh-HK: 串口裝置連線
+  description_telnet:
+    en: Telnet network device connection
+    zh-CN: Telnet 网络设备连接
+    zh-HK: Telnet 網絡設備連線
+  description_port_forwarding:
+    en: SSH local or remote port forwarding and SOCKS tunnels
+    zh-CN: SSH 本地、远程端口转发或 SOCKS 隧道
+    zh-HK: SSH 本機、遠端連接埠轉發或 SOCKS 隧道
+  description_rdp:
+    en: Remote Desktop Protocol connection
+    zh-CN: 远程桌面协议连接
+    zh-HK: 遠端桌面協議連線
+  description_vnc:
+    en: VNC remote desktop connection
+    zh-CN: VNC 远程桌面连接
+    zh-HK: VNC 遠端桌面連線
+  description_terminal:
+    en: Terminal and file connection
+    zh-CN: 终端与文件类连接
+    zh-HK: 終端與檔案類連線
+  description_remote:
+    en: Remote desktop and port forwarding connection
+    zh-CN: 远程桌面与端口转发连接
+    zh-HK: 遠端桌面與連接埠轉發連線
+  description_extension:
+    en: Connection type provided by an extension
+    zh-CN: 由扩展提供的连接类型
+    zh-HK: 由擴展提供的連線類型
+
+DesktopNotification:
+  prefix_approval:
+    en: Needs Approval
+    zh-CN: 需要审批
+    zh-HK: 需要審批
+  prefix_completed:
+    en: Completed
+    zh-CN: 已完成
+    zh-HK: 已完成
+  prefix_info:
+    en: Terminal Notice
+    zh-CN: 终端提醒
+    zh-HK: 終端提醒
+  test_title:
+    en: Terminal Notification Test
+    zh-CN: 终端系统通知测试
+    zh-HK: 終端系統通知測試
+  test_body:
+    en: System notifications are working. Terminal alerts (OSC 9 / OSC 777) will appear here.
+    zh-CN: 系统通知工作正常，后续终端通知（OSC 9 / OSC 777）将在此处弹出提醒。
+    zh-HK: 系統通知運作正常，後續終端通知（OSC 9 / OSC 777）將在此處彈出提醒。
+  open:
+    en: Open
+    zh-CN: 打开
+    zh-HK: 開啟

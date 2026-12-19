@@ -4,9 +4,13 @@
 
 use gpui::prelude::*;
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement, IntoElement, Keystroke, ListSizingBehavior, MouseButton, ParentElement,
-    Render, SharedString, Styled, UniformListScrollHandle, Window, div, uniform_list,
+    Render, RenderOnce, SharedString, Styled, UniformListScrollHandle, Window, div, px,
+    uniform_list,
+};
+use gpui_base::input::{
+    DiagnosticColors, Input as BaseInput, InputEditorStyle, Textarea as BaseTextarea,
 };
 use gpui_component::{
     ActiveTheme, Icon, Sizable, Size, WindowExt,
@@ -14,7 +18,7 @@ use gpui_component::{
     checkbox::Checkbox,
     dialog::DialogButtonProps,
     h_flex,
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{InputEvent, InputState, TextareaState},
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
     notification::Notification,
     radio::{Radio, RadioGroup},
@@ -29,11 +33,16 @@ use one_core::storage::{
 };
 use one_ui::{IconButton, IconButtonRole};
 use rust_i18n::t;
-use std::{ops::Range, sync::Arc};
+use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
+use crate::quick_command_parameters::prompt_for_quick_command_parameters;
 use crate::quick_command_sync::emit_quick_commands_changed;
 use crate::theme::TerminalColors;
 use crate::view::quick_command_executes_on_click;
+
+use super::terminal_input::TerminalInput;
+
+const QUICK_COMMAND_ROW_HEIGHT: f32 = 52.0;
 
 /// 快捷命令面板事件
 #[derive(Clone, Debug)]
@@ -84,6 +93,28 @@ fn normalize_quick_command_value(value: &str) -> String {
     } else {
         command.to_string()
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuickCommandField {
+    Name,
+    Command,
+}
+
+/// 保存前按表单顺序校验必填字段；通过时返回 trim 后的名称和规范化后的命令。
+fn validated_quick_command_fields(
+    raw_name: &str,
+    raw_command: &str,
+) -> Result<(String, String), QuickCommandField> {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Err(QuickCommandField::Name);
+    }
+    let command = normalize_quick_command_value(raw_command);
+    if command.is_empty() {
+        return Err(QuickCommandField::Command);
+    }
+    Ok((name.to_string(), command))
 }
 
 /// 按「点击执行」开关维护命令末尾的换行标记：
@@ -149,7 +180,9 @@ fn validated_quick_command_shortcut(
 
     shortcut
         .map(|shortcut| {
-            let keystroke = Keystroke::parse(&shortcut).map_err(|_| ())?;
+            let keystroke =
+                Keystroke::parse_with_os(&shortcut, one_core::keybindings::current_os())
+                    .map_err(|_| ())?;
             match capture_quick_command_shortcut(&keystroke) {
                 ShortcutCapture::Shortcut(shortcut) => Ok(shortcut),
                 ShortcutCapture::Clear | ShortcutCapture::Invalid => Err(()),
@@ -343,6 +376,123 @@ fn quick_command_dialog_button_variants(
         .hover(colors.border)
         .active(colors.border.opacity(0.82));
     (ButtonVariant::Custom(ok), ButtonVariant::Custom(cancel))
+}
+
+fn quick_command_input_editor_style(colors: &TerminalColors, cx: &App) -> InputEditorStyle {
+    InputEditorStyle {
+        foreground: colors.foreground,
+        muted_foreground: colors.muted_foreground,
+        background: colors.muted,
+        border: colors.border,
+        selection: colors.accent.opacity(0.35),
+        caret: colors.foreground,
+        diagnostics: DiagnosticColors::default(),
+        highlight_styles: cx.theme().highlight_theme.clone(),
+        editor_invisible: None,
+        editor_active_line: None,
+        editor_gutter_background: Some(colors.muted),
+        fold_icon_renderer: None,
+    }
+}
+
+fn quick_command_input_frame(
+    colors: &TerminalColors,
+    focused: bool,
+    invalid: bool,
+    danger: Hsla,
+) -> gpui::Div {
+    div()
+        .relative()
+        .w_full()
+        .overflow_hidden()
+        .rounded_md()
+        .border_1()
+        .border_color(if invalid {
+            danger
+        } else if focused {
+            colors.accent
+        } else {
+            colors.border
+        })
+        .bg(colors.muted)
+}
+
+/// 字段下方的内联校验提示。
+fn quick_command_field_error(message: String, danger: Hsla) -> impl IntoElement {
+    div().text_xs().text_color(danger).child(message)
+}
+
+#[derive(IntoElement)]
+struct TerminalSingleLineInput {
+    state: Entity<InputState>,
+    colors: TerminalColors,
+    /// 校验未通过时边框改用 danger 色。
+    invalid: bool,
+}
+
+impl TerminalSingleLineInput {
+    fn new(state: &Entity<InputState>, colors: TerminalColors, invalid: bool) -> Self {
+        Self {
+            state: state.clone(),
+            colors,
+            invalid,
+        }
+    }
+}
+
+impl RenderOnce for TerminalSingleLineInput {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let style = quick_command_input_editor_style(&self.colors, cx);
+        self.state
+            .update(cx, |state, _| state.set_editor_style(style));
+        let focused = self.state.read(cx).focus_handle(cx).is_focused(window);
+        let state_for_click = self.state.clone();
+
+        quick_command_input_frame(&self.colors, focused, self.invalid, cx.theme().danger)
+            .h(px(32.0))
+            .px_2()
+            .flex()
+            .items_center()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                state_for_click.update(cx, |state, cx| state.focus(window, cx));
+            })
+            .child(BaseInput::new(&self.state))
+    }
+}
+
+#[derive(IntoElement)]
+struct TerminalTextarea {
+    state: Entity<TextareaState>,
+    colors: TerminalColors,
+    height: gpui::Pixels,
+}
+
+impl TerminalTextarea {
+    fn new(state: &Entity<TextareaState>, colors: TerminalColors, height: gpui::Pixels) -> Self {
+        Self {
+            state: state.clone(),
+            colors,
+            height,
+        }
+    }
+}
+
+impl RenderOnce for TerminalTextarea {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let style = quick_command_input_editor_style(&self.colors, cx);
+        self.state
+            .update(cx, |state, _| state.set_editor_style(style));
+        let focused = self.state.read(cx).focus_handle(cx).is_focused(window);
+        let state_for_click = self.state.clone();
+
+        quick_command_input_frame(&self.colors, focused, false, cx.theme().danger)
+            .h(self.height)
+            .p_2()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                state_for_click.update(cx, |state, cx| state.focus(window, cx));
+            })
+            .child(BaseTextarea::new(&self.state))
+    }
 }
 
 struct QuickCommandEditorState {
@@ -685,6 +835,60 @@ impl QuickCommandPanel {
         self.open_command_editor(None, Some(command), window, cx);
     }
 
+    pub(crate) fn open_add_command_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_command_editor(None, None, window, cx);
+    }
+
+    pub(crate) fn open_edit_command_dialog(
+        &mut self,
+        command: QuickCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_command_editor(Some(command), None, window, cx);
+    }
+
+    pub(crate) fn open_delete_command_dialog(
+        &mut self,
+        id: i64,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_delete_command(id, command, window, cx);
+    }
+
+    pub(crate) fn toggle_command_pin(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.toggle_pin(id, cx);
+    }
+
+    pub(crate) fn copy_command_to_clipboard(
+        &self,
+        command: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_command(command, window, cx);
+    }
+
+    pub(crate) fn group_context_menu_for(
+        panel: Entity<Self>,
+        group_name: String,
+        color: Option<String>,
+        menu: PopupMenu,
+        colors: TerminalColors,
+    ) -> PopupMenu {
+        Self::group_context_menu(
+            panel,
+            QuickCommandGroupChip {
+                filter: QuickCommandGroupFilter::Group(group_name),
+                color,
+            },
+            menu,
+            colors,
+        )
+    }
+
     fn save_new_command(
         &mut self,
         mut command: QuickCommand,
@@ -818,6 +1022,8 @@ impl QuickCommandPanel {
         };
         let colors = self.colors.clone();
         let view = cx.entity().clone();
+        // 名称留空保存后被置位；用户一旦输入非空名称，错误提示即消失。
+        let name_invalid = Rc::new(Cell::new(false));
         window.open_dialog(cx, move |dialog, _window, dialog_cx| {
             let view_ok = view.clone();
             let existing_ok = existing.clone();
@@ -827,6 +1033,9 @@ impl QuickCommandPanel {
             let color_ok = color_state.clone();
             let command_ok = command_state.clone();
             let editor_ok = editor_state.clone();
+            let name_invalid = Rc::clone(&name_invalid);
+            let name_field_invalid =
+                name_invalid.get() && name_state.read(dialog_cx).value().trim().is_empty();
             let (ok_variant, cancel_variant) =
                 quick_command_dialog_button_variants(&colors, dialog_cx);
             dialog
@@ -843,20 +1052,38 @@ impl QuickCommandPanel {
                         .child(
                             h_flex()
                                 .id("quick-command-primary-fields-row")
-                                .items_center()
+                                .items_start()
                                 .gap_2()
                                 .child(
-                                    div()
+                                    h_flex()
                                         .w(gpui::px(84.0))
                                         .flex_shrink_0()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .pt_2()
                                         .text_xs()
                                         .text_color(colors.muted_foreground)
-                                        .child(t!("QuickCommand.name").to_string()),
+                                        .child(t!("QuickCommand.name").to_string())
+                                        // 必填标记，与 gpui-kit Field 的写法一致。
+                                        .child(
+                                            div().text_color(dialog_cx.theme().danger).child("*"),
+                                        ),
                                 )
                                 .child(
-                                    div()
+                                    v_flex()
                                         .flex_1()
-                                        .child(Input::new(&name_state).small().w_full()),
+                                        .gap_1()
+                                        .child(TerminalSingleLineInput::new(
+                                            &name_state,
+                                            colors.clone(),
+                                            name_field_invalid,
+                                        ))
+                                        .when(name_field_invalid, |field| {
+                                            field.child(quick_command_field_error(
+                                                t!("QuickCommand.name_required").to_string(),
+                                                dialog_cx.theme().danger,
+                                            ))
+                                        }),
                                 ),
                         )
                         .child(
@@ -872,12 +1099,11 @@ impl QuickCommandPanel {
                                         .text_color(colors.muted_foreground)
                                         .child(t!("QuickCommand.description").to_string()),
                                 )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .h(gpui::px(64.0))
-                                        .child(Textarea::new(&description_state).w_full().h_full()),
-                                ),
+                                .child(div().flex_1().child(TerminalTextarea::new(
+                                    &description_state,
+                                    colors.clone(),
+                                    gpui::px(64.0),
+                                ))),
                         )
                         .child(
                             h_flex()
@@ -892,11 +1118,11 @@ impl QuickCommandPanel {
                                         .text_color(colors.muted_foreground)
                                         .child(t!("QuickCommand.group").to_string()),
                                 )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .child(Input::new(&group_state).small().w_full()),
-                                )
+                                .child(div().flex_1().child(TerminalSingleLineInput::new(
+                                    &group_state,
+                                    colors.clone(),
+                                    false,
+                                )))
                                 .child(
                                     div()
                                         .w(gpui::px(84.0))
@@ -925,12 +1151,11 @@ impl QuickCommandPanel {
                                         .text_color(colors.muted_foreground)
                                         .child(t!("QuickCommand.command").to_string()),
                                 )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .h(gpui::px(108.0))
-                                        .child(Textarea::new(&command_state).w_full().h_full()),
-                                ),
+                                .child(div().flex_1().child(TerminalTextarea::new(
+                                    &command_state,
+                                    colors.clone(),
+                                    gpui::px(108.0),
+                                ))),
                         )
                         .child(editor_state.clone())
                         .into_any_element(),
@@ -945,18 +1170,32 @@ impl QuickCommandPanel {
                         .cancel_variant(cancel_variant),
                 )
                 .on_ok(move |_, window, cx| {
-                    let command = normalize_quick_command_value(&command_ok.read(cx).value());
-                    if command.is_empty() {
-                        window.push_notification(
-                            Notification::error(t!("QuickCommand.command_required").to_string())
-                                .autohide(true),
-                            cx,
-                        );
-                        return false;
-                    }
+                    let raw_name = name_ok.read(cx).value().to_string();
+                    let raw_command = command_ok.read(cx).value().to_string();
+                    let (name, command) =
+                        match validated_quick_command_fields(&raw_name, &raw_command) {
+                            Ok(fields) => {
+                                name_invalid.set(false);
+                                fields
+                            }
+                            Err(QuickCommandField::Name) => {
+                                name_invalid.set(true);
+                                name_ok.update(cx, |state, cx| state.focus(window, cx));
+                                return false;
+                            }
+                            Err(QuickCommandField::Command) => {
+                                window.push_notification(
+                                    Notification::error(
+                                        t!("QuickCommand.command_required").to_string(),
+                                    )
+                                    .autohide(true),
+                                    cx,
+                                );
+                                return false;
+                            }
+                        };
                     let auto_run = editor_ok.read(cx).auto_run;
                     let command = apply_auto_run_marker(&command, auto_run);
-                    let name = name_ok.read(cx).value().trim().to_string();
                     let description = description_ok.read(cx).value().trim().to_string();
                     let group_name = group_ok.read(cx).value().trim().to_string();
                     let group_color = color_ok.read(cx).selected_value().cloned();
@@ -987,7 +1226,7 @@ impl QuickCommandPanel {
                         connection_id_for_scope(view_ok.read(cx).connection_id, scope);
                     view_ok.update(cx, |this, cx| {
                         let result = if let Some(mut existing) = existing_ok.clone() {
-                            existing.name = (!name.is_empty()).then_some(name.clone());
+                            existing.name = Some(name.clone());
                             existing.description =
                                 (!description.is_empty()).then_some(description.clone());
                             existing.group_name = group_name.clone();
@@ -998,7 +1237,7 @@ impl QuickCommandPanel {
                             this.save_existing_command(existing, cx)
                         } else {
                             let mut new_command = QuickCommand::new(command.clone());
-                            new_command.name = (!name.is_empty()).then_some(name.clone());
+                            new_command.name = Some(name.clone());
                             new_command.description =
                                 (!description.is_empty()).then_some(description.clone());
                             new_command.group_name = group_name.clone();
@@ -1180,7 +1419,7 @@ impl QuickCommandPanel {
                 .child(
                     div()
                         .bg(colors.background)
-                        .child(Input::new(&input).small().w_full()),
+                        .child(TerminalInput::new(&input, colors.clone()).small()),
                 )
                 .confirm()
                 .button_props(
@@ -1318,6 +1557,28 @@ impl QuickCommandPanel {
         cx.emit(QuickCommandPanelEvent::ExecuteCommand(command));
     }
 
+    fn execute_command_with_parameters(
+        &self,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.entity();
+        let muted_foreground = self.colors.muted_foreground;
+        if prompt_for_quick_command_parameters(
+            &command,
+            muted_foreground,
+            window,
+            cx,
+            move |command, _, cx| {
+                panel.update(cx, |panel, cx| panel.paste_command(command, cx));
+            },
+        ) {
+            return;
+        }
+        self.paste_command(command, cx);
+    }
+
     fn command_tooltip(command: &QuickCommand) -> String {
         let mut lines = Vec::new();
         if let Some(name) = command.name.as_ref().filter(|name| !name.trim().is_empty()) {
@@ -1405,7 +1666,6 @@ impl QuickCommandPanel {
     }
 
     fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_query = !self.search_query.is_empty();
         let border = self.colors.border;
         let muted_fg = self.colors.muted_foreground;
         h_flex()
@@ -1419,10 +1679,9 @@ impl QuickCommandPanel {
             .child(Icon::new(IconName::Search).xsmall().text_color(muted_fg))
             .child(
                 div().flex_1().child(
-                    Input::new(&self.search_input_state)
+                    TerminalInput::new(&self.search_input_state, self.colors.clone())
                         .xsmall()
-                        .appearance(false)
-                        .cleanable(has_query),
+                        .cleanable(true),
                 ),
             )
             .child(
@@ -1555,7 +1814,8 @@ impl QuickCommandPanel {
             .as_ref()
             .filter(|name| !name.trim().is_empty())
             .cloned()
-            .unwrap_or_else(|| value.clone());
+            .unwrap_or_else(|| value.clone())
+            .replace(['\r', '\n'], " ↵ ");
         let pin_color = cx.theme().warning;
         let muted_bg = self.colors.muted;
 
@@ -1563,6 +1823,7 @@ impl QuickCommandPanel {
             .id(SharedString::from(format!("quick-cmd-item-{index}")))
             .group(item_group.clone())
             .w_full()
+            .h(px(QUICK_COMMAND_ROW_HEIGHT))
             .px_3()
             .py_2()
             .rounded_md()
@@ -1570,7 +1831,9 @@ impl QuickCommandPanel {
             .hover(|style| style.bg(muted_bg))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| this.paste_command(value_for_row.clone(), cx)),
+                cx.listener(move |this, _, window, cx| {
+                    this.execute_command_with_parameters(value_for_row.clone(), window, cx)
+                }),
             )
             .child(
                 h_flex()
@@ -1598,6 +1861,7 @@ impl QuickCommandPanel {
                                     .text_sm()
                                     .overflow_hidden()
                                     .text_ellipsis()
+                                    .whitespace_nowrap()
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(tooltip.clone()).build(window, cx)
                                     })
@@ -1692,8 +1956,12 @@ impl QuickCommandPanel {
                                 .role(IconButtonRole::Compact)
                                 .tooltip(t!("QuickCommand.paste_tooltip").to_string())
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.paste_command(value_for_paste.clone(), cx);
+                                    move |this, _, window, cx| {
+                                        this.execute_command_with_parameters(
+                                            value_for_paste.clone(),
+                                            window,
+                                            cx,
+                                        );
                                     },
                                 )),
                             ),
@@ -1821,13 +2089,14 @@ impl Render for QuickCommandPanel {
 #[cfg(test)]
 mod tests {
     use super::{
-        QuickCommandGroupFilter, QuickCommandScope, ShortcutCapture, ShortcutCaptureLabel,
-        apply_auto_run_marker, capture_quick_command_shortcut, command_matches_group_filter,
-        connection_id_for_scope, new_command_group_defaults, normalize_group_fields,
-        normalize_quick_command_value, quick_command_group_chip_label,
-        quick_command_group_color_items, quick_command_groups, shortcut_capture_label,
-        validated_quick_command_shortcut,
+        QuickCommandField, QuickCommandGroupFilter, QuickCommandScope, ShortcutCapture,
+        ShortcutCaptureLabel, apply_auto_run_marker, capture_quick_command_shortcut,
+        command_matches_group_filter, connection_id_for_scope, new_command_group_defaults,
+        normalize_group_fields, normalize_quick_command_value, quick_command_group_chip_label,
+        quick_command_group_color_items, quick_command_groups, quick_command_input_editor_style,
+        shortcut_capture_label, validated_quick_command_fields, validated_quick_command_shortcut,
     };
+    use crate::theme::TerminalColors;
     use gpui::Keystroke;
     use one_core::storage::QuickCommand;
 
@@ -1855,6 +2124,17 @@ mod tests {
         // 多行命令内部的换行不受影响
         assert_eq!("cd /tmp\nls", apply_auto_run_marker("cd /tmp\nls\n", false));
         assert_eq!("cd /tmp\nls\n", apply_auto_run_marker("cd /tmp\nls", true));
+    }
+
+    #[test]
+    fn quick_command_rows_use_a_stable_single_line_height() {
+        let source = include_str!("quick_command_panel.rs");
+        let implementation = source.split("#[cfg(test)]").next().unwrap();
+        assert!(implementation.contains("const QUICK_COMMAND_ROW_HEIGHT: f32 = 52.0"));
+        assert!(implementation.contains(".h(px(QUICK_COMMAND_ROW_HEIGHT))"));
+        assert!(implementation.contains(".replace(['\\r', '\\n'], \" ↵ \")"));
+        assert!(implementation.contains(".whitespace_nowrap()"));
+        assert!(implementation.contains("prompt_for_quick_command_parameters"));
     }
 
     #[test]
@@ -2125,6 +2405,34 @@ mod tests {
     }
 
     #[test]
+    fn quick_command_fields_require_a_name_before_saving() {
+        assert_eq!(
+            Err(QuickCommandField::Name),
+            validated_quick_command_fields("", "ls")
+        );
+        assert_eq!(
+            Err(QuickCommandField::Name),
+            validated_quick_command_fields("  \n", "ls")
+        );
+    }
+
+    #[test]
+    fn quick_command_fields_require_a_command_after_the_name() {
+        assert_eq!(
+            Err(QuickCommandField::Command),
+            validated_quick_command_fields("List", "  \n")
+        );
+    }
+
+    #[test]
+    fn quick_command_fields_return_trimmed_values() {
+        assert_eq!(
+            Ok(("List".to_string(), "ls -la\n".to_string())),
+            validated_quick_command_fields("  List  ", "  ls -la  \n")
+        );
+    }
+
+    #[test]
     fn command_editor_renders_shortcut_capture_and_scope_controls() {
         let source = include_str!("quick_command_panel.rs");
         let editor = source
@@ -2161,6 +2469,45 @@ mod tests {
         assert!(editor.contains(".id(\"quick-command-primary-fields-row\")"));
         assert!(editor.contains(".id(\"quick-command-group-fields-row\")"));
         assert!(editor.contains(".width(gpui::px(640.0))"));
+    }
+
+    #[gpui::test]
+    fn quick_command_dialog_inputs_use_terminal_theme_colors(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(gpui_component::Theme::default());
+        });
+        let colors = TerminalColors {
+            background: gpui::rgb(0x111827).into(),
+            foreground: gpui::rgb(0xf9fafb).into(),
+            muted: gpui::rgb(0x1f2937).into(),
+            muted_foreground: gpui::rgb(0x9ca3af).into(),
+            border: gpui::rgb(0x374151).into(),
+            accent: gpui::rgb(0x2563eb).into(),
+            accent_foreground: gpui::rgb(0xffffff).into(),
+        };
+
+        cx.update(|cx| {
+            let style = quick_command_input_editor_style(&colors, cx);
+            assert_eq!(style.foreground, colors.foreground);
+            assert_eq!(style.muted_foreground, colors.muted_foreground);
+            assert_eq!(style.background, colors.muted);
+            assert_eq!(style.border, colors.border);
+            assert_eq!(style.caret, colors.foreground);
+        });
+
+        let source = include_str!("quick_command_panel.rs");
+        let editor = source
+            .split_once("fn open_command_editor(")
+            .expect("quick command editor implementation")
+            .1
+            .split_once("\n    fn ")
+            .expect("quick command editor boundary")
+            .0;
+        assert!(editor.contains("TerminalSingleLineInput::new"));
+        assert!(editor.contains("TerminalTextarea::new"));
+        assert!(!editor.contains("Input::new(&name_state)"));
+        assert!(!editor.contains("Textarea::new(&command_state)"));
     }
 
     #[test]

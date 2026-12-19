@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::column_filter_where::build_column_filter_where_clause;
 use super::copy_format::{CopyFormat, CopyFormatContext, CopyFormatter, TableMetadata};
 use super::data_grid::{DataGrid, LargeTextCellTarget, display_col_of_grid_column};
 use db::{
@@ -33,6 +34,7 @@ use one_core::settings::{AppSettings, installed_grid_monospace_font};
 use one_core::storage::DatabaseType;
 use one_ui::edit_table::{
     CellEditor, Column, ColumnSort, EditTableDelegate, EditTableEvent, EditTableState,
+    TableSelection,
     filter_panel::{FilterValue, FilterValueKey},
     tsv::parse_tsv_rows,
 };
@@ -272,6 +274,19 @@ fn normalize_sort_identifier(identifier: &str) -> String {
     };
 
     unquoted.to_ascii_lowercase()
+}
+
+/// 右键菜单「删除记录...」实际要删除的显示行号（issue #458）。
+///
+/// 右键点落在选区内时整批删除选中的行，否则只删右键那一行：右键本身不改选区
+/// （见 `EditTableState::on_row_right_click`），所以点在选区外必须按单行处理，
+/// 不能把用户没在看着的那片选区一起删掉。
+fn context_delete_row_indices(selection: &TableSelection, clicked_row: usize) -> Vec<usize> {
+    if selection.contains_row(clicked_row) {
+        selection.selected_rows()
+    } else {
+        vec![clicked_row]
+    }
 }
 
 impl Clone for EditorTableDelegate {
@@ -798,7 +813,10 @@ impl EditorTableDelegate {
             return;
         }
         for (meta, comment) in self.column_meta.iter_mut().zip(comments) {
-            if let Some(comment) = comment.as_ref().filter(|comment| !comment.trim().is_empty()) {
+            if let Some(comment) = comment
+                .as_ref()
+                .filter(|comment| !comment.trim().is_empty())
+            {
                 meta.comment = Some(comment.clone());
             }
         }
@@ -1918,7 +1936,7 @@ impl EditTableDelegate for EditorTableDelegate {
                 };
                 // `get_selection_column_indices` 返回的是显示层列索引，复制链路内部
                 // 需要数据层（原始）列索引，否则隐藏/拖拽列后取值会错位。
-                let indices = state
+                let mut indices = state
                     .get_selection_column_indices(cx)
                     .into_iter()
                     .filter_map(|display_ix| state.delegate().original_column_index(display_ix))
@@ -1929,6 +1947,25 @@ impl EditTableDelegate for EditorTableDelegate {
                         cx,
                     );
                     return;
+                }
+
+                // UPDATE/DELETE 的 WHERE 只能由主键列生成。用户常常只选中某个非主键单元格
+                // 再「复制为 → UPDATE」，此时选区里没有主键、生成结果是空字符串，看起来就像
+                // 复制失败；这里把主键列补进复制上下文，SET 部分仍然只用选区列。
+                let table_metadata = state.delegate().get_table_metadata();
+                let needs_primary_key =
+                    matches!(format, CopyFormat::SqlUpdate | CopyFormat::SqlDelete);
+                if needs_primary_key {
+                    if table_metadata.primary_key_indices.is_empty() {
+                        window.push_notification(
+                            Notification::warning(
+                                t!("TableData.copy_sql_requires_primary_key").to_string(),
+                            ),
+                            cx,
+                        );
+                        return;
+                    }
+                    indices = table_metadata.indices_with_primary_keys(&indices);
                 }
 
                 let ((min_row, _), (max_row, _)) = range.normalized();
@@ -1996,14 +2033,18 @@ impl EditTableDelegate for EditorTableDelegate {
                 } else {
                     None
                 };
-                let columns = state.get_selection_columns(cx);
-                let (metadata, database_type) = {
-                    let delegate = state.delegate();
-                    (
-                        delegate.get_table_metadata().select_columns(&indices),
-                        delegate.database_type(),
-                    )
-                };
+                let columns = indices
+                    .iter()
+                    .map(|index| {
+                        table_metadata
+                            .column_names
+                            .get(*index)
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>();
+                let metadata = table_metadata.select_columns(&indices);
+                let database_type = state.delegate().database_type();
                 let plugin = cx.global::<GlobalDbState>().get_plugin(&database_type).ok();
                 let mut context = CopyFormatContext::new(&data, &columns, &metadata)
                     .with_binary_cells(&binary_cells);
@@ -2014,6 +2055,15 @@ impl EditTableDelegate for EditorTableDelegate {
                     .as_deref()
                     .map_or(context, |plugin| context.with_plugin(plugin));
                 let text = CopyFormatter::format(format, context);
+                // UPDATE/DELETE 还要求主键值非空且选区含非主键列，否则会得到空字符串；
+                // 此时不要把空串写进剪贴板并谎报成功，直接提示原因。
+                if needs_primary_key && text.is_empty() {
+                    window.push_notification(
+                        Notification::warning(t!("TableData.copy_sql_unavailable").to_string()),
+                        cx,
+                    );
+                    return;
+                }
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 window.push_notification(
                     Notification::success(t!("TableData.copy_success").to_string()),
@@ -2240,6 +2290,7 @@ impl EditTableDelegate for EditorTableDelegate {
             }
         });
 
+        let menu = crate::extension_targets::result_menu(menu, data_grid.clone(), row_ix, cx);
         menu.item(
             PopupMenuItem::new(t!("TableData.set_empty_string").to_string())
                 .disabled(edit_disabled)
@@ -2327,7 +2378,12 @@ impl EditTableDelegate for EditorTableDelegate {
                     let table = table_delete.clone();
                     move |_, window, cx| {
                         table.update(cx, |state, cx| {
-                            state.delete_row(row_ix, window, cx);
+                            let row_indices = context_delete_row_indices(state.selection(), row_ix);
+                            if row_indices.len() > 1 {
+                                state.delete_rows(&row_indices, window, cx);
+                            } else {
+                                state.delete_row(row_ix, window, cx);
+                            }
                         });
                     }
                 }),
@@ -3331,6 +3387,44 @@ impl EditTableDelegate for EditorTableDelegate {
         }
     }
 
+    fn on_column_filter_committed(
+        &mut self,
+        filters: &HashMap<usize, HashSet<FilterValueKey>>,
+        cx: &mut Context<EditTableState<Self>>,
+    ) {
+        // SqlResult 等没有数据网格的表格保持纯本地筛选。
+        let Some(data_grid) = self.data_grid.clone() else {
+            return;
+        };
+
+        // 面板记录的列索引是显示层索引，编译 SQL 必须换回原始列索引。
+        let original_filters: HashMap<usize, HashSet<FilterValueKey>> = filters
+            .iter()
+            .filter_map(|(col_ix, values)| {
+                self.original_column_index(*col_ix)
+                    .map(|original_ix| (original_ix, values.clone()))
+            })
+            .collect();
+        let where_clause = cx
+            .global::<GlobalDbState>()
+            .get_plugin(&self.database_type)
+            .ok()
+            .and_then(|plugin| {
+                build_column_filter_where_clause(
+                    plugin.as_ref(),
+                    &self.columns,
+                    &self.column_meta,
+                    &original_filters,
+                )
+            });
+
+        if let Err(error) = data_grid.update(cx, |grid, cx| {
+            grid.set_column_filter_where(where_clause, cx);
+        }) {
+            tracing::error!("Failed to apply column filter: {}", error);
+        }
+    }
+
     fn multi_select_enabled(&self, _cx: &App) -> bool {
         true
     }
@@ -3772,12 +3866,13 @@ mod tests {
     use super::{
         EditorTableDelegate, RowStatus, VerticalCellValue, VerticalRowField, binary_cell_copy_text,
         binary_cell_image_format, binary_download_file_name, binary_edit_values_equal,
-        header_comment_line, normalize_sort_identifier, parse_primary_order_by_clause,
+        context_delete_row_indices, header_comment_line, normalize_sort_identifier,
+        parse_primary_order_by_clause,
     };
     use db::{ColumnInfo, FieldType, TableCellValue, binary_value::parse_binary_input};
     use gpui::SharedString;
     use one_core::storage::DatabaseType;
-    use one_ui::edit_table::{Column, ColumnSort, FilterValueKey};
+    use one_ui::edit_table::{Column, ColumnSort, FilterValueKey, TableSelection};
     use std::collections::{HashMap, HashSet};
 
     fn test_delegate(rows: Vec<Vec<Option<String>>>) -> EditorTableDelegate {
@@ -4518,6 +4613,57 @@ mod tests {
         assert_eq!(2, delegate.filtered_row_count());
         assert_eq!(Some(1), delegate.resolve_display_row(0));
         assert_eq!(Some(3), delegate.resolve_display_row(1));
+    }
+
+    /// 回归：多选后右键「删除记录...」必须删掉整批选中的行（issue #458）。
+    ///
+    /// 旧实现无论选区多大都只把右键那一行交给 `delete_row`，用户看到的是“选中 3 行、
+    /// 保存后只删掉 1 行”。右键本身不改选区，所以点在选区内时必须整批删除。
+    #[test]
+    fn context_menu_deletes_every_selected_row_when_clicked_inside_selection() {
+        let mut delegate = test_delegate(vec![
+            vec![Some("1".to_string())],
+            vec![Some("2".to_string())],
+            vec![Some("3".to_string())],
+            vec![Some("4".to_string())],
+        ]);
+        let mut selection = TableSelection::new();
+        selection.select_row(1, 0, 0);
+        selection.extend_row_to(3, 0, 0);
+
+        // 右键落在选区中间那一行上。
+        let row_indices = context_delete_row_indices(&selection, 2);
+        assert_eq!(vec![1, 2, 3], row_indices);
+        delegate.delete_rows_at_display_indices(&row_indices);
+
+        assert_eq!(
+            HashSet::from([1, 2, 3]),
+            delegate.deleted_original_rows,
+            "选中的 3 行都要进待删除集合"
+        );
+        assert!(
+            !delegate.row_status.contains_key(&0),
+            "选区外的第 0 行不能删"
+        );
+    }
+
+    /// 右键点在选区外时只删右键行，不能把用户没在看着的选区一起删掉。
+    #[test]
+    fn context_menu_deletes_only_the_clicked_row_when_outside_selection() {
+        let mut selection = TableSelection::new();
+        selection.select_row(1, 0, 0);
+        selection.extend_row_to(3, 0, 0);
+
+        assert_eq!(vec![0], context_delete_row_indices(&selection, 0));
+        assert_eq!(vec![5], context_delete_row_indices(&selection, 5));
+    }
+
+    /// 没有选区（行选中模式）时右键删除仍然只作用于右键那一行。
+    #[test]
+    fn context_menu_deletes_the_clicked_row_without_selection() {
+        let selection = TableSelection::new();
+
+        assert_eq!(vec![2], context_delete_row_indices(&selection, 2));
     }
 
     /// 反向换算与正向换算必须互为逆运算。

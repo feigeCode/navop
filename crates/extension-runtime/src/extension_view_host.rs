@@ -22,6 +22,7 @@ impl extension_view::ExtensionViewHost for MainExtensionViewHost {
         Ok(registry
             .list_all_installed()
             .into_iter()
+            .filter(|summary| is_manager_visible_kind(summary.kind))
             .map(to_view_summary)
             .collect())
     }
@@ -30,14 +31,12 @@ impl extension_view::ExtensionViewHost for MainExtensionViewHost {
         &self,
         http_client: Arc<dyn HttpClient>,
     ) -> BoxFuture<'static, anyhow::Result<Vec<extension_view::MarketplaceEntry>>> {
+        let host = self.clone();
         async move {
             let manifest = host_downloader::fetch_default_manifest_url(http_client).await?;
-            Ok(manifest
-                .into_entries()
-                .into_iter()
-                .filter(|entry| entry.kind != host_extension::ExtensionKind::Unsupported)
-                .map(to_view_entry)
-                .collect())
+            let mut entries = marketplace_view_entries(manifest.into_entries());
+            merge_installed_languages(&mut entries, host.list_installed().unwrap_or_default());
+            Ok(entries)
         }
         .boxed()
     }
@@ -47,14 +46,12 @@ impl extension_view::ExtensionViewHost for MainExtensionViewHost {
         http_client: Arc<dyn HttpClient>,
         manifest_url: String,
     ) -> BoxFuture<'static, anyhow::Result<Vec<extension_view::MarketplaceEntry>>> {
+        let host = self.clone();
         async move {
             let manifest = host_downloader::fetch_manifest_url(http_client, &manifest_url).await?;
-            Ok(manifest
-                .into_entries()
-                .into_iter()
-                .filter(|entry| entry.kind != host_extension::ExtensionKind::Unsupported)
-                .map(to_view_entry)
-                .collect())
+            let mut entries = marketplace_view_entries(manifest.into_entries());
+            merge_installed_languages(&mut entries, host.list_installed().unwrap_or_default());
+            Ok(entries)
         }
         .boxed()
     }
@@ -66,10 +63,16 @@ impl extension_view::ExtensionViewHost for MainExtensionViewHost {
     ) -> BoxFuture<'static, anyhow::Result<extension_view::MarketplaceInstallOutcome>> {
         async move {
             let host_entry = to_host_entry(entry);
+            let expected_entry_id = Some(host_entry.id.clone());
             let staging =
                 host_downloader::download_marketplace_entry_to_staging(http_client, &host_entry)
                     .await?;
-            review_downloaded_extension(staging, host_entry.kind, to_view_entry(host_entry))
+            review_downloaded_extension(
+                staging,
+                host_entry.kind,
+                to_view_entry(host_entry),
+                expected_entry_id,
+            )
         }
         .boxed()
     }
@@ -80,6 +83,10 @@ impl extension_view::ExtensionViewHost for MainExtensionViewHost {
     ) -> anyhow::Result<extension_view::MarketplaceInstallOutcome> {
         let staging = host_downloader::stage_local_tarball(&path)?;
         let kind = host_downloader::detect_package_kind(&staging)?;
+        if let Err(err) = ensure_language_package_supported(kind) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(err);
+        }
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -92,6 +99,7 @@ impl extension_view::ExtensionViewHost for MainExtensionViewHost {
             version: String::new(),
             description: String::new(),
             file_extensions: Vec::new(),
+            languages: Vec::new(),
             required_host_version: None,
             host_compatible: true,
             asset_url: path.display().to_string(),
@@ -101,14 +109,42 @@ impl extension_view::ExtensionViewHost for MainExtensionViewHost {
             manifest_fallback_url: None,
             screenshots: Vec::new(),
         };
-        review_downloaded_extension(staging, kind, entry)
+        review_downloaded_extension(staging, kind, entry, None)
     }
 
     fn install_confirmed_staging(
         &self,
         staging: PathBuf,
+        expected_entry_id: Option<String>,
     ) -> anyhow::Result<extension_view::ExtensionSummary> {
-        let summary = install_staging_with_permission(&staging);
+        // 市场安装的对话框已经逐条列出 manifest 权限并拿到同意：安装成功后把这
+        // 次同意写成该扩展的运行时批准，首次打开不再重复询问。本地复制安装
+        // （没有 expected_entry_id）没有对等审查，仍然走首次打开审批。
+        let approval = if expected_entry_id.is_some() {
+            match crate::nsh_permissions::install_approval_request(&staging) {
+                Ok(request) => request,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "读取待安装扩展的权限声明失败，首次打开时会再次确认"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let summary = install_staging_with_permission(&staging, expected_entry_id.as_deref());
+        if summary.is_ok()
+            && let Some(request) = approval
+            && let Err(error) = crate::nsh_permissions::record_approval(&request)
+        {
+            tracing::warn!(
+                extension_id = %request.extension_id,
+                error = %format!("{error:#}"),
+                "记录安装时的扩展权限批准失败，首次打开时会再次确认"
+            );
+        }
         let _ = std::fs::remove_dir_all(&staging);
         summary
     }
@@ -143,6 +179,56 @@ impl extension_view::ExtensionViewHost for MainExtensionViewHost {
 
 fn registry() -> anyhow::Result<&'static std::sync::RwLock<host_extension::ExtensionRegistry>> {
     host_extension::ExtensionRegistry::global().ok_or_else(|| anyhow::anyhow!("扩展系统未初始化"))
+}
+
+/// 扩展管理页只展示语言包：独立语言扩展仍由运行时按需加载语法解析器，
+/// 但不再作为可单独安装/卸载的条目平铺出来。
+fn is_manager_visible_kind(kind: host_extension::ExtensionKind) -> bool {
+    !matches!(
+        kind,
+        host_extension::ExtensionKind::Language | host_extension::ExtensionKind::Unsupported
+    )
+}
+
+fn is_marketplace_visible_kind(kind: host_extension::ExtensionKind) -> bool {
+    is_manager_visible_kind(kind)
+}
+
+fn marketplace_view_entries(
+    entries: impl IntoIterator<Item = host_downloader::MarketplaceEntry>,
+) -> Vec<extension_view::MarketplaceEntry> {
+    entries
+        .into_iter()
+        .filter(|entry| is_marketplace_visible_kind(entry.kind))
+        .map(to_view_entry)
+        .collect()
+}
+
+/// 旧版市场目录尚未声明语言包支持的语言；已安装的语言包本地有完整清单，
+/// 用它的语言列表补全目录条目，避免市场卡片缺少“支持语言”信息。
+fn merge_installed_languages(
+    entries: &mut [extension_view::MarketplaceEntry],
+    installed: Vec<extension_view::ExtensionSummary>,
+) {
+    for entry in entries {
+        if entry.kind != extension_view::ExtensionKind::LanguageBundle
+            || !entry.languages.is_empty()
+        {
+            continue;
+        }
+        let install_id = if entry.id.is_empty() {
+            entry.name.as_str()
+        } else {
+            entry.id.as_str()
+        };
+        let Some(summary) = installed.iter().find(|summary| {
+            summary.kind == extension_view::ExtensionKind::LanguageBundle
+                && summary.name == install_id
+        }) else {
+            continue;
+        };
+        entry.languages = summary.languages.clone();
+    }
 }
 
 fn ensure_extension_path_still_installed(
@@ -189,9 +275,11 @@ fn reload_extension_runtime(kind: extension_view::ExtensionKind, cx: &mut App) {
         refresh_language_extension_manifests();
     }
     match kind {
+        #[cfg(feature = "database")]
         extension_view::ExtensionKind::DatabaseDriver => {
             db::ipc::IpcDriverRegistry::refresh_global_registry();
         }
+        #[cfg(feature = "remote-desktop")]
         extension_view::ExtensionKind::RemoteDesktopProvider => {
             remote_desktop::RemoteDesktopProviderRegistry::refresh_global_registry();
         }
@@ -217,11 +305,31 @@ fn refresh_language_extension_manifests() {
     }
 }
 
+fn ensure_language_package_supported(kind: host_extension::ExtensionKind) -> anyhow::Result<()> {
+    if kind == host_extension::ExtensionKind::Language {
+        anyhow::bail!("不再支持单独安装语言扩展，请安装对应的语言包");
+    }
+    Ok(())
+}
+
 fn review_downloaded_extension(
     staging: PathBuf,
     kind: host_extension::ExtensionKind,
     entry: extension_view::MarketplaceEntry,
+    expected_entry_id: Option<String>,
 ) -> anyhow::Result<extension_view::MarketplaceInstallOutcome> {
+    // 下载完成即校验包内身份：条目 A 不得装出条目 B 的包。
+    if let Some(expected) = expected_entry_id.as_deref()
+        && let Err(err) =
+            host_downloader::verify_package_identity(&staging, Some(kind), Some(expected))
+    {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    if let Err(err) = ensure_language_package_supported(kind) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
     let target_extension_id = if kind == host_extension::ExtensionKind::Composite {
         load_from_dir(&package_root(&staging)?)?.id
     } else {
@@ -240,17 +348,19 @@ fn review_downloaded_extension(
                 entry,
                 target_extension_id,
                 staging,
+                expected_entry_id,
                 review,
             },
         ));
     }
-    let summary = match install_staging_without_permission(&staging, kind) {
-        Ok(summary) => summary,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(err);
-        }
-    };
+    let summary =
+        match install_staging_without_permission(&staging, kind, expected_entry_id.as_deref()) {
+            Ok(summary) => summary,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(err);
+            }
+        };
     let _ = std::fs::remove_dir_all(&staging);
     Ok(extension_view::MarketplaceInstallOutcome::Installed(
         summary,
@@ -277,57 +387,68 @@ fn permission_review_for_staging(
 fn install_staging_without_permission(
     staging: &std::path::Path,
     kind: host_extension::ExtensionKind,
+    expected_entry_id: Option<&str>,
 ) -> anyhow::Result<extension_view::ExtensionSummary> {
     let registry = registry()?;
     let registry = registry
         .read()
         .map_err(|err| anyhow::anyhow!("registry lock poisoned: {err}"))?;
-    host_downloader::install_from_staging_generic(staging, &registry, Some(kind))
-        .map(to_view_summary)
+    host_downloader::install_from_staging_with_policy(
+        staging,
+        &registry,
+        Some(kind),
+        false,
+        expected_entry_id,
+    )
+    .map(to_view_summary)
 }
 
 fn install_staging_with_permission(
     staging: &std::path::Path,
+    expected_entry_id: Option<&str>,
 ) -> anyhow::Result<extension_view::ExtensionSummary> {
     let registry = registry()?;
     let registry = registry
         .read()
         .map_err(|err| anyhow::anyhow!("registry lock poisoned: {err}"))?;
-    host_downloader::install_from_staging_with_high_risk_permissions(
+    host_downloader::install_confirmed_staging(
         staging,
         &registry,
         Some(host_extension::ExtensionKind::Composite),
+        expected_entry_id,
     )
     .map(to_view_summary)
 }
 
 fn to_view_summary(summary: host_extension::ExtensionSummary) -> extension_view::ExtensionSummary {
-    let shell_views = if summary.kind == host_extension::ExtensionKind::Composite {
-        load_from_dir(&summary.path)
-            .map(|manifest| {
-                manifest
-                    .contributes
-                    .shell_views
-                    .into_iter()
-                    .map(|view| extension_view::ShellViewSummary::new(view.id, view.title))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let manifest = (summary.kind == host_extension::ExtensionKind::Composite)
+        .then(|| load_from_dir(&summary.path).ok())
+        .flatten();
+    let display_name = manifest
+        .as_ref()
+        .map(|manifest| manifest.name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&summary.name)
+        .to_string();
+    let shell_app = manifest.and_then(|manifest| {
+        manifest.contributes.shell_app.map(|app| {
+            extension_view::ShellAppSummary::new(app.title.unwrap_or_else(|| display_name.clone()))
+        })
+    });
     extension_view::ExtensionSummary::new(
         to_view_kind(summary.kind),
         summary.name,
         summary.version,
         summary.path,
     )
+    .with_display_name(display_name)
     .with_description(summary.description)
     .with_file_extensions(summary.file_extensions)
+    .with_languages(summary.languages)
     .with_icon(summary.icon)
     .with_driver_id(summary.driver_id)
     .with_default_port(summary.default_port)
-    .with_shell_views(shell_views)
+    .with_shell_app(shell_app)
 }
 
 fn to_view_entry(mut entry: host_downloader::MarketplaceEntry) -> extension_view::MarketplaceEntry {
@@ -346,6 +467,7 @@ fn to_view_entry(mut entry: host_downloader::MarketplaceEntry) -> extension_view
         version: entry.version,
         description: entry.description,
         file_extensions: entry.file_extensions,
+        languages: entry.languages,
         required_host_version: (!entry.engines.onetcli.trim().is_empty())
             .then_some(entry.engines.onetcli),
         host_compatible,
@@ -386,6 +508,7 @@ fn to_host_entry(entry: extension_view::MarketplaceEntry) -> host_downloader::Ma
         }
     }
     let required_host_version = entry.required_host_version.clone();
+    let languages = entry.languages;
     let mut host_entry = host_downloader::MarketplaceEntry::from_resolved_urls(
         entry.id,
         to_host_kind(entry.kind),
@@ -396,6 +519,7 @@ fn to_host_entry(entry: extension_view::MarketplaceEntry) -> host_downloader::Ma
         download_urls,
         entry.sha256,
     )
+    .with_languages(languages)
     .with_manifest_urls(manifest_urls);
     if let Some(required) = required_host_version {
         host_entry.engines.onetcli = required;
@@ -415,7 +539,6 @@ fn to_view_kind(kind: host_extension::ExtensionKind) -> extension_view::Extensio
         host_extension::ExtensionKind::RemoteDesktopProvider => {
             extension_view::ExtensionKind::RemoteDesktopProvider
         }
-        host_extension::ExtensionKind::AcpAgent => extension_view::ExtensionKind::AcpAgent,
         host_extension::ExtensionKind::Composite => extension_view::ExtensionKind::Composite,
         host_extension::ExtensionKind::Unsupported => {
             unreachable!("unsupported kind is filtered before view conversion")
@@ -435,7 +558,6 @@ fn to_host_kind(kind: extension_view::ExtensionKind) -> host_extension::Extensio
         extension_view::ExtensionKind::RemoteDesktopProvider => {
             host_extension::ExtensionKind::RemoteDesktopProvider
         }
-        extension_view::ExtensionKind::AcpAgent => host_extension::ExtensionKind::AcpAgent,
         extension_view::ExtensionKind::Composite => host_extension::ExtensionKind::Composite,
     }
 }
@@ -457,7 +579,6 @@ mod tests {
         for kind in [
             extension_view::ExtensionKind::DatabaseDriver,
             extension_view::ExtensionKind::RemoteDesktopProvider,
-            extension_view::ExtensionKind::AcpAgent,
             extension_view::ExtensionKind::Composite,
         ] {
             assert!(
@@ -616,6 +737,130 @@ mod tests {
         assert_eq!(
             host_extension::ExtensionKind::LanguageBundle,
             round_tripped.kind
+        );
+    }
+
+    #[test]
+    fn to_view_summary_preserves_language_bundle_languages() {
+        let summary = host_extension::ExtensionSummary::new(
+            host_extension::ExtensionKind::LanguageBundle,
+            "tree-sitter-languages",
+            "0.1.0",
+            PathBuf::from("/tmp/tree-sitter-languages"),
+        )
+        .with_description("Tree-sitter syntax bundle")
+        .with_languages(vec!["rust".to_string(), "typescript".to_string()]);
+
+        let view = to_view_summary(summary);
+
+        assert_eq!(
+            vec!["rust".to_string(), "typescript".to_string()],
+            view.languages
+        );
+    }
+
+    #[test]
+    fn composite_view_summary_uses_manifest_name_for_display() {
+        let dir = tempfile::tempdir().expect("temporary extension directory");
+        std::fs::write(
+            dir.path().join("extension.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "com.example.docker-tools",
+                "name": "Docker Tools",
+                "version": "1.2.3",
+                "description": "Manage containers",
+                "engines": { "onetcli": ">=0.1.0" }
+            }"#,
+        )
+        .expect("write extension manifest");
+        let summary = host_extension::ExtensionSummary::new(
+            host_extension::ExtensionKind::Composite,
+            "com.example.docker-tools",
+            "1.2.3",
+            dir.path().to_path_buf(),
+        );
+
+        let view = to_view_summary(summary);
+
+        assert_eq!("com.example.docker-tools", view.name);
+        assert_eq!("Docker Tools", view.display_name);
+    }
+
+    #[test]
+    fn marketplace_entries_hide_legacy_language_extensions() {
+        let legacy = host_downloader::MarketplaceEntry::from_resolved_urls(
+            "rust",
+            host_extension::ExtensionKind::Language,
+            "Rust",
+            "0.1.0",
+            "",
+            vec!["rs".to_string()],
+            vec!["https://example.test/rust.tar.gz".to_string()],
+            None,
+        );
+        let bundle = host_downloader::MarketplaceEntry::from_resolved_urls(
+            "tree-sitter-languages",
+            host_extension::ExtensionKind::LanguageBundle,
+            "Tree-sitter Languages",
+            "0.1.0",
+            "",
+            vec!["rs".to_string()],
+            vec!["https://example.test/tree-sitter-languages.tar.gz".to_string()],
+            None,
+        );
+
+        let visible = marketplace_view_entries([legacy, bundle]);
+
+        assert_eq!(1, visible.len());
+        assert_eq!("tree-sitter-languages", visible[0].id);
+    }
+
+    #[test]
+    fn installed_bundle_languages_fill_marketplace_entries() {
+        let mut entries = vec![extension_view::MarketplaceEntry {
+            id: "tree-sitter-languages".to_string(),
+            kind: extension_view::ExtensionKind::LanguageBundle,
+            name: "Tree-sitter Languages".to_string(),
+            version: "0.1.0".to_string(),
+            description: String::new(),
+            file_extensions: Vec::new(),
+            languages: Vec::new(),
+            required_host_version: None,
+            host_compatible: true,
+            asset_url: String::new(),
+            sha256: None,
+            fallback_asset_url: None,
+            manifest_url: None,
+            manifest_fallback_url: None,
+            screenshots: Vec::new(),
+        }];
+        let installed = vec![
+            extension_view::ExtensionSummary::new(
+                extension_view::ExtensionKind::LanguageBundle,
+                "tree-sitter-languages",
+                "0.1.0",
+                PathBuf::from("/tmp/tree-sitter-languages"),
+            )
+            .with_languages(vec!["rust".to_string(), "python".to_string()]),
+        ];
+
+        merge_installed_languages(&mut entries, installed);
+
+        assert_eq!(
+            vec!["rust".to_string(), "python".to_string()],
+            entries[0].languages
+        );
+    }
+
+    #[test]
+    fn standalone_language_package_installs_are_rejected() {
+        let err = ensure_language_package_supported(host_extension::ExtensionKind::Language)
+            .expect_err("standalone language extension must be rejected");
+        assert!(err.to_string().contains("语言包"));
+        assert!(
+            ensure_language_package_supported(host_extension::ExtensionKind::LanguageBundle)
+                .is_ok()
         );
     }
 }

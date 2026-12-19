@@ -69,28 +69,38 @@ impl TransferRecord {
         &mut self,
         result: Result<anyhow::Result<()>, one_core::gpui_tokio::JoinError>,
     ) -> BackgroundTaskOutcome {
-        if self.cancellation_wins(&result) {
-            self.snapshot.state = SftpTransferState::Cancelled;
-            self.snapshot.error = None;
-            return BackgroundTaskOutcome::Cancelled(Some("Cancelled".into()));
-        }
+        // 成功结果优先：发布/提交已经完成时，取消标志不能把既成事实改写成
+        // `Cancelled`，否则界面会把「远端已替换成功」误报为「已取消」。
         match result {
-            Ok(Ok(())) => {
-                self.snapshot.state = SftpTransferState::Succeeded;
-                BackgroundTaskOutcome::Succeeded(None)
+            Ok(Ok(())) => self.succeed(),
+            Ok(Err(error)) => {
+                if error.downcast_ref::<TransferCancelled>().is_some() {
+                    self.cancelled_outcome()
+                } else {
+                    self.fail(format!("{error:#}"))
+                }
             }
-            Ok(Err(error)) => self.fail(format!("{error:#}")),
-            Err(error) => self.fail(error.to_string()),
+            Err(error) => {
+                if self.cancelled.load(Ordering::Relaxed) || self.cancellation_token.is_cancelled()
+                {
+                    self.cancelled_outcome()
+                } else {
+                    self.fail(error.to_string())
+                }
+            }
         }
     }
 
-    fn cancellation_wins(
-        &self,
-        result: &Result<anyhow::Result<()>, one_core::gpui_tokio::JoinError>,
-    ) -> bool {
-        self.cancellation_token.is_cancelled()
-            || self.cancelled.load(Ordering::Relaxed)
-            || matches!(result, Ok(Err(error)) if error.downcast_ref::<TransferCancelled>().is_some())
+    fn succeed(&mut self) -> BackgroundTaskOutcome {
+        self.snapshot.state = SftpTransferState::Succeeded;
+        self.snapshot.error = None;
+        BackgroundTaskOutcome::Succeeded(None)
+    }
+
+    fn cancelled_outcome(&mut self) -> BackgroundTaskOutcome {
+        self.snapshot.state = SftpTransferState::Cancelled;
+        self.snapshot.error = None;
+        BackgroundTaskOutcome::Cancelled(Some("Cancelled".into()))
     }
 
     fn fail(&mut self, error: String) -> BackgroundTaskOutcome {
@@ -117,6 +127,9 @@ pub(super) fn register_background_task(
     }
     if let Some(path) = request.open_folder() {
         spec = spec.open_folder(path);
+    }
+    if let Some(path) = request.reveal_path() {
+        spec = spec.reveal_path(path);
     }
     let id = manager.update(cx, |manager, cx| {
         let id = manager.register(spec, cx);

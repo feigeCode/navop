@@ -7,14 +7,9 @@ use extension_host::{
     FramedTransport, JsonRpcClient, NegotiationConfig, ProcessRpcSession, ProcessRpcSessionConfig,
     SpawnConfig, UniversalPluginClient,
 };
-use extension_protocol::resource::{ResourceInvokeParams, ResourceOpenResult};
-use extension_protocol::result_ref::ResultRef;
+use extension_protocol::resource::ResourceInvokeParams;
 use extension_runtime::ExtensionRuntimeCatalog;
-use extension_runtime::RegisteredResourceWorkbenchContribution;
 use extension_runtime::extension::manifest::load_from_dir;
-use extension_runtime::extension::manifest::{
-    ResourceWorkbenchEffect, ResourceWorkbenchOperation, ResourceWorkbenchOperationMode,
-};
 use futures::future::BoxFuture;
 use tokio::io::duplex;
 
@@ -1231,100 +1226,251 @@ async fn provider_event_streams_are_lifecycle_managed_by_the_host() {
         .unwrap();
 }
 
-/// workbench 的 stream 页(`load` 返回 `ResultRef::EventStream`)走普通 invoke
-/// 通道,不经过 `open_event_stream`;宿主必须在 dispatch 边界把这个流登记进
-/// `EventActivationManager`,否则订阅后的第一次 read 会被
-/// *"not open for this runtime generation"* 拒掉。
 #[tokio::test]
-async fn workbench_invoked_event_streams_are_registered_by_the_host() {
-    let manager = activation_universal_manager().await;
-    let runtime_id = "com.navop.kafka::main";
-    manager.activate_runtime(runtime_id).await.unwrap();
-    let client = manager.universal_plugin_client(runtime_id).unwrap();
-
-    let owner = ResourceSessionOwner::new(
-        ResourceSessionIdentity {
-            extension_id: "com.navop.kafka".into(),
-            runtime_id: runtime_id.into(),
-            runtime_generation: client.runtime_generation(),
-            session_epoch: 1,
-        },
-        client.clone(),
-        ResourceOpenResult {
-            resource_id: "resource-1".into(),
-            capabilities: Vec::new(),
-            metadata: None,
-        },
-    );
-    let scope = owner.handle().scope("live", 1);
-
-    let stream = dispatch_invoke_result_scoped(
-        &scope,
-        &stream_workbench(),
-        "messageStream",
-        &BindingContext::default(),
-        false,
-    )
-    .await
-    .unwrap();
-    let ResultRef::EventStream { id } = stream.result else {
-        panic!("a stream operation must return an event stream");
-    };
-    assert_eq!("stream-invoked", id);
-
-    // 关键断言:登记过才读得动。去掉 dispatch 里的登记,这次 read 会报
-    // "event stream `stream-invoked` is not open for this runtime generation"
-    // —— 正是 stream 页在 UI 上显示的那条 protocol error。
-    let read = client
-        .read_event_stream(&extension_protocol::event_stream::EventReadParams {
-            stream_id: id.clone(),
-            max_events: Some(1),
-            wait_ms: Some(0),
+async fn concurrent_checks_do_not_retire_a_successfully_restarted_generation() {
+    let (_tmp, catalog, _installs, _uninstalls, _closed) = activation_fixture(&[]);
+    let closed = Arc::new(AtomicBool::new(true));
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let factory_closed = closed.clone();
+    let factory_shutdowns = shutdowns.clone();
+    let factory: SessionFactory = Arc::new(move |_context| {
+        let closed = factory_closed.clone();
+        let shutdowns = factory_shutdowns.clone();
+        Box::pin(async move {
+            Ok(Arc::new(FakeManagedSession { shutdowns, closed }) as Arc<dyn ManagedRpcSession>)
         })
+    });
+    let mut manager = ActivationManager::new(catalog, factory, test_host_api_factory())
+        .with_blob_store(BlobStore::default())
+        .with_job_activation(Arc::new(JobActivationManager::new()))
+        .with_event_activation(Arc::new(EventActivationManager::new()));
+    let runtime_id = "com.navop.kafka::secondary";
+    manager.activate_runtime(runtime_id).await.unwrap();
+    let start_lock = manager.start_lock_for_test(runtime_id);
+    let first_gate = Arc::clone(&start_lock);
+    let _first_guard = tokio::spawn(async move { first_gate.lock_owned().await })
         .await
         .unwrap();
-    assert_eq!(1, read.events.len());
-    assert_eq!(
-        1,
-        manager.event_activation().unwrap().open_count(runtime_id)
-    );
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started_for_factory = Arc::clone(&started);
+    let release_for_factory = Arc::clone(&release);
+    let old_generation = manager.runtime_generation(&runtime_id).unwrap();
+    let factory: SessionFactory = Arc::new(move |_context| {
+        let started = started_for_factory.clone();
+        let release = release_for_factory.clone();
+        Box::pin(async move {
+            started.notify_one();
+            release.notified().await;
+            Ok(Arc::new(FakeManagedSession {
+                shutdowns: Arc::new(AtomicUsize::new(0)),
+                closed: Arc::new(AtomicBool::new(false)),
+            }) as Arc<dyn ManagedRpcSession>)
+        })
+    });
+    manager.set_session_factory(factory);
+    let manager = Arc::new(manager);
 
-    client
-        .close_event_stream(&extension_protocol::event_stream::EventCloseParams { stream_id: id })
+    let first = {
+        let manager = Arc::clone(&manager);
+        let runtime_id = runtime_id.to_owned();
+        tokio::spawn(async move { manager.check_runtime(&runtime_id).await })
+    };
+    drop(_first_guard);
+    started.notified().await;
+    // 第一个检查已拿到 start_lock 并阻塞在 session_start；第二个检查只能等锁。
+    let second = {
+        let manager = Arc::clone(&manager);
+        let runtime_id = runtime_id.to_owned();
+        tokio::spawn(async move { manager.check_runtime(&runtime_id).await })
+    };
+    tokio::task::yield_now().await;
+    release.notify_one();
+
+    let first_health = tokio::time::timeout(std::time::Duration::from_secs(5), first)
         .await
+        .expect("并发检查在第一个重启后挂起")
+        .unwrap()
         .unwrap();
+    let second_health = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+        .await
+        .expect("并发检查在第二个复查后挂起")
+        .unwrap()
+        .unwrap();
+    assert_eq!(RuntimeActivationState::Active, first_health.state);
+    assert_eq!(RuntimeActivationState::Active, second_health.state);
+    assert!(second_health.last_error.is_none());
+    assert_eq!(
+        old_generation + 1,
+        manager.runtime_generation(&runtime_id).unwrap()
+    );
+    assert_eq!(0, manager.blob_store().unwrap().total_bytes());
+    assert_eq!(
+        0,
+        manager.job_activation().unwrap().active_count(runtime_id)
+    );
     assert_eq!(
         0,
         manager.event_activation().unwrap().open_count(runtime_id)
     );
-
-    manager.deactivate_runtime(runtime_id).await.unwrap();
 }
 
-fn stream_workbench() -> RegisteredResourceWorkbenchContribution {
-    let mut operations = BTreeMap::new();
-    operations.insert(
-        "messageStream".to_string(),
-        ResourceWorkbenchOperation {
-            mode: ResourceWorkbenchOperationMode::Invoke,
-            method: "test/stream".into(),
-            requires: Vec::new(),
-            effect: ResourceWorkbenchEffect::Read,
-            params: BTreeMap::new(),
-        },
+#[tokio::test]
+async fn failed_runtime_retires_current_generation_resources() {
+    let (manager, sessions) = activation_universal_manager_with_sessions().await;
+    let runtime_id = "com.navop.kafka::main";
+    manager.activate_runtime(runtime_id).await.unwrap();
+    let client = manager.universal_plugin_client(runtime_id).unwrap();
+    let owner = client.blob_owner();
+    let blobs = manager.blob_store().unwrap();
+    let jobs = manager.job_activation().unwrap();
+    let events = manager.event_activation().unwrap();
+    let blob = blobs
+        .open(
+            &owner,
+            &extension_protocol::blob::BlobOpenParams::default(),
+            b"failed runtime resource".to_vec(),
+        )
+        .unwrap();
+    let job = client
+        .start_job(&extension_protocol::job::JobStartParams {
+            resource_id: None,
+            method: "test/start".into(),
+            params: serde_json::json!({"job_id": "job-failed"}),
+        })
+        .await
+        .unwrap();
+    let _stream = client
+        .open_event_stream(&extension_protocol::event_stream::EventOpenParams {
+            conn_id: None,
+            kind: "observer".into(),
+            capacity: Some(16),
+        })
+        .await
+        .unwrap();
+    assert_eq!(1, jobs.active_count(runtime_id));
+    assert_eq!(1, events.open_count(runtime_id));
+    assert_eq!(23, blobs.total_bytes());
+
+    let session = sessions.lock().unwrap()[0].clone();
+    session.shutdown().await;
+    let health = manager.check_runtime(runtime_id).await.unwrap();
+
+    assert_eq!(RuntimeActivationState::Failed, health.state);
+    assert!(health.last_error.is_none());
+    assert!(matches!(
+        blobs.info(&owner, &blob.blob_id),
+        Err(BlobStoreError::Unknown(_))
+    ));
+    assert!(blobs.is_empty());
+    assert!(jobs.validate(&job).is_err());
+    assert_eq!(0, jobs.active_count(runtime_id));
+    assert_eq!(0, events.open_count(runtime_id));
+}
+
+#[tokio::test]
+async fn restart_failure_preserves_error_and_retires_old_generation() {
+    let (_root, catalog, _calls, _shutdowns, _closed) = activation_fixture(&[]);
+    let closed = Arc::new(AtomicBool::new(false));
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let factory_closed = closed.clone();
+    let factory_shutdowns = shutdowns.clone();
+    let factory_attempts = Arc::new(AtomicUsize::new(0));
+    let attempts = factory_attempts.clone();
+    let factory: SessionFactory = Arc::new(move |_context| {
+        let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+        let closed = factory_closed.clone();
+        let shutdowns = factory_shutdowns.clone();
+        Box::pin(async move {
+            if attempt == 0 {
+                Ok(Arc::new(FakeManagedSession { shutdowns, closed })
+                    as Arc<dyn ManagedRpcSession>)
+            } else {
+                Err(extension_host::HostError::Io(std::io::Error::other(
+                    "synthetic start failure",
+                )))
+            }
+        })
+    });
+    let manager = ActivationManager::new(catalog, factory, test_host_api_factory())
+        .with_blob_store(BlobStore::default())
+        .with_job_activation(Arc::new(JobActivationManager::new()))
+        .with_event_activation(Arc::new(EventActivationManager::new()));
+    let runtime_id = "com.navop.kafka::secondary";
+    manager.activate_runtime(runtime_id).await.unwrap();
+    let owner = BlobOwner {
+        runtime_id: runtime_id.into(),
+        generation: 0,
+    };
+    let blob = manager
+        .blob_store()
+        .unwrap()
+        .open(
+            &owner,
+            &extension_protocol::blob::BlobOpenParams::default(),
+            vec![1, 2, 3],
+        )
+        .unwrap();
+    let job = manager
+        .job_activation()
+        .unwrap()
+        .register_start(
+            "com.navop.kafka",
+            runtime_id,
+            0,
+            &extension_protocol::job::JobStartResult {
+                job_id: "job-restart-failure".into(),
+                state: extension_protocol::job::JobState::Running,
+            },
+        )
+        .unwrap();
+    manager
+        .event_activation()
+        .unwrap()
+        .open(
+            "com.navop.kafka",
+            runtime_id,
+            0,
+            &extension_protocol::event_stream::EventOpenResult {
+                stream_id: "stream-restart-failure".into(),
+            },
+        )
+        .unwrap();
+    closed.store(true, Ordering::SeqCst);
+    manager.clear_restart_backoff_for_test(runtime_id);
+
+    let health = manager.check_runtime(runtime_id).await.unwrap();
+
+    assert_eq!(RuntimeActivationState::Restarting, health.state);
+    let error = health.last_error.as_deref().unwrap();
+    assert!(error.contains("generation `1`"), "{error}");
+    assert!(error.contains("attempt `1`"), "{error}");
+    assert!(error.contains("stage `session_start`"), "{error}");
+    assert!(error.contains("synthetic start failure"), "{error}");
+    assert_eq!(2, factory_attempts.load(Ordering::SeqCst));
+    assert_eq!(1, shutdowns.load(Ordering::SeqCst));
+    assert!(matches!(
+        manager.blob_store().unwrap().info(&owner, &blob.blob_id),
+        Err(BlobStoreError::Unknown(_))
+    ));
+    assert!(manager.job_activation().unwrap().validate(&job).is_err());
+    assert_eq!(
+        0,
+        manager.event_activation().unwrap().open_count(runtime_id)
     );
-    RegisteredResourceWorkbenchContribution {
-        extension_id: "com.navop.kafka".into(),
-        id: "workbench".into(),
-        title: "Stream".into(),
-        connection_ids: vec!["connection".into()],
-        runtime_id: "main".into(),
-        resource_type: "example".into(),
-        default_page: "live".into(),
-        operations,
-        layout: None,
-        pages: Vec::new(),
-    }
+}
+
+#[tokio::test]
+async fn restart_success_clears_previous_structured_error() {
+    let (_root, manager, calls, _shutdowns, closed) =
+        activation_manager(&[("consumers", "secondary")]);
+    let runtime_id = "com.navop.kafka::secondary";
+    manager.activate_runtime(runtime_id).await.unwrap();
+    closed.store(true, Ordering::SeqCst);
+    let health = manager.check_runtime(runtime_id).await.unwrap();
+    assert_eq!(None, health.last_error);
+    assert_eq!(1, manager.runtime_generation(runtime_id).unwrap());
+    assert_eq!(2, calls.load(Ordering::SeqCst));
 }
 
 #[tokio::test]

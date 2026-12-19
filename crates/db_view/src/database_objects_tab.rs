@@ -14,8 +14,8 @@ use crate::object_list_selection::{
     RowDragState, VisibleRowSpan, exceeds_drag_threshold, replace_with_span, select_all_rows,
 };
 use crate::search_shortcut::{
-    DB_SEARCH_CONTEXT, FocusSearchInput, OpenSelectedTableQuery, SelectAllObjects,
-    focus_search_input,
+    DB_SEARCH_CONTEXT, FocusSearchInput, OpenSelectedTableQuery, RefreshDatabasePanel,
+    SelectAllObjects, focus_search_input,
 };
 use crate::table_copy_menu::append_table_copy_items;
 use db::DbNodeType::QueryFolder;
@@ -324,9 +324,25 @@ impl DatabaseObjects {
         self.select_all_visible_rows(cx);
     }
 
+    fn on_action_refresh_database_panel(
+        &mut self,
+        _: &RefreshDatabasePanel,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(node) = self.current_node.clone() else {
+            return;
+        };
+        let connection_id = node.connection_id.clone();
+        let global_state = cx.global::<GlobalDbState>().clone();
+        if let Some(config) = global_state.get_config(&connection_id) {
+            self.handle_node_selected(node, config, cx);
+        }
+    }
+
     /// 行按下：区分单选、多选（Cmd/Ctrl）与 Shift 区间选择，并开启拖选待判定状态。
     fn on_row_mouse_down(&mut self, row_ix: usize, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        let additive = event.modifiers.secondary();
+        let additive = event.modifiers.secondary(cx);
         if event.modifiers.shift {
             self.drag_state.cancel();
             self.drag_origin = None;
@@ -1227,15 +1243,7 @@ impl DatabaseObjects {
         node: &DbNode,
     ) -> PopupMenu {
         for item in items {
-            let context = DbTreeExtensionActionContext {
-                extension_id: item.extension_id.clone(),
-                command_id: item.command_id.clone(),
-                node_id: node.id.clone(),
-                node_name: node.name.clone(),
-                node_type: node.node_type,
-                database_type: node.database_type.clone(),
-                connection_id: node.connection_id.clone(),
-            };
+            let context = DbTreeExtensionActionContext::for_node(node, &item);
             let disabled = item.requires_active && !is_active;
             menu = menu.item(PopupMenuItem::new(item.label).disabled(disabled).on_click(
                 move |_, window, cx| {
@@ -1243,7 +1251,7 @@ impl DatabaseObjects {
                         .try_global::<GlobalDbTreeExtensionActionHandler>()
                         .cloned()
                     {
-                        handler.run(context.clone(), window, cx);
+                        handler.run(context.clone(), None, window, cx);
                     } else {
                         warn!(
                             "db tree extension action handler is not registered for {}",
@@ -1377,7 +1385,6 @@ impl DatabaseObjects {
             &self.columns,
             col_ix,
             cx,
-            |this: &Self, col_ix| this.columns.get(col_ix).map(|column| column.width),
             |this: &mut Self, col_ix, width| {
                 resize_table_column(&mut this.columns, col_ix, width);
             },
@@ -1593,6 +1600,7 @@ impl Render for DatabaseObjects {
             .on_action(cx.listener(Self::on_action_focus_search))
             .on_action(cx.listener(Self::on_action_open_selected_table_query))
             .on_action(cx.listener(Self::on_action_select_all_objects))
+            .on_action(cx.listener(Self::on_action_refresh_database_panel))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_panel_mouse_up))
             .child(
                 h_flex()

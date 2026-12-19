@@ -4,11 +4,14 @@ mod blend;
 pub mod content_state;
 pub mod edit_table;
 pub mod file_conflict_prompt;
+pub mod fonts;
 pub use blend::ColorMix;
 
 mod geometry;
 pub mod theme_geometry;
-pub use theme_geometry::{LayoutSizeTokens, ThemeGeometry, theme_geometry};
+pub use theme_geometry::{
+    InterfaceDensity, LayoutSizeTokens, ThemeGeometry, set_interface_density, theme_geometry,
+};
 pub mod icon_button;
 mod icon_size;
 pub mod large_text_editor;
@@ -31,6 +34,7 @@ pub use edit_table::{
     ScrollbarVisible, SearchPanel, SearchPanelEvent, SelectNextColumn, SelectPrevColumn,
     TableKeybindings, TableOptions, TableSelection, TableVisibleRange, refresh_keybindings,
 };
+pub use fonts::{MAX_FONT_SIZE, MIN_FONT_SIZE, available_monospace_fonts};
 use gpui::App;
 pub use icon_button::{IconButton, IconButtonRole};
 pub use icon_size::IconSize;

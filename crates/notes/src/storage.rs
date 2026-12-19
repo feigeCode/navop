@@ -33,6 +33,11 @@ impl NotesStorage {
         Self::open_with_layout(root, true)
     }
 
+    pub fn configured_storage() -> Result<Self> {
+        let (root, use_files_subdir) = Self::configured_location()?;
+        Self::open_with_layout(root, use_files_subdir)
+    }
+
     pub fn open_with_layout(root: PathBuf, use_files_subdir: bool) -> Result<Self> {
         fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
         Ok(Self {
@@ -123,6 +128,19 @@ impl NotesStorage {
             relative_path,
             absolute_path: path,
         })
+    }
+
+    pub fn read_document(&self, relative_path: &Path) -> Result<(DocumentDescriptor, String)> {
+        let descriptor = self.descriptor(relative_path)?;
+        let source = fs::read_to_string(&descriptor.absolute_path)
+            .with_context(|| format!("read {}", descriptor.absolute_path.display()))?;
+        Ok((descriptor, source))
+    }
+
+    pub fn write_document(&self, relative_path: &Path, source: &str) -> Result<DocumentDescriptor> {
+        let descriptor = self.descriptor(relative_path)?;
+        write_text_atomic(&descriptor.absolute_path, source)?;
+        Ok(descriptor)
     }
 
     pub(crate) fn absolute_path(&self, relative_path: &Path) -> Result<PathBuf> {
@@ -271,6 +289,7 @@ impl NotesStorage {
         let id = Uuid::parse_str(&document.document_id).unwrap_or_else(|_| Uuid::new_v4());
         // 远端路径是不可信输入：先过路径校验（拒绝绝对路径与 `..`），再落到文件系统
         let relative = validate_relative_path(Path::new(&document.relative_path))?;
+        let format = document_format(&relative)?;
         let target = self.files_root().join(&relative);
         let mut index = self.load_index()?;
 
@@ -287,7 +306,7 @@ impl NotesStorage {
             }
         }
 
-        index.record(relative.clone(), id, DocumentFormat::Markdown);
+        index.record(relative.clone(), id, format);
         index.save(&self.index_path())?;
 
         if let Some(parent) = target.parent() {

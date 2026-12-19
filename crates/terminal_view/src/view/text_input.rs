@@ -1,4 +1,5 @@
 use super::*;
+use crate::quick_command_parameters::prompt_for_quick_command_parameters;
 
 /// 断开态 Ctrl+D 的关闭目标。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7,6 +8,25 @@ pub(super) enum DisconnectedCtrlDCloseTarget {
     Tab,
     /// 独立窗口内的终端没有标签容器，退化为关闭窗口。
     Window,
+}
+
+/// 纯 Ctrl+C 判定：仅 ctrl+c，不带 alt/shift/platform 修饰键。
+pub(super) fn is_plain_ctrl_c(keystroke: &Keystroke) -> bool {
+    let modifiers = keystroke.modifiers;
+    modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.platform
+        && keystroke.key.eq_ignore_ascii_case("c")
+}
+
+/// 当按键命中 `terminal.copy` 快捷键时，决定本次是执行复制还是退化透传（如无选区的 Ctrl+C 发 `\x03`）。
+pub(super) fn should_copy_instead_of_interrupt(keystroke: &Keystroke, has_selection: bool) -> bool {
+    if is_plain_ctrl_c(keystroke) {
+        has_selection
+    } else {
+        true
+    }
 }
 
 /// 断开态 Ctrl+D 判定：仅 ctrl+d，不带 alt/shift/platform 修饰键。
@@ -29,25 +49,99 @@ pub(super) fn disconnected_ctrl_d_close_target(
     }
 }
 
+/// 累积用户键入的字符，返回新的缓冲与（按下回车时）提交的命令行。
+///
+/// 只保留可打印 ASCII 与退格：转义序列、方向键、粘贴的换行等都不进入缓冲，
+/// 避免把光标移动指令拼进命令文本。
+pub(super) fn typed_history_line_after_input(
+    buffer: &str,
+    data: &[u8],
+) -> (String, Option<String>) {
+    let mut line = buffer.to_string();
+    let mut submitted = None;
+    let mut escape_state = EscapeState::Text;
+    for byte in data {
+        match escape_state {
+            EscapeState::Text => match byte {
+                b'\r' | b'\n' => {
+                    let command = line.trim().to_string();
+                    if !command.is_empty() {
+                        submitted = Some(command);
+                    }
+                    line.clear();
+                }
+                0x7f | 0x08 => {
+                    line.pop();
+                }
+                0x1b => escape_state = EscapeState::Escape,
+                0x20..=0x7e => line.push(*byte as char),
+                _ => {}
+            },
+            EscapeState::Escape => match byte {
+                b'[' => escape_state = EscapeState::Csi,
+                b'O' => escape_state = EscapeState::Sss3,
+                // 其他单字节转义序列（如 ESC c）直接结束。
+                _ => escape_state = EscapeState::Text,
+            },
+            EscapeState::Csi => {
+                // CSI 的参数/中间字节是 0x20..=0x3f，最终字节是 0x40..=0x7e。
+                if (0x40..=0x7e).contains(byte) {
+                    escape_state = EscapeState::Text;
+                }
+            }
+            EscapeState::Sss3 => escape_state = EscapeState::Text,
+        }
+    }
+    (line, submitted)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EscapeState {
+    Text,
+    Escape,
+    Csi,
+    Sss3,
+}
+
 impl TerminalView {
     pub(super) fn write_to_pty(&mut self, data: Vec<u8>, cx: &mut Context<Self>) {
         if !self.accepts_live_terminal_input(cx) {
             return;
         }
         self.write_input_to_terminal(&data, cx);
-        self.broadcast_user_input(&data, cx);
+        if !self.sensitive_input() {
+            self.broadcast_user_input(&data, cx);
+        }
     }
 
     pub(super) fn write_broadcast_input(&mut self, data: Vec<u8>, cx: &mut Context<Self>) {
+        if self.sensitive_input() { return; }
         if !self.is_live_ssh_terminal(cx) {
             return;
         }
         self.write_input_to_terminal(&data, cx);
     }
 
+    pub(super) fn sensitive_input(&self) -> bool {
+        self.credential_capture.is_some() || self.keychain_prompt.sensitive
+            || self.keychain_prompt.active_prompt.is_some()
+    }
+
     pub(super) fn write_input_to_terminal(&mut self, data: &[u8], cx: &mut Context<Self>) {
         if !self.accepts_live_terminal_input(cx) {
             return;
+        }
+        self.keychain_prompt.manual_input(data);
+        self.dismiss_keychain_prompt(cx);
+        // issue #570：没有 shell 集成的设备只能靠键入内容补历史。这里先记住
+        // 候选行，等终端把同一行回显出来再入库（见 handle_terminal_event）。
+        if !self.sensitive_input() && one_core::settings::AppSettings::global(cx).terminal_record_typed_history {
+            let buffer = self.typed_history_pending.take().unwrap_or_default();
+            let (buffer, submitted) = typed_history_line_after_input(&buffer, data);
+            self.typed_history_pending = (!buffer.is_empty()).then_some(buffer);
+            if let Some(command) = submitted {
+                self.typed_history_awaiting = Some(command);
+            }
         }
         // 用户输入时自动滚动到底部
         let display_offset = self.terminal_frame_snapshot.display_offset;
@@ -135,17 +229,26 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if keystroke_matches_shortcuts(
+        let matches_copy_shortcut = keystroke_matches_shortcuts(
             &event.keystroke,
             &shortcuts_for(cx, action_id::TERMINAL_COPY, &[TERMINAL_COPY_SHORTCUT]),
-        ) {
+        );
+        if matches_copy_shortcut
+            && should_copy_instead_of_interrupt(&event.keystroke, self.has_copyable_selection(cx))
+        {
             self.copy(&Copy, _window, cx);
             return;
         }
+        let allow_ctrl_c_interrupt_passthrough =
+            matches_copy_shortcut && is_plain_ctrl_c(&event.keystroke);
 
         // 凭据/MFA 等待期间按键进入终端内联捕获，不透传 PTY。
         if self.credential_capture.is_some() {
             self.handle_credential_capture_key_event(event, _window, cx);
+            return;
+        }
+
+        if self.handle_keychain_key(event, _window, cx) {
             return;
         }
 
@@ -205,19 +308,19 @@ impl TerminalView {
 
         let modifiers = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
-        tracing::debug!(
-            target: "terminal.history_prompt",
-            reason = "key_event",
-            key,
-            modifiers = ?modifiers,
-            shell_mode = ?mode,
-            "terminal key event"
+        // 历史命令搜索浮层：走快捷键配置（默认 ctrl-alt-r，不与 shell 原生 Ctrl+R 冲突；
+        // 用户可在快捷键设置里改成 Ctrl+R 或其它任意按键，也可以清空禁用）。
+        let history_search_shortcuts = shortcuts_for(
+            cx,
+            action_id::TERMINAL_HISTORY_SEARCH,
+            &[TERMINAL_HISTORY_SEARCH_SHORTCUT],
         );
-
-        if modifiers.control && !modifiers.alt && !modifiers.platform && key == "r" {
+        if keystroke_matches_shortcuts(&event.keystroke, &history_search_shortcuts) {
             if self.start_history_search(cx) {
                 return;
             }
+        } else if modifiers.control && !modifiers.alt && !modifiers.platform && key == "r" {
+            self.dismiss_history_prompt();
         }
 
         if self.history_prompt.mode() == HistoryPromptMode::Search {
@@ -258,11 +361,20 @@ impl TerminalView {
             }
         }
 
+        let accept_next_word_shortcuts = shortcuts_for(
+            cx,
+            action_id::TERMINAL_ACCEPT_NEXT_WORD,
+            TERMINAL_ACCEPT_NEXT_WORD_DEFAULTS,
+        );
+        if keystroke_matches_shortcuts(&event.keystroke, &accept_next_word_shortcuts)
+            && self.try_accept_next_word_history_prompt(cx)
+        {
+            return;
+        }
+
         if modifiers.control && !modifiers.alt && !modifiers.platform {
             match key {
                 "u" | "c" => self.clear_history_prompt(),
-                // Ctrl+Right: 逐词接受建议
-                "right" if self.try_accept_next_word_history_prompt(cx) => return,
                 _ if should_dismiss_history_prompt_for_keystroke(&event.keystroke) => {
                     self.dismiss_history_prompt();
                 }
@@ -309,16 +421,13 @@ impl TerminalView {
                 }
             }
         } else if modifiers.alt && !modifiers.control && !modifiers.platform {
-            // Alt+F: 逐词接受建议（emacs 风格）
-            if key == "f" && self.try_accept_next_word_history_prompt(cx) {
-                return;
-            }
             self.dismiss_history_prompt();
         } else {
             self.dismiss_history_prompt();
         }
 
-        if is_terminal_action_shortcut(&event.keystroke, cx) {
+        if !allow_ctrl_c_interrupt_passthrough && is_terminal_action_shortcut(&event.keystroke, cx)
+        {
             return;
         }
 
@@ -327,6 +436,21 @@ impl TerminalView {
             .read(cx)
             .command_for_shortcut(&event.keystroke)
         {
+            let terminal = cx.entity();
+            if prompt_for_quick_command_parameters(
+                &command,
+                cx.theme().muted_foreground,
+                _window,
+                cx,
+                move |command, window, cx| {
+                    terminal.update(cx, |terminal, cx| {
+                        terminal.write_to_pty(command.into_bytes(), cx);
+                        terminal.focus_terminal(window, cx);
+                    });
+                },
+            ) {
+                return;
+            }
             self.write_to_pty(command.into_bytes(), cx);
             return;
         }
@@ -340,6 +464,15 @@ impl TerminalView {
                 Cow::Owned(s) => s.into_bytes(),
             };
             self.write_to_pty(bytes, cx);
+            return;
+        }
+
+        // 普通可打印字符由终端自己消费并停止传播：否则按键会继续进入 macOS
+        // 的 NSTextInputContext，长按被系统截获为 Press-and-Hold 重音候选浮窗，
+        // 同时抑制自动重复（vim 中长按 h/j/k/l 光标无法连续移动）。
+        if let Some(text) = crate::keys::direct_input_text(&event.keystroke) {
+            self.commit_text(text, cx);
+            cx.stop_propagation();
         }
     }
 }

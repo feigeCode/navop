@@ -9,8 +9,8 @@ use tracing::{debug, error, info};
 
 use crate::connection::{DbConnection, DbError, StreamingProgress};
 use crate::executor::{
-    BinaryCell, ExecOptions, ExecResult, QueryColumnMeta, QueryResult, SqlErrorInfo, SqlResult,
-    SqlSource,
+    BinaryCell, CANCELLED_MESSAGE, ExecOptions, ExecResult, QueryColumnMeta, QueryResult,
+    SqlErrorInfo, SqlResult, SqlSource,
 };
 use crate::types::FieldType;
 use crate::{DatabasePlugin, format_message, truncate_str};
@@ -20,9 +20,20 @@ use db_value::{
 };
 use one_core::storage::DbConnectionConfig;
 
+mod batches;
+
 pub struct SqliteDbConnection {
     config: DbConnectionConfig,
     connection: Arc<Mutex<Option<Connection>>>,
+}
+
+/// 语句边界检测到取消时写入的结果（与 [`crate::executor::ExecOptions::cancelled_result`] 同义，
+/// 供无法借用 `ExecOptions` 的阻塞闭包使用）。
+fn cancelled_result(sql: &str) -> SqlResult {
+    SqlResult::Error(SqlErrorInfo {
+        sql: sql.to_string(),
+        message: CANCELLED_MESSAGE.to_string(),
+    })
 }
 
 impl SqliteDbConnection {
@@ -287,6 +298,23 @@ impl SqliteDbConnection {
 
 #[async_trait]
 impl DbConnection for SqliteDbConnection {
+    async fn query_batches(
+        &self,
+        query: crate::BoundQuery,
+        tx: mpsc::Sender<SqlResult>,
+    ) -> Result<(), DbError> {
+        let connection = Arc::clone(&self.connection);
+        spawn_blocking(move || {
+            let guard = connection
+                .lock()
+                .map_err(|e| DbError::Internal(e.to_string()))?;
+            let conn = guard.as_ref().ok_or(DbError::NotConnected)?;
+            batches::read(conn, query, tx).map_err(|e| DbError::query(e.to_string()))
+        })
+        .await
+        .map_err(|e| DbError::Internal(e.to_string()))?
+    }
+
     fn config(&self) -> &DbConnectionConfig {
         &self.config
     }
@@ -410,6 +438,7 @@ impl DbConnection for SqliteDbConnection {
         let connection = Arc::clone(&self.connection);
         let stop_on_error = options.stop_on_error;
         let transactional = options.transactional;
+        let cancellation = options.cancellation.clone();
         let results = spawn_blocking(move || {
             let guard = connection
                 .lock()
@@ -424,6 +453,14 @@ impl DbConnection for SqliteDbConnection {
             let mut results = Vec::new();
             let mut has_error = false;
             for (sql, executable_sql) in executable {
+                if cancellation
+                    .as_ref()
+                    .is_some_and(|token| token.is_cancelled())
+                {
+                    results.push(cancelled_result(&sql));
+                    has_error = true;
+                    break;
+                }
                 let result = Self::execute_statement(conn, &executable_sql, Instant::now())
                     .with_original_sql(&sql);
                 let is_error = result.is_error();
@@ -696,6 +733,16 @@ impl DbConnection for SqliteDbConnection {
 
                 for (index, sql) in statements.into_iter().enumerate() {
                     let current = index + 1;
+                    if options.is_cancelled() {
+                        let _ = sender
+                            .send(StreamingProgress::new(
+                                current,
+                                total,
+                                cancelled_result(&sql),
+                            ))
+                            .await;
+                        break;
+                    }
                     debug!("[SQLite] Streaming TX statement {}/{}", current, total);
                     let start = Instant::now();
                     let sql_owned = plugin.apply_query_max_rows(&sql, options.max_rows);
@@ -750,6 +797,16 @@ impl DbConnection for SqliteDbConnection {
             } else {
                 for (index, sql) in statements.into_iter().enumerate() {
                     let current = index + 1;
+                    if options.is_cancelled() {
+                        let _ = sender
+                            .send(StreamingProgress::new(
+                                current,
+                                total,
+                                cancelled_result(&sql),
+                            ))
+                            .await;
+                        break;
+                    }
                     debug!("[SQLite] Streaming statement {}/{}", current, total);
                     let start = Instant::now();
                     let sql_owned = plugin.apply_query_max_rows(&sql, options.max_rows);

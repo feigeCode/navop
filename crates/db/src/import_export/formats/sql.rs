@@ -5,7 +5,10 @@ use async_trait::async_trait;
 use chrono::Local;
 
 use super::format_import_table_reference;
-use super::sql_export::export_table_data_in_pages;
+use super::import_execution::{
+    CANCELLED_MESSAGE, execute_truncate, is_cancelled, preflight_truncate,
+};
+use super::sql_export::{EXPORT_CANCELLED_MESSAGE, export_table_data_in_pages};
 use crate::connection::DbConnection;
 use crate::executor::{ExecOptions, SqlResult};
 use crate::import_export::{
@@ -15,6 +18,18 @@ use crate::import_export::{
 use crate::{DatabasePlugin, DbError, SqlSource};
 
 pub struct SqlFormatHandler;
+
+fn cancelled_result(elapsed_ms: u128) -> ImportResult {
+    ImportResult {
+        success: false,
+        rows_imported: 0,
+        failed_rows: 0,
+        errors: vec![CANCELLED_MESSAGE.to_string()],
+        elapsed_ms,
+        cancelled: true,
+        ..Default::default()
+    }
+}
 
 fn export_header(database: &str, exported_at: &str) -> String {
     let database = database
@@ -70,12 +85,40 @@ impl FormatHandler for SqlFormatHandler {
             .create_parser(SqlSource::Script(data.to_string()))
             .map_err(|e| DbError::query(format!("Failed to create parser: {}", e)))?;
         let mut statements = collect_sql_statements(parser)?;
+        if is_cancelled(config.cancellation.as_ref()) {
+            // 解析阶段就已取消：不触碰目标表。
+            return Ok(cancelled_result(start.elapsed().as_millis()));
+        }
         let mut truncate_inserted = false;
-        if config.truncate_before_import {
-            if let Some(table) = &config.table {
+        let mut truncate_ok = false;
+        let mut truncate_failed = false;
+        if let Some(table) = &config.table {
+            if preflight_truncate(plugin, config, !statements.is_empty())? {
                 let table_ref = format_import_table_reference(plugin, config, table);
                 statements.insert(0, format!("TRUNCATE TABLE {}", table_ref));
                 truncate_inserted = true;
+            }
+        }
+        if truncate_inserted && !config.use_transaction {
+            let truncate_sql = statements.remove(0);
+            match execute_truncate(
+                plugin,
+                connection,
+                &truncate_sql,
+                config.cancellation.as_ref(),
+            )
+            .await
+            {
+                Some(error) => {
+                    let message = format!("Truncate failed: {error}");
+                    send_progress(ImportProgressEvent::Error {
+                        file: file_name.to_string(),
+                        message: message.clone(),
+                    });
+                    errors.push(message);
+                    truncate_failed = true;
+                }
+                None => truncate_ok = true,
             }
         }
         let total_statements = statements.len();
@@ -88,7 +131,7 @@ impl FormatHandler for SqlFormatHandler {
             });
         }
 
-        if !statements.is_empty() {
+        if !truncate_failed && !statements.is_empty() {
             let script = statements.join(";\n");
             let exec_options = ExecOptions {
                 stop_on_error: config.stop_on_error,
@@ -96,6 +139,7 @@ impl FormatHandler for SqlFormatHandler {
                 max_rows: None,
                 streaming: false,
                 reconnect_on_lost_connection: false,
+                cancellation: config.cancellation.clone(),
             };
 
             match connection.execute(plugin, &script, exec_options).await {
@@ -114,10 +158,12 @@ impl FormatHandler for SqlFormatHandler {
                             SqlResult::Error(err) => {
                                 let error_msg = err.message.clone();
                                 errors.push(error_msg.clone());
-                                send_progress(ImportProgressEvent::Error {
-                                    file: file_name.to_string(),
-                                    message: error_msg,
-                                });
+                                if error_msg != CANCELLED_MESSAGE {
+                                    send_progress(ImportProgressEvent::Error {
+                                        file: file_name.to_string(),
+                                        message: error_msg,
+                                    });
+                                }
                             }
                             _ => {}
                         }
@@ -133,6 +179,7 @@ impl FormatHandler for SqlFormatHandler {
                 }
             }
         }
+        let cancelled = is_cancelled(config.cancellation.as_ref());
         if config.use_transaction && !errors.is_empty() {
             total_rows = 0;
         }
@@ -142,12 +189,22 @@ impl FormatHandler for SqlFormatHandler {
             file: file_name.to_string(),
             rows_imported: total_rows,
         });
+        let truncated = truncate_inserted
+            && if config.use_transaction {
+                errors.is_empty()
+            } else {
+                truncate_ok
+            };
 
         Ok(ImportResult {
-            success: errors.is_empty(),
+            success: !cancelled && errors.is_empty(),
             rows_imported: total_rows,
             errors,
             elapsed_ms,
+            atomicity: plugin.import_atomicity(),
+            truncated_before_import: truncated,
+            cancelled,
+            ..Default::default()
         })
     }
 
@@ -170,7 +227,19 @@ impl FormatHandler for SqlFormatHandler {
     ) -> Result<ExportResult> {
         let start = Instant::now();
         let mut total_rows = 0u64;
-        let total_tables = config.tables.len();
+        let mut errors: Vec<String> = Vec::new();
+        // 外部表等无法由 SQL dump 重建的对象：只写一行说明，跳过结构与数据。
+        let mut skipped_tables: Vec<String> = Vec::new();
+        // 外键改为数据之后统一补，建表顺序不再受依赖图约束；排序仍让数据先写父表。
+        let tables = super::sql_table_order::order_tables_by_foreign_keys(
+            plugin,
+            connection,
+            &config.database,
+            config.schema.as_deref(),
+            &config.tables,
+        )
+        .await;
+        let total_tables = tables.len();
         let is_streaming = progress_tx.is_some();
 
         let send_progress = |event: ExportProgressEvent| {
@@ -188,92 +257,256 @@ impl FormatHandler for SqlFormatHandler {
             header
         };
 
-        for (index, table) in config.tables.iter().enumerate() {
+        // 自定义类型必须先于引用它们的表创建，否则回放时报 `type ... does not exist`。
+        if config.include_schema {
+            for (schema, block) in collect_schema_object_blocks(plugin, connection, config).await {
+                emit_sql_chunk(&mut output, is_streaming, &schema, block, &send_progress);
+            }
+        }
+
+        // 阶段一：先建完所有表的结构。外键推迟到数据之后，循环外键才能恢复。
+        let mut deferred_constraints: Vec<(String, Vec<String>)> = Vec::new();
+        let mut deferred_structure: Vec<(String, Vec<String>)> = Vec::new();
+        for (index, table) in tables.iter().enumerate() {
             send_progress(ExportProgressEvent::TableStart {
                 table: table.clone(),
                 table_index: index,
                 total_tables,
             });
 
-            if config.include_schema {
-                send_progress(ExportProgressEvent::GettingStructure {
-                    table: table.clone(),
-                });
+            match plugin
+                .export_table_skip_reason(
+                    connection,
+                    &config.database,
+                    config.schema.as_deref(),
+                    table,
+                )
+                .await
+            {
+                Ok(Some(reason)) => {
+                    skipped_tables.push(table.clone());
+                    emit_sql_chunk(
+                        &mut output,
+                        is_streaming,
+                        table,
+                        format!("-- Skipped table {}: {}\n\n", table, reason),
+                        &send_progress,
+                    );
+                    send_progress(ExportProgressEvent::TableFinished {
+                        table: table.clone(),
+                    });
+                    continue;
+                }
+                // 探测失败按普通表处理，避免因为一次元数据查询失败就丢掉整张表。
+                Ok(None) | Err(_) => {}
+            }
 
-                match plugin
-                    .export_table_create_sql(
+            if !config.include_schema {
+                continue;
+            }
+
+            send_progress(ExportProgressEvent::GettingStructure {
+                table: table.clone(),
+            });
+
+            match plugin
+                .export_table_ddl(
+                    connection,
+                    &config.database,
+                    config.schema.as_deref(),
+                    table,
+                )
+                .await
+            {
+                Ok(ddl) => {
+                    let mut schema_output = String::new();
+                    if config.drop_tables {
+                        if let Some(drop_sql) = plugin.export_table_drop_sql(
+                            &config.database,
+                            config.schema.as_deref(),
+                            table,
+                        ) {
+                            schema_output.push_str(&drop_sql);
+                            schema_output.push_str(";\n");
+                        }
+                    }
+                    let pre_data = ddl
+                        .pre_data
+                        .into_iter()
+                        .filter(|statement| !statement.trim().is_empty())
+                        .collect::<Vec<_>>();
+                    if !pre_data.is_empty() {
+                        schema_output.push_str("-- Table structure for ");
+                        schema_output.push_str(table);
+                        schema_output.push('\n');
+                        schema_output.push_str(&pre_data.join(";\n"));
+                        schema_output.push_str(";\n\n");
+                    }
+                    let progress_data = if is_streaming {
+                        std::mem::take(&mut schema_output)
+                    } else {
+                        schema_output.clone()
+                    };
+                    send_progress(ExportProgressEvent::StructureExported {
+                        table: table.clone(),
+                        data: progress_data,
+                    });
+                    if !is_streaming {
+                        output.push_str(&schema_output);
+                    }
+                    if ddl
+                        .deferred_structure
+                        .iter()
+                        .any(|statement| !statement.trim().is_empty())
+                    {
+                        deferred_structure.push((table.clone(), ddl.deferred_structure));
+                    }
+                    if ddl
+                        .post_data
+                        .iter()
+                        .any(|statement| !statement.trim().is_empty())
+                    {
+                        deferred_constraints.push((table.clone(), ddl.post_data));
+                    }
+                }
+                Err(e) => {
+                    let message = format!("Failed to export structure for {}: {}", table, e);
+                    let error_output = format!("-- {}\n\n", message);
+                    if !is_streaming {
+                        output.push_str(&error_output);
+                    }
+                    errors.push(message.clone());
+                    send_progress(ExportProgressEvent::Error {
+                        table: table.clone(),
+                        message,
+                    });
+                }
+            }
+        }
+
+        // 阶段一补充：分区子表等依赖父表的结构，必须在灌数据之前建好。
+        for (table, statements) in deferred_structure {
+            let mut chunk = String::new();
+            chunk.push_str("-- Deferred structure for ");
+            chunk.push_str(&table);
+            chunk.push('\n');
+            chunk.push_str(&statements.join(";\n"));
+            chunk.push_str(";\n\n");
+            emit_sql_chunk(&mut output, is_streaming, &table, chunk, &send_progress);
+        }
+
+        // 阶段二：灌数据，并回写表所属序列的当前值。
+        let mut cancelled = false;
+        for table in tables.iter() {
+            if is_cancelled(config.cancellation.as_ref()) {
+                cancelled = true;
+                break;
+            }
+            if skipped_tables.iter().any(|skipped| skipped == table) {
+                continue;
+            }
+            if config.include_data {
+                let data_enabled = plugin
+                    .export_table_data_enabled(
                         connection,
                         &config.database,
                         config.schema.as_deref(),
                         table,
                     )
                     .await
-                {
-                    Ok(schema_sql) => {
-                        let mut schema_output = String::new();
-                        if !schema_sql.is_empty() {
-                            schema_output.push_str("-- Table structure for ");
-                            schema_output.push_str(table);
-                            schema_output.push('\n');
-                            schema_output.push_str(&schema_sql);
-                            schema_output.push_str(";\n\n");
-                        }
-                        let progress_data = if is_streaming {
-                            std::mem::take(&mut schema_output)
-                        } else {
-                            schema_output.clone()
-                        };
-                        send_progress(ExportProgressEvent::StructureExported {
-                            table: table.clone(),
-                            data: progress_data,
-                        });
-                        if !is_streaming {
-                            output.push_str(&schema_output);
-                        }
-                    }
-                    Err(e) => {
-                        let error_output =
-                            format!("-- Failed to export structure for {}: {}\n\n", table, e);
-                        if !is_streaming {
-                            output.push_str(&error_output);
-                        }
-                        send_progress(ExportProgressEvent::Error {
-                            table: table.clone(),
-                            message: format!("Failed to export structure: {}", e),
-                        });
-                    }
-                }
-            }
+                    .unwrap_or(true);
+                if !data_enabled {
+                    // 分区子表的数据由父表带出，单独导出会插入重复行。
+                    emit_sql_chunk(
+                        &mut output,
+                        is_streaming,
+                        table,
+                        format!(
+                            "-- Data for {} is exported together with its partitioned parent table;\n\n",
+                            table
+                        ),
+                        &send_progress,
+                    );
+                } else {
+                    send_progress(ExportProgressEvent::FetchingData {
+                        table: table.clone(),
+                    });
 
-            if config.include_data {
-                send_progress(ExportProgressEvent::FetchingData {
-                    table: table.clone(),
-                });
+                    match export_table_data_in_pages(
+                        plugin,
+                        connection,
+                        config,
+                        table,
+                        is_streaming,
+                        &mut output,
+                        &send_progress,
+                    )
+                    .await
+                    {
+                        Ok(rows_count) => {
+                            total_rows += rows_count;
 
-                match export_table_data_in_pages(
-                    plugin,
-                    connection,
-                    config,
-                    table,
-                    is_streaming,
-                    &mut output,
-                    &send_progress,
-                )
-                .await
-                {
-                    Ok(rows_count) => {
-                        total_rows += rows_count;
-                    }
-                    Err(e) => {
-                        let error_output =
-                            format!("-- Failed to export data for {}: {}\n\n", table, e);
-                        if !is_streaming {
-                            output.push_str(&error_output);
+                            // 序列当前值属于数据：DDL 建出来的序列从起始值开始，
+                            // 这里按已导出的数据回写，避免导入后第一次插入撞主键。
+                            match plugin
+                                .export_table_sequence_sync_sql(
+                                    connection,
+                                    &config.database,
+                                    config.schema.as_deref(),
+                                    table,
+                                )
+                                .await
+                            {
+                                Ok(statements) if !statements.is_empty() => {
+                                    let statements = statements
+                                        .into_iter()
+                                        .filter(|statement| !statement.trim().is_empty())
+                                        .collect::<Vec<_>>();
+                                    if !statements.is_empty() {
+                                        emit_sql_chunk(
+                                            &mut output,
+                                            is_streaming,
+                                            table,
+                                            format!("{};\n", statements.join(";\n")),
+                                            &send_progress,
+                                        );
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    let message = format!(
+                                        "Failed to export sequence state for {}: {}",
+                                        table, e
+                                    );
+                                    let error_output = format!("-- {}\n\n", message);
+                                    if !is_streaming {
+                                        output.push_str(&error_output);
+                                    }
+                                    errors.push(message.clone());
+                                    send_progress(ExportProgressEvent::Error {
+                                        table: table.clone(),
+                                        message,
+                                    });
+                                }
+                            }
                         }
-                        send_progress(ExportProgressEvent::Error {
-                            table: table.clone(),
-                            message: format!("Failed to export data: {}", e),
-                        });
+                        Err(e) if e.to_string() == EXPORT_CANCELLED_MESSAGE => {
+                            // 取消：停止后续表与延迟约束，不写任何错误占位。
+                            cancelled = true;
+                            break;
+                        }
+                        Err(e) => {
+                            let message = format!("Failed to export data for {}: {}", table, e);
+                            let error_output = format!("-- {}\n\n", message);
+                            if !is_streaming {
+                                output.push_str(&error_output);
+                            }
+                            errors.push(message.clone());
+                            send_progress(ExportProgressEvent::Error {
+                                table: table.clone(),
+                                message,
+                            });
+                        }
                     }
                 }
             }
@@ -281,6 +514,34 @@ impl FormatHandler for SqlFormatHandler {
             send_progress(ExportProgressEvent::TableFinished {
                 table: table.clone(),
             });
+            if cancelled {
+                break;
+            }
+        }
+
+        // 阶段三：全部数据写完后补外键，循环引用与非拓扑建表顺序都能回放。
+        // 取消时不补写任何约束，避免发布半成品脚本。
+        if !cancelled {
+            for (table, statements) in deferred_constraints {
+                let statements = statements
+                    .into_iter()
+                    .filter(|statement| !statement.trim().is_empty())
+                    .collect::<Vec<_>>();
+                if statements.is_empty() {
+                    continue;
+                }
+                emit_sql_chunk(
+                    &mut output,
+                    is_streaming,
+                    &table,
+                    format!(
+                        "-- Deferred constraints for {}\n{};\n\n",
+                        table,
+                        statements.join(";\n")
+                    ),
+                    &send_progress,
+                );
+            }
         }
 
         let elapsed_ms = start.elapsed().as_millis();
@@ -290,11 +551,80 @@ impl FormatHandler for SqlFormatHandler {
         });
 
         Ok(ExportResult {
-            success: true,
+            success: !cancelled && errors.is_empty(),
+            errors,
             output,
             rows_exported: total_rows,
             elapsed_ms,
+            cancelled,
+            ..Default::default()
         })
+    }
+}
+
+/// 选出需要导出类型定义的 schema（配置里的 schema 加上表名前缀）。
+fn export_schema_names(config: &ExportConfig) -> Vec<String> {
+    let mut schemas: Vec<String> = Vec::new();
+    if let Some(schema) = &config.schema {
+        schemas.push(schema.clone());
+    }
+    for table in &config.tables {
+        let Some((schema, _)) = table.split_once('.') else {
+            continue;
+        };
+        let schema = schema.trim_matches('"').to_string();
+        if !schemas.iter().any(|known| known == &schema) {
+            schemas.push(schema);
+        }
+    }
+    schemas
+}
+
+/// 收集各 schema 的自定义类型 DDL，拼成可直接写入 dump 的文本块。
+async fn collect_schema_object_blocks(
+    plugin: &dyn DatabasePlugin,
+    connection: &dyn DbConnection,
+    config: &ExportConfig,
+) -> Vec<(String, String)> {
+    let mut blocks = Vec::new();
+    for schema in export_schema_names(config) {
+        let statements = plugin
+            .export_schema_objects_ddl(connection, &config.database, &schema)
+            .await
+            .unwrap_or_default();
+        if statements.is_empty() {
+            continue;
+        }
+        let mut block = format!("-- Type definitions for schema {schema}\n");
+        for statement in statements {
+            block.push_str(&statement);
+            block.push_str(";\n");
+        }
+        block.push('\n');
+        blocks.push((schema, block));
+    }
+    blocks
+}
+
+/// 非流式时追加到内存缓冲，流式时作为 `DataExported` 事件交给写入端。
+fn emit_sql_chunk(
+    output: &mut String,
+    is_streaming: bool,
+    table: &str,
+    chunk: String,
+    send_progress: &(dyn Fn(ExportProgressEvent) + Sync),
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    if is_streaming {
+        send_progress(ExportProgressEvent::DataExported {
+            table: table.to_string(),
+            rows: 0,
+            data: chunk,
+        });
+    } else {
+        output.push_str(&chunk);
     }
 }
 

@@ -10,8 +10,8 @@ use crate::connection::{DbConnection, DbError};
 use crate::duckdb::DuckDbConnection;
 use crate::executor::SqlResult;
 use crate::import_export::{
-    ExportConfig, ExportProgressSender, ExportResult, ImportConfig, ImportProgressSender,
-    ImportResult,
+    ExportConfig, ExportProgressSender, ExportResult, ImportAtomicity, ImportConfig,
+    ImportProgressSender, ImportResult,
 };
 use crate::manifest_helpers::{DatabaseActionDescriptorExt, action, action_with_scope, field, tab};
 use crate::plugin::{
@@ -101,6 +101,14 @@ impl DuckDbPlugin {
         }
 
         filters.join(" AND ")
+    }
+
+    fn view_definition_sql(database: &str, schema: Option<&str>, view: &str) -> String {
+        let filter = Self::query_filter(database, schema, "view_name", view);
+        format!(
+            "SELECT sql FROM duckdb_views() \
+             WHERE internal = FALSE AND temporary = FALSE AND {filter} LIMIT 1"
+        )
     }
 
     fn normalize_column_definition(&self, column: &ColumnDefinition) -> ColumnDefinition {
@@ -503,6 +511,10 @@ fn build_duckdb_ui_manifest() -> DatabaseUiManifest {
         .unwrap_or_else(|_| "onetcli_default.duckdb".to_string());
 
     DatabaseUiManifest {
+        capabilities: DatabaseUiCapabilities {
+            supports_multi_row_values: true,
+            ..DatabaseUiCapabilities::default()
+        },
         forms: vec![
             duckdb_connection_form(&default_db_path),
             duckdb_database_form(false),
@@ -821,12 +833,19 @@ fn parse_index_columns_from_sql(sql: &str) -> Vec<String> {
 
 #[async_trait]
 impl DatabasePlugin for DuckDbPlugin {
+    fn import_atomicity(&self) -> ImportAtomicity {
+        ImportAtomicity::Atomic
+    }
+
     fn name(&self) -> DatabaseType {
         DatabaseType::DuckDB
     }
 
     fn capabilities(&self) -> DatabaseCapabilities {
-        DatabaseUiCapabilities::default()
+        DatabaseUiCapabilities {
+            supports_multi_row_values: true,
+            ..DatabaseUiCapabilities::default()
+        }
     }
 
     fn ui_manifest(&self) -> DatabaseUiManifest {
@@ -1232,6 +1251,30 @@ impl DatabasePlugin for DuckDbPlugin {
                 comment: None,
             })
             .collect())
+    }
+
+    fn supports_view_definition(&self) -> bool {
+        true
+    }
+
+    async fn view_definition(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<&str>,
+        view: &str,
+        _materialized: bool,
+    ) -> Result<String> {
+        let sql = Self::view_definition_sql(database, schema, view);
+        let rows = self
+            .query_rows(connection, &sql, "Failed to read view definition")
+            .await?;
+        rows.into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next())
+            .flatten()
+            .and_then(|sql| Self::normalize_catalog_sql(&sql))
+            .ok_or_else(|| anyhow::anyhow!("view definition is unavailable for {view}"))
     }
 
     async fn list_views_view(
@@ -1925,5 +1968,16 @@ mod tests {
         ));
         assert!(sql.contains("DROP TABLE \"order_items\";"));
         assert!(sql.contains("ALTER TABLE \"order_items_duckdb_tmp\" RENAME TO \"order_items\";"));
+    }
+
+    #[test]
+    fn view_definition_query_filters_by_database_schema_and_name() {
+        let sql = DuckDbPlugin::view_definition_sql("analytics", Some("reporting"), "v'1");
+
+        assert!(sql.contains("duckdb_views()"));
+        assert!(sql.contains("view_name = 'v''1'"));
+        assert!(sql.contains("database_name = 'analytics'"));
+        assert!(sql.contains("schema_name = 'reporting'"));
+        assert!(create_plugin().supports_view_definition());
     }
 }

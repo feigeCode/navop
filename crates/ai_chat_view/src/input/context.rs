@@ -14,6 +14,7 @@ use gpui::SharedString;
 use rust_i18n::t;
 
 use super::skill::{ComposerSkillItem, ComposerSkillSummary};
+use crate::usage::ContextUsage;
 
 /// 顶部主「目标」chip 的展示数据。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -224,7 +225,13 @@ impl ComposerScope {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComposerModel {
     pub provider: SharedString,
+    /// 回传给后端 / 用于反查的模型标识。
     pub model: SharedString,
+    /// 展示时优先使用的模型名。ACP 的配置值可能是不适合直接展示的复合 id。
+    pub display_model: Option<SharedString>,
+    /// true 时标签只显示模型名，隐藏 provider 前缀（ACP 的 provider 是 agent 名，
+    /// 工具栏已单独展示 agent，再拼一遍是重复）。
+    pub model_only: bool,
 }
 
 impl ComposerModel {
@@ -232,6 +239,27 @@ impl ComposerModel {
         Self {
             provider: provider.into(),
             model: model.into(),
+            display_model: None,
+            model_only: false,
+        }
+    }
+
+    pub fn with_display_model(mut self, display_model: impl Into<SharedString>) -> Self {
+        self.display_model = Some(display_model.into());
+        self
+    }
+
+    pub fn with_model_only(mut self) -> Self {
+        self.model_only = true;
+        self
+    }
+
+    pub fn display_label(&self) -> SharedString {
+        let model = self.display_model.as_ref().unwrap_or(&self.model);
+        if self.model_only {
+            model.clone()
+        } else {
+            SharedString::from(format!("{} / {}", self.provider, model))
         }
     }
 }
@@ -247,8 +275,14 @@ pub struct ComposerModelOption {
     pub provider_label: SharedString,
     /// 模型名,原样传给模型客户端。
     pub model: SharedString,
+    /// 展示时优先使用的模型名；协议值本身不适合展示时使用。
+    pub display_model: Option<SharedString>,
     /// 次要说明(可选,显示在标签下方)。
     pub hint: Option<SharedString>,
+    /// true 时标签只显示模型名，不拼 provider 前缀（ACP 模型用）。
+    pub model_only: bool,
+    /// 该模型在 provider 配置里的默认思考级别；`None` 表示跟随上游默认。
+    pub reasoning_effort_default: Option<llm_connector::types::ReasoningEffort>,
 }
 
 impl ComposerModelOption {
@@ -263,8 +297,25 @@ impl ComposerModelOption {
             provider_id: provider_id.into(),
             provider_label: provider_label.into(),
             model: model.into(),
+            display_model: None,
             hint: None,
+            model_only: false,
+            reasoning_effort_default: None,
         }
+    }
+
+    /// 记下该模型的默认思考级别（来自 provider 配置）。
+    pub fn with_reasoning_effort_default(
+        mut self,
+        reasoning_effort: Option<llm_connector::types::ReasoningEffort>,
+    ) -> Self {
+        self.reasoning_effort_default = reasoning_effort;
+        self
+    }
+
+    pub fn with_display_model(mut self, display_model: impl Into<SharedString>) -> Self {
+        self.display_model = Some(display_model.into());
+        self
     }
 
     pub fn with_hint(mut self, hint: impl Into<SharedString>) -> Self {
@@ -272,12 +323,31 @@ impl ComposerModelOption {
         self
     }
 
+    pub fn with_model_only(mut self) -> Self {
+        self.model_only = true;
+        self
+    }
+
     pub fn display_label(&self) -> SharedString {
-        SharedString::from(format!("{} / {}", self.provider_label, self.model))
+        let model = self.display_model.as_ref().unwrap_or(&self.model);
+        if self.model_only {
+            model.clone()
+        } else {
+            SharedString::from(format!("{} / {}", self.provider_label, model))
+        }
     }
 
     pub fn to_composer_model(&self) -> ComposerModel {
-        ComposerModel::new(self.provider_label.clone(), self.model.clone())
+        let model = ComposerModel::new(self.provider_label.clone(), self.model.clone());
+        let model = match &self.display_model {
+            Some(display_model) => model.with_display_model(display_model.clone()),
+            None => model,
+        };
+        if self.model_only {
+            model.with_model_only()
+        } else {
+            model
+        }
     }
 }
 
@@ -440,6 +510,163 @@ impl ComposerAgentOption {
     }
 }
 
+/// 底部上下文栏的「工作区」信息。
+///
+/// 只承载展示所需的文本；真实路径与切换动作由上层持有。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComposerWorkspaceInfo {
+    /// 显示名(通常是目录名)；空串表示尚无工作区。
+    pub label: SharedString,
+    /// 完整路径，用于下拉项副标题与 tooltip。
+    pub path: Option<SharedString>,
+    /// 是否为 Git 仓库；决定分支 / Worktree 两个入口是否可用。
+    pub is_git_repo: bool,
+}
+
+impl ComposerWorkspaceInfo {
+    pub fn new(label: impl Into<SharedString>, path: Option<impl Into<SharedString>>) -> Self {
+        Self {
+            label: label.into(),
+            path: path.map(Into::into),
+            is_git_repo: false,
+        }
+    }
+
+    pub fn with_git_repo(mut self, is_git_repo: bool) -> Self {
+        self.is_git_repo = is_git_repo;
+        self
+    }
+}
+
+/// 底部上下文栏「工作区」下拉的一项。
+///
+/// 候选来自宿主已经打开过的工作区集合；与左侧会话导航里的那个下拉同源。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerWorkspaceOption {
+    pub label: SharedString,
+    /// 工作区根目录(绝对路径)，选中后回传给宿主。
+    pub path: SharedString,
+    pub current: bool,
+}
+
+impl ComposerWorkspaceOption {
+    pub fn new(
+        label: impl Into<SharedString>,
+        path: impl Into<SharedString>,
+        current: bool,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            path: path.into(),
+            current,
+        }
+    }
+
+    /// 下拉菜单项的稳定标识。
+    pub fn element_id(&self) -> SharedString {
+        SharedString::from(format!("composer-workspace-{}", self.path))
+    }
+}
+
+/// 底部上下文栏「分支」下拉的一项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerBranchOption {
+    pub name: SharedString,
+    pub current: bool,
+    /// 远程分支(`origin/xxx`)。选中远程分支由上层决定是否切成本地跟踪分支。
+    pub remote: bool,
+}
+
+impl ComposerBranchOption {
+    pub fn new(name: impl Into<SharedString>, current: bool, remote: bool) -> Self {
+        Self {
+            name: name.into(),
+            current,
+            remote,
+        }
+    }
+
+    /// 下拉菜单项的稳定标识。
+    pub fn element_id(&self) -> SharedString {
+        SharedString::from(format!(
+            "composer-branch-{}{}",
+            if self.remote { "remote-" } else { "" },
+            self.name
+        ))
+    }
+}
+
+/// 底部上下文栏的「Worktree」状态。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComposerWorktreeState {
+    /// 当前会话是否跑在独立 worktree 上(复选框勾选态)。
+    pub enabled: bool,
+    /// 当前 worktree 名；`enabled` 时用于 chip 文案。
+    pub label: Option<SharedString>,
+    /// 已勾选但**尚未创建** —— 真正的创建推迟到本会话第一次发送
+    /// (见 [`AgentChatView::submit_with_window`](super::AgentChatView))，
+    /// 免得只是勾一下就在磁盘上留下 worktree、还把工作区根切走。
+    ///
+    /// `pending` 时没有 `label`(名字要等创建时才知道)，chip 显示通用文案。
+    pub pending: bool,
+}
+
+impl ComposerWorktreeState {
+    pub fn new(enabled: bool, label: Option<impl Into<SharedString>>) -> Self {
+        Self {
+            enabled,
+            label: label.map(Into::into),
+            pending: false,
+        }
+    }
+
+    /// 已勾选、等首次对话时创建。
+    pub fn pending() -> Self {
+        Self {
+            enabled: true,
+            label: None,
+            pending: true,
+        }
+    }
+}
+
+/// 输入框里还没有任何模型可选时，宿主注入的一条引导项。
+///
+/// 典型用法：还没配置任何供应商时，把「接入 Infistar，新用户领 5 元额度」这类
+/// 合作方入口摆在原本的「选择模型」位置，点击直接打开对外链接，省掉
+/// 「先点设置、再找供应商、再回来看」的来回。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerModelGuide {
+    /// 稳定的调试/测试标识。
+    pub id: SharedString,
+    /// chip 上的文案。
+    pub label: SharedString,
+    /// 悬停提示；`None` 时不给 tooltip。
+    pub tooltip: Option<SharedString>,
+    /// 点击后打开的外部链接。
+    pub url: SharedString,
+}
+
+impl ComposerModelGuide {
+    pub fn new(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        url: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            tooltip: None,
+            url: url.into(),
+        }
+    }
+
+    pub fn with_tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+}
+
 /// 注入给输入框的整体上下文(只读展示)。
 ///
 /// 由上层构造并通过 [`AgentInput::set_context`](super::AgentInput::set_context) 注入。
@@ -471,8 +698,22 @@ pub struct AgentComposerContext {
     pub agent_options: Vec<ComposerAgentOption>,
     /// 当前模型(底部高亮 chip);`None` 时显示「选择模型」。
     pub model: Option<ComposerModel>,
+    /// 还没有任何模型可选时，宿主注入的引导项(如合作方领额度入口)。
+    pub model_guide: Option<ComposerModelGuide>,
     /// 工具执行模式当前文案(如 `自动`)。
     pub execution_mode_label: SharedString,
+    /// 当前模型的思考级别文案；`None` 时输入框不显示该 chip（如 ACP 后端）。
+    pub reasoning_effort_label: Option<SharedString>,
+    /// 底部上下文栏：当前工作区。
+    pub workspace: ComposerWorkspaceInfo,
+    /// 底部上下文栏：工作区下拉的候选(空表示宿主尚未注入)。
+    pub workspace_options: Vec<ComposerWorkspaceOption>,
+    /// 底部上下文栏：可切换的分支列表(空表示非 Git 仓库或数据未就绪)。
+    pub branch_options: Vec<ComposerBranchOption>,
+    /// 底部上下文栏：Worktree 状态。
+    pub worktree: ComposerWorktreeState,
+    /// 上下文用量读数(本地/ACP 同源);`None` 时不画圆环。
+    pub context_usage: Option<ContextUsage>,
 }
 
 #[cfg(test)]
@@ -608,6 +849,49 @@ mod tests {
         assert_eq!(
             option.to_composer_model(),
             ComposerModel::new("OpenAI", "gpt-4.1")
+        );
+    }
+
+    #[test]
+    fn model_only_option_hides_the_provider_prefix() {
+        // ACP：provider 是 agent 名，标签只用模型名。
+        let option = ComposerModelOption::new(
+            "acp:opencode-acp:model:9router/deepseek-v4-flash",
+            "opencode-acp",
+            "opencode-acp.opencode-acp",
+            "9router/deepseek-v4-flash",
+        )
+        .with_model_only();
+
+        assert_eq!(option.display_label().as_ref(), "9router/deepseek-v4-flash");
+        let model = option.to_composer_model();
+        assert!(model.model_only);
+        assert_eq!(model.provider.as_ref(), "opencode-acp.opencode-acp");
+        assert_eq!(model.model.as_ref(), "9router/deepseek-v4-flash");
+    }
+
+    #[test]
+    fn model_only_option_can_show_a_display_model_without_changing_the_protocol_value() {
+        let option = ComposerModelOption::new(
+            "acp:dsh-acp:model:[\"deepseek-official\",\"deepseek-v4-pro\"]",
+            "dsh-acp",
+            "deepseek-official",
+            "[\"deepseek-official\",\"deepseek-v4-pro\"]",
+        )
+        .with_display_model("DeepSeek-V4-Pro")
+        .with_model_only();
+
+        assert_eq!("DeepSeek-V4-Pro", option.display_label().as_ref());
+        assert_eq!(
+            "[\"deepseek-official\",\"deepseek-v4-pro\"]",
+            option.model.as_ref()
+        );
+
+        let model = option.to_composer_model();
+        assert_eq!("DeepSeek-V4-Pro", model.display_label().as_ref());
+        assert_eq!(
+            "[\"deepseek-official\",\"deepseek-v4-pro\"]",
+            model.model.as_ref()
         );
     }
 }

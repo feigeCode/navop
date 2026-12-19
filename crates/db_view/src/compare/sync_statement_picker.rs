@@ -63,6 +63,8 @@ pub(super) struct SyncExecutionSnapshot {
     pub plan_id: String,
     pub statements: Vec<SyncStatement>,
     pub sql: String,
+    /// 目标驱动不能可靠回滚这些语句：失败后可能部分完成。
+    pub non_transactional: bool,
 }
 
 impl SyncExecutionSnapshot {
@@ -74,6 +76,17 @@ impl SyncExecutionSnapshot {
         self.statements
             .iter()
             .any(|statement| statement.destructive)
+    }
+
+    /// DDL 无法事务回滚：即使不含破坏性语句，失败也可能留下部分完成的变更，
+    /// 必须和破坏性操作一样先确认（§9.7）。
+    pub(super) fn may_complete_partially(&self) -> bool {
+        self.non_transactional && !self.is_empty()
+    }
+
+    /// 执行前必须弹出确认对话框的任何原因。
+    pub(super) fn requires_confirmation(&self) -> bool {
+        self.is_destructive() || self.may_complete_partially()
     }
 }
 
@@ -140,6 +153,7 @@ pub(super) fn selected_sync_execution_snapshot(
         .join("\n");
     SyncExecutionSnapshot {
         plan_id: plan.id.clone(),
+        non_transactional: plan.may_complete_partially(),
         statements,
         sql,
     }

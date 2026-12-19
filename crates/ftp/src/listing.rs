@@ -27,14 +27,10 @@ pub(super) enum ListLine {
 
 /// LIST 返回的名称只接受单层名称。
 ///
-/// 拒绝：空名、`.`、`..`、包含 `/`、`\`、NUL 的名称。
+/// 拒绝：空名、`.`、`..`、包含 `/`、`\`、NUL。判断与客户端平台无关：
+/// Linux 上的 `c:` 是合法文件名，列举阶段照常显示。
 pub(super) fn is_valid_remote_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains('\0')
+    sftp::is_valid_remote_entry_name(name)
 }
 
 /// 解析一行 Unix 风格 `ls -l` 输出。
@@ -294,6 +290,9 @@ mod tests {
         assert!(is_valid_remote_name("..."));
         assert!(is_valid_remote_name("a..b.txt"));
         assert!(is_valid_remote_name("中文.txt"));
+        // Linux 服务器上的盘符形态名字是合法文件名，Windows 客户端也要能列出来。
+        assert!(is_valid_remote_name("c:"));
+        assert!(is_valid_remote_name("c:file.txt"));
     }
 
     #[test]

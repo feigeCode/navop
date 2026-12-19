@@ -85,7 +85,7 @@ pub(super) fn build_command_suggestions(
         }
         suggestions.push(CommandSuggestion {
             command: item.command.clone(),
-            label: item.name.clone().unwrap_or_else(|| item.command.clone()),
+            label: quick_command_display_name(item),
             detail: item.description.clone().or_else(|| item.group_name.clone()),
             kind: CommandSuggestionKind::QuickCommand,
         });
@@ -242,6 +242,47 @@ fn quick_command_matches(command: &QuickCommand, query: &str) -> bool {
     .into_iter()
     .flatten()
     .any(|value| value.to_lowercase().contains(query))
+}
+
+/// 列表与建议项共用的单行显示名：名称优先，存量未命名数据回退命令首行。
+pub(super) fn quick_command_display_name(command: &QuickCommand) -> String {
+    command
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            command
+                .command
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        })
+}
+
+/// 名称行 tooltip：完整命令（去掉结尾的「点击执行」换行标记）加可选说明。
+pub(super) fn quick_command_row_tooltip(command: &QuickCommand) -> String {
+    let mut lines = vec![normalize_line_breaks(
+        command.command.trim_end_matches(['\r', '\n']),
+    )];
+    if let Some(description) = command
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|description| !description.is_empty())
+    {
+        lines.push(String::new());
+        lines.push(normalize_line_breaks(description));
+    }
+    lines.join("\n")
+}
+
+/// 把 `\r\n` 和孤立的 `\r` 统一成 `\n`，避免行尾残留回车。
+fn normalize_line_breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 fn normalize_history_suggestion(command: &str) -> Option<String> {

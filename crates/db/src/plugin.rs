@@ -3,8 +3,8 @@ use crate::SqlFormatOptions;
 use crate::connection::{DbConnection, DbError};
 use crate::executor::{SqlResult, SqlSource, StatementType};
 use crate::import_export::{
-    DataFormat, ExportConfig, ExportProgressSender, ExportResult, FormatHandler, ImportConfig,
-    ImportProgressSender, ImportResult,
+    DataFormat, ExportConfig, ExportProgressSender, ExportResult, FormatHandler, ImportAtomicity,
+    ImportConfig, ImportProgressSender, ImportResult,
     formats::{
         CsvFormatHandler, JsonFormatHandler, SqlFormatHandler, TxtFormatHandler, XmlFormatHandler,
     },
@@ -26,7 +26,7 @@ use one_core::storage::{
 };
 use rust_i18n::t;
 use sqlparser::ast;
-use sqlparser::ast::{Expr, SetExpr, Statement, TableFactor};
+use sqlparser::ast::{Expr, Query, SetExpr, Statement, TableFactor};
 use sqlparser::dialect::Dialect;
 use sqlparser::parser::Parser;
 use std::collections::HashMap;
@@ -395,10 +395,28 @@ fn routine_node(
     .with_metadata(metadata)
 }
 
+/// 单表结构导出的三段式 DDL。
+///
+/// `pre_data` 在导入数据之前执行（建表、建序列等），`deferred_structure` 在
+/// 全部表结构建完之后、灌数据之前执行（外键依赖之外的后续结构，例如分区子表），
+/// `post_data` 在全部表的数据写入之后执行（外键、identity 恢复等），从而支持
+/// 循环外键与任意建表顺序。
+#[derive(Debug, Default, Clone)]
+pub struct TableDdlExport {
+    pub pre_data: Vec<String>,
+    pub deferred_structure: Vec<String>,
+    pub post_data: Vec<String>,
+}
+
 /// Database plugin trait for supporting multiple database types
 #[async_trait]
 pub trait DatabasePlugin: Send + Sync {
     fn name(&self) -> DatabaseType;
+
+    /// True only for drivers implementing DbConnection::query_batches.
+    fn supports_bound_query(&self) -> bool {
+        false
+    }
 
     /// Quote an identifier (table name, column name, etc.) according to database syntax
     fn quote_identifier(&self, identifier: &str) -> String;
@@ -485,14 +503,42 @@ pub trait DatabasePlugin: Send + Sync {
         crate::format_sql_with_options(sql, options)
     }
 
-    /// Check if a SQL statement is a query (returns rows)
+    /// Check if every statement in a SQL script is a read-only query.
     fn is_query_statement(&self, sql: &str) -> bool {
-        if let Ok(statements) = Parser::parse_sql(self.sql_dialect().as_ref(), sql) {
-            if let Some(stmt) = statements.first() {
-                return is_query_stmt(stmt);
+        parsed_query_script_is_read_only(self.sql_dialect().as_ref(), sql)
+            .unwrap_or_else(|| is_query_statement_fallback(sql))
+    }
+
+    /// Strictly check if a SQL script can run through a read-only tool.
+    ///
+    /// Every split statement must be a read-only query. If the script cannot
+    /// be split safely, the script is rejected.
+    fn is_read_only_query_script(&self, sql: &str) -> bool {
+        let dialect = self.sql_dialect();
+        if let Some(is_read_only) = parsed_query_script_is_read_only(dialect.as_ref(), sql) {
+            return is_read_only;
+        }
+
+        let Ok(parser) = self.create_parser(SqlSource::Script(sql.to_string())) else {
+            return false;
+        };
+        let mut found_statement = false;
+        for statement in parser {
+            let Ok(statement) = statement else {
+                return false;
+            };
+            let statement = statement.trim();
+            if statement.is_empty() {
+                continue;
+            }
+            found_statement = true;
+            let is_read_only = parsed_query_script_is_read_only(dialect.as_ref(), statement)
+                .unwrap_or_else(|| is_read_only_pragma_fallback(statement));
+            if !is_read_only {
+                return false;
             }
         }
-        is_query_statement_fallback(sql)
+        found_statement
     }
 
     fn apply_query_max_rows(&self, sql: &str, max_rows: Option<usize>) -> String {
@@ -784,6 +830,26 @@ pub trait DatabasePlugin: Send + Sync {
         Ok(ObjectView::default())
     }
 
+    /// 是否支持按对象读取完整视图定义。
+    fn supports_view_definition(&self) -> bool {
+        false
+    }
+
+    /// 返回可直接执行的 `CREATE VIEW` / `CREATE MATERIALIZED VIEW` 语句。
+    ///
+    /// 方言细节（`SHOW CREATE VIEW`、`DBMS_METADATA`、catalog 原文等）由各插件
+    /// 自己负责，宿主不能按列信息拼一个近似定义。
+    async fn view_definition(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<&str>,
+        view: &str,
+        _materialized: bool,
+    ) -> Result<String> {
+        anyhow::bail!("this database type does not implement view definitions for view {view}")
+    }
+
     // === Function Operations ===
 
     async fn list_functions(
@@ -800,6 +866,21 @@ pub trait DatabasePlugin: Send + Sync {
     ) -> Result<Vec<FunctionInfo>> {
         let _ = schema;
         self.list_functions(connection, database).await
+    }
+
+    /// 架构比较专用：返回带完整定义的例程列表。
+    ///
+    /// 默认与 `list_functions_in_schema` 行为一致；PostgreSQL 的常规列表已经不取
+    /// `pg_get_functiondef`（大 schema 上会拖慢加载，见 issue #33），比较路径需要
+    /// 定义时改走本方法。
+    async fn list_functions_for_compare(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<String>,
+    ) -> Result<Vec<FunctionInfo>> {
+        self.list_functions_in_schema(connection, database, schema)
+            .await
     }
 
     async fn list_functions_view(
@@ -896,6 +977,18 @@ pub trait DatabasePlugin: Send + Sync {
     ) -> Result<Vec<FunctionInfo>> {
         let _ = schema;
         self.list_procedures(connection, database).await
+    }
+
+    /// 架构比较专用：返回带完整定义的存储过程列表，语义同
+    /// [`DatabasePlugin::list_functions_for_compare`]。
+    async fn list_procedures_for_compare(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<String>,
+    ) -> Result<Vec<FunctionInfo>> {
+        self.list_procedures_in_schema(connection, database, schema)
+            .await
     }
 
     async fn list_procedures_view(
@@ -2096,6 +2189,66 @@ pub trait DatabasePlugin: Send + Sync {
         ))
     }
 
+    /// 该连接能否用 `OFFSET … FETCH NEXT` 分页。
+    ///
+    /// 只有 T-SQL 方言需要覆盖：SQL Server 的 OFFSET/FETCH 可用性取决于目标数据库的
+    /// 兼容级别，级别低于 110 时整条分页 SQL 语法无效（issue #471）。其余数据库保持
+    /// 默认值。
+    async fn supports_offset_fetch_pagination(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+    ) -> Result<bool> {
+        Ok(true)
+    }
+
+    /// 连接不支持 OFFSET/FETCH 时使用的分页实现，`None` 表示该插件没有回退方案。
+    fn build_legacy_paginated_query(
+        &self,
+        _base_sql: &str,
+        _limit: usize,
+        _offset: usize,
+        _order_clause: &str,
+    ) -> Option<PaginatedQuery> {
+        None
+    }
+
+    /// 结合连接能力构建分页查询，表预览、导出与数据比较共用。
+    ///
+    /// `base_sql` 必须**不含** `ORDER BY`：支持 OFFSET/FETCH 时由本方法追加
+    /// `order_clause`；走回退实现时基础查询要作为派生表使用，派生表里不允许出现
+    /// `ORDER BY`。
+    async fn paginated_query_for_connection(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        base_sql: &str,
+        limit: usize,
+        offset: usize,
+        order_clause: &str,
+    ) -> Result<PaginatedQuery> {
+        if self
+            .supports_offset_fetch_pagination(connection, database)
+            .await?
+        {
+            return Ok(self.build_paginated_query(
+                &format!("{base_sql}{order_clause}"),
+                limit,
+                offset,
+                order_clause,
+            ));
+        }
+
+        self.build_legacy_paginated_query(base_sql, limit, offset, order_clause)
+            .ok_or_else(|| {
+                anyhow!(
+                    "{:?} does not implement legacy pagination, and the connection cannot \
+                     use OFFSET … FETCH NEXT",
+                    self.name()
+                )
+            })
+    }
+
     /// Format table reference for queries. Override for databases with different syntax.
     /// - MySQL: `database`.`table`
     /// - PostgreSQL: "schema"."table" (uses schema, ignores database since connection is db-specific)
@@ -2223,21 +2376,25 @@ pub trait DatabasePlugin: Send + Sync {
         let base_sql = if rowid_projection {
             let rowid_col = self.rowid_column_name();
             format!(
-                "SELECT {} AS {}, t.* FROM {} t{}{}",
+                "SELECT {} AS {}, t.* FROM {} t{}",
                 rowid_col,
                 self.rowid_column_alias(),
                 table_ref,
-                where_clause,
-                order_clause
+                where_clause
             )
         } else {
-            format!(
-                "SELECT * FROM {}{}{}",
-                table_ref, where_clause, order_clause
-            )
+            format!("SELECT * FROM {}{}", table_ref, where_clause)
         };
-        let paginated_query =
-            self.build_paginated_query(&base_sql, request.page_size, offset, &order_clause);
+        let paginated_query = self
+            .paginated_query_for_connection(
+                connection,
+                &request.database,
+                &base_sql,
+                request.page_size,
+                offset,
+                &order_clause,
+            )
+            .await?;
         let sql_result = connection.query(&paginated_query.sql).await?;
         let duration = start_time.elapsed().as_millis();
 
@@ -2829,6 +2986,161 @@ pub trait DatabasePlugin: Send + Sync {
         )
     }
 
+    /// 单表 DDL 导出结果，按「数据前 / 数据后」分两段。
+    ///
+    /// 外键必须晚于所有被引用表存在的那一刻，而循环外键（A → B → A）没有任何
+    /// 拓扑序能满足内联 FK 的建表顺序。把外键放到 `post_data`，就能对所有表
+    /// 先建结构、再灌数据、最后补约束。`pre_data` 内各语句按顺序执行。
+    async fn export_table_ddl(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<TableDdlExport> {
+        let ddl = self
+            .export_table_create_sql(connection, database, schema, table)
+            .await?;
+        Ok(TableDdlExport {
+            pre_data: vec![ddl],
+            deferred_structure: Vec::new(),
+            post_data: Vec::new(),
+        })
+    }
+
+    /// schema 级授权语句。
+    ///
+    /// 用于两处：SQL 结构导出末尾追加授权、新建数据库后自动给业务角色授权。
+    /// 导入到新库后对象归执行导入的角色所有，业务角色需要显式授权才能访问，
+    /// 这里按数据库方言生成 `GRANT`/默认权限语句。默认不产出语句。
+    fn build_schema_grant_sql(&self, _schema: Option<&str>, _role: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// 结构导出时「先删同名表」的语句；`None` 表示该方言不支持。
+    ///
+    /// 仅在导出配置显式要求覆盖同名对象时调用，用于让转储脚本可以重复导入。
+    fn export_table_drop_sql(
+        &self,
+        _database: &str,
+        _schema: Option<&str>,
+        _table: &str,
+    ) -> Option<String> {
+        None
+    }
+
+    /// 导出 schema 级对象（自定义类型、域等）的 DDL，默认没有。
+    ///
+    /// SQL 导出会在所有表结构之前输出这些语句，保证引用自定义类型的表能回放。
+    async fn export_schema_objects_ddl(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: &str,
+    ) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// 导出数据时真正要写入的列（默认全部）。
+    ///
+    /// 生成列不能出现在 `INSERT` 的列清单里，目标库会直接拒绝；方言可以在这里剔除。
+    async fn export_data_columns(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<&str>,
+        _table: &str,
+        columns: Vec<ColumnInfo>,
+    ) -> Result<Vec<ColumnInfo>> {
+        Ok(columns)
+    }
+
+    /// 导出分页的 `SELECT` 是否按列展开（默认用 `*`）。
+    ///
+    /// 只有需要改写取值表达式的方言（例如把驱动不解码的类型转成文本）才返回 `true`；
+    /// 其余方言保持 `SELECT *`，避免为每张表多加一次元数据查询。
+    fn export_uses_column_expressions(&self) -> bool {
+        false
+    }
+
+    /// SQL 导出时取单列值的表达式。
+    ///
+    /// 驱动通常只对已知类型做类型化解码，其余类型会退化成占位符；方言可以把这些列
+    /// 在服务端转成文本再导出。默认原样引用列名。
+    fn export_select_expression(&self, column_identifier: &str, _column: &ColumnInfo) -> String {
+        column_identifier.to_string()
+    }
+
+    /// 导出分页用的稳定排序子句（含前导空格与 `ORDER BY`）。
+    ///
+    /// 导出按 OFFSET 逐页读取，没有排序时 PostgreSQL/MySQL 都不保证页间顺序，
+    /// 并发写入或计划切换会造成行重复或丢失。默认不加排序，由插件按主键等
+    /// 唯一列实现。
+    async fn export_pagination_order_clause(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<&str>,
+        _table: &str,
+        _columns: Option<&[String]>,
+    ) -> Result<String> {
+        Ok(String::new())
+    }
+
+    /// 为一整张表的数据导出建立一个一致性快照连接。
+    ///
+    /// 分页查询跨越多页，没有快照时并发写入会让行重复或丢失；返回的连接由导出
+    /// 流程独占使用（默认 [`None`]，表示直接在传入的连接上分页）。
+    async fn export_snapshot_connection(
+        &self,
+        _connection: &dyn DbConnection,
+    ) -> Result<Option<Box<dyn DbConnection + Send + Sync>>> {
+        Ok(None)
+    }
+
+    /// 该表的数据是否需要单独导出。
+    ///
+    /// 分区子表的数据随父表一起导出（父表查询已包含所有分区），单独导出会把
+    /// 同一行写两遍。默认所有表都导出数据。
+    async fn export_table_data_enabled(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<&str>,
+        _table: &str,
+    ) -> Result<bool> {
+        Ok(true)
+    }
+
+    /// 该对象为什么无法用 SQL dump 重建（`Some(reason)` 时跳过结构、数据与序列状态）。
+    ///
+    /// 典型是 PostgreSQL 外部表：没有 FDW 服务器和用户映射就建不出来，导出
+    /// `CREATE TABLE` 反而会在目标库造出一张名字相同的普通表。默认不跳过。
+    async fn export_table_skip_reason(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<&str>,
+        _table: &str,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Export statements that realign table-owned sequences with the exported data.
+    ///
+    /// 序列当前值属于数据而不是结构：结构导出只能创建空序列，DDL 与数据分两步
+    /// 回放时序列会停在起始值，导入后第一次插入就会撞主键。默认不产出语句，
+    /// 由插件按自家机制实现（如 PostgreSQL 的 `setval`）。仅在导出数据时调用。
+    async fn export_table_sequence_sync_sql(
+        &self,
+        _connection: &dyn DbConnection,
+        _database: &str,
+        _schema: Option<&str>,
+        _table: &str,
+    ) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// Export table data as INSERT statements
     async fn export_table_data_sql(
         &self,
@@ -2845,9 +3157,13 @@ pub trait DatabasePlugin: Send + Sync {
             sql.push_str(" WHERE ");
             sql.push_str(where_clause);
         }
-        let query = limit
-            .map(|limit| self.build_paginated_query(&sql, limit, 0, ""))
-            .unwrap_or_else(|| PaginatedQuery::new(sql));
+        let query = match limit {
+            Some(limit) => {
+                self.paginated_query_for_connection(connection, database, &sql, limit, 0, "")
+                    .await?
+            }
+            None => PaginatedQuery::new(sql),
+        };
         let result = connection
             .query(&query.sql)
             .await
@@ -2924,6 +3240,7 @@ pub trait DatabasePlugin: Send + Sync {
                     return ParsedColumnType {
                         base_type,
                         length,
+                        length_unit: None,
                         scale,
                         enum_values: None,
                         is_unsigned,
@@ -2931,10 +3248,12 @@ pub trait DatabasePlugin: Send + Sync {
                     };
                 }
 
-                let length = params.trim().parse().ok();
+                // "50" 与 "50 CHAR" / "50 BYTE"（达梦/Oracle 的字符语义，#697）
+                let (length, length_unit) = parse_length_with_unit(params);
                 return ParsedColumnType {
                     base_type,
                     length,
+                    length_unit,
                     scale: None,
                     enum_values: None,
                     is_unsigned,
@@ -2950,6 +3269,7 @@ pub trait DatabasePlugin: Send + Sync {
                 .unwrap_or(type_str)
                 .to_string(),
             length: None,
+            length_unit: None,
             scale: None,
             enum_values: None,
             is_unsigned,
@@ -2994,6 +3314,19 @@ pub trait DatabasePlugin: Send + Sync {
                 self.quote_identifier(table)
             )
         }
+    }
+
+    /// 结构同步使用的删表语句：不得隐式级联删除其它对象的约束或数据。
+    ///
+    /// 结构同步计划自己负责依赖顺序（先删外键再删表），被引用时应当让语句失败
+    /// 而不是静默 `CASCADE`。默认与 [`Self::drop_table`] 相同。
+    fn drop_table_for_schema_sync(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> String {
+        self.drop_table(database, schema, table)
     }
 
     /// Truncate table
@@ -3307,6 +3640,21 @@ pub trait DatabasePlugin: Send + Sync {
         format!("'{}'", value.replace('\'', "''"))
     }
 
+    /// 驱动是否在 manifest 里声明支持某个协议方法。
+    ///
+    /// 外部驱动据此做能力 gate；内置驱动一律返回 `false`。
+    fn driver_declares_method(&self, _method: &str) -> bool {
+        false
+    }
+
+    /// 驱动对「清表 + 导入」的原子回滚能力。
+    ///
+    /// 默认按最保守的 [`ImportAtomicity::Unsupported`] 处理；内置驱动必须
+    /// 显式声明，外部扩展驱动只在确认支持事务性导入时才应覆盖。
+    fn import_atomicity(&self) -> ImportAtomicity {
+        ImportAtomicity::Unsupported
+    }
+
     /// Import data from the specified format
     async fn import_data(
         &self,
@@ -3485,27 +3833,121 @@ pub async fn default_export_data_with_progress(
     }
 }
 
+fn parsed_query_script_is_read_only(dialect: &dyn Dialect, sql: &str) -> Option<bool> {
+    let statements = Parser::parse_sql(dialect, sql).ok()?;
+    Some(!statements.is_empty() && statements.iter().all(is_query_stmt))
+}
+
 pub fn is_query_stmt(stmt: &Statement) -> bool {
-    matches!(
-        stmt,
-        Statement::Query(_)
-            | Statement::ShowTables { .. }
-            | Statement::ShowColumns { .. }
-            | Statement::ShowDatabases { .. }
-            | Statement::ShowFunctions { .. }
-            | Statement::ShowVariable { .. }
-            | Statement::ShowVariables { .. }
-            | Statement::ShowCreate { .. }
-            | Statement::ShowStatus { .. }
-            | Statement::ShowCollation { .. }
-            | Statement::ExplainTable { .. }
-            | Statement::Explain { .. }
-            | Statement::Pragma { .. }
-    )
+    match stmt {
+        Statement::Query(query) => is_read_only_query(query),
+        Statement::Explain {
+            analyze, statement, ..
+        } => !*analyze || is_query_stmt(statement),
+        Statement::Pragma { .. } => is_read_only_pragma(stmt),
+        Statement::ShowTables { .. }
+        | Statement::ShowColumns { .. }
+        | Statement::ShowDatabases { .. }
+        | Statement::ShowFunctions { .. }
+        | Statement::ShowVariable { .. }
+        | Statement::ShowVariables { .. }
+        | Statement::ShowCreate { .. }
+        | Statement::ShowStatus { .. }
+        | Statement::ShowCollation { .. }
+        | Statement::ExplainTable { .. } => true,
+        _ => false,
+    }
+}
+
+const READ_ONLY_PRAGMAS_WITH_ARGUMENTS: &[&str] = &[
+    "collation_list",
+    "compile_options",
+    "database_list",
+    "foreign_key_check",
+    "foreign_key_list",
+    "function_list",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "integrity_check",
+    "module_list",
+    "pragma_list",
+    "quick_check",
+    "table_info",
+    "table_list",
+    "table_xinfo",
+];
+
+fn is_read_only_pragma(stmt: &Statement) -> bool {
+    let Statement::Pragma { name, value, .. } = stmt else {
+        return false;
+    };
+    if value.is_none() {
+        return true;
+    }
+    let name = normalize_pragma_name(&name.to_string());
+    READ_ONLY_PRAGMAS_WITH_ARGUMENTS.contains(&name.as_str())
+}
+
+fn is_read_only_pragma_fallback(sql: &str) -> bool {
+    let sql = sql.trim();
+    let Some(prefix) = sql.get(.."PRAGMA".len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("PRAGMA") {
+        return false;
+    }
+    let Some(rest) = sql.get("PRAGMA".len()..) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let name_end = rest
+        .find(|ch: char| ch.is_whitespace() || matches!(ch, '(' | '='))
+        .unwrap_or(rest.len());
+    if name_end == rest.len() {
+        return true;
+    }
+    let name = normalize_pragma_name(&rest[..name_end]);
+    READ_ONLY_PRAGMAS_WITH_ARGUMENTS.contains(&name.as_str())
+}
+
+fn normalize_pragma_name(name: &str) -> String {
+    name.rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .trim_matches(|ch| matches!(ch, '"' | '\'' | '`' | '[' | ']'))
+        .to_ascii_lowercase()
+}
+
+fn is_read_only_query(query: &Query) -> bool {
+    let read_only_ctes = query.with.as_ref().is_none_or(|with| {
+        with.cte_tables
+            .iter()
+            .all(|cte| is_read_only_query(&cte.query))
+    });
+    read_only_ctes && is_read_only_query_body(&query.body)
+}
+
+fn is_read_only_query_body(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(_) | SetExpr::Values(_) | SetExpr::Table(_) => true,
+        SetExpr::Query(query) => is_read_only_query(query),
+        SetExpr::SetOperation { left, right, .. } => {
+            is_read_only_query_body(left) && is_read_only_query_body(right)
+        }
+        SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => false,
+    }
 }
 
 pub fn is_query_statement_fallback(sql: &str) -> bool {
-    let trimmed = sql.trim().to_uppercase();
+    let trimmed = sql.trim();
+    if trimmed
+        .get(.."PRAGMA".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PRAGMA"))
+    {
+        return is_read_only_pragma_fallback(trimmed);
+    }
+    let trimmed = trimmed.to_uppercase();
     trimmed.starts_with("SELECT")
         || trimmed.starts_with("SHOW")
         || trimmed.starts_with("DESC")
@@ -3513,7 +3955,6 @@ pub fn is_query_statement_fallback(sql: &str) -> bool {
         || trimmed.starts_with("EXPLAIN")
         || trimmed.starts_with("WITH")
         || trimmed.starts_with("TABLE")
-        || trimmed.starts_with("PRAGMA")
 }
 
 pub fn classify_stmt(stmt: &Statement) -> StatementType {
@@ -3866,7 +4307,8 @@ mod tests {
     use super::*;
     use crate::executor::{ExecResult, SqlErrorInfo};
     use crate::mysql::MySqlPlugin;
-    use sqlparser::dialect::MySqlDialect;
+    use crate::sqlite::SqlitePlugin;
+    use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
     use sqlparser::parser::Parser;
 
     // ==================== capabilities tests ====================
@@ -4289,6 +4731,54 @@ mod tests {
     fn test_is_query_stmt_delete() {
         let stmts = Parser::parse_sql(&MySqlDialect {}, "DELETE FROM users").unwrap();
         assert!(!is_query_stmt(&stmts[0]));
+    }
+
+    #[test]
+    fn test_is_query_stmt_rejects_data_modifying_cte() {
+        let stmts = Parser::parse_sql(
+            &PostgreSqlDialect {},
+            "WITH deleted AS (DELETE FROM users RETURNING id) SELECT id FROM deleted",
+        )
+        .unwrap();
+        assert!(!is_query_stmt(&stmts[0]));
+    }
+
+    #[test]
+    fn test_is_query_stmt_rejects_explained_write() {
+        let stmts =
+            Parser::parse_sql(&PostgreSqlDialect {}, "EXPLAIN ANALYZE DELETE FROM users").unwrap();
+        assert!(!is_query_stmt(&stmts[0]));
+    }
+
+    #[test]
+    fn test_is_query_stmt_distinguishes_read_and_write_pragmas() {
+        let read_pragma =
+            Parser::parse_sql(&SQLiteDialect {}, "PRAGMA table_info('users')").unwrap();
+        assert!(is_query_stmt(&read_pragma[0]));
+
+        let write_pragma =
+            Parser::parse_sql(&SQLiteDialect {}, "PRAGMA journal_mode = 'WAL'").unwrap();
+        assert!(!is_query_stmt(&write_pragma[0]));
+
+        let plugin = SqlitePlugin::new();
+        assert!(plugin.is_read_only_query_script("PRAGMA table_info(users)"));
+        assert!(!plugin.is_read_only_query_script("PRAGMA journal_mode = WAL"));
+        assert!(
+            !plugin.is_read_only_query_script(
+                "PRAGMA table_info(users); INSERT INTO users VALUES (1)"
+            )
+        );
+    }
+
+    #[test]
+    fn test_is_query_statement_requires_every_statement_to_be_read_only() {
+        let plugin = MySqlPlugin::new();
+
+        assert!(plugin.is_query_statement("SELECT 1; SELECT 2"));
+        assert!(!plugin.is_query_statement("SELECT 1; INSERT INTO users VALUES (1)"));
+        assert!(!plugin.is_read_only_query_script("SELECT 1; DELETE FROM users"));
+        assert!(!plugin.is_read_only_query_script("SELECT 1; DROP TABLE users"));
+        assert!(!plugin.is_read_only_query_script("SELECT FROM"));
     }
 
     // ==================== is_query_statement_fallback tests ====================

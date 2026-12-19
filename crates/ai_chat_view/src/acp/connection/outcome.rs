@@ -4,7 +4,7 @@ use rust_i18n::t;
 use crate::acp::state::AcpConnectionPhase;
 use crate::acp::{AcpError, AcpErrorKind};
 
-use super::lifecycle::AcpConnectionLifecycle;
+use super::lifecycle::{AcpConnectionLifecycle, AcpLifecycleParts};
 use super::pending::AcpPendingConnection;
 use super::runner::{ConnectShared, ReadyWait, SpawnedConnection};
 use super::setup::SetupOutcome;
@@ -24,10 +24,12 @@ pub(super) fn finish_connect(
                 build_pending(shared, spawned, connection, methods),
             )))
         }
-        Ok(Ok(Err(error))) => abort_with_error(
+        // 文案里没有 `%{error}` 占位符，多传的 `error = …` 会被 rust-i18n 静默忽略；
+        // 详情要显示得走 `AcpError::with_detail`，别留个参数假装已经展示了。
+        Ok(Ok(Err(_))) => abort_with_error(
             shared,
             spawned,
-            t!("AgentUi.connect_acp_failed", error = error).to_string(),
+            t!("AgentUi.connect_acp_failed").to_string(),
         ),
         Ok(Err(_)) => abort_with_error(shared, spawned, t!("AgentUi.acp_not_ready").to_string()),
         Err(_) => abort_with_error(
@@ -42,7 +44,7 @@ fn build_ready(
     shared: ConnectShared,
     spawned: SpawnedConnection,
     conn: ConnectionTo<Agent>,
-    acp_session_id: agent_client_protocol::schema::SessionId,
+    acp_session_id: agent_client_protocol::schema::v1::SessionId,
 ) -> AcpConnection {
     let lifecycle = build_lifecycle(&shared, spawned);
     AcpConnection {
@@ -53,6 +55,9 @@ fn build_ready(
         events_tx: shared.events_tx,
         state: shared.state,
         active_turn: shared.active_turn,
+        interactive_session: shared.interactive_session,
+        history_replay: shared.history_replay,
+        detail_sessions: shared.detail_sessions,
         prompt_timeout: shared.config.timeouts.prompt,
         agent_id: shared.config.id.to_string(),
         agent_name: shared.config.name.to_string(),
@@ -64,7 +69,7 @@ fn build_pending(
     shared: ConnectShared,
     spawned: SpawnedConnection,
     conn: ConnectionTo<Agent>,
-    methods: Vec<agent_client_protocol::schema::AuthMethodId>,
+    methods: Vec<agent_client_protocol::schema::v1::AuthMethodId>,
 ) -> AcpPendingConnection {
     let lifecycle = build_lifecycle(&shared, spawned);
     AcpPendingConnection {
@@ -74,18 +79,22 @@ fn build_pending(
         events_tx: shared.events_tx,
         state: shared.state,
         active_turn: shared.active_turn,
+        interactive_session: shared.interactive_session,
+        history_replay: shared.history_replay,
+        detail_sessions: shared.detail_sessions,
         workspace_root: shared.workspace_root,
         config: shared.config,
         methods,
+        resume: shared.resume,
         lifecycle,
     }
 }
 
 fn build_lifecycle(shared: &ConnectShared, spawned: SpawnedConnection) -> AcpConnectionLifecycle {
-    AcpConnectionLifecycle {
+    AcpConnectionLifecycle::new(AcpLifecycleParts {
         handle: shared.handle.clone(),
         join: spawned.join,
-        shutdown: Some(spawned.shutdown_tx),
+        shutdown_tx: spawned.shutdown_tx,
         state: shared.state.clone(),
         active_turn: shared.active_turn.clone(),
         events_tx: shared.events_tx.clone(),
@@ -95,7 +104,7 @@ fn build_lifecycle(shared: &ConnectShared, spawned: SpawnedConnection) -> AcpCon
             shared.config.name.as_ref(),
             None,
         ),
-    }
+    })
 }
 
 fn abort_with_error(

@@ -4,7 +4,7 @@
 //! 任何工具调用（issue #437）。本模块只提供与存储无关的策略语义：
 //!
 //! - [`AiAccessLevel`]：访问级别，以及它对工具注解、资源能力的影响；
-//! - [`ToolAccessGuard`]：由上层（`main`）实现的执行期校验钩子；
+//! - [`ToolAccessGuard`]：由上层（`navop_app`）实现的执行期校验钩子；
 //! - [`narrow_capabilities`]：把访问级别换算成 AI 可见/可用的资源能力。
 //!
 //! 真正“某条连接是哪个级别”由存储层决定，本 crate 不感知连接存储。
@@ -107,11 +107,12 @@ pub struct RestrictedConnection {
     pub level: AiAccessLevel,
 }
 
-pub const READ_ONLY_CAPABILITIES: [ResourceCapability; 4] = [
+pub const READ_ONLY_CAPABILITIES: [ResourceCapability; 5] = [
     ResourceCapability::Query,
     ResourceCapability::DatabaseQuery,
     ResourceCapability::List,
     ResourceCapability::ReadFile,
+    ResourceCapability::Tmux,
 ];
 
 /// 按访问级别裁剪资源能力。
@@ -247,6 +248,7 @@ mod tests {
             ResourceCapability::TerminalExec,
             ResourceCapability::TerminalControl,
             ResourceCapability::TerminalInput,
+            ResourceCapability::Tmux,
             ResourceCapability::ManageConnection,
             ResourceCapability::OpenSession,
         ];
@@ -264,6 +266,7 @@ mod tests {
                 ResourceCapability::Query,
                 ResourceCapability::List,
                 ResourceCapability::ReadFile,
+                ResourceCapability::Tmux,
             ]
         );
 

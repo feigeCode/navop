@@ -69,10 +69,62 @@ JsonFormatter:
     en: Copied
     zh-CN: 已复制
     zh-HK: 已複製
-  compact:
-    en: Compact
-    zh-CN: 精简
-    zh-HK: 精簡
+  minify:
+    en: Minify
+    zh-CN: 压缩
+    zh-HK: 壓縮
+  minify_help:
+    en: Remove whitespace without changing any JSON values
+    zh-CN: 仅移除空白，不改变任何 JSON 数据
+    zh-HK: 僅移除空白，不改變任何 JSON 資料
+  simplify_arrays:
+    en: Simplify arrays
+    zh-CN: 精简数组
+    zh-HK: 精簡陣列
+  simplify_arrays_help:
+    en: Show only the first item of each array in the tree
+    zh-CN: 仅在树中保留每个数组的首项，不修改原文
+    zh-HK: 僅在樹中保留每個陣列的首項，不修改原文
+  escape:
+    en: Escape
+    zh-CN: 转义
+    zh-HK: 轉義
+  unescape:
+    en: Unescape
+    zh-CN: 反转义
+    zh-HK: 反轉義
+  search_placeholder:
+    en: Search field names…
+    zh-CN: 搜索字段名…
+    zh-HK: 搜尋欄位名…
+  search_count:
+    en: "%{current} / %{total} matches"
+    zh-CN: "%{current} / %{total} 个匹配"
+    zh-HK: "%{current} / %{total} 個匹配"
+  search_count_zero:
+    en: 0 matches
+    zh-CN: 0 个匹配
+    zh-HK: 0 個匹配
+  search_previous:
+    en: Previous
+    zh-CN: 上一个
+    zh-HK: 上一個
+  search_next:
+    en: Next
+    zh-CN: 下一个
+    zh-HK: 下一個
+  search_clear:
+    en: Clear
+    zh-CN: 清空
+    zh-HK: 清空
+  search_no_results:
+    en: No matching fields
+    zh-CN: 没有匹配的字段
+    zh-HK: 沒有匹配的欄位
+  invalid_string:
+    en: "Invalid JSON string literal: %{error}"
+    zh-CN: "无效的 JSON 字符串字面量：%{error}"
+    zh-HK: "無效的 JSON 字串字面量：%{error}"
   invalid_json:
     en: "Invalid JSON: %{error}"
     zh-CN: "JSON 格式无效：%{error}"

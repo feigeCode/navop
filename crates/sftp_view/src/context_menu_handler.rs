@@ -2,7 +2,9 @@
 //!
 //! 本模块实现 FileListPanel 右键菜单的所有功能
 
+use crate::endpoint::DragSource;
 use crate::file_clipboard::{ClipboardEndpoint, FileClipboardKind};
+use crate::file_list_panel::DraggedFileItems;
 use crate::{
     ActiveExtract, ExtractConflictAction, FileListPanelEvent, PanelSide, SftpView, SftpViewEvent,
     build_remote_extract_command, build_remote_extract_conflict_check_command, exec_remote_command,
@@ -109,6 +111,80 @@ impl SftpView {
         }
     }
 
+    /// 选择本地目录并下载远端选中项（issue #608 的「下载到…」入口）。
+    pub(super) fn download_selected_to_directory(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sftp_client.is_none() {
+            return;
+        }
+        if self.remote_panel.read(cx).selected_items(cx).is_empty() {
+            return;
+        }
+
+        let view = cx.entity().clone();
+        let future = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            multiple: false,
+            directories: true,
+            prompt: Some(t!("File.download_to_directory_prompt").to_string().into()),
+        });
+
+        window
+            .spawn(cx, async move |cx| {
+                if let Ok(Ok(Some(mut paths))) = future.await
+                    && let Some(directory) = paths.pop()
+                {
+                    let _ = view.update_in(cx, |this, window, cx| {
+                        this.download_selected_into(directory, window, cx);
+                    });
+                }
+            })
+            .detach();
+    }
+
+    /// 系统文件管理器无法接收尚未落地的远端路径；窗口外释放后显式选择下载目录。
+    pub(super) fn download_dragged_to_directory(
+        &mut self,
+        dragged: DraggedFileItems,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sftp_client.is_none()
+            || dragged.source != DragSource::RemoteRight
+            || dragged.is_empty()
+        {
+            return;
+        }
+
+        let view = cx.entity().clone();
+        let future = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            multiple: false,
+            directories: true,
+            prompt: Some(t!("File.download_to_directory_prompt").to_string().into()),
+        });
+
+        window
+            .spawn(cx, async move |cx| {
+                if let Ok(Ok(Some(mut paths))) = future.await
+                    && let Some(directory) = paths.pop()
+                {
+                    let _ = view.update_in(cx, |this, window, cx| {
+                        this.handle_remote_files_drop_to_local_dir(
+                            dragged.clone(),
+                            directory,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            })
+            .detach();
+    }
+
     fn select_and_upload_files_to(
         &mut self,
         remote_path: String,
@@ -177,12 +253,7 @@ impl SftpView {
 }
 
 fn is_valid_entry_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains('\0')
+    sftp::is_valid_remote_entry_name(name)
 }
 
 /// 右键菜单处理 trait
@@ -460,6 +531,11 @@ impl ContextMenuHandler for SftpView {
                     self.transfer_right_selection_to_left(window, cx);
                 } else {
                     self.download_selected(window, cx);
+                }
+            }
+            FileListPanelEvent::DownloadArchive => {
+                if self.left_remote.is_none() {
+                    self.download_selected_archive(window, cx);
                 }
             }
             FileListPanelEvent::Edit { full_path } => {
@@ -977,6 +1053,7 @@ impl ContextMenuHandler for SftpView {
                 });
             }
         }
+        cx.notify();
     }
 
     fn select_and_upload_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {

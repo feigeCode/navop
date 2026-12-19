@@ -647,30 +647,68 @@ fn accumulate_tool_calls(
     response: &mut crate::types::StreamingResponse,
     accumulated: &mut std::collections::HashMap<usize, crate::types::ToolCall>,
 ) {
-    if let Some(choice) = response.choices.first_mut()
-        && let Some(delta_tool_calls) = &choice.delta.tool_calls
-    {
-        for delta_call in delta_tool_calls {
-            let index = delta_call.index.unwrap_or(0);
+    let Some(choice) = response.choices.first_mut() else {
+        return;
+    };
+    let Some(delta_tool_calls) = choice.delta.tool_calls.take() else {
+        return;
+    };
 
-            accumulated
-                .entry(index)
-                .and_modify(|existing| existing.merge_delta(delta_call))
-                .or_insert_with(|| delta_call.clone());
+    for delta_call in delta_tool_calls {
+        // OpenAI 规范里流式 tool_calls 的 type 只在首包出现，部分兼容网关干脆
+        // 不发。工具调用类型目前只有 "function" 一种，缺省即视为 function，
+        // 否则下游按类型判定时会把整条调用当异常。
+        let mut delta = delta_call;
+        if delta.call_type.is_empty() {
+            delta.call_type = "function".to_string();
         }
 
-        let complete_calls: Vec<crate::types::ToolCall> = accumulated
-            .values()
-            .filter(|call| call.is_complete())
-            .cloned()
-            .collect();
-
-        if !complete_calls.is_empty() {
-            choice.delta.tool_calls = Some(complete_calls);
-        } else {
-            choice.delta.tool_calls = None;
-        }
+        let slot = tool_call_slot(&delta, accumulated);
+        accumulated
+            .entry(slot)
+            .and_modify(|existing| existing.merge_delta(&delta))
+            .or_insert(delta);
     }
+
+    // 不再要求字段完整才交给下游：只要分片里出现过 id 或 name，这条调用就已经
+    // "开始"，应当原样交给上层。参数不完整的调用由运行时把错误结果写回模型让
+    // 它重发，而不是像以前那样按 `is_complete()` 过滤，导致整条调用连同后面的
+    // 参数分片一起被静默丢弃（表现为回复停在工具调用前的引导句）。
+    let started_calls: Vec<crate::types::ToolCall> = accumulated
+        .values()
+        .filter(|call| !call.id.is_empty() || !call.function.name.is_empty())
+        .cloned()
+        .collect();
+
+    choice.delta.tool_calls = (!started_calls.is_empty()).then_some(started_calls);
+}
+
+/// 判断一个 tool_calls 分片归属哪个累积槽位。
+///
+/// 优先用上游 `index`；缺失时按非空 `id` 认领已建槽位；再不行就放到末尾新槽位
+/// （只带 arguments 的续传分片则并回最近建立的槽位），避免缺 `index` 的网关把
+/// 多个并行调用全叠到 0 号槽上。
+#[cfg(feature = "streaming")]
+fn tool_call_slot(
+    delta: &crate::types::ToolCall,
+    accumulated: &std::collections::HashMap<usize, crate::types::ToolCall>,
+) -> usize {
+    if let Some(index) = delta.index {
+        return index;
+    }
+    if !delta.id.is_empty()
+        && let Some((slot, _)) = accumulated
+            .iter()
+            .find(|(_, existing)| existing.id == delta.id)
+    {
+        return *slot;
+    }
+    if delta.id.is_empty()
+        && let Some(slot) = accumulated.keys().max()
+    {
+        return *slot;
+    }
+    accumulated.keys().max().map_or(0, |slot| slot + 1)
 }
 
 #[cfg(test)]
@@ -798,5 +836,203 @@ mod tests {
         let _mock_response = "data: {\"test\":1}\n\ndata: {\"test\":2}\n\n";
         // In a real test we would need to mock reqwest::Response, but since we can't easily construct one,
         // we'll verify the logic in CreateTextStream via integration tests or by exposing the internal scanner.
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn streamed_tool_call_without_type_field_is_emitted() {
+        use crate::types::{
+            Delta, FunctionCall, Role, StreamingChoice, StreamingResponse, ToolCall,
+        };
+
+        fn chunk(call: ToolCall) -> StreamingResponse {
+            StreamingResponse {
+                choices: vec![StreamingChoice {
+                    index: 0,
+                    delta: Delta {
+                        role: Some(Role::Assistant),
+                        tool_calls: Some(vec![call]),
+                        ..Default::default()
+                    },
+                    finish_reason: None,
+                    logprobs: None,
+                }],
+                ..Default::default()
+            }
+        }
+
+        // 部分 OpenAI 兼容网关在流式 tool_calls 分片里不带 "type" 字段。
+        let mut accumulated = std::collections::HashMap::new();
+        let mut first = chunk(ToolCall {
+            id: "call_1".into(),
+            call_type: String::new(),
+            function: FunctionCall {
+                name: "ssh_exec".into(),
+                arguments: String::new(),
+                thought_signature: None,
+            },
+            index: Some(0),
+            thought_signature: None,
+        });
+        super::accumulate_tool_calls(&mut first, &mut accumulated);
+
+        let emitted = first.choices[0]
+            .delta
+            .tool_calls
+            .as_ref()
+            .expect("缺省 type 的流式工具调用不应被吞掉");
+        assert_eq!(emitted[0].function.name, "ssh_exec");
+        assert_eq!(emitted[0].call_type, "function");
+
+        // 后续参数分片同样不带 type，应合并进同一条调用而不是被丢弃。
+        let mut second = chunk(ToolCall {
+            id: String::new(),
+            call_type: String::new(),
+            function: FunctionCall {
+                name: String::new(),
+                arguments: "{\"command\":\"journalctl\"}".into(),
+                thought_signature: None,
+            },
+            index: Some(0),
+            thought_signature: None,
+        });
+        super::accumulate_tool_calls(&mut second, &mut accumulated);
+
+        let merged = second.choices[0]
+            .delta
+            .tool_calls
+            .as_ref()
+            .expect("参数分片应带出已累积的调用");
+        assert_eq!(merged[0].function.arguments, "{\"command\":\"journalctl\"}");
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn streamed_tool_calls_without_index_are_keyed_by_id() {
+        use crate::types::{Delta, FunctionCall, StreamingChoice, StreamingResponse, ToolCall};
+
+        fn tool_chunk(call: ToolCall) -> StreamingResponse {
+            StreamingResponse {
+                choices: vec![StreamingChoice {
+                    index: 0,
+                    delta: Delta {
+                        tool_calls: Some(vec![call]),
+                        ..Default::default()
+                    },
+                    finish_reason: None,
+                    logprobs: None,
+                }],
+                ..Default::default()
+            }
+        }
+
+        fn call(id: &str, name: &str, arguments: &str) -> ToolCall {
+            ToolCall {
+                id: id.into(),
+                call_type: String::new(),
+                function: FunctionCall {
+                    name: name.into(),
+                    arguments: arguments.into(),
+                    thought_signature: None,
+                },
+                index: None,
+                thought_signature: None,
+            }
+        }
+
+        let mut accumulated = std::collections::HashMap::new();
+        let mut first = tool_chunk(call("call_a", "ssh_exec", ""));
+        super::accumulate_tool_calls(&mut first, &mut accumulated);
+        let mut second = tool_chunk(call("call_b", "sftp_stat", ""));
+        super::accumulate_tool_calls(&mut second, &mut accumulated);
+
+        // 两个并行调用都不带 index，必须各占一个槽位，而不是叠在 0 号槽上。
+        let emitted = second.choices[0]
+            .delta
+            .tool_calls
+            .as_ref()
+            .expect("缺 index 的并行工具调用不应被合并或丢弃");
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted.iter().filter(|call| call.id == "call_b").count(), 1);
+
+        // 只带参数、既无 index 也无 id 的续传分片，应并回最近建立的调用。
+        let mut third = tool_chunk(call("", "", "{\"path\":\"/tmp\"}"));
+        super::accumulate_tool_calls(&mut third, &mut accumulated);
+        let emitted = third.choices[0]
+            .delta
+            .tool_calls
+            .as_ref()
+            .expect("参数续传分片应带出累积结果");
+        let call_b = emitted
+            .iter()
+            .find(|call| call.id == "call_b")
+            .expect("参数续传分片应并回 call_b");
+        assert_eq!(call_b.function.arguments, "{\"path\":\"/tmp\"}");
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn streamed_tool_call_is_kept_when_fields_arrive_late() {
+        use crate::types::{Delta, FunctionCall, StreamingChoice, StreamingResponse, ToolCall};
+
+        fn tool_chunk(call: ToolCall) -> StreamingResponse {
+            StreamingResponse {
+                choices: vec![StreamingChoice {
+                    index: 0,
+                    delta: Delta {
+                        tool_calls: Some(vec![call]),
+                        ..Default::default()
+                    },
+                    finish_reason: None,
+                    logprobs: None,
+                }],
+                ..Default::default()
+            }
+        }
+
+        // 首包只有 id（type/name 都还没到）：这条调用已经"开始"，不能因为字段
+        // 不完整就一直压着不放——否则 name 若在后续分片里补上，前面的 id 已丢。
+        let mut accumulated = std::collections::HashMap::new();
+        let mut head = tool_chunk(ToolCall {
+            id: "call_1".into(),
+            call_type: String::new(),
+            function: FunctionCall {
+                name: String::new(),
+                arguments: String::new(),
+                thought_signature: None,
+            },
+            index: None,
+            thought_signature: None,
+        });
+        super::accumulate_tool_calls(&mut head, &mut accumulated);
+
+        let emitted = head.choices[0]
+            .delta
+            .tool_calls
+            .as_ref()
+            .expect("只有 id 的工具调用分片也应交给下游");
+        assert_eq!(emitted[0].id, "call_1");
+
+        let mut tail = tool_chunk(ToolCall {
+            id: String::new(),
+            call_type: String::new(),
+            function: FunctionCall {
+                name: "ssh_exec".into(),
+                arguments: "{\"command\":\"ls\"}".into(),
+                thought_signature: None,
+            },
+            index: None,
+            thought_signature: None,
+        });
+        super::accumulate_tool_calls(&mut tail, &mut accumulated);
+
+        let emitted = tail.choices[0]
+            .delta
+            .tool_calls
+            .as_ref()
+            .expect("后续分片应补全已开始的调用");
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].function.name, "ssh_exec");
+        assert_eq!(emitted[0].function.arguments, "{\"command\":\"ls\"}");
     }
 }

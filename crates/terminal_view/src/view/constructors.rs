@@ -11,7 +11,17 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_local_view(config, tab_index, None, None, window, cx)
+        Self::new_local_view(config, tab_index, None, None, None, window, cx)
+    }
+
+    pub fn new_local_with_profile_title(
+        config: LocalConfig,
+        profile_title: Option<String>,
+        tab_index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_local_view(config, tab_index, None, profile_title, None, window, cx)
     }
 
     /// 扩展声明的终端型连接使用的本地终端:带固定标签标题和连接设置里选的图标,
@@ -28,6 +38,7 @@ impl TerminalView {
             config,
             tab_index,
             Some(title),
+            None,
             connection_icon,
             window,
             cx,
@@ -39,6 +50,7 @@ impl TerminalView {
         config: LocalConfig,
         tab_index: Option<usize>,
         title: Option<String>,
+        local_profile_title: Option<String>,
         connection_icon: Option<Icon>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -55,15 +67,15 @@ impl TerminalView {
         let local_working_dir = resolve_local_working_dir(config.working_dir.clone());
         // WSL 会话没有 Windows 工作目录，文件树需要改指发行版文件系统
         let workspace_source = resolve_local_workspace_source(&config);
-        let init_error = Rc::new(RefCell::new(None));
-        let init_error_clone = init_error.clone();
+        // 本地 PTY 现在由 Terminal 内部的后台线程创建：这里拿到的是处于
+        // Connecting 的空终端，创建结果（含失败）稍后经 TerminalModelEvent::Wakeup
+        // 落到界面上，不再需要同步收集 init_error。
         let terminal = cx.new(move |cx| {
-            let (mut terminal, error) = if title.is_some() {
+            let mut terminal = if title.is_some() {
                 Terminal::new_local_restartable_or_disconnected(config, cx)
             } else {
                 Terminal::new_local_or_disconnected(config, cx)
             };
-            *init_error_clone.borrow_mut() = error;
             terminal.set_connection_name(title);
             terminal
         });
@@ -75,6 +87,7 @@ impl TerminalView {
                 connection_icon,
                 sync_path_enabled: true,
                 local_working_dir,
+                local_profile_title,
                 workspace_source,
                 tab_index,
                 duplicate_source: Some(duplicate_source),
@@ -85,21 +98,21 @@ impl TerminalView {
             cx,
         );
 
-        if let Some(error) = init_error.borrow_mut().take() {
-            window.push_notification(
-                Notification::error(
-                    t!("TerminalView.local_terminal_create_failed", error = error).to_string(),
-                )
-                .autohide(true),
-                cx,
-            );
-        }
-
         view
     }
 
     pub fn new_ssh(conn: StoredConnection, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new_ssh_with_index(conn, None, window, cx, None, true)
+    }
+
+    pub fn capture_plain_text_snapshot(&self, max_lines: usize, cx: &App) -> Option<String> {
+        self.terminal.read(cx).snapshot_recent_plain_text(max_lines)
+    }
+
+    pub fn restore_plain_text_snapshot(&self, snapshot: &str, cx: &mut Context<Self>) {
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.restore_session_snapshot(snapshot, cx);
+        });
     }
 
     pub fn new_ssh_with_index(
@@ -128,6 +141,7 @@ impl TerminalView {
                 connection_icon: None,
                 sync_path_enabled: sync_path_with_terminal,
                 local_working_dir: None,
+                local_profile_title: None,
                 workspace_source: None,
                 tab_index,
                 duplicate_source: Some(duplicate_source),
@@ -156,6 +170,7 @@ impl TerminalView {
                 connection_icon: None,
                 sync_path_enabled: false,
                 local_working_dir: None,
+                local_profile_title: None,
                 workspace_source: None,
                 tab_index: None,
                 duplicate_source: None,
@@ -184,6 +199,7 @@ impl TerminalView {
                 connection_icon: None,
                 sync_path_enabled: false,
                 local_working_dir: None,
+                local_profile_title: None,
                 workspace_source: None,
                 tab_index: None,
                 duplicate_source: None,
@@ -217,6 +233,7 @@ impl TerminalView {
                 connection_icon: None,
                 sync_path_enabled: true,
                 local_working_dir: None,
+                local_profile_title: None,
                 workspace_source: None,
                 tab_index,
                 duplicate_source: Some(duplicate_source),
@@ -250,6 +267,7 @@ impl TerminalView {
                 connection_icon: None,
                 sync_path_enabled: true,
                 local_working_dir: None,
+                local_profile_title: None,
                 workspace_source: None,
                 tab_index,
                 duplicate_source: Some(duplicate_source),

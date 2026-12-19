@@ -138,9 +138,32 @@ fn strip_leading_user_token<'a>(text: &'a str, user: &str) -> Option<&'a str> {
         .map(|_| after_user.trim_start())
 }
 
+/// 识别 bash 在 `HISTTIMEFORMAT` 生效时写进历史文件的 `#<epoch>` 时间戳行。
+///
+/// 这类行与命令交替出现：
+///
+/// ```text
+/// #1795775464
+/// cd /data/navop/navop
+/// ```
+///
+/// 它们不是命令，导入历史前必须跳过；返回解析出的 epoch 秒数，方便需要
+/// 回填真实使用时间的调用方复用。
+pub(crate) fn bash_history_epoch_marker(line: &str) -> Option<i64> {
+    let digits = line.trim().strip_prefix('#')?;
+    // 真实 epoch 是 10 位；放宽到 9..=19 位兼容其它时间基准，同时把
+    // `# 更新 yum 缓存`、`#123` 这类真实注释命令排除在外。
+    if !(9..=19).contains(&digits.len()) {
+        return None;
+    }
+    digits.parse::<i64>().ok()
+}
+
 pub fn parse_shell_history(contents: &str, format: ShellHistoryFormat) -> Vec<String> {
     contents
         .lines()
+        // bash 的 `#<epoch>` 时间戳行不是命令，不能进历史库。
+        .filter(|line| bash_history_epoch_marker(line).is_none())
         .filter_map(|line| match format {
             ShellHistoryFormat::Bash => normalize_history_command(line),
             ShellHistoryFormat::Zsh => {
@@ -466,6 +489,39 @@ mod tests {
         );
 
         assert_eq!(commands, vec!["git status", "cargo test"]);
+    }
+
+    #[test]
+    fn parse_shell_history_skips_bash_history_epoch_markers() {
+        // bash 在 `HISTTIMEFORMAT` 生效时会把 `#<epoch>` 时间戳单独写成一行
+        // （`<epoch>` 一行 + 命令一行），这些行不是命令，不能进历史库。
+        let commands = parse_shell_history(
+            "#1795775464\ncd /data/navop/navop\n#1795775467\ncodex\n",
+            ShellHistoryFormat::Bash,
+        );
+
+        assert_eq!(commands, vec!["cd /data/navop/navop", "codex"]);
+    }
+
+    #[test]
+    fn bash_history_epoch_marker_recognizes_bash_timestamp_lines() {
+        assert_eq!(bash_history_epoch_marker("#1795775464"), Some(1795775464));
+        assert_eq!(
+            bash_history_epoch_marker("  #1795775464  "),
+            Some(1795775464)
+        );
+        assert_eq!(bash_history_epoch_marker("1795775464"), None);
+        assert_eq!(
+            bash_history_epoch_marker("#123"),
+            None,
+            "位数太少，不像 epoch"
+        );
+        assert_eq!(bash_history_epoch_marker("# 更新 yum 缓存（可选）"), None);
+        assert_eq!(
+            bash_history_epoch_marker("#179577546412345678901"),
+            None,
+            "位数超出 epoch 合理范围"
+        );
     }
 
     #[test]

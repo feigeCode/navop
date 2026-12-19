@@ -830,9 +830,9 @@ ObjectView:
       zh-CN: 返回类型
       zh-HK: 傳回類型
     rows:
-      en: Rows
-      zh-CN: 行数
-      zh-HK: 資料列數
+      en: Rows (est.)
+      zh-CN: 行数(估算)
+      zh-HK: 資料列數(估算)
     schema:
       en: Schema
       zh-CN: 模式

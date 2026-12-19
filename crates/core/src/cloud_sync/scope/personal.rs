@@ -32,7 +32,6 @@ use crate::cloud_sync::service::CloudSyncService;
 use crate::llm::storage::ProviderRepository;
 use crate::llm::types::ProviderConfig;
 use crate::storage::ConnectionRepository;
-use crate::storage::get_config_dir;
 use crate::storage::quick_command::QuickCommandRepository;
 use crate::storage::sftp_favorite_path::{
     LOCAL_FAVORITE_CONNECTION_KEY, SftpFavoritePathRepository, SftpFavoriteRow,
@@ -41,9 +40,6 @@ use crate::storage::sftp_favorite_path::{
 use crate::storage::traits::Repository;
 
 use super::payloads::SettingsPlainData;
-
-/// 已保存 SQL 的根目录（`config/queries`）
-const SAVED_SQL_ROOT: &str = "queries";
 
 /// 新增类型的本地操作集合
 pub struct SyncScopeSource {
@@ -682,6 +678,17 @@ impl SyncScopeSource {
             api_key: plain.api_key.clone(),
             api_base: plain.api_base.clone(),
             api_version: plain.api_version.clone(),
+            extra_headers: plain.extra_headers.clone(),
+            proxy: plain.proxy.clone(),
+            reasoning_effort: plain
+                .reasoning_effort
+                .as_deref()
+                .and_then(crate::llm::types::ReasoningEffort::parse),
+            api_mode: plain
+                .api_mode
+                .as_deref()
+                .and_then(crate::llm::types::ApiMode::from_str)
+                .unwrap_or_default(),
             model: plain.model.clone(),
             models: plain.models.clone(),
             max_tokens: plain.max_tokens,
@@ -841,24 +848,12 @@ fn settings_group_checksum(group: &str, payload: &serde_json::Value) -> String {
 }
 
 fn provider_plain(provider: &ProviderConfig) -> LlmProviderPlainData {
-    super::personal::llm_provider_plain(
-        provider.name.clone(),
-        provider.provider_type.as_str().to_string(),
-        provider.api_key.clone(),
-        provider.api_base.clone(),
-        provider.api_version.clone(),
-        provider.model.clone(),
-        provider.models.clone(),
-        provider.max_tokens,
-        provider.temperature,
-        provider.enabled,
-        provider.is_default,
-    )
+    LlmProviderPlainData::from(provider)
 }
 
-/// 已保存 SQL 的根目录；拿不到配置目录时返回 None
+/// 已保存 SQL 的根目录；与查询库共用设置里的自定义目录。
 pub fn saved_sql_root() -> Option<std::path::PathBuf> {
-    get_config_dir().ok().map(|dir| dir.join(SAVED_SQL_ROOT))
+    crate::storage::get_queries_dir().ok()
 }
 
 // 已保存 SQL 的读写/枚举统一收敛到 `saved_sql` 模块（以稳定 document_id 为身份），
@@ -1380,36 +1375,5 @@ mod tests {
     #[test]
     fn payload_format_version_is_stable() {
         assert_eq!(1, PAYLOAD_FORMAT_VERSION);
-    }
-}
-
-/// LLM 提供商载荷构造函数（供 Personal 与 NavopCloud 两条通道共用）
-pub fn llm_provider_plain(
-    name: String,
-    provider_type: String,
-    api_key: Option<String>,
-    api_base: Option<String>,
-    api_version: Option<String>,
-    model: String,
-    models: Vec<String>,
-    max_tokens: Option<i32>,
-    temperature: Option<f32>,
-    enabled: bool,
-    is_default: bool,
-) -> LlmProviderPlainData {
-    LlmProviderPlainData {
-        format_version: PAYLOAD_FORMAT_VERSION,
-        name,
-        provider_type,
-        api_key,
-        api_base,
-        api_version,
-        model,
-        models,
-        max_tokens,
-        // f32 无法直接参与 Eq 比较，转成毫值存整数
-        temperature_milli: temperature.map(|v| (v * 1000.0).round() as i64),
-        enabled,
-        is_default,
     }
 }

@@ -22,9 +22,12 @@ impl ExtensionManagerView {
     ) {
         match outcome {
             MarketplaceInstallOutcome::Installed(summary) => {
-                self.status = t!("Extension.installed_name", name = summary.name.clone())
-                    .to_string()
-                    .into();
+                self.status = t!(
+                    "Extension.installed_name",
+                    name = summary.display_name.clone()
+                )
+                .to_string()
+                .into();
                 self.refresh_after_extension_change(summary.kind, cx);
                 window.push_notification(
                     Notification::success(t!("Extension.install_complete").to_string()),
@@ -54,11 +57,13 @@ impl ExtensionManagerView {
         let staging_for_cancel = downloaded.staging.clone();
         let entry_name = downloaded.entry.name.clone();
         let target_extension_id = downloaded.target_extension_id.clone();
+        let expected_entry_id = downloaded.expected_entry_id.clone();
         window.open_dialog(cx, move |dialog, _window, cx| {
             let entity_for_ok = entity.clone();
             let entity_for_cancel = entity.clone();
             let ok_staging = staging_for_ok.clone();
             let ok_extension_id = target_extension_id.clone();
+            let ok_expected_entry_id = expected_entry_id.clone();
             let cancel_staging = staging_for_cancel.clone();
             dialog
                 .title(t!("Extension.confirm_install", name = entry_name.clone()).to_string())
@@ -76,6 +81,7 @@ impl ExtensionManagerView {
                         view.install_confirmed_staging(
                             ok_staging.clone(),
                             ok_extension_id.clone(),
+                            ok_expected_entry_id.clone(),
                             entity_for_ok.clone(),
                             window,
                             cx,
@@ -99,6 +105,7 @@ impl ExtensionManagerView {
         &mut self,
         staging: PathBuf,
         extension_id: String,
+        expected_entry_id: Option<String>,
         entity: Entity<ExtensionManagerView>,
         window: &mut Window,
         cx: &mut App,
@@ -123,8 +130,9 @@ impl ExtensionManagerView {
                 });
                 return;
             }
-            let install =
-                cx.background_spawn(async move { host.install_confirmed_staging(staging) });
+            let install = cx.background_spawn(async move {
+                host.install_confirmed_staging(staging, expected_entry_id)
+            });
             let mut outcome = Some(install.await);
             let mut view_alive = false;
             let updated = cx.update_window(window_handle, |_, window, cx| {
@@ -137,9 +145,12 @@ impl ExtensionManagerView {
                 view_alive = true;
                 entity.update(cx, |view, cx| match outcome {
                     Ok(summary) => {
-                        view.status = t!("Extension.installed_name", name = summary.name.clone())
-                            .to_string()
-                            .into();
+                        view.status = t!(
+                            "Extension.installed_name",
+                            name = summary.display_name.clone()
+                        )
+                        .to_string()
+                        .into();
                         view.refresh_after_extension_change(summary.kind, cx);
                         window.push_notification(
                             Notification::success(t!("Extension.install_complete").to_string()),
@@ -173,10 +184,12 @@ impl ExtensionManagerView {
                             view.busy = None;
                             match outcome {
                                 Ok(summary) => {
-                                    view.status =
-                                        t!("Extension.installed_name", name = summary.name.clone())
-                                            .to_string()
-                                            .into();
+                                    view.status = t!(
+                                        "Extension.installed_name",
+                                        name = summary.display_name.clone()
+                                    )
+                                    .to_string()
+                                    .into();
                                     view.refresh_after_extension_change(summary.kind, cx);
                                 }
                                 Err(err) => {

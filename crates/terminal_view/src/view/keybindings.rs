@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) const TERMINAL_CONTEXT: &str = "TerminalView";
+pub(super) const TERMINAL_SEARCH_CONTEXT: &str = "TerminalSearch";
 
 #[cfg(target_os = "macos")]
 pub(super) const TERMINAL_COPY_SHORTCUT: &str = "cmd-c";
@@ -27,18 +28,58 @@ pub(super) const TERMINAL_SEARCH_BACKWARD_SHORTCUT: &str = "cmd-g";
 #[cfg(not(target_os = "macos"))]
 pub(super) const TERMINAL_SEARCH_BACKWARD_SHORTCUT: &str = "ctrl-shift-g";
 pub(super) const TERMINAL_TOGGLE_VI_MODE_SHORTCUT: &str = "f7";
+// 历史命令搜索浮层：默认不占用 Ctrl+R（留给 bash/zsh/PSReadLine/fzf 原生反向搜索），
+// 用户可在快捷键设置中绑定任意键（包括 Ctrl+R），或清空禁用。
+pub(super) const TERMINAL_HISTORY_SEARCH_SHORTCUT: &str = "ctrl-alt-r";
+pub(super) const TERMINAL_ACCEPT_NEXT_WORD_DEFAULTS: &[&str] = &["ctrl-right", "alt-f"];
 // 回滚历史滚动：沿用 Windows Terminal / Alacritty 的约定，翻页用 Shift+PageUp/PageDown，
 // 逐行用 Ctrl+Shift+Up/Down。不占用 Shift+Up/Down，它们在历史提示中仍用于导航。
 pub(super) const TERMINAL_SCROLL_LINE_UP_SHORTCUT: &str = "ctrl-shift-up";
 pub(super) const TERMINAL_SCROLL_LINE_DOWN_SHORTCUT: &str = "ctrl-shift-down";
 pub(super) const TERMINAL_SCROLL_PAGE_UP_SHORTCUT: &str = "shift-pageup";
 pub(super) const TERMINAL_SCROLL_PAGE_DOWN_SHORTCUT: &str = "shift-pagedown";
+#[cfg(target_os = "macos")]
+pub(super) const TERMINAL_SPLIT_RIGHT_SHORTCUT: &str = "cmd-d";
+#[cfg(not(target_os = "macos"))]
+pub(super) const TERMINAL_SPLIT_RIGHT_SHORTCUT: &str = "alt-shift-d";
+#[cfg(target_os = "macos")]
+pub(super) const TERMINAL_SPLIT_DOWN_SHORTCUT: &str = "cmd-shift-d";
+#[cfg(not(target_os = "macos"))]
+pub(super) const TERMINAL_SPLIT_DOWN_SHORTCUT: &str = "alt-shift-s";
+#[cfg(target_os = "macos")]
+pub(super) const TERMINAL_SPLIT_FOCUS_NEXT_SHORTCUT: &str = "cmd-]";
+#[cfg(not(target_os = "macos"))]
+pub(super) const TERMINAL_SPLIT_FOCUS_NEXT_SHORTCUT: &str = "alt-]";
+#[cfg(target_os = "macos")]
+pub(super) const TERMINAL_SPLIT_FOCUS_PREVIOUS_SHORTCUT: &str = "cmd-[";
+#[cfg(not(target_os = "macos"))]
+pub(super) const TERMINAL_SPLIT_FOCUS_PREVIOUS_SHORTCUT: &str = "alt-[";
+pub(super) const TERMINAL_SPLIT_RESIZE_INCREASE_SHORTCUT: &str = "ctrl-alt-right";
+pub(super) const TERMINAL_SPLIT_RESIZE_DECREASE_SHORTCUT: &str = "ctrl-alt-left";
+pub(super) const TERMINAL_SPLIT_RESET_RATIO_SHORTCUT: &str = "ctrl-alt-0";
+pub(super) const TERMINAL_SPLIT_CLOSE_PANE_SHORTCUT: &str = "ctrl-alt-w";
 // Escape is terminal input (for example, Vim uses it to leave insert mode).
 // ClearSelection remains available from the context menu and can still be
 // assigned by users, but must not consume Escape by default.
 pub(super) const TERMINAL_CLEAR_SELECTION_DEFAULTS: &[&str] = &[];
 pub(super) fn terminal_shortcut_label(shortcut: &str) -> SharedString {
-    Kbd::format(&Keystroke::parse(shortcut).expect("终端快捷键定义非法")).into()
+    Kbd::format(
+        &Keystroke::parse_with_os(shortcut, one_core::keybindings::current_os())
+            .expect("终端快捷键定义非法"),
+    )
+    .into()
+}
+
+/// 搜索入口展示当前生效的快捷键；用户禁用快捷键时不再展示无效提示。
+pub(crate) fn terminal_search_shortcut_label(cx: &App) -> SharedString {
+    shortcuts_for(
+        cx,
+        action_id::TERMINAL_SEARCH_FORWARD,
+        &[TERMINAL_SEARCH_FORWARD_SHORTCUT],
+    )
+    .first()
+    .map(|shortcut| terminal_shortcut_label(shortcut))
+    .unwrap_or_default()
 }
 
 /// 对路径进行简单 shell 转义（用单引号包裹，处理内部单引号）
@@ -59,25 +100,70 @@ pub fn refresh_keybindings(cx: &mut App) {
 pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
     let mut keybindings = Vec::new();
     keybindings.extend(crate::sidebar::file_manager_panel::init_keybindings());
+    keybindings.push(terminal_search_close_keybinding());
     keybindings.extend(
         shortcuts_for(cx, action_id::TERMINAL_SEND_TAB, &["tab"])
             .into_iter()
-            .map(|key| KeyBinding::new(&key, SendTab, Some(TERMINAL_CONTEXT))),
+            .map(|key| {
+                one_core::keybindings::load_dynamic_keybinding(
+                    &key,
+                    SendTab,
+                    Some(TERMINAL_CONTEXT),
+                    cx,
+                )
+            }),
     );
     keybindings.extend(
         shortcuts_for(cx, action_id::TERMINAL_SEND_SHIFT_TAB, &["shift-tab"])
             .into_iter()
-            .map(|key| KeyBinding::new(&key, SendShiftTab, Some(TERMINAL_CONTEXT))),
+            .map(|key| {
+                one_core::keybindings::load_dynamic_keybinding(
+                    &key,
+                    SendShiftTab,
+                    Some(TERMINAL_CONTEXT),
+                    cx,
+                )
+            }),
     );
+    // tmux 默认 prefix 是 Ctrl+B。终端内必须让这个 C0 字节透传到 PTY，
+    // 不能被子栏切换等 app 级快捷键吞掉；否则用户无法使用 tmux 默认分屏/换窗键。
+    keybindings.extend(
+        shortcuts_for(cx, action_id::TERMINAL_SEND_CTRL_B, &["ctrl-b"])
+            .into_iter()
+            .map(|key| {
+                one_core::keybindings::load_dynamic_keybinding(
+                    &key,
+                    SendCtrlB,
+                    Some(TERMINAL_CONTEXT),
+                    cx,
+                )
+            }),
+    );
+    #[cfg(not(target_os = "macos"))]
+    keybindings.push(terminal_ctrl_c_root_guard_keybinding(cx));
     keybindings.extend(
         shortcuts_for(cx, action_id::TERMINAL_COPY, &[TERMINAL_COPY_SHORTCUT])
             .into_iter()
-            .map(|key| KeyBinding::new(&key, Copy, Some(TERMINAL_CONTEXT))),
+            .map(|key| {
+                one_core::keybindings::load_dynamic_keybinding(
+                    &key,
+                    Copy,
+                    Some(TERMINAL_CONTEXT),
+                    cx,
+                )
+            }),
     );
     keybindings.extend(
         shortcuts_for(cx, action_id::TERMINAL_PASTE, &terminal_paste_defaults())
             .into_iter()
-            .map(|key| KeyBinding::new(&key, Paste, Some(TERMINAL_CONTEXT))),
+            .map(|key| {
+                one_core::keybindings::load_dynamic_keybinding(
+                    &key,
+                    Paste,
+                    Some(TERMINAL_CONTEXT),
+                    cx,
+                )
+            }),
     );
     keybindings.extend(
         shortcuts_for(
@@ -86,7 +172,14 @@ pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             &[TERMINAL_SELECT_ALL_SHORTCUT],
         )
         .into_iter()
-        .map(|key| KeyBinding::new(&key, SelectAll, Some(TERMINAL_CONTEXT))),
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SelectAll,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
     );
     keybindings.extend(
         shortcuts_for(
@@ -95,7 +188,14 @@ pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             &[TERMINAL_CLEAR_SCREEN_SHORTCUT],
         )
         .into_iter()
-        .map(|key| KeyBinding::new(&key, ClearScreen, Some(TERMINAL_CONTEXT))),
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                ClearScreen,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
     );
     keybindings.extend(
         shortcuts_for(
@@ -104,7 +204,14 @@ pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             TERMINAL_CLEAR_SELECTION_DEFAULTS,
         )
         .into_iter()
-        .map(|key| KeyBinding::new(&key, ClearSelection, Some(TERMINAL_CONTEXT))),
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                ClearSelection,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
     );
     keybindings.extend(
         shortcuts_for(
@@ -113,7 +220,19 @@ pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             &[TERMINAL_SEARCH_FORWARD_SHORTCUT],
         )
         .into_iter()
-        .map(|key| KeyBinding::new(&key, SearchForward, Some(TERMINAL_CONTEXT))),
+        .flat_map(|key| {
+            [TERMINAL_CONTEXT, TERMINAL_SEARCH_CONTEXT]
+                .into_iter()
+                .map(|context| {
+                    one_core::keybindings::load_dynamic_keybinding(
+                        &key,
+                        SearchForward,
+                        Some(context),
+                        cx,
+                    )
+                })
+                .collect::<Vec<_>>()
+        }),
     );
     keybindings.extend(
         shortcuts_for(
@@ -122,7 +241,19 @@ pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             &[TERMINAL_SEARCH_BACKWARD_SHORTCUT],
         )
         .into_iter()
-        .map(|key| KeyBinding::new(&key, SearchBackward, Some(TERMINAL_CONTEXT))),
+        .flat_map(|key| {
+            [TERMINAL_CONTEXT, TERMINAL_SEARCH_CONTEXT]
+                .into_iter()
+                .map(|context| {
+                    one_core::keybindings::load_dynamic_keybinding(
+                        &key,
+                        SearchBackward,
+                        Some(context),
+                        cx,
+                    )
+                })
+                .collect::<Vec<_>>()
+        }),
     );
     keybindings.extend(
         shortcuts_for(
@@ -131,7 +262,14 @@ pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             &[TERMINAL_TOGGLE_VI_MODE_SHORTCUT],
         )
         .into_iter()
-        .map(|key| KeyBinding::new(&key, ToggleViMode, Some(TERMINAL_CONTEXT))),
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                ToggleViMode,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
     );
     keybindings.extend(
         shortcuts_for(
@@ -140,7 +278,14 @@ pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             &terminal_increase_font_defaults(),
         )
         .into_iter()
-        .map(|key| KeyBinding::new(&key, IncreaseFont, Some(TERMINAL_CONTEXT))),
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                IncreaseFont,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
     );
     keybindings.extend(
         shortcuts_for(
@@ -149,7 +294,14 @@ pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             &[terminal_platform_shortcut("cmd--", "ctrl--")],
         )
         .into_iter()
-        .map(|key| KeyBinding::new(&key, DecreaseFont, Some(TERMINAL_CONTEXT))),
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                DecreaseFont,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
     );
     keybindings.extend(
         shortcuts_for(
@@ -158,7 +310,14 @@ pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             &[terminal_platform_shortcut("cmd-0", "ctrl-0")],
         )
         .into_iter()
-        .map(|key| KeyBinding::new(&key, ResetFont, Some(TERMINAL_CONTEXT))),
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                ResetFont,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
     );
     keybindings.extend(
         shortcuts_for(
@@ -167,7 +326,14 @@ pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             &[TERMINAL_SCROLL_LINE_UP_SHORTCUT],
         )
         .into_iter()
-        .map(|key| KeyBinding::new(&key, ScrollLineUp, Some(TERMINAL_CONTEXT))),
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                ScrollLineUp,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
     );
     keybindings.extend(
         shortcuts_for(
@@ -176,7 +342,14 @@ pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             &[TERMINAL_SCROLL_LINE_DOWN_SHORTCUT],
         )
         .into_iter()
-        .map(|key| KeyBinding::new(&key, ScrollLineDown, Some(TERMINAL_CONTEXT))),
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                ScrollLineDown,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
     );
     keybindings.extend(
         shortcuts_for(
@@ -185,7 +358,14 @@ pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             &[TERMINAL_SCROLL_PAGE_UP_SHORTCUT],
         )
         .into_iter()
-        .map(|key| KeyBinding::new(&key, ScrollPageUp, Some(TERMINAL_CONTEXT))),
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                ScrollPageUp,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
     );
     keybindings.extend(
         shortcuts_for(
@@ -194,7 +374,142 @@ pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             &[TERMINAL_SCROLL_PAGE_DOWN_SHORTCUT],
         )
         .into_iter()
-        .map(|key| KeyBinding::new(&key, ScrollPageDown, Some(TERMINAL_CONTEXT))),
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                ScrollPageDown,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
+    );
+    keybindings.extend(
+        shortcuts_for(
+            cx,
+            action_id::TERMINAL_SPLIT_RIGHT,
+            &[TERMINAL_SPLIT_RIGHT_SHORTCUT],
+        )
+        .into_iter()
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SplitRight,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
+    );
+    keybindings.extend(
+        shortcuts_for(
+            cx,
+            action_id::TERMINAL_SPLIT_DOWN,
+            &[TERMINAL_SPLIT_DOWN_SHORTCUT],
+        )
+        .into_iter()
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SplitDown,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
+    );
+    keybindings.extend(
+        shortcuts_for(
+            cx,
+            action_id::TERMINAL_SPLIT_FOCUS_NEXT,
+            &[TERMINAL_SPLIT_FOCUS_NEXT_SHORTCUT],
+        )
+        .into_iter()
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SplitFocusNext,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
+    );
+    keybindings.extend(
+        shortcuts_for(
+            cx,
+            action_id::TERMINAL_SPLIT_FOCUS_PREVIOUS,
+            &[TERMINAL_SPLIT_FOCUS_PREVIOUS_SHORTCUT],
+        )
+        .into_iter()
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SplitFocusPrevious,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
+    );
+    keybindings.extend(
+        shortcuts_for(
+            cx,
+            action_id::TERMINAL_SPLIT_RESIZE_INCREASE,
+            &[TERMINAL_SPLIT_RESIZE_INCREASE_SHORTCUT],
+        )
+        .into_iter()
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SplitResizeIncrease,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
+    );
+    keybindings.extend(
+        shortcuts_for(
+            cx,
+            action_id::TERMINAL_SPLIT_RESIZE_DECREASE,
+            &[TERMINAL_SPLIT_RESIZE_DECREASE_SHORTCUT],
+        )
+        .into_iter()
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SplitResizeDecrease,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
+    );
+    keybindings.extend(
+        shortcuts_for(
+            cx,
+            action_id::TERMINAL_SPLIT_RESET_RATIO,
+            &[TERMINAL_SPLIT_RESET_RATIO_SHORTCUT],
+        )
+        .into_iter()
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SplitResetRatio,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
+    );
+    keybindings.extend(
+        shortcuts_for(
+            cx,
+            action_id::TERMINAL_SPLIT_CLOSE_PANE,
+            &[TERMINAL_SPLIT_CLOSE_PANE_SHORTCUT],
+        )
+        .into_iter()
+        .map(|key| {
+            one_core::keybindings::load_dynamic_keybinding(
+                &key,
+                SplitClosePane,
+                Some(TERMINAL_CONTEXT),
+                cx,
+            )
+        }),
     );
     keybindings
 }
@@ -202,6 +517,7 @@ pub(super) fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
 pub(super) fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
     let mut keybindings = Vec::new();
     keybindings.extend(crate::sidebar::file_manager_panel::init_keybindings());
+    keybindings.push(terminal_search_close_keybinding());
     keybindings.extend(rebind_keybindings(
         cx,
         action_id::TERMINAL_SEND_TAB,
@@ -215,6 +531,15 @@ pub(super) fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
         &["shift-tab"],
         Some(TERMINAL_CONTEXT),
         SendShiftTab,
+    ));
+    #[cfg(not(target_os = "macos"))]
+    keybindings.push(terminal_ctrl_c_root_guard_keybinding(cx));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SEND_CTRL_B,
+        &["ctrl-b"],
+        Some(TERMINAL_CONTEXT),
+        SendCtrlB,
     ));
     keybindings.extend(rebind_keybindings(
         cx,
@@ -251,20 +576,22 @@ pub(super) fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
         Some(TERMINAL_CONTEXT),
         ClearSelection,
     ));
-    keybindings.extend(rebind_keybindings(
-        cx,
-        action_id::TERMINAL_SEARCH_FORWARD,
-        &[TERMINAL_SEARCH_FORWARD_SHORTCUT],
-        Some(TERMINAL_CONTEXT),
-        SearchForward,
-    ));
-    keybindings.extend(rebind_keybindings(
-        cx,
-        action_id::TERMINAL_SEARCH_BACKWARD,
-        &[TERMINAL_SEARCH_BACKWARD_SHORTCUT],
-        Some(TERMINAL_CONTEXT),
-        SearchBackward,
-    ));
+    for context in [TERMINAL_CONTEXT, TERMINAL_SEARCH_CONTEXT] {
+        keybindings.extend(rebind_keybindings(
+            cx,
+            action_id::TERMINAL_SEARCH_FORWARD,
+            &[TERMINAL_SEARCH_FORWARD_SHORTCUT],
+            Some(context),
+            SearchForward,
+        ));
+        keybindings.extend(rebind_keybindings(
+            cx,
+            action_id::TERMINAL_SEARCH_BACKWARD,
+            &[TERMINAL_SEARCH_BACKWARD_SHORTCUT],
+            Some(context),
+            SearchBackward,
+        ));
+    }
     keybindings.extend(rebind_keybindings(
         cx,
         action_id::TERMINAL_TOGGLE_VI_MODE,
@@ -321,7 +648,81 @@ pub(super) fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
         Some(TERMINAL_CONTEXT),
         ScrollPageDown,
     ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SPLIT_RIGHT,
+        &[TERMINAL_SPLIT_RIGHT_SHORTCUT],
+        Some(TERMINAL_CONTEXT),
+        SplitRight,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SPLIT_DOWN,
+        &[TERMINAL_SPLIT_DOWN_SHORTCUT],
+        Some(TERMINAL_CONTEXT),
+        SplitDown,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SPLIT_FOCUS_NEXT,
+        &[TERMINAL_SPLIT_FOCUS_NEXT_SHORTCUT],
+        Some(TERMINAL_CONTEXT),
+        SplitFocusNext,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SPLIT_FOCUS_PREVIOUS,
+        &[TERMINAL_SPLIT_FOCUS_PREVIOUS_SHORTCUT],
+        Some(TERMINAL_CONTEXT),
+        SplitFocusPrevious,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SPLIT_RESIZE_INCREASE,
+        &[TERMINAL_SPLIT_RESIZE_INCREASE_SHORTCUT],
+        Some(TERMINAL_CONTEXT),
+        SplitResizeIncrease,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SPLIT_RESIZE_DECREASE,
+        &[TERMINAL_SPLIT_RESIZE_DECREASE_SHORTCUT],
+        Some(TERMINAL_CONTEXT),
+        SplitResizeDecrease,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SPLIT_RESET_RATIO,
+        &[TERMINAL_SPLIT_RESET_RATIO_SHORTCUT],
+        Some(TERMINAL_CONTEXT),
+        SplitResetRatio,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::TERMINAL_SPLIT_CLOSE_PANE,
+        &[TERMINAL_SPLIT_CLOSE_PANE_SHORTCUT],
+        Some(TERMINAL_CONTEXT),
+        SplitClosePane,
+    ));
     keybindings
+}
+
+fn terminal_search_close_keybinding() -> KeyBinding {
+    KeyBinding::new("escape", CloseTerminalSearch, Some(TERMINAL_SEARCH_CONTEXT))
+}
+
+/// 非 macOS 上 `gpui_component::Root` 把 `ctrl-c` 绑定为 `input::Copy`；若窗口其它 UI
+/// 区域留有未清空的 `TextSelection`，Root 会直接吞掉 `ctrl-c`，终端收不到 `\x03`。
+/// 这里在 `TerminalView` 上下文里显式用 `NoAction` 屏蔽 Root 的 `ctrl-c`（排在
+/// `TERMINAL_COPY` 绑定之前，这样用户若显式将 `terminal.copy` 设为 `ctrl-c` 仍可生效）。
+#[cfg(not(target_os = "macos"))]
+fn terminal_ctrl_c_root_guard_keybinding(cx: &App) -> KeyBinding {
+    one_core::keybindings::load_dynamic_keybinding(
+        "ctrl-c",
+        gpui::NoAction,
+        Some(TERMINAL_CONTEXT),
+        cx,
+    )
 }
 
 pub(super) fn terminal_paste_defaults() -> Vec<&'static str> {
@@ -352,6 +753,7 @@ pub(super) fn is_terminal_action_shortcut(keystroke: &Keystroke, cx: &App) -> bo
     [
         (action_id::TERMINAL_SEND_TAB, vec!["tab"]),
         (action_id::TERMINAL_SEND_SHIFT_TAB, vec!["shift-tab"]),
+        (action_id::TERMINAL_SEND_CTRL_B, vec!["ctrl-b"]),
         (action_id::TERMINAL_COPY, vec![TERMINAL_COPY_SHORTCUT]),
         (action_id::TERMINAL_PASTE, terminal_paste_defaults()),
         (
@@ -405,6 +807,38 @@ pub(super) fn is_terminal_action_shortcut(keystroke: &Keystroke, cx: &App) -> bo
         (
             action_id::TERMINAL_SCROLL_PAGE_DOWN,
             vec![TERMINAL_SCROLL_PAGE_DOWN_SHORTCUT],
+        ),
+        (
+            action_id::TERMINAL_SPLIT_RIGHT,
+            vec![TERMINAL_SPLIT_RIGHT_SHORTCUT],
+        ),
+        (
+            action_id::TERMINAL_SPLIT_DOWN,
+            vec![TERMINAL_SPLIT_DOWN_SHORTCUT],
+        ),
+        (
+            action_id::TERMINAL_SPLIT_FOCUS_NEXT,
+            vec![TERMINAL_SPLIT_FOCUS_NEXT_SHORTCUT],
+        ),
+        (
+            action_id::TERMINAL_SPLIT_FOCUS_PREVIOUS,
+            vec![TERMINAL_SPLIT_FOCUS_PREVIOUS_SHORTCUT],
+        ),
+        (
+            action_id::TERMINAL_SPLIT_RESIZE_INCREASE,
+            vec![TERMINAL_SPLIT_RESIZE_INCREASE_SHORTCUT],
+        ),
+        (
+            action_id::TERMINAL_SPLIT_RESIZE_DECREASE,
+            vec![TERMINAL_SPLIT_RESIZE_DECREASE_SHORTCUT],
+        ),
+        (
+            action_id::TERMINAL_SPLIT_RESET_RATIO,
+            vec![TERMINAL_SPLIT_RESET_RATIO_SHORTCUT],
+        ),
+        (
+            action_id::TERMINAL_SPLIT_CLOSE_PANE,
+            vec![TERMINAL_SPLIT_CLOSE_PANE_SHORTCUT],
         ),
     ]
     .into_iter()

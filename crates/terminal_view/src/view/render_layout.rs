@@ -1,4 +1,5 @@
 use super::*;
+use one_core::dock::ToolDockLayout;
 
 struct ToolDockRenderState {
     sidebar_size: Pixels,
@@ -7,6 +8,8 @@ struct ToolDockRenderState {
     left_panel: Option<AnyElement>,
     right_panel: Option<AnyElement>,
     bottom_panel: Option<AnyElement>,
+    /// 原地放大的扩展面板：铺满内容区，替代终端视口与左右面板。
+    maximized: Option<AnyElement>,
 }
 
 struct CenterRegionState {
@@ -88,16 +91,27 @@ impl TerminalView {
     ) -> AnyElement {
         let state = self.tool_dock_render_state(cx);
         let view = cx.entity().clone();
+        let bounds_view = view.clone();
         let bg_color = self.current_theme.background;
         let center = CenterRegionState {
             font_family,
             bottom_panel: state.bottom_panel,
             sidebar_size: state.sidebar_size,
         };
+        // 放大时右侧只留工具条：面板内容已经铺到内容区，不再重复画一份。
+        let maximized_active = state.maximized.is_some();
         let right = RightRegionState {
-            panel: state.right_panel,
+            panel: if maximized_active {
+                None
+            } else {
+                state.right_panel
+            },
             sidebar_size: state.sidebar_size,
-            width: state.right_width,
+            width: if maximized_active {
+                TOOLBAR_WIDTH
+            } else {
+                state.right_width
+            },
         };
 
         h_flex()
@@ -106,16 +120,29 @@ impl TerminalView {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            // 拖动换算要用 dock 根元素的真实 bounds;事件监听元素自身是 0×0,
+            // 而 window.bounds() 在嵌入面板里也不等于 dock 的位置。
+            .on_prepaint(move |bounds, _, cx| {
+                bounds_view.update(cx, |view, _| {
+                    view.view_bounds = bounds;
+                });
+            })
+            // 终端整块背景的唯一绘制点：窗口透明度只在这里按 alpha 合成一次。
+            // surface 与 TerminalElement 不再重复铺同色底，否则多层叠加会让
+            // 半透明背景接近不透明。
             .bg(bg_color)
             .key_context(TERMINAL_CONTEXT)
             .on_action(cx.listener(Self::start_recording_action))
             .on_action(cx.listener(Self::pause_recording_action))
             .on_action(cx.listener(Self::resume_recording_action))
             .on_action(cx.listener(Self::stop_recording_action))
-            .when_some(state.left_panel, |this, panel| {
-                this.child(self.render_left_region(panel, state.sidebar_size, cx))
+            .when(state.maximized.is_none(), |this| {
+                this.when_some(state.left_panel, |this, panel| {
+                    this.child(self.render_left_region(panel, state.sidebar_size, cx))
+                })
+                .child(self.render_center_region(center, cx))
             })
-            .child(self.render_center_region(center, cx))
+            .when_some(state.maximized, |this, maximized| this.child(maximized))
             .when(state.render_internal_dock, |this| {
                 this.child(self.render_right_region(right, cx))
             })
@@ -132,9 +159,26 @@ impl TerminalView {
         } else {
             TerminalToolDockLayout::default()
         };
+        // 扩展面板与内建面板共用三边槽位：内建面板优先，扩展面板只补
+        // 内建面板未占用的边。这里取“合并后每边最终显示的面板”。
+        let extension_layout = if render_internal_dock {
+            self.extension_tool_layout(cx)
+        } else {
+            ToolDockLayout::<SharedString>::default()
+        };
         let sidebar_size = self.sidebar_panel_size;
-        let right_width = if render_internal_dock {
-            right_tool_region_width(&layout, sidebar_size)
+        // 放大是侧栏级状态：面板还开着才生效（关闭/切换面板时自动失效）。
+        let maximized_id = self
+            .sidebar
+            .read(cx)
+            .maximized_extension_panel()
+            .cloned()
+            .filter(|id| self.sidebar.read(cx).is_extension_panel_open(id));
+        let has_right = layout.has_right() || extension_layout.has_right();
+        // 宽度按“合并后的右栏”算：内建面板优先，但只被扩展面板占用的边
+        // 也要留出面板宽度，否则面板会被压进 44px 的工具条里（内容全部裁掉）。
+        let right_width = if render_internal_dock && has_right {
+            sidebar_size + TOOLBAR_WIDTH
         } else {
             px(0.0)
         };
@@ -144,13 +188,39 @@ impl TerminalView {
             render_internal_dock,
             left_panel: layout
                 .left
-                .map(|panel| self.render_internal_tool_panel(panel, SidebarPlacement::Left, cx)),
+                .map(|panel| self.render_internal_tool_panel(panel, SidebarPlacement::Left, cx))
+                .or_else(|| {
+                    extension_layout
+                        .left
+                        .map(|id| self.render_extension_tool_panel(id, SidebarPlacement::Left, cx))
+                }),
             right_panel: layout
                 .right
-                .map(|panel| self.render_internal_tool_panel(panel, SidebarPlacement::Right, cx)),
+                .map(|panel| self.render_internal_tool_panel(panel, SidebarPlacement::Right, cx))
+                .or_else(|| {
+                    extension_layout
+                        .right
+                        .map(|id| self.render_extension_tool_panel(id, SidebarPlacement::Right, cx))
+                }),
             bottom_panel: layout
                 .bottom
-                .map(|panel| self.render_internal_tool_panel(panel, SidebarPlacement::Bottom, cx)),
+                .map(|panel| self.render_internal_tool_panel(panel, SidebarPlacement::Bottom, cx))
+                .or_else(|| {
+                    extension_layout.bottom.map(|id| {
+                        self.render_extension_tool_panel(id, SidebarPlacement::Bottom, cx)
+                    })
+                }),
+            maximized: maximized_id.map(|id| {
+                div()
+                    .debug_selector(|| "terminal-tool-dock-maximized".to_string())
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(self.render_extension_tool_panel(id, SidebarPlacement::Right, cx))
+                    .into_any_element()
+            }),
         }
     }
 
@@ -185,7 +255,20 @@ impl TerminalView {
             .as_ref()
             .filter(|editor| editor.read(cx).has_open_tabs())
             .cloned();
+        let remote_editor = self
+            .remote_editor
+            .as_ref()
+            .filter(|editor| editor.read(cx).has_open_tabs())
+            .cloned();
         let primary_content = if let Some(editor) = workspace_editor {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .child(editor)
+                .into_any_element()
+        } else if let Some(editor) = remote_editor {
             v_flex()
                 .flex_1()
                 .min_h_0()

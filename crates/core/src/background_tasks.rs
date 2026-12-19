@@ -39,8 +39,8 @@ impl std::fmt::Display for BackgroundTaskId {
     }
 }
 
-/// 任务生命周期状态。`Cancelling` 只表示取消请求已发出，
-/// 任务必须等执行方确认后进入 `Cancelled` 终态。
+/// 任务生命周期状态。`Cancelling` 只表示取消请求已发出：执行方确认停止后
+/// 进入 `Cancelled`；若取消请求之后才拿到真实终态（成功或失败），以该终态为准。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackgroundTaskStatus {
     Queued,
@@ -145,6 +145,8 @@ pub struct BackgroundTaskSpec {
     pub detail: Option<SharedString>,
     pub key: Option<SharedString>,
     pub open_folder: Option<PathBuf>,
+    /// 成功后在文件管理器中定位并选中的文件。单文件下载使用；目录任务保持 `None`。
+    pub reveal_path: Option<PathBuf>,
     pub cancellable: bool,
     pub progress_unit: BackgroundTaskProgressUnit,
 }
@@ -158,6 +160,7 @@ impl BackgroundTaskSpec {
             detail: None,
             key: None,
             open_folder: None,
+            reveal_path: None,
             cancellable: true,
             progress_unit: BackgroundTaskProgressUnit::Steps,
         }
@@ -180,6 +183,12 @@ impl BackgroundTaskSpec {
 
     pub fn open_folder(mut self, path: impl Into<PathBuf>) -> Self {
         self.open_folder = Some(path.into());
+        self
+    }
+
+    /// 成功后打开所在目录并默认选中该文件；仅单文件任务使用。
+    pub fn reveal_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.reveal_path = Some(path.into());
         self
     }
 
@@ -212,6 +221,8 @@ pub struct BackgroundTask {
     pub title: SharedString,
     pub detail: Option<SharedString>,
     pub open_folder: Option<PathBuf>,
+    /// 成功后在文件管理器中定位并选中的文件。单文件下载使用；目录任务保持 `None`。
+    pub reveal_path: Option<PathBuf>,
     pub cancellable: bool,
     pub progress_unit: BackgroundTaskProgressUnit,
     pub status: BackgroundTaskStatus,
@@ -412,6 +423,7 @@ impl BackgroundTaskManager {
             title: spec.title,
             detail: spec.detail,
             open_folder: spec.open_folder,
+            reveal_path: spec.reveal_path,
             cancellable: spec.cancellable,
             progress_unit: spec.progress_unit,
             status: BackgroundTaskStatus::Queued,
@@ -667,7 +679,15 @@ impl BackgroundTaskManager {
                         BackgroundTaskStatus::Queued,
                         BackgroundTaskOutcome::Failed(_) | BackgroundTaskOutcome::Cancelled(_),
                     ) => true,
-                    (BackgroundTaskStatus::Cancelling, BackgroundTaskOutcome::Cancelled(_)) => true,
+                    // 取消只是请求；任务真正的终态结果（含取消请求之后才落地的
+                    // 成功/失败）才是事实，必须允许它结算 Cancelling，否则界面
+                    // 会永远停在「取消中」，把已经完成的发布误报成取消。
+                    (
+                        BackgroundTaskStatus::Cancelling,
+                        BackgroundTaskOutcome::Succeeded(_)
+                        | BackgroundTaskOutcome::Failed(_)
+                        | BackgroundTaskOutcome::Cancelled(_),
+                    ) => true,
                     _ => false,
                 };
                 if !allowed {
@@ -1331,7 +1351,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn cancellation_wins_over_late_success_or_failure(cx: &mut gpui::TestAppContext) {
+    fn late_terminal_result_settles_cancelling_task(cx: &mut gpui::TestAppContext) {
         let manager = new_manager(cx);
         let id = manager.update(cx, |m, cx| {
             let id = m.register(BackgroundTaskSpec::new("kind", "task"), cx);
@@ -1346,22 +1366,18 @@ mod tests {
         });
         let cancelling_at = task(&manager, id, cx).updated_at;
 
-        manager.update(cx, |m, cx| {
-            m.succeed(id, Some("late success".into()), cx);
-            m.fail(id, "late failure", cx);
-        });
-        let cancelling = task(&manager, id, cx);
-        assert_eq!(BackgroundTaskStatus::Cancelling, cancelling.status);
-        assert_eq!(cancelling_at, cancelling.updated_at);
-        assert_eq!(None, cancelling.result);
-        assert_eq!(None, cancelling.error);
+        // 取消请求之后才落地的成功是既成事实：必须覆盖「取消中」，不能丢弃。
+        manager.update(cx, |m, cx| m.succeed(id, Some("late success".into()), cx));
+        let succeeded = task(&manager, id, cx);
+        assert_eq!(BackgroundTaskStatus::Succeeded, succeeded.status);
+        assert_eq!(Some(SharedString::from("late success")), succeeded.result);
+        assert_ne!(cancelling_at, succeeded.updated_at);
 
-        manager.update(cx, |m, cx| {
-            m.cancel_confirmed(id, Some("cancelled".into()), cx)
-        });
-        let cancelled = task(&manager, id, cx);
-        assert_eq!(BackgroundTaskStatus::Cancelled, cancelled.status);
-        assert_eq!(Some(SharedString::from("cancelled")), cancelled.result);
+        // 已到终态后，迟到的失败不再改写结果。
+        manager.update(cx, |m, cx| m.fail(id, "late failure", cx));
+        let settled = task(&manager, id, cx);
+        assert_eq!(BackgroundTaskStatus::Succeeded, settled.status);
+        assert_eq!(None, settled.error);
     }
 
     #[gpui::test]
@@ -1396,6 +1412,20 @@ mod tests {
         });
 
         assert_eq!(task(&manager, id, cx).open_folder, Some(open_folder));
+    }
+
+    #[gpui::test]
+    fn task_preserves_optional_reveal_path(cx: &mut gpui::TestAppContext) {
+        let manager = new_manager(cx);
+        let local_file = std::path::PathBuf::from("/tmp/report.pdf");
+        let id = manager.update(cx, |m, cx| {
+            m.register(
+                BackgroundTaskSpec::new("download", "report.pdf").reveal_path(local_file.clone()),
+                cx,
+            )
+        });
+
+        assert_eq!(task(&manager, id, cx).reveal_path, Some(local_file));
     }
 
     #[gpui::test]
