@@ -41,6 +41,7 @@ APP_MANIFESTS=(
   "${REPO_ROOT}/apps/navop/Cargo.toml"
   "${REPO_ROOT}/apps/navop-shell/Cargo.toml"
   "${REPO_ROOT}/apps/navop-data/Cargo.toml"
+  "${REPO_ROOT}/apps/navop-server/Cargo.toml"
 )
 LOCKFILE="${LOCKFILE:-${REPO_ROOT}/Cargo.lock}"
 CHANGELOG="${CHANGELOG:-CHANGELOG.md}"
@@ -305,7 +306,7 @@ from pathlib import Path
 
 lock_path = Path(sys.argv[1])
 version = sys.argv[2]
-names = {"navop_app", "navop", "navop-shell", "navop-data"}
+names = {"navop_app", "navop", "navop-shell", "navop-data", "navop-server"}
 lines = lock_path.read_text(encoding="utf-8").splitlines(keepends=True)
 
 in_package = False
@@ -335,13 +336,13 @@ if missing:
 lock_path.write_text("".join(lines), encoding="utf-8")
 PY
 
-for lock_package in navop_app navop navop-shell navop-data; do
+for lock_package in navop_app navop navop-shell navop-data navop-server; do
   lock_version="$(read_lock_version "${lock_package}")"
   if [[ "${lock_version}" != "${VERSION}" ]]; then
     die "${LOCKFILE} 中 ${lock_package} 包版本为 ${lock_version:-<missing>}，未能同步到 ${VERSION}。"
   fi
 done
-echo "Cargo.lock 已同步：navop_app / navop / navop-shell / navop-data -> ${VERSION}"
+echo "Cargo.lock 已同步：navop_app / navop / navop-shell / navop-data / navop-server -> ${VERSION}"
 
 # 7. 写入 CHANGELOG.md 条目并回读校验（release.yml 硬校验的就是这条）。
 python3 script/changelog.py upsert \

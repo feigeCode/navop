@@ -36,6 +36,10 @@ struct RedisToolHandler {
     tool: RedisTool,
 }
 
+pub async fn test_connection(params: RedisParams) -> Result<(), ToolError> {
+    run_command(params, &["PING".into()]).await.map(|_| ())
+}
+
 pub fn redis_tool_registry(repo: Arc<ConnectionRepository>) -> ToolRegistry {
     let handlers = [
         RedisTool::Command,

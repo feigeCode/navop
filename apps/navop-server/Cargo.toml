@@ -1,0 +1,39 @@
+[package]
+name = "navop-server"
+version = "0.28.1"
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+db = { path = "../../crates/db", default-features = false }
+extension-host.workspace = true
+flate2 = "1"
+hex.workspace = true
+navop_runtime = { workspace = true, features = ["database", "redis", "sftp", "mongo"] }
+one-core = { path = "../../crates/core", default-features = false }
+public_mcp = { workspace = true, default-features = false }
+rmcp = { version = "1.7.0", features = ["server", "transport-async-rw", "transport-streamable-http-server"] }
+runtime_mongo.workspace = true
+runtime_ssh.workspace = true
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
+tower = { version = "0.5", features = ["util"] }
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar = { version = "0.4.46", default-features = false }
+tempfile = "3"
+tokio = { workspace = true, features = ["io-std", "signal"] }
+tokio-util.workspace = true
+toml.workspace = true
+tool_runtime.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

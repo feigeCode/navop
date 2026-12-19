@@ -190,9 +190,9 @@ impl MongoOperation {
 
     fn description(self) -> &'static str {
         match self {
-            Self::ListConnections => "List active MongoDB connections in the running Navop app.",
+            Self::ListConnections => "List MongoDB connections available to this Navop host.",
             _ => {
-                "Execute this MongoDB operation through an active connection owned by the running Navop app. JSON document values use MongoDB Extended JSON and are converted to BSON in the Rust host."
+                "Execute this MongoDB operation through a connection owned by this Navop host. JSON document values use MongoDB Extended JSON and are converted to BSON in the Rust host."
             }
         }
     }
@@ -219,10 +219,7 @@ impl MongoOperation {
         if self == Self::ListConnections {
             return object_schema([], []);
         }
-        let mut properties = vec![(
-            "connection_id",
-            string_schema("Active MongoDB connection id"),
-        )];
+        let mut properties = vec![("connection_id", string_schema("MongoDB connection id"))];
         let mut required = vec!["connection_id"];
         if self.needs_database() {
             properties.push(("database", string_schema("MongoDB database name")));

@@ -2,6 +2,7 @@ use super::connection::SqliteConnection;
 use super::migration::run_migrations;
 use anyhow::Result;
 use dashmap::DashMap;
+#[cfg(feature = "desktop")]
 use gpui::{App, Global};
 use std::any::{Any, TypeId};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ pub struct GlobalStorageState {
     pub storage: StorageManager,
 }
 
+#[cfg(feature = "desktop")]
 impl Global for GlobalStorageState {}
 
 impl Clone for GlobalStorageState {
@@ -99,7 +101,10 @@ pub fn get_download_dir() -> Option<PathBuf> {
 pub fn get_queries_dir() -> Result<PathBuf> {
     let config_dir = get_config_dir()?;
     // 设置里给了 SQL 查询目录就整体切过去（issue #112 第 3 点），否则用配置目录下的 queries。
+    #[cfg(feature = "desktop")]
     let configured = crate::settings::AppSettings::peek_sql_queries_dir();
+    #[cfg(not(feature = "desktop"))]
+    let configured = String::new();
     let queries_dir = resolve_queries_dir(&config_dir, &configured);
     if !queries_dir.exists() {
         std::fs::create_dir_all(&queries_dir)?;
@@ -123,6 +128,7 @@ pub fn now() -> i64 {
         .as_secs() as i64
 }
 
+#[cfg(feature = "desktop")]
 pub fn init(cx: &mut App) -> Result<()> {
     let storage = StorageManager::new()?;
     cx.set_global(GlobalStorageState { storage });

@@ -4,13 +4,13 @@ version = "0.15.2"
 edition = "2024"
 
 [dependencies]
-one-assets = { workspace = true }
+one-assets = { workspace = true, optional = true }
 anyhow.workspace = true
 otp = { workspace = true }
 argon2.workspace = true
-agent-client-protocol.workspace = true
-agent_runtime.workspace = true
-async-trait.workspace = true
+agent-client-protocol = { workspace = true, optional = true }
+agent_runtime = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
 connection_tunnel.workspace = true
 futures.workspace = true
 serde.workspace = true
@@ -24,15 +24,15 @@ tokio-util.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 dirs.workspace = true
-notify.workspace = true
-gpui.workspace = true
-gpui-component.workspace = true
-one-ui.workspace = true
+notify = { workspace = true, optional = true }
+gpui = { workspace = true, optional = true }
+gpui-component = { workspace = true, optional = true }
+one-ui = { workspace = true, optional = true }
 chrono.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 dashmap.workspace = true
-llm-connector.workspace = true
+llm-connector = { workspace = true, optional = true }
 futures-util = "0.3"
 aes-gcm.workspace = true
 rand.workspace = true
@@ -49,10 +49,14 @@ ssh-key = { version = "0.7.0-rc.11", features = [
 ] }
 parking_lot.workspace = true
 tool_runtime.workspace = true
-util.workspace = true
-process-util.workspace = true
+util = { workspace = true, optional = true }
+process-util = { workspace = true, optional = true }
 rust-i18n.workspace = true
 sys-locale.workspace = true
+
+[[test]]
+name = "tab_navigation"
+required-features = ["desktop"]
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
@@ -62,9 +66,9 @@ tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { workspace = true, features = ["apple-native"] }
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSResponder", "NSView", "NSWindow"] }
-raw-window-handle = { workspace = true, features = ["std"] }
+objc2 = { version = "0.6", optional = true }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSResponder", "NSView", "NSWindow"], optional = true }
+raw-window-handle = { workspace = true, features = ["std"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { workspace = true, features = ["windows-native"] }
@@ -95,5 +99,11 @@ dotenvy = "0.15"
 # `cargo build --release -p navop_app --target x86_64-apple-darwin --features macos-touchbar-window-hide`。
 # 未开启时所有隐藏路径都退回「关闭即销毁」，开关收敛在
 # `crate::window_close::HIDE_WINDOWS_ON_CLOSE` 一个常量上。
-default = []
+default = ["desktop"]
+desktop = [
+    "dep:gpui", "dep:gpui-component", "dep:one-ui", "dep:one-assets",
+    "dep:util", "dep:process-util", "dep:agent-client-protocol", "dep:agent_runtime",
+    "dep:async-trait", "dep:notify", "dep:llm-connector", "dep:objc2",
+    "dep:objc2-app-kit", "dep:raw-window-handle",
+]
 macos-touchbar-window-hide = []

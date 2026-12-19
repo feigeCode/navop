@@ -1,13 +1,19 @@
 use super::*;
+#[cfg(feature = "desktop")]
 use crate::ipc::{
     DRIVER_ICON_ASSET_PREFIX, DriverAssetSource, DriverResourceLoader, LOCAL_ICON_ASSET_PREFIX,
     is_icon_asset_path, local_icon_asset_path, local_icon_file_path,
 };
+#[cfg(feature = "desktop")]
 use gpui::AssetSource;
-use one_core::storage::{DatabaseType, DbConnectionConfig};
+use one_core::storage::DatabaseType;
+#[cfg(feature = "desktop")]
+use one_core::storage::DbConnectionConfig;
+#[cfg(feature = "desktop")]
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+#[cfg(feature = "desktop")]
 use std::sync::Arc;
 
 #[test]
@@ -536,6 +542,7 @@ fn parses_compatible_database_type() {
     );
 }
 
+#[cfg(feature = "desktop")]
 #[test]
 fn registry_resolves_external_driver_display_metadata() {
     let mut manifest: IpcDriverManifest = serde_json::from_str(
@@ -607,6 +614,7 @@ fn registry_resolves_external_driver_display_metadata() {
     assert_eq!(None, display.icon_file_path);
 }
 
+#[cfg(feature = "desktop")]
 #[test]
 fn custom_color_icon_path_is_preferred_over_icon_path() {
     let mut manifest: IpcDriverManifest = serde_json::from_str(
@@ -642,6 +650,7 @@ fn custom_color_icon_path_is_preferred_over_icon_path() {
     );
 }
 
+#[cfg(feature = "desktop")]
 #[test]
 fn driver_asset_source_loads_declared_icon_resources() {
     let temp = tempfile::tempdir().unwrap();
@@ -687,6 +696,7 @@ fn driver_asset_source_loads_declared_icon_resources() {
     assert_eq!(&*color_with_ext, b"color");
 }
 
+#[cfg(feature = "desktop")]
 #[test]
 fn driver_asset_source_reloads_registry_for_new_driver_resources() {
     let temp = tempfile::tempdir().unwrap();
@@ -720,6 +730,7 @@ fn driver_asset_source_reloads_registry_for_new_driver_resources() {
 /// gpui 判定 URI 的真实谓词（`img()` 用它把来源分成 `Resource::Uri` /
 /// `Resource::Embedded`），这里直接复用同一个实现，避免用 `contains("://")`
 /// 之类的近似判断漏掉 Windows 盘符这类"看起来不像 URL 但解析成功"的输入。
+#[cfg(feature = "desktop")]
 fn is_uri(path: &str) -> bool {
     url::Url::parse(path).is_ok()
 }
@@ -729,6 +740,7 @@ fn is_uri(path: &str) -> bool {
 /// `Icon` 的 Color 模式下只有 `IconSource::Path`（即 `img()`）能保留品牌原色，
 /// 而 `img()` 会把合法 URL 判成 `Resource::Uri` 去发 HTTP 请求 —— 提交
 /// `c4eba02f7` 之前这里正是 `driver://{id}/{resource}{ext}`，图标必然加载不到。
+#[cfg(feature = "desktop")]
 #[test]
 fn driver_icon_asset_paths_are_never_uris() {
     let mut manifest: IpcDriverManifest = serde_json::from_str(
@@ -767,6 +779,7 @@ fn driver_icon_asset_paths_are_never_uris() {
 /// 回归保护：本地图标文件（SSH 自定义图标、扩展贡献图标）同样只能经无 scheme
 /// 的资产路径交给 `AssetSource` 读盘。直接丢绝对路径在 Windows 上会被
 /// `url::Url::parse` 判成 scheme = `c`，落进同一个 URI 陷阱。
+#[cfg(feature = "desktop")]
 #[test]
 fn local_icon_asset_paths_are_never_uris_and_round_trip() {
     for file in [
@@ -793,6 +806,7 @@ fn local_icon_asset_paths_are_never_uris_and_round_trip() {
 
 /// `AppAssets` 会把磁盘图标命名空间委派给同一个资产源，因此这里同时覆盖
 /// 驱动包图标与任意本地图标文件：只有返回字节，`img()` 才能保留 SVG 原色。
+#[cfg(feature = "desktop")]
 #[test]
 fn driver_asset_source_serves_local_icon_files_and_driver_icons() {
     let temp = tempfile::tempdir().unwrap();

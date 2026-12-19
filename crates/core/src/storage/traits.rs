@@ -1,5 +1,8 @@
 use anyhow::Result;
-use gpui::SharedString;
+#[cfg(feature = "desktop")]
+pub(crate) use gpui::SharedString;
+#[cfg(not(feature = "desktop"))]
+pub(crate) type SharedString = String;
 
 pub trait Entity: Send + Sync {
     fn id(&self) -> Option<i64>;

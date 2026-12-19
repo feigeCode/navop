@@ -1,6 +1,6 @@
 mod masking;
 
-use one_core::settings::{SqlIndentStyle, SqlKeywordCase};
+use one_core::sql_preferences::{SqlIndentStyle, SqlKeywordCase};
 use sqlformat::{FormatOptions, Indent, QueryParams, format};
 
 use masking::mask_embedded_parameters;
@@ -12,6 +12,7 @@ pub struct SqlFormatOptions {
     pub indent: SqlIndentStyle,
 }
 
+#[cfg(feature = "desktop")]
 impl SqlFormatOptions {
     /// 从用户设置构造格式化选项
     pub fn from_settings(settings: &one_core::settings::SqlFormatSettings) -> Self {

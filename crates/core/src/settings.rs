@@ -116,15 +116,7 @@ pub enum StartupDefaultPage {
 /// 系统凭据库由操作系统按当前用户隔离（macOS 钥匙串 / Windows 凭据管理器）；
 /// 本机文件写在数据目录里，使用程序内置密钥加密，安全强度弱于系统凭据库，
 /// 由用户显式选择。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MasterKeyStorage {
-    /// 系统凭据库（macOS 钥匙串 / Windows 凭据管理器）
-    #[default]
-    SystemCredentialStore,
-    /// 本机文件（数据目录，程序内置密钥加密）
-    LocalFile,
-}
+pub use crate::key_storage::MasterKeyStorage;
 
 /// 应用外壳与连接管理视图是两个独立维度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -194,25 +186,7 @@ pub enum HomeConnectionLayout {
     Navigation,
 }
 
-/// SQL 格式化时的关键字大小写策略；Preserve 保持用户原文不改变大小写
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SqlKeywordCase {
-    #[default]
-    Preserve,
-    Upper,
-    Lower,
-}
-
-/// SQL 格式化的缩进风格
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SqlIndentStyle {
-    #[default]
-    TwoSpaces,
-    FourSpaces,
-    Tabs,
-}
+pub use crate::sql_preferences::{SqlIndentStyle, SqlKeywordCase};
 
 /// 笔记 Markdown 首次打开时的默认视图（#132）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

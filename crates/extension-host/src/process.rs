@@ -255,7 +255,9 @@ async fn spawn_local_socket(config: SpawnConfig, socket_name: String) -> HostRes
     for (k, v) in &config.env {
         command.env(k, v);
     }
-    command.stdin(Stdio::null());
+    // IPC uses its own socket. Driver banners must not corrupt a host's stdio MCP stream.
+    command.stdin(Stdio::null()).stdout(Stdio::null());
+    command.env_remove("NAVOP_MASTER_KEY_FILE");
     if config.capture_stderr {
         command.stderr(Stdio::piped());
     } else {

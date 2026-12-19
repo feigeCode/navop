@@ -141,7 +141,7 @@ impl ServerHandler for PublicMcpServer {
     fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        request_context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResult, McpError>> + MaybeSendFuture + '_ {
         let tool_registry = self.tool_registry.clone();
         let context = PublicMcpToolContext {
@@ -155,7 +155,11 @@ impl ServerHandler for PublicMcpServer {
             .resolve_client_tool_name(request.name.as_ref())
             .unwrap_or_else(|| request.name.to_string());
         let arguments = request.arguments;
-        async move { tool_registry.call_tool(&name, arguments, context).await }
+        async move {
+            tool_registry
+                .call_tool_with_cancellation(&name, arguments, context, request_context.ct)
+                .await
+        }
     }
 }
 

@@ -2,7 +2,9 @@ rust_i18n::i18n!("locales", fallback = "en");
 
 pub mod binary_value;
 pub mod cache;
+#[cfg(feature = "desktop")]
 pub mod cache_manager;
+#[cfg(feature = "desktop")]
 pub mod compare;
 pub mod connection;
 pub mod connection_config_resolver;
@@ -10,6 +12,7 @@ pub mod ddl_invalidator;
 pub mod executor;
 pub mod import_export;
 pub mod ipc;
+#[path = "driver_manager.rs"]
 pub mod manager;
 mod manifest_helpers;
 pub mod metadata_cache;
@@ -18,6 +21,7 @@ pub mod plugin;
 pub mod plugin_manifest;
 pub mod query_result_normalization;
 pub mod result_column_lineage;
+#[cfg(feature = "desktop")]
 mod runtime_contract;
 pub mod rustls_provider;
 pub mod schema_preferences;
@@ -42,6 +46,7 @@ pub mod sqlite;
 
 // Re-exports
 pub use cache::*;
+#[cfg(feature = "desktop")]
 pub use cache_manager::*;
 pub use connection::*;
 pub use connection_config_resolver::*;

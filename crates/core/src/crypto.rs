@@ -770,6 +770,15 @@ pub fn verify_and_set_master_key_for_session(master_key: &str) -> Result<(), Cry
     verify_and_set_master_key_with_persistence(master_key, MasterKeyPersistence::SessionOnly)
 }
 
+/// Unlock an existing profile without changing the verifier or persistent key storage.
+pub fn unlock_for_runtime(master_key: &str) -> Result<(), CryptoError> {
+    let data = load_verification_data().ok_or(CryptoError::LoadVerificationFailed)?;
+    verify_existing_master_key(master_key, Some(&data))?;
+    activate_kdf_from_verification(&data);
+    publish_master_key(master_key);
+    Ok(())
+}
+
 fn verify_and_set_master_key_with_persistence(
     master_key: &str,
     persistence: MasterKeyPersistence,
@@ -821,12 +830,7 @@ pub fn remember_master_key_for_future_startups() -> Result<(), String> {
 
 /// 清除主密钥
 pub fn clear_master_key() {
-    if let Ok(mut guard) = ENCRYPTION_KEY.write() {
-        *guard = None;
-    }
-    if let Ok(mut guard) = RAW_MASTER_KEY.write() {
-        *guard = None;
-    }
+    lock_runtime();
     // 同时清除存储后端中的密钥
     let storage = key_storage::get_key_storage();
     let _ = storage.delete();
@@ -836,6 +840,11 @@ pub fn clear_master_key() {
 /// 测试专用：只清空内存中的主密钥，保留已持久化的副本（用于模拟重启）
 #[cfg(test)]
 pub(crate) fn clear_in_memory_master_key_for_tests() {
+    lock_runtime();
+}
+
+/// Clear session keys without deleting the desktop's persistent credentials.
+pub fn lock_runtime() {
     if let Ok(mut guard) = ENCRYPTION_KEY.write() {
         *guard = None;
     }

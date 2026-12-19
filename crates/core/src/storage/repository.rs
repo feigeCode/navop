@@ -1,19 +1,21 @@
 use anyhow::Result;
-use gpui::{App, SharedString};
+use crate::storage::traits::SharedString;
+#[cfg(feature = "desktop")]
+use gpui::App;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::crypto;
 use crate::storage::connection::SqliteConnection;
 use crate::storage::credential_vault::CredentialRepository;
-use crate::storage::manager::{GlobalStorageState, now};
+use crate::storage::manager::now;
+#[cfg(feature = "desktop")]
+use crate::storage::manager::GlobalStorageState;
 use crate::storage::models::{ExtensionConnectionParams, has_connection_decrypt_failure};
+#[cfg(feature = "desktop")]
 use crate::storage::quick_command::QuickCommandRepository;
 use crate::storage::row_mapping::FromSqliteRow;
-use crate::storage::sftp_favorite_path::SftpFavoritePathRepository;
-use crate::storage::sql_execution_history::SqlExecutionHistoryRepository;
-use crate::storage::team_key_cache::TeamKeyCacheRepository;
-use crate::storage::team_membership_cache::TeamMembershipCacheRepository;
-use crate::storage::terminal_command_history::TerminalCommandHistoryRepository;
+#[cfg(feature = "desktop")]
+use crate::storage::{SftpFavoritePathRepository, SqlExecutionHistoryRepository, TeamKeyCacheRepository, TeamMembershipCacheRepository, TerminalCommandHistoryRepository};
 use crate::storage::traits::Repository;
 use crate::storage::{ConnectionType, PreferredOpenMode, StoredConnection, Workspace};
 
@@ -2113,6 +2115,7 @@ mod tests {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub fn init(cx: &mut App) {
     let storage_state = cx.global::<GlobalStorageState>();
     let storage = storage_state.storage.clone();

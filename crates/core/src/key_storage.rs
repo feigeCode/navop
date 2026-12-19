@@ -28,7 +28,13 @@ use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::settings::MasterKeyStorage;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MasterKeyStorage {
+    #[default]
+    SystemCredentialStore,
+    LocalFile,
+}
 
 #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
 use keyring::Entry;
@@ -761,12 +767,12 @@ mod tests {
     fn storage_for_resolves_the_selected_backend() {
         assert_eq!(
             "本机文件",
-            super::storage_for(crate::settings::MasterKeyStorage::LocalFile).name()
+            super::storage_for(super::MasterKeyStorage::LocalFile).name()
         );
         #[cfg(any(test, target_os = "macos", target_os = "windows"))]
         assert_eq!(
             "系统凭据库",
-            super::storage_for(crate::settings::MasterKeyStorage::SystemCredentialStore).name()
+            super::storage_for(super::MasterKeyStorage::SystemCredentialStore).name()
         );
     }
 
@@ -830,7 +836,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let previous = super::preferred_backend();
         with_test_data_dir(|data_dir| {
-            super::set_preferred_backend(crate::settings::MasterKeyStorage::LocalFile);
+            super::set_preferred_backend(super::MasterKeyStorage::LocalFile);
             crate::crypto::reset_repo_password();
             crate::crypto::set_master_key("local-backend-key").expect("设置主密钥");
             assert!(

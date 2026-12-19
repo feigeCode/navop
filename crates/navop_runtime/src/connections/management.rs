@@ -88,13 +88,13 @@ pub(super) fn delete(
 
 #[cfg(feature = "database")]
 pub(super) async fn test_connection(
-    repo: &ConnectionRepository,
-    workspace_repo: Option<&Arc<WorkspaceRepository>>,
+    (repo, workspace_repo): (&ConnectionRepository, Option<&Arc<WorkspaceRepository>>),
     input: Value,
+    include_remote: bool,
 ) -> Result<ToolResult, ToolError> {
     let reference = input::required_str(&input, "connection")?;
     let connection = find_unique_connection(repo, reference)?;
-    if connection.connection_type != ConnectionType::Database {
+    if !include_remote && connection.connection_type != ConnectionType::Database {
         return Ok(ToolResult::structured(test_failure(
             &connection,
             workspace_repo,
@@ -105,7 +105,59 @@ pub(super) async fn test_connection(
     let resolved = repo
         .resolve_runtime_connection(&connection)
         .map_err(input::tool_error)?;
-    test_database_connection(&connection, resolved, workspace_repo).await
+    match connection.connection_type {
+        ConnectionType::Database => {
+            test_database_connection(&connection, resolved, workspace_repo).await
+        }
+        #[cfg(feature = "mongo")]
+        ConnectionType::MongoDB => {
+            let result = runtime_mongo::test_connection(&resolved).await;
+            probe_result(&connection, workspace_repo, result)
+        }
+        #[cfg(feature = "redis")]
+        ConnectionType::Redis => {
+            let params = resolved.to_redis_params().map_err(input::tool_error)?;
+            let result = runtime_redis::redis_tools::test_connection(params).await;
+            probe_result(&connection, workspace_repo, result)
+        }
+        #[cfg(feature = "sftp")]
+        ConnectionType::SshSftp => {
+            let params = resolved.to_ssh_params().map_err(input::tool_error)?;
+            let result = runtime_sftp::sftp_tools::test_connection(&params).await;
+            probe_result(&connection, workspace_repo, result)
+        }
+        _ => Ok(ToolResult::structured(test_failure(
+            &connection,
+            workspace_repo,
+            "unsupported_kind",
+            "connection type does not support testing",
+        )?)),
+    }
+}
+
+#[cfg(all(
+    feature = "database",
+    any(feature = "redis", feature = "sftp", feature = "mongo")
+))]
+fn probe_result(
+    connection: &StoredConnection,
+    workspaces: Option<&Arc<WorkspaceRepository>>,
+    result: Result<(), ToolError>,
+) -> Result<ToolResult, ToolError> {
+    let value = match result {
+        Ok(()) => json!({
+            "ok": true,
+            "kind": build::mcp_kind(connection.connection_type),
+            "connection": summarize(connection, workspaces, false)?
+        }),
+        Err(error) => test_failure(
+            connection,
+            workspaces,
+            classify_db_error(&error.to_string()),
+            "connection test failed",
+        )?,
+    };
+    Ok(ToolResult::structured(value))
 }
 
 #[cfg(feature = "database")]

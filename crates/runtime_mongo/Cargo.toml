@@ -1,0 +1,19 @@
+[package]
+name = "runtime_mongo"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+bson = { version = "2.13", features = ["chrono-0_4"] }
+mongodb-runtime.workspace = true
+one-core = { path = "../core", default-features = false }
+percent-encoding.workspace = true
+public_mcp = { workspace = true, default-features = false }
+rust-i18n.workspace = true
+serde_json.workspace = true
+tool_runtime.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true
