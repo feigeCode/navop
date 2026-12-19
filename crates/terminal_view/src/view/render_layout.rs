@@ -18,6 +18,32 @@ struct CenterRegionState {
     sidebar_size: Pixels,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CenterPrimaryContent {
+    WorkspaceEditor,
+    RemoteFileEditor,
+    EmbeddedTerminal,
+    Terminal,
+}
+
+pub(super) fn center_primary_content(
+    workspace_editor_open: bool,
+    remote_editor_open: bool,
+    remote_terminal_active: bool,
+) -> CenterPrimaryContent {
+    if workspace_editor_open {
+        CenterPrimaryContent::WorkspaceEditor
+    } else if remote_editor_open {
+        if remote_terminal_active {
+            CenterPrimaryContent::EmbeddedTerminal
+        } else {
+            CenterPrimaryContent::RemoteFileEditor
+        }
+    } else {
+        CenterPrimaryContent::Terminal
+    }
+}
+
 struct RightRegionState {
     panel: Option<AnyElement>,
     sidebar_size: Pixels,
@@ -260,24 +286,38 @@ impl TerminalView {
             .as_ref()
             .filter(|editor| editor.read(cx).has_open_tabs())
             .cloned();
-        let primary_content = if let Some(editor) = workspace_editor {
-            v_flex()
+        let primary_kind = center_primary_content(
+            workspace_editor.is_some(),
+            remote_editor.is_some(),
+            remote_editor
+                .as_ref()
+                .is_some_and(|editor| editor.read(cx).is_terminal_active()),
+        );
+        let primary_content = match primary_kind {
+            CenterPrimaryContent::WorkspaceEditor => v_flex()
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
                 .overflow_hidden()
-                .child(editor)
-                .into_any_element()
-        } else if let Some(editor) = remote_editor {
-            v_flex()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .overflow_hidden()
-                .child(editor)
-                .into_any_element()
-        } else {
-            v_flex()
+                .child(workspace_editor.expect("workspace editor is present"))
+                .into_any_element(),
+            CenterPrimaryContent::RemoteFileEditor | CenterPrimaryContent::EmbeddedTerminal => {
+                let terminal_active = primary_kind == CenterPrimaryContent::EmbeddedTerminal;
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(remote_editor.expect("remote editor is present"))
+                    .when(terminal_active, |this| {
+                        this.child(self.render_terminal_viewport(state.font_family, cx))
+                            .when(show_command_bar, |this| {
+                                this.child(self.command_bar.clone())
+                            })
+                    })
+                    .into_any_element()
+            }
+            CenterPrimaryContent::Terminal => v_flex()
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
@@ -286,7 +326,7 @@ impl TerminalView {
                 .when(show_command_bar, |this| {
                     this.child(self.command_bar.clone())
                 })
-                .into_any_element()
+                .into_any_element(),
         };
         v_flex()
             .debug_selector(|| "terminal-tool-dock-center".to_string())

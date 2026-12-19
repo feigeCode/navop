@@ -39,6 +39,7 @@ use terminal::LocalConfig;
 use terminal::terminal::{ConnectionState, TerminalConnectionKind, TerminalModelEvent};
 
 mod capabilities;
+mod center_layout;
 mod connection_status;
 mod core;
 mod ctrl_c;
