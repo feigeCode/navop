@@ -184,18 +184,11 @@ impl SftpFavoritePathRepository {
             .map(|rows| rows.into_iter().find(|row| row.id == id))
     }
 
-    /// 按行插入（同步侧已解析好 connection_key），返回新 id
-    /// 按行插入（同步侧已解析好 connection_key），返回新 id
-    ///
-    /// 返回值约定：`0` 表示跳过（路径非法，或冲突后连已有行都查不到的异常兜底）；
-    /// 正值是新插入行的 id；与 `(connection_key, path)` 重复时返回已存在行的 id
-    /// （调用方据此跳过，不写 state，避免 `Ok(0)→state key "0"` 的幽灵行）。
-    /// 冲突用 `ON CONFLICT DO NOTHING` 兜住：重复下发/并发写入不会因 UNIQUE
-    /// 约束挂掉整轮同步。
+    /// 按行插入（同步侧已解析好 connection_key），返回新 id。
+    /// 路径非法或业务键重复都是错误：调用方不得把既有行当成新行登记同步状态。
     pub fn insert_row(&self, row: &SftpFavoriteRow) -> Result<i64> {
-        let Some(path) = normalize_sftp_favorite_path(&row.path) else {
-            return Ok(0);
-        };
+        let path = normalize_sftp_favorite_path(&row.path)
+            .ok_or_else(|| anyhow::anyhow!("invalid sftp favorite path"))?;
         let ts = now();
         self.conn.with_connection(|conn| {
             let changed = conn.execute(
@@ -213,33 +206,18 @@ impl SftpFavoritePathRepository {
                 ],
             )?;
             if changed == 0 {
-                // 冲突：回查已存在行 id，交调用方按跳过处理
-                let existing: Option<i64> = conn
-                    .query_row(
-                        "SELECT id FROM sftp_favorite_paths
-                         WHERE connection_key = ?1 AND path = ?2",
-                        params![row.connection_key, path],
-                        |r| r.get(0),
-                    )
-                    .map(Some)
-                    .or_else(|e| match e {
-                        rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                        other => Err(other),
-                    })?;
-                Ok(existing.unwrap_or(0))
-            } else {
-                Ok(conn.last_insert_rowid())
+                anyhow::bail!("sftp favorite already exists for connection and path");
             }
+            Ok(conn.last_insert_rowid())
         })
     }
 
     pub fn update_row(&self, row: &SftpFavoriteRow) -> Result<()> {
-        let Some(path) = normalize_sftp_favorite_path(&row.path) else {
-            return Ok(());
-        };
+        let path = normalize_sftp_favorite_path(&row.path)
+            .ok_or_else(|| anyhow::anyhow!("invalid sftp favorite path"))?;
         let ts = now();
         self.conn.with_connection(|conn| {
-            conn.execute(
+            let changed = conn.execute(
                 "UPDATE sftp_favorite_paths
                  SET connection_id = ?2,
                      connection_key = ?3,
@@ -256,6 +234,9 @@ impl SftpFavoritePathRepository {
                     ts
                 ],
             )?;
+            if changed == 0 {
+                anyhow::bail!("sftp favorite row {} does not exist", row.id);
+            }
             Ok(())
         })
     }

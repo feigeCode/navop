@@ -331,6 +331,65 @@ fn legacy_location_config_without_flag_keeps_files_layout() -> Result<()> {
 }
 
 #[test]
+fn sync_write_rejects_path_collision_without_overwriting_content() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let storage = NotesStorage::open(temp.path().join("notes"))?;
+    storage.sync_write_document(&NoteDocument {
+        document_id: uuid::Uuid::new_v4().to_string(),
+        relative_path: "shared.md".into(),
+        modified_at: 0,
+        content: "original".into(),
+    })?;
+    let result = storage.sync_write_document(&NoteDocument {
+        document_id: uuid::Uuid::new_v4().to_string(),
+        relative_path: "shared.md".into(),
+        modified_at: 0,
+        content: "replacement".into(),
+    });
+    assert!(result.is_err());
+    assert_eq!("original", storage.sync_documents()?[0].content);
+    Ok(())
+}
+
+#[test]
+fn sync_write_rejects_invalid_uuid_without_identity_split() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let storage = NotesStorage::open(temp.path().join("notes"))?;
+    let result = storage.sync_write_document(&NoteDocument {
+        document_id: "not-a-uuid".into(),
+        relative_path: "bad.md".into(),
+        modified_at: 0,
+        content: "bad".into(),
+    });
+    assert!(result.is_err());
+    assert!(storage.sync_documents()?.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_read_and_write_reject_symlink_escape() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("notes");
+    let storage = NotesStorage::open(root.clone())?;
+    std::fs::create_dir_all(root.join("files"))?;
+    let outside = temp.path().join("outside.md");
+    std::fs::write(&outside, "outside")?;
+    symlink(&outside, root.join("files/link.md"))?;
+    assert!(storage.sync_documents().is_err());
+    let result = storage.sync_write_document(&NoteDocument {
+        document_id: uuid::Uuid::new_v4().to_string(),
+        relative_path: "link.md".into(),
+        modified_at: 0,
+        content: "replacement".into(),
+    });
+    assert!(result.is_err());
+    assert_eq!("outside", std::fs::read_to_string(outside)?);
+    Ok(())
+}
+
+#[test]
 fn saving_location_keeps_files_layout_only_for_legacy_data() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let config = temp.path().join("config/notes-location.json");

@@ -196,7 +196,12 @@ impl PersonalSyncPlanner {
         }
 
         match remote_by_cloud_id.get(&(item.data_type.as_str(), cloud_id.as_str())) {
-            Some(remote) => plan_existing_item(item, remote, plan),
+            Some(remote) => plan_existing_item(
+                item,
+                remote,
+                plan,
+                singleton_types.contains(item.data_type.as_str()),
+            ),
             None => plan.to_upload.push(item.clone()),
         }
     }
@@ -206,6 +211,7 @@ fn plan_existing_item(
     item: &PersonalSyncItemSnapshot,
     remote: &CloudSyncData,
     plan: &mut PersonalSyncPlan,
+    merge_singleton_fields: bool,
 ) {
     if item.checksum == remote.checksum {
         plan.to_mark_synced.push(PersonalSyncCloudKey {
@@ -215,12 +221,24 @@ fn plan_existing_item(
         return;
     }
 
+    if merge_singleton_fields {
+        // 所有设置差异都先走字段级三方合并；worker 在合并后若仍有本地独有字段，
+        // 会在同一轮 upsert 合并结果，避免粗粒度时间戳造成覆盖或永不收敛。
+        plan.to_update_local.push((remote.clone(), item.clone()));
+        return;
+    }
+
     let last_synced = item.last_synced_at.unwrap_or(0);
     let remote_updated = remote.updated_at / 1000;
     let local_changed = item.updated_at > last_synced || remote_updated <= last_synced;
     let remote_changed = remote_updated > last_synced;
 
     match (local_changed, remote_changed) {
+        (true, true) if merge_singleton_fields => {
+            // 设置 Singleton 由 apply_settings 做字段级三方合并；不能仅凭整组 checksum
+            // 把不同字段的修改降级为不可合并的整组冲突。
+            plan.to_update_local.push((remote.clone(), item.clone()));
+        }
         (true, true) => plan.conflicts.push(PersonalSyncRecordConflict {
             local_id: Some(item.local_id.clone()),
             cloud_id: remote.id.clone(),

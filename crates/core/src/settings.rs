@@ -1988,8 +1988,12 @@ pub enum TabLight {
 
 impl TabLight {
     pub const ALL: [Self; 6] = [
-        Self::Running, Self::Approval, Self::Completed,
-        Self::Failed, Self::Activity, Self::Info,
+        Self::Running,
+        Self::Approval,
+        Self::Completed,
+        Self::Failed,
+        Self::Activity,
+        Self::Info,
     ];
 
     pub fn key(self) -> &'static str {
@@ -2011,7 +2015,12 @@ impl TabLight {
             return color;
         }
         match self {
-            Self::Running => gpui::rgb(if theme.background.l < 0.5 { 0x8197ff } else { 0x4054dc }).into(),
+            Self::Running => gpui::rgb(if theme.background.l < 0.5 {
+                0x8197ff
+            } else {
+                0x4054dc
+            })
+            .into(),
             Self::Approval => theme.warning,
             Self::Completed => theme.success,
             Self::Failed => theme.danger,
@@ -3103,6 +3112,14 @@ impl AppSettings {
         write_settings_atomically(&path, &content).map_err(|error| error.to_string())
     }
 
+    pub(crate) fn try_save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let content = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
+        write_settings_atomically(path, &content).map_err(|error| error.to_string())
+    }
+
     pub fn update_and_save(cx: &mut App, update: impl FnOnce(&mut AppSettings)) {
         let mut settings = Self::current(cx);
         update(&mut settings);
@@ -3149,6 +3166,29 @@ impl AppSettings {
             .filter(|path| path.exists())
             .map_or_else(Self::default, |path| Self::load_from(&path));
         settings
+    }
+
+    /// 后台同步使用的严格读取：I/O 或 schema 错误直接返回，不隔离文件、不产出默认值。
+    pub fn try_load() -> Result<Self, String> {
+        let path = Self::config_path().ok_or_else(|| "无法确定设置路径".to_owned())?;
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        Self::try_load_from(&path)
+    }
+
+    pub(crate) fn try_load_from(path: &Path) -> Result<Self, String> {
+        let content = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let value = serde_json::from_str::<serde_json::Value>(&content)
+            .map_err(|error| error.to_string())?;
+        let value = migrate_layout_settings(value).map_err(|error| error.to_string())?;
+        let mut settings =
+            serde_json::from_value::<Self>(value).map_err(|error| error.to_string())?;
+        settings.migrate_legacy_mcp_toolsets();
+        settings.normalize_font_settings();
+        settings.normalize_appearance_settings();
+        settings.normalize_terminal_settings();
+        Ok(settings)
     }
 
     /// 只把 settings.json 里的 `log_file_path` 取出来，不做整份反序列化。
@@ -4372,7 +4412,9 @@ mod tests {
         assert!(settings.tab_light_colors.is_empty());
         settings.tab_lights_enabled = false;
         for kind in super::TabLight::ALL {
-            settings.tab_light_colors.insert(kind.key().into(), "#5500ff".into());
+            settings
+                .tab_light_colors
+                .insert(kind.key().into(), "#5500ff".into());
         }
         let saved = serde_json::to_string(&settings).unwrap();
         let restored: AppSettings = serde_json::from_str(&saved).unwrap();

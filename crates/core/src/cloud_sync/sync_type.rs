@@ -165,8 +165,9 @@ pub trait SyncTypeHandler: Send + Sync + 'static {
         key: &str,
         cloud_id: &str,
         _remote_updated_ms: i64,
+        checksum: &str,
     ) -> Result<(), SyncError> {
-        self.on_uploaded_with_key(key, cloud_id, "")
+        self.on_uploaded_with_key(key, cloud_id, checksum)
     }
 
     // --- 加解密 ---

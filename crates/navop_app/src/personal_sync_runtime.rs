@@ -1254,44 +1254,31 @@ fn start_scope_change_poller(cx: &mut App) {
     .detach();
 }
 
-/// 把本轮签名与基线比对：首轮与 stale 只建/刷基线，否则有差异就入队一轮。
+/// 把本轮签名与基线比对。同步期间的差异只记 dirty，不刷新旧基线；
+/// 结束后的第一次稳定轮询必须补一轮验证，防止吸收宽限期内的真实用户修改。
 fn apply_scope_signatures(cx: &mut App, signatures: Vec<(String, String)>) {
-    // 同步进行中（或刚结束的宽限期内）：本地正被同步自己写，此刻的签名既不是
-    // 「用户改前」也不是「用户改后」，跳过；等 finish 时置的 stale 让下一轮
-    // 轮询刷新基线。
     let syncing = cx
         .try_global::<GlobalPersonalSyncRuntime>()
         .and_then(|state| state.runtime.as_ref())
         .is_some_and(|runtime| runtime.worker.is_syncing_or_just_finished());
-    if syncing {
-        return;
-    }
-
     let (changed, changed_types) = {
         let state = cx.global_mut::<GlobalPersonalSyncRuntime>();
         if !state.scope_baseline_initialized {
-            tracing::info!(types = signatures.len(), "个人同步：本地变更轮询基线已建立");
             state.scope_baseline = signatures.into_iter().collect();
             state.scope_baseline_initialized = true;
             (false, Vec::new())
-        } else if state.scope_baseline_stale {
-            tracing::info!("个人同步：上一轮同步刚结束，本轮轮询只刷新基线（防自激）");
-            state.scope_baseline = signatures.into_iter().collect();
-            state.scope_baseline_stale = false;
-            (false, Vec::new())
         } else {
-            let changed_types: Vec<String> = signatures
-                .iter()
-                .filter(|(data_type, signature)| {
-                    state.scope_baseline.get(data_type) != Some(signature)
-                })
-                .map(|(data_type, _)| data_type.clone())
-                .collect();
-            if changed_types.is_empty() {
+            let changed_types = changed_scope_types(&state.scope_baseline, &signatures);
+            if syncing {
+                if !changed_types.is_empty() {
+                    state.scope_baseline_stale = true;
+                }
                 (false, Vec::new())
             } else {
+                let changed = !changed_types.is_empty();
                 state.scope_baseline = signatures.into_iter().collect();
-                (true, changed_types)
+                state.scope_baseline_stale = false;
+                (changed, changed_types)
             }
         }
     };
@@ -1304,20 +1291,28 @@ fn apply_scope_signatures(cx: &mut App, signatures: Vec<(String, String)>) {
     }
 }
 
+pub(crate) fn changed_scope_types(
+    baseline: &HashMap<String, String>,
+    signatures: &[(String, String)],
+) -> Vec<String> {
+    signatures
+        .iter()
+        .filter(|(data_type, signature)| baseline.get(data_type) != Some(signature))
+        .map(|(data_type, _)| data_type.clone())
+        .collect()
+}
+
 /// 监听同步目录（仅文件夹后端有本地目录）。
 ///
 /// 回调只做「入队」：何时真正跑由 UI 线程的调度器决定（状态、十秒冷却、
-/// 变更合并都归它管），调度器 tick 每秒一次，最多晚一秒发现。自己写下去的
-/// 记录也会触发监听，用「同步中 + 宽限期」挡掉，否则每轮真实同步都跟着一轮空转。
+/// 变更合并都归它管）。active/宽限期内的事件同样保留并合并到后续轮次，
+/// 既避免漏掉其他设备写入，也限制同步自身写回只会多出一次无变化验证轮。
 fn start_watcher(
     root: std::path::PathBuf,
     worker: RunningPersonalSyncWorker,
 ) -> Result<PersonalSyncWatcher, SyncStoreError> {
     PersonalSyncWatcher::start(root, Duration::from_secs(2), move |event| {
-        if worker.is_syncing_or_just_finished() {
-            return;
-        }
-        tracing::info!(event = ?event, "个人同步：同步目录文件变更，入队同步");
+        // active/宽限期也保留事件：worker 会合并并在当前轮后 drain，不能丢弃其他设备的写入。
         worker.enqueue(event);
     })
 }
@@ -1596,22 +1591,23 @@ fn notify_synced_data_changed(cx: &mut App, touched: &HashSet<String>) {
 /// 原文件），不会失败 —— 但默认值也不是「同步前的内存值」，直接覆盖同样有
 /// 回滚风险，所以先探测文件能否反序列化，坏了就保留内存值并记日志。
 fn reload_settings_after_sync(cx: &mut App) {
-    // 基线作废：见函数注释（防 set_global 触发的观察者把远端值当本地变更）。
+    let Some(path) = AppSettings::config_path().filter(|path| path.exists()) else {
+        tracing::warn!("个人同步：settings.json 不存在，保留内存值与现有同步基线");
+        return;
+    };
+    let settings = match AppSettings::try_load() {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "个人同步：设置读取或 schema 校验失败，保留内存值与现有同步基线");
+            return;
+        }
+    };
+    // 只有完整 AppSettings 校验成功后才重建基线，失败不得吞掉后续本地变更。
     {
         let baseline = cx.global_mut::<SettingsSyncBaseline>();
         baseline.payloads.clear();
         baseline.initialized = false;
     }
-    let readable = AppSettings::config_path()
-        .filter(|path| path.exists())
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .is_some();
-    if !readable {
-        tracing::warn!("个人同步：settings.json 不可读，保留内存值，等待下次保存重建");
-        return;
-    }
-    let settings = AppSettings::load();
     cx.set_global(settings);
     tracing::info!("个人同步：设置已从磁盘重载到内存");
 }

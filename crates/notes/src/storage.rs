@@ -5,8 +5,8 @@ use crate::model::{
 };
 use crate::path_policy::{document_file_name, validate_node_name, validate_relative_path};
 use crate::storage_support::{
-    collect_documents, count_nodes, document_format, read_optional_json, recover_pending_operation,
-    scan_directory, write_json_atomic, write_text_atomic,
+    collect_documents, collect_sync_documents, count_nodes, document_format, read_optional_json,
+    recover_pending_operation, scan_directory, write_json_atomic, write_text_atomic,
 };
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -217,6 +217,34 @@ impl NotesStorage {
         self.root.join(DOCUMENT_INDEX_FILE)
     }
 
+    fn contained_sync_path(&self, relative: &Path) -> Result<PathBuf> {
+        let relative = validate_relative_path(relative)?;
+        let root = self.files_root();
+        fs::create_dir_all(&root)?;
+        let canonical_root = root.canonicalize()?;
+        let target = root.join(&relative);
+        let mut current = root.clone();
+        for component in relative.components() {
+            current.push(component.as_os_str());
+            match fs::symlink_metadata(&current) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() {
+                        bail!(
+                            "notes sync path cannot contain symlinks: {}",
+                            current.display()
+                        );
+                    }
+                    if !current.canonicalize()?.starts_with(&canonical_root) {
+                        bail!("notes sync path escapes root: {}", current.display());
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(target)
+    }
+
     pub(crate) fn record_descriptor(&self, descriptor: &DocumentDescriptor) -> Result<()> {
         let mut index = self.load_index()?;
         index.record(
@@ -238,17 +266,16 @@ impl NotesStorage {
         if !files_root.exists() {
             return Ok(Vec::new());
         }
-        let nodes = scan_directory(&files_root, &files_root)?;
+        let documents_on_disk = collect_sync_documents(&files_root)?;
         let mut index = self.load_index()?;
         let mut changed = false;
         let mut documents = Vec::new();
 
-        for (relative_path, format) in collect_documents(&nodes) {
-            let absolute = files_root.join(&relative_path);
-            let Ok(content) = fs::read_to_string(&absolute) else {
-                continue;
-            };
-            // 先取出 id 再登记，避免在持有索引借用的同时可变借用索引
+        for (relative_path, format) in documents_on_disk {
+            let absolute = self.contained_sync_path(&relative_path)?;
+            // 单篇不可读必须让整份快照失败，不能把缺项解释成用户删除。
+            let content = fs::read_to_string(&absolute)
+                .with_context(|| format!("read {}", absolute.display()))?;
             let known = index.documents.get(&relative_path).map(|record| record.id);
             let id = match known {
                 Some(id) => id,
@@ -262,7 +289,7 @@ impl NotesStorage {
             documents.push(NoteDocument {
                 document_id: id.to_string(),
                 relative_path: relative_path.to_string_lossy().replace('\\', "/"),
-                modified_at: modified_seconds(&absolute),
+                modified_at: modified_seconds(&absolute)?,
                 content,
             });
         }
@@ -284,53 +311,103 @@ impl NotesStorage {
     ///
     /// 这样对端把「同一篇笔记换了路径」同步过来时，本地表现为重命名而非新增。
     pub fn sync_write_document(&self, document: &NoteDocument) -> Result<()> {
-        // id 不是合法 UUID（例如早期/异常记录）时兜底分配一个新的：文件照写，
-        // 之后这篇笔记就有了稳定身份，不会因此写不进去。
-        let id = Uuid::parse_str(&document.document_id).unwrap_or_else(|_| Uuid::new_v4());
-        // 远端路径是不可信输入：先过路径校验（拒绝绝对路径与 `..`），再落到文件系统
+        // 同步身份绝不能悄悄换成随机 UUID，否则 state 仍指向原 id。
+        let id = Uuid::parse_str(&document.document_id)
+            .context("sync document_id must be a valid UUID")?;
         let relative = validate_relative_path(Path::new(&document.relative_path))?;
         let format = document_format(&relative)?;
-        let target = self.files_root().join(&relative);
+        let target = self.contained_sync_path(&relative)?;
         let mut index = self.load_index()?;
 
-        if let Some(previous) = index_path_by_id(&index, id) {
-            if previous != relative {
-                let source = self.files_root().join(&previous);
-                if source.is_file() {
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::rename(&source, &target)?;
-                }
-                index.documents.remove(&previous);
-            }
+        if index
+            .documents
+            .get(&relative)
+            .is_some_and(|record| record.id != id)
+        {
+            bail!("target note path belongs to another document id");
+        }
+        let previous = index_path_by_id(&index, id);
+        if target.exists() && previous.as_deref() != Some(relative.as_path()) {
+            bail!(
+                "refusing to overwrite an unrelated note at {}",
+                target.display()
+            );
         }
 
-        index.record(relative.clone(), id, format);
-        index.save(&self.index_path())?;
+        let source = previous
+            .as_ref()
+            .filter(|path| *path != &relative)
+            .map(|path| self.contained_sync_path(path))
+            .transpose()?;
+        let renaming = source.as_ref().is_some_and(|source| source.is_file());
+        if renaming && target.exists() {
+            bail!("note rename target already exists: {}", target.display());
+        }
+        let source_backup = source
+            .as_ref()
+            .filter(|path| path.is_file())
+            .map(fs::read)
+            .transpose()?;
+        let target_backup = target.exists().then(|| fs::read(&target)).transpose()?;
 
+        if let Some(source) = source.as_ref().filter(|_| renaming) {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            self.contained_sync_path(&relative)?;
+            fs::rename(source, &target)?;
+        }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        write_text_atomic(&target, &document.content)?;
+        if let Err(error) = write_text_atomic(&target, &document.content) {
+            rollback_sync_write(
+                &target,
+                if renaming { source.clone() } else { None },
+                source_backup,
+                target_backup,
+            );
+            return Err(error);
+        }
+
+        if let Some(previous) = previous {
+            index.documents.remove(&previous);
+        }
+        index.record(relative, id, format);
+        if let Err(error) = index.save(&self.index_path()) {
+            rollback_sync_write(
+                &target,
+                if renaming { source.clone() } else { None },
+                source_backup,
+                target_backup,
+            );
+            return Err(error);
+        }
         Ok(())
     }
 
     /// 按稳定 `document_id` 删除一篇笔记；返回是否确实删掉了。
     pub fn sync_delete_document(&self, document_id: &str) -> Result<bool> {
-        let Ok(id) = Uuid::parse_str(document_id) else {
-            return Ok(false);
-        };
+        let id = Uuid::parse_str(document_id).context("sync document_id must be a valid UUID")?;
         let mut index = self.load_index()?;
         let Some(path) = index_path_by_id(&index, id) else {
             return Ok(false);
         };
-        let absolute = self.files_root().join(&path);
+        let absolute = self.contained_sync_path(&path)?;
+        let backup = absolute
+            .is_file()
+            .then(|| fs::read(&absolute))
+            .transpose()?;
         if absolute.is_file() {
             fs::remove_file(&absolute)?;
         }
         index.documents.remove(&path);
-        index.save(&self.index_path())?;
+        if let Err(error) = index.save(&self.index_path()) {
+            if let Some(bytes) = backup {
+                let _ = fs::write(&absolute, bytes);
+            }
+            return Err(error);
+        }
         Ok(true)
     }
 
@@ -426,6 +503,24 @@ impl NotesStorage {
     }
 }
 
+fn rollback_sync_write(
+    target: &Path,
+    rename_source: Option<PathBuf>,
+    source_backup: Option<Vec<u8>>,
+    target_backup: Option<Vec<u8>>,
+) {
+    if let Some(source) = rename_source {
+        let _ = fs::rename(target, &source);
+        if let Some(bytes) = source_backup {
+            let _ = fs::write(source, bytes);
+        }
+    } else if let Some(bytes) = target_backup {
+        let _ = fs::write(target, bytes);
+    } else {
+        let _ = fs::remove_file(target);
+    }
+}
+
 /// 反向查询：某个稳定 `document_id` 当前登记在哪个路径。
 fn index_path_by_id(index: &DocumentIndex, id: Uuid) -> Option<PathBuf> {
     index
@@ -435,12 +530,7 @@ fn index_path_by_id(index: &DocumentIndex, id: Uuid) -> Option<PathBuf> {
         .map(|(path, _)| path.clone())
 }
 
-/// 文件修改时间（秒）；取不到时回退为 0，交给同步层按内容判定。
-fn modified_seconds(path: &Path) -> i64 {
-    fs::metadata(path)
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
+fn modified_seconds(path: &Path) -> Result<i64> {
+    let modified = fs::metadata(path)?.modified()?;
+    Ok(modified.duration_since(UNIX_EPOCH)?.as_secs() as i64)
 }

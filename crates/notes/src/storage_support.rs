@@ -55,6 +55,34 @@ pub(crate) fn collect_documents(nodes: &[FileNode]) -> BTreeMap<PathBuf, Documen
     documents
 }
 
+pub(crate) fn collect_sync_documents(root: &Path) -> Result<BTreeMap<PathBuf, DocumentFormat>> {
+    let canonical_root = root.canonicalize()?;
+    let mut documents = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        if !directory.canonicalize()?.starts_with(&canonical_root) {
+            bail!("notes sync directory escapes root: {}", directory.display());
+        }
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() {
+                bail!("notes sync does not follow symlinks: {}", path.display());
+            }
+            if metadata.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some((_, format)) = document_display_name(&name) {
+                documents.insert(path.strip_prefix(root)?.to_path_buf(), format);
+            }
+        }
+    }
+    Ok(documents)
+}
+
 pub(crate) fn document_format(path: &Path) -> Result<DocumentFormat> {
     let name = path
         .file_name()

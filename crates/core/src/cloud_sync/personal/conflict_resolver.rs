@@ -52,12 +52,29 @@ where
         &self,
         conflict: &PersonalSyncConflict,
     ) -> Result<Option<PersonalSyncItemSnapshot>, SyncStoreError> {
-        Ok(self
-            .local
-            .list_items()
-            .await?
-            .into_iter()
-            .find(|item| is_same_cloud_record(item, conflict)))
+        let items = self.local.list_items().await?;
+        if let Some(item) = items
+            .iter()
+            .find(|item| is_same_cloud_record(item, conflict))
+        {
+            return Ok(Some(item.clone()));
+        }
+        // 首次认领设置 Singleton 时本地尚未写 cloud_id；冲突里的 local_id 是稳定的
+        // 分组名，可用它确认当前本地组仍存在。不能用残留 state 反查已删除的普通行。
+        if crate::cloud_sync::scope::SettingsGroup::from_data_type(&conflict.data_type).is_some() {
+            let snapshot: Option<PersonalSyncItemSnapshot> = conflict
+                .local_snapshot
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|error| SyncStoreError::Parse(error.to_string()))?;
+            if let Some(snapshot) = snapshot {
+                return Ok(items.into_iter().find(|item| {
+                    item.local_id == snapshot.local_id && item.data_type == conflict.data_type
+                }));
+            }
+        }
+        Ok(None)
     }
 
     async fn use_cloud(
@@ -75,7 +92,7 @@ where
         }
         // 本地条目已不存在时 `apply_remote` 会走插入（远端胜出），这正是「使用远程版本」
         // 应有的语义，以前因为硬解 `local_snapshot` 里的本地行 id 而直接报错。
-        self.local.apply_remote(&remote, local).await?;
+        self.local.apply_cloud_version(&remote, local).await?;
         if let Some(local) = local {
             self.local
                 .mark_synced(
@@ -121,7 +138,7 @@ where
         record.id = conflict.record_id.clone();
         let stored = self.store.upsert_record(&record, expected_version).await?;
         self.local
-            .mark_synced(
+            .mark_uploaded(
                 &local.local_id,
                 &stored.id,
                 &stored.checksum,

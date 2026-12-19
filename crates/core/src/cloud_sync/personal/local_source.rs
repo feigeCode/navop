@@ -536,6 +536,22 @@ impl PersonalSyncLocalSource for PersonalSyncLocalRepositorySource {
         }
     }
 
+    async fn apply_cloud_version(
+        &self,
+        record: &CloudSyncData,
+        local: Option<&PersonalSyncItemSnapshot>,
+    ) -> Result<(), SyncStoreError> {
+        if let Some(scope) = &self.scope {
+            if !matches!(
+                record.data_type.as_str(),
+                data_type::CONNECTION | data_type::CREDENTIAL | data_type::WORKSPACE
+            ) {
+                return scope.apply_cloud_version(record, local).await;
+            }
+        }
+        self.apply_remote(record, local).await
+    }
+
     async fn finalize_pass(&self, records: &[CloudSyncData]) -> Result<(), SyncStoreError> {
         // 所有本地写入都已完成，此时按云端记录把父分组对齐：
         // 与下载顺序无关，也能自愈「父分组当时还没落地」的情况。
@@ -558,7 +574,11 @@ impl PersonalSyncLocalSource for PersonalSyncLocalRepositorySource {
         reconcile_parent_links(&self.workspaces, &workspaces, &links)
             .map(|_| ())
             .map_err(sync_error)?;
-        self.reconcile_connection_workspace_links(records, &workspaces)
+        self.reconcile_connection_workspace_links(records, &workspaces)?;
+        if let Some(scope) = &self.scope {
+            scope.finalize_dependencies(records).await?;
+        }
+        Ok(())
     }
 
     async fn mark_synced(
@@ -597,6 +617,27 @@ impl PersonalSyncLocalSource for PersonalSyncLocalRepositorySource {
         Err(SyncStoreError::Parse(format!(
             "unsupported personal sync local id: {local_id}"
         )))
+    }
+
+    async fn mark_uploaded(
+        &self,
+        local_id: &str,
+        cloud_id: &str,
+        checksum: &str,
+        synced_at: i64,
+    ) -> Result<(), SyncStoreError> {
+        if !local_id.starts_with("connection:")
+            && !local_id.starts_with("credential:")
+            && !local_id.starts_with("workspace:")
+        {
+            if let Some(scope) = &self.scope {
+                return scope
+                    .mark_uploaded(local_id, cloud_id, checksum, synced_at)
+                    .await;
+            }
+        }
+        self.mark_synced(local_id, cloud_id, checksum, synced_at)
+            .await
     }
 
     async fn delete_item(&self, item: &PersonalSyncItemSnapshot) -> Result<(), SyncStoreError> {

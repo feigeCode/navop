@@ -25,6 +25,8 @@ pub enum SyncError {
     CryptoError(CryptoError),
     /// 数据格式错误
     DataFormatError(String),
+    /// 单条载荷来自更新版本；调用方应警告并跳过该条，而非中断整轮。
+    UnsupportedPayloadVersion { found: u32, supported: u32 },
     /// 存储错误
     StorageError(String),
     /// 未登录
@@ -63,6 +65,10 @@ impl std::fmt::Display for SyncError {
             SyncError::NetworkError(e) => write!(f, "网络错误: {}", e),
             SyncError::CryptoError(e) => write!(f, "加解密错误: {}", e),
             SyncError::DataFormatError(e) => write!(f, "数据格式错误: {}", e),
+            SyncError::UnsupportedPayloadVersion { found, supported } => write!(
+                f,
+                "载荷格式版本过新: {found}（当前支持到 {supported}），已跳过该条"
+            ),
             SyncError::StorageError(e) => write!(f, "存储错误: {}", e),
             SyncError::NotLoggedIn => write!(f, "请先登录云端账户"),
             SyncError::TeamAdmin(message) => f.write_str(message),

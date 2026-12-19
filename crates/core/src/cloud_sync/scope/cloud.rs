@@ -7,7 +7,7 @@
 //!
 //! 解密后的明文载荷直接挂在 item 上（`payload`），避免落地时二次解密。
 
-use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 
 use crate::cloud_sync::engine::SyncEngine;
@@ -16,8 +16,10 @@ use crate::cloud_sync::scope::payloads::{
     LlmProviderPlainData, PAYLOAD_FORMAT_VERSION, QuickCommandPlainData, SavedSqlPlainData,
     SftpFavoritePlainData, build_record, build_record_with_id, parse_record,
 };
-use crate::cloud_sync::scope::settings_payload::SettingsGroup;
-use crate::cloud_sync::scope::settings_store::{FileSettingsStore, payload_checksum};
+use crate::cloud_sync::scope::settings_payload::{SettingsGroup, merge_three_way};
+use crate::cloud_sync::scope::settings_store::{
+    FileSettingsStore, payload_checksum, settings_group_checksum,
+};
 use crate::cloud_sync::scope::state::{
     SyncItemState, SyncItemStateRepository, SyncTypeStatusRepository,
 };
@@ -34,7 +36,7 @@ use crate::storage::sftp_favorite_path::{
 };
 use crate::storage::traits::Repository;
 
-use super::notes::{NoteSyncItem, SharedNoteAdapter};
+use super::notes::{NOTE_MAX_CONTENT_BYTES, NoteSyncItem, SharedNoteAdapter};
 use super::payloads::{NotePlainData, SettingsPlainData};
 use super::saved_sql::{
     SavedSqlDocument, delete_saved_sql_document, saved_sql_documents, write_saved_sql_document,
@@ -112,7 +114,10 @@ fn storage_error(error: anyhow::Error) -> SyncError {
     SyncError::StorageError(error.to_string())
 }
 
-fn quick_plain(command: &crate::storage::QuickCommand) -> QuickCommandPlainData {
+fn quick_plain(
+    engine: &SyncEngine,
+    command: &crate::storage::QuickCommand,
+) -> QuickCommandPlainData {
     QuickCommandPlainData {
         format_version: PAYLOAD_FORMAT_VERSION,
         name: command.name.clone(),
@@ -123,7 +128,7 @@ fn quick_plain(command: &crate::storage::QuickCommand) -> QuickCommandPlainData 
         sort_order: command.sort_order,
         group_name: command.group_name.clone(),
         group_color: command.group_color.clone(),
-        connection_cloud_id: None,
+        connection_cloud_id: connection_cloud_id_for(engine, command.connection_id),
     }
 }
 
@@ -252,7 +257,7 @@ impl ScopeSyncTypeHandler {
             record_type,
             state,
             status,
-            settings: FileSettingsStore,
+            settings: FileSettingsStore::default(),
             scope_env,
             user_id,
             notes,
@@ -305,24 +310,27 @@ impl ScopeSyncTypeHandler {
     /// `None` 表示没有远端时间可用（占位等场景），保持原值不推进。
     ///
     /// 成功后 mark_success 刷新类型状态（设置页状态列），失败 mark_error。
-    fn persist(
+    fn persist_with_base(
         &self,
         key: &str,
         cloud_id: Option<String>,
         checksum: &str,
         remote_updated_ms: Option<i64>,
+        base_payload: Option<String>,
     ) -> Result<(), SyncError> {
         let mut state = self.state_of(key).unwrap_or_else(|| self.base_state(key));
         if let Some(cloud_id) = cloud_id {
             state.cloud_id = Some(cloud_id);
         }
-        // 空 checksum 不覆盖：保留上次已知值（与既有语义一致）
         if !checksum.is_empty() {
             state.checksum = checksum.to_string();
         }
         state.last_synced_at = Some(now_seconds());
         if let Some(ms) = remote_updated_ms {
             state.content_ts = ms / 1000;
+        }
+        if let Some(base) = base_payload {
+            state.base_payload = Some(base);
         }
         self.upsert_state_and_status(&state)
     }
@@ -349,19 +357,18 @@ impl ScopeSyncTypeHandler {
 
     /// 首传前的占位：给还没有 state 行的项写一行 cloud_id=NULL 的基线，
     /// 保证键控回调（on_uploaded_with_key）有落点可 upsert。
-    fn ensure_state_row(&self, key: &str) {
-        if self.state_of(key).is_some() {
-            return;
+    fn ensure_state_row(&self, key: &str) -> Result<(), SyncError> {
+        if self
+            .state
+            .get(&self.scope_env, &self.user_id, self.record_type, key)
+            .map_err(storage_error)?
+            .is_some()
+        {
+            return Ok(());
         }
-        let placeholder = self.base_state(key);
-        if let Err(e) = self.state.upsert(&placeholder) {
-            tracing::warn!(
-                record_type = self.record_type,
-                key,
-                error = %e,
-                "写入占位 state 行失败"
-            );
-        }
+        self.state
+            .upsert(&self.base_state(key))
+            .map_err(storage_error)
     }
 
     /// 落地：按类型把解密出的载荷写回本地
@@ -372,6 +379,7 @@ impl ScopeSyncTypeHandler {
         existing_id: Option<i64>,
     ) -> Result<(), SyncError> {
         let payload = item.payload.clone().unwrap_or(serde_json::Value::Null);
+        let mut settings_base = None;
 
         match self.record_type {
             data_type::QUICK_COMMAND => {
@@ -599,14 +607,18 @@ impl ScopeSyncTypeHandler {
             data_type::NOTE => {
                 let plain: NotePlainData = serde_json::from_value(payload)
                     .map_err(|e| SyncError::DataFormatError(e.to_string()))?;
-                if let Some(adapter) = &self.notes {
-                    adapter.write(&NoteSyncItem {
+                let notes = self
+                    .notes
+                    .as_ref()
+                    .ok_or_else(|| SyncError::StorageError("笔记适配器不可用".into()))?;
+                notes
+                    .write(&NoteSyncItem {
                         document_id: plain.document_id.clone(),
                         relative_path: plain.relative_path.clone(),
                         modified_at: now_seconds(),
                         content: plain.content.clone(),
-                    });
-                }
+                    })
+                    .map_err(|e| SyncError::StorageError(e.to_string()))?;
                 // 稳定键是 document_id：重命名后仍是同一条记录，不会分裂成两条
                 item.key = plain.document_id.clone();
                 item.id = synthetic_id(self.record_type, &item.key);
@@ -615,9 +627,47 @@ impl ScopeSyncTypeHandler {
                 let group = SettingsGroup::from_data_type(other).expect("checked");
                 let plain: SettingsPlainData = serde_json::from_value(payload)
                     .map_err(|e| SyncError::DataFormatError(e.to_string()))?;
-                self.settings
-                    .write(group, &plain.payload)
+                let local = self
+                    .settings
+                    .read(group)
                     .map_err(|e| SyncError::StorageError(e.to_string()))?;
+                let known = self.state_of(group.type_name());
+                let base = known
+                    .as_ref()
+                    .and_then(|state| state.base_payload.as_deref())
+                    .map(serde_json::from_str::<serde_json::Value>)
+                    .transpose()
+                    .map_err(|e| SyncError::DataFormatError(e.to_string()))?;
+                let merge = merge_three_way(group, base.as_ref(), &local, &plain.payload);
+                if !merge.is_clean() {
+                    let fields = merge
+                        .conflicts
+                        .iter()
+                        .map(|conflict| conflict.field.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    let message = format!("settings_conflict: {fields} 需要选择本地或云端版本");
+                    let _ = self.status.mark_error(
+                        &self.scope_env,
+                        &self.user_id,
+                        other,
+                        "settings_conflict",
+                        &message,
+                    );
+                    return Err(SyncError::DataFormatError(message));
+                }
+                if let Err(error) = self.settings.write(group, &merge.merged) {
+                    let message = error.to_string();
+                    let _ = self.status.mark_error(
+                        &self.scope_env,
+                        &self.user_id,
+                        other,
+                        "settings_write_failed",
+                        &message,
+                    );
+                    return Err(SyncError::StorageError(message));
+                }
+                settings_base = Some(plain.payload.to_string());
                 item.key = group.type_name().to_string();
                 item.id = synthetic_id(other, &item.key);
             }
@@ -625,11 +675,12 @@ impl ScopeSyncTypeHandler {
             _ => {}
         }
 
-        self.persist(
+        self.persist_with_base(
             &item.key,
             item.cloud_id.clone(),
             &item.checksum.clone(),
             Some(item.updated_at * 1000),
+            settings_base,
         )
     }
 }
@@ -664,6 +715,7 @@ impl SyncTypeHandler for ScopeSyncTypeHandler {
 
     fn list_local(&self, engine: &SyncEngine) -> Result<Vec<ScopeSyncItem>, SyncError> {
         let mut items = Vec::new();
+        let mut protected_keys = Vec::new();
 
         match self.record_type {
             data_type::QUICK_COMMAND => {
@@ -673,6 +725,9 @@ impl SyncTypeHandler for ScopeSyncTypeHandler {
                     .ok_or_else(|| SyncError::StorageError("quick command repo".to_string()))?;
                 for command in repo.list().map_err(storage_error)? {
                     if command.is_builtin {
+                        if let Some(id) = command.id {
+                            protected_keys.push(id.to_string());
+                        }
                         continue;
                     }
                     let Some(id) = command.id else { continue };
@@ -686,7 +741,8 @@ impl SyncTypeHandler for ScopeSyncTypeHandler {
                             .clone()
                             .unwrap_or_else(|| command.command.clone()),
                         checksum: payload_checksum(
-                            &serde_json::to_value(quick_plain(&command)).unwrap_or_default(),
+                            &serde_json::to_value(quick_plain(engine, &command))
+                                .unwrap_or_default(),
                         ),
                         updated_at: command.updated_at.unwrap_or(0),
                         cloud_id: self.state_of(&key).and_then(|s| s.cloud_id),
@@ -702,6 +758,7 @@ impl SyncTypeHandler for ScopeSyncTypeHandler {
                 for favorite in repo.list_all().map_err(storage_error)? {
                     // 「本地文件列表」伪连接的收藏不参与云同步
                     if favorite.connection_key == LOCAL_FAVORITE_CONNECTION_KEY {
+                        protected_keys.push(favorite.id.to_string());
                         continue;
                     }
                     let key = favorite.id.to_string();
@@ -751,6 +808,9 @@ impl SyncTypeHandler for ScopeSyncTypeHandler {
                 // list() 返回的是解密后的完整条目（含明文密钥），仅用于构造载荷
                 for credential in repo.list().map_err(storage_error)? {
                     if !credential.sync_enabled || credential.team_id.is_some() {
+                        if let Some(id) = credential.id {
+                            protected_keys.push(id.to_string());
+                        }
                         continue;
                     }
                     let Some(id) = credential.id else { continue };
@@ -771,7 +831,9 @@ impl SyncTypeHandler for ScopeSyncTypeHandler {
                 }
             }
             data_type::SAVED_SQL => {
-                for document in saved_sql_documents() {
+                for document in saved_sql_documents()
+                    .map_err(|e| SyncError::StorageError(format!("枚举已保存 SQL 失败: {e}")))?
+                {
                     let plain = SavedSqlPlainData {
                         format_version: PAYLOAD_FORMAT_VERSION,
                         document_id: document.document_id.clone(),
@@ -790,10 +852,7 @@ impl SyncTypeHandler for ScopeSyncTypeHandler {
                         checksum: payload_checksum(
                             &serde_json::to_value(&plain).unwrap_or_default(),
                         ),
-                        updated_at: self
-                            .state_of(&document.document_id)
-                            .map(|s| s.content_ts)
-                            .unwrap_or_else(now_seconds),
+                        updated_at: document.modified_at,
                         cloud_id: self
                             .state_of(&document.document_id)
                             .and_then(|s| s.cloud_id),
@@ -808,23 +867,42 @@ impl SyncTypeHandler for ScopeSyncTypeHandler {
                     .read(group)
                     .map_err(|e| SyncError::StorageError(e.to_string()))?;
                 let key = group.type_name().to_string();
+                let checksum = settings_group_checksum(group.type_name(), &payload);
+                let known = self.state_of(&key);
+                let updated_at = match known.as_ref() {
+                    Some(state) if state.checksum == checksum => {
+                        state.last_synced_at.unwrap_or_else(now_seconds)
+                    }
+                    _ => now_seconds(),
+                };
                 items.push(ScopeSyncItem {
                     record_type: other.to_string(),
                     key: key.clone(),
                     id: synthetic_id(other, &key),
                     name: key.clone(),
-                    checksum: payload_checksum(&payload),
-                    updated_at: self
-                        .state_of(&key)
-                        .map(|s| s.content_ts)
-                        .unwrap_or_else(now_seconds),
-                    cloud_id: self.state_of(&key).and_then(|s| s.cloud_id),
+                    checksum,
+                    updated_at,
+                    cloud_id: known.and_then(|state| state.cloud_id),
                     payload: None,
                 });
             }
             data_type::NOTE => {
                 if let Some(adapter) = &self.notes {
-                    for note in adapter.list() {
+                    for note in adapter
+                        .list()
+                        .map_err(|e| SyncError::StorageError(format!("枚举笔记失败: {e}")))?
+                    {
+                        if note.content.len() > NOTE_MAX_CONTENT_BYTES {
+                            protected_keys.push(note.document_id.clone());
+                            let _ = self.status.mark_error(
+                                &self.scope_env,
+                                &self.user_id,
+                                data_type::NOTE,
+                                "note_too_large",
+                                &format!("{} 超过 1 MB，已跳过上传", note.title()),
+                            );
+                            continue;
+                        }
                         let id = synthetic_id(self.record_type, &note.document_id);
                         items.push(ScopeSyncItem {
                             record_type: self.record_type.to_string(),
@@ -853,7 +931,7 @@ impl SyncTypeHandler for ScopeSyncTypeHandler {
             _ => {}
         }
 
-        self.finalize_local_snapshot(engine, &items);
+        self.finalize_local_snapshot(engine, &items, &protected_keys)?;
         Ok(items)
     }
 
@@ -924,6 +1002,16 @@ impl SyncTypeHandler for ScopeSyncTypeHandler {
             state.checksum = checksum.to_string();
         }
         state.last_synced_at = Some(now_seconds());
+        state.content_ts = now_seconds();
+        if let Some(group) = SettingsGroup::from_data_type(self.record_type) {
+            let payload = self
+                .settings
+                .read(group)
+                .map_err(|e| SyncError::StorageError(e.to_string()))?;
+            if settings_group_checksum(group.type_name(), &payload) == checksum {
+                state.base_payload = Some(payload.to_string());
+            }
+        }
         self.upsert_state_and_status(&state)
     }
 
@@ -932,10 +1020,27 @@ impl SyncTypeHandler for ScopeSyncTypeHandler {
         key: &str,
         cloud_id: &str,
         remote_updated_ms: i64,
+        checksum: &str,
     ) -> Result<(), SyncError> {
-        // 云端更新成功：cloud_id 不变、checksum 保留旧值（传空），
-        // content_ts 取远端 updated_at 换算秒。
-        self.persist(key, Some(cloud_id.to_string()), "", Some(remote_updated_ms))
+        // 云端更新成功：同时保存服务端实际 checksum 与水位；设置 base 仅在本机
+        // 当前内容仍等于已上传版本时推进，避免吸收上传期间的新编辑。
+        let mut base = None;
+        if let Some(group) = SettingsGroup::from_data_type(self.record_type) {
+            let payload = self
+                .settings
+                .read(group)
+                .map_err(|e| SyncError::StorageError(e.to_string()))?;
+            if settings_group_checksum(group.type_name(), &payload) == checksum {
+                base = Some(payload.to_string());
+            }
+        }
+        self.persist_with_base(
+            key,
+            Some(cloud_id.to_string()),
+            checksum,
+            Some(remote_updated_ms),
+            base,
+        )
     }
 
     fn delete_local_with_key(&self, engine: &SyncEngine, key: &str) -> Result<(), SyncError> {
@@ -985,14 +1090,20 @@ impl SyncTypeHandler for ScopeSyncTypeHandler {
                 repo.delete(id).map_err(storage_error)?;
             }
             data_type::SAVED_SQL => {
-                if !delete_saved_sql_document(key) {
-                    tracing::warn!(key, "已保存 SQL 文档不存在或删除失败");
+                if !delete_saved_sql_document(key).map_err(storage_error)? {
+                    return Err(SyncError::StorageError(format!(
+                        "已保存 SQL {key} 不存在，未清理同步状态"
+                    )));
                 }
             }
             data_type::NOTE => {
-                if let Some(notes) = self.notes.as_ref() {
-                    notes.delete(key);
-                }
+                let notes = self
+                    .notes
+                    .as_ref()
+                    .ok_or_else(|| SyncError::StorageError("笔记适配器不可用".into()))?;
+                notes
+                    .delete(key)
+                    .map_err(|e| SyncError::StorageError(e.to_string()))?;
             }
             other => {
                 if SettingsGroup::from_data_type(other).is_some() {
@@ -1007,6 +1118,66 @@ impl SyncTypeHandler for ScopeSyncTypeHandler {
             .delete(&self.scope_env, &self.user_id, self.record_type, key)
             .map_err(storage_error)?;
         Ok(())
+    }
+
+    fn adjust_plan(
+        &self,
+        _engine: &SyncEngine,
+        plan: &mut crate::cloud_sync::sync_type::GenericSyncPlan<Self::Item>,
+        cloud_data: &[CloudSyncData],
+    ) {
+        let mut candidates = HashMap::new();
+        for item in plan
+            .to_update_cloud
+            .iter()
+            .map(|(item, _)| item)
+            .chain(plan.to_update_local.iter().map(|(_, item)| item))
+            .chain(plan.unchanged.iter())
+        {
+            candidates
+                .entry(item.key.clone())
+                .or_insert_with(|| item.clone());
+        }
+        for (key, item) in candidates {
+            let Some(cloud_id) = item.cloud_id.as_deref() else {
+                continue;
+            };
+            let Some(cloud) = cloud_data.iter().find(|record| record.id == cloud_id) else {
+                continue;
+            };
+            let Some(state) = self.state_of(&key) else {
+                continue;
+            };
+            if state.checksum.is_empty() || cloud.checksum.is_empty() {
+                continue;
+            }
+            let local_changed = item.checksum != state.checksum;
+            let remote_changed = cloud.checksum != state.checksum;
+            plan.to_update_cloud
+                .retain(|(candidate, _)| candidate.key != key);
+            plan.to_update_local
+                .retain(|(_, candidate)| candidate.key != key);
+            plan.unchanged.retain(|candidate| candidate.key != key);
+            match (local_changed, remote_changed) {
+                (true, false) => plan.to_update_cloud.push((item, cloud.clone())),
+                (false, true) => plan.to_update_local.push((cloud.clone(), item)),
+                (false, false) => plan.unchanged.push(item),
+                (true, true) if SettingsGroup::from_data_type(self.record_type).is_some() => {
+                    // 设置必须在 write_local 中做字段级三方合并，不能整组覆盖。
+                    plan.to_update_local.push((cloud.clone(), item));
+                }
+                (true, true) => {
+                    let message = format!("{key} 本地与云端均发生变化，已暂停该项覆盖");
+                    let _ = self.status.mark_error(
+                        &self.scope_env,
+                        &self.user_id,
+                        self.record_type,
+                        "content_conflict",
+                        &message,
+                    );
+                }
+            }
+        }
     }
 
     fn decrypt_name(&self, service: &CloudSyncService, data: &CloudSyncData) -> Option<String> {
@@ -1130,7 +1301,7 @@ impl SyncTypeHandler for ScopeSyncTypeHandler {
                 let command = repo.get(item.id).map_err(storage_error)?.ok_or_else(|| {
                     SyncError::DataFormatError(format!("quick command {} missing", item.id))
                 })?;
-                self.build(service, &key, &quick_plain(&command))
+                self.build(service, &key, &quick_plain(engine, &command))
             }
             data_type::SFTP_FAVORITE => {
                 let repo = engine
@@ -1171,6 +1342,7 @@ impl SyncTypeHandler for ScopeSyncTypeHandler {
             }
             data_type::SAVED_SQL => {
                 let document = saved_sql_documents()
+                    .map_err(storage_error)?
                     .into_iter()
                     .find(|document| document.document_id == key);
                 let plain = match document {
@@ -1192,11 +1364,21 @@ impl SyncTypeHandler for ScopeSyncTypeHandler {
                 self.build(service, &key, &plain)
             }
             data_type::NOTE => {
-                let note = self
+                let adapter = self
                     .notes
                     .as_ref()
-                    .and_then(|adapter| adapter.list().into_iter().find(|n| n.document_id == key));
+                    .ok_or_else(|| SyncError::StorageError("笔记适配器不可用".into()))?;
+                let note = adapter
+                    .list()
+                    .map_err(|e| SyncError::StorageError(e.to_string()))?
+                    .into_iter()
+                    .find(|n| n.document_id == key);
                 let plain = match note {
+                    Some(note) if note.content.len() > NOTE_MAX_CONTENT_BYTES => {
+                        return Err(SyncError::DataFormatError(format!(
+                            "note {key} 超过 1 MB，跳过上传"
+                        )));
+                    }
                     Some(note) => NotePlainData {
                         format_version: PAYLOAD_FORMAT_VERSION,
                         notebook_id: String::new(),
@@ -1239,53 +1421,56 @@ impl ScopeSyncTypeHandler {
     /// pending_cloud_deletions（entity_type=data_type）等待云端传播；
     /// 无论是否上传过，差分出的 state 行都要清掉（delete_missing），
     /// 否则下轮还会被当作已删除重复处理。
-    fn finalize_local_snapshot(&self, engine: &SyncEngine, items: &[ScopeSyncItem]) {
-        let mut alive_keys = Vec::with_capacity(items.len());
+    fn finalize_local_snapshot(
+        &self,
+        engine: &SyncEngine,
+        items: &[ScopeSyncItem],
+        protected_keys: &[String],
+    ) -> Result<(), SyncError> {
+        let mut alive_keys = Vec::with_capacity(items.len() + protected_keys.len());
         for item in items {
             alive_keys.push(item.key.clone());
-            self.ensure_state_row(&item.key);
+            self.ensure_state_row(&item.key)?;
         }
+        // 被过滤、关闭同步或超过大小上限的条目仍是本地存活项。
+        alive_keys.extend(protected_keys.iter().cloned());
 
         let state_rows = self
             .state
             .list(&self.scope_env, &self.user_id)
-            .unwrap_or_default();
+            .map_err(storage_error)?;
         let deleted: Vec<_> = state_rows
             .into_iter()
             .filter(|s| s.data_type == self.record_type && !alive_keys.contains(&s.local_key))
             .collect();
         if deleted.is_empty() {
-            return;
+            return Ok(());
         }
 
-        if let Some(repo) = engine.storage.get::<PendingCloudDeletionRepository>() {
+        if deleted.iter().any(|row| row.cloud_id.is_some()) {
+            let repo = engine
+                .storage
+                .get::<PendingCloudDeletionRepository>()
+                .ok_or_else(|| {
+                    SyncError::StorageError("pending cloud deletion repo unavailable".into())
+                })?;
             for row in &deleted {
-                let Some(cloud_id) = row.cloud_id.as_deref() else {
-                    // 从未上传过：没有云端副本要删，只清 state
-                    continue;
-                };
-                tracing::info!(
-                    record_type = self.record_type,
-                    key = %row.local_key,
-                    cloud_id,
-                    "检测到本地删除，加入云端待删除队列"
-                );
-                let _ = repo.add(cloud_id, self.record_type);
+                if let Some(cloud_id) = row.cloud_id.as_deref() {
+                    repo.add(cloud_id, self.record_type)
+                        .map_err(storage_error)?;
+                }
             }
         }
 
-        if let Err(e) = self.state.delete_missing(
-            &self.scope_env,
-            &self.user_id,
-            self.record_type,
-            &alive_keys,
-        ) {
-            tracing::warn!(
-                record_type = self.record_type,
-                error = %e,
-                "清理已删除项的 state 行失败"
-            );
-        }
+        self.state
+            .delete_missing(
+                &self.scope_env,
+                &self.user_id,
+                self.record_type,
+                &alive_keys,
+            )
+            .map_err(storage_error)?;
+        Ok(())
     }
 
     fn build(
@@ -1345,12 +1530,20 @@ mod tests {
     }
 
     fn test_handler(storage: &StorageManager, record_type: &'static str) -> ScopeSyncTypeHandler {
+        test_handler_with_notes(storage, record_type, None)
+    }
+
+    fn test_handler_with_notes(
+        storage: &StorageManager,
+        record_type: &'static str,
+        notes: Option<SharedNoteAdapter>,
+    ) -> ScopeSyncTypeHandler {
         ScopeSyncTypeHandler::new(
             record_type,
             SyncItemStateRepository::new(storage.connection()),
             "test-env".to_string(),
             "user-1".to_string(),
-            None,
+            notes,
         )
     }
 
@@ -1376,6 +1569,124 @@ mod tests {
             owner_id: None,
             preferred_open_mode: None,
         }
+    }
+
+    struct TestNotes {
+        items: Vec<NoteSyncItem>,
+        fail: bool,
+    }
+
+    impl crate::cloud_sync::scope::notes::NoteSyncAdapter for TestNotes {
+        fn list(&self) -> Result<Vec<NoteSyncItem>, crate::cloud_sync::personal::SyncStoreError> {
+            if self.fail {
+                Err(crate::cloud_sync::personal::SyncStoreError::Io(
+                    "injected cloud note enumeration failure".into(),
+                ))
+            } else {
+                Ok(self.items.clone())
+            }
+        }
+
+        fn write(
+            &self,
+            _item: &NoteSyncItem,
+        ) -> Result<(), crate::cloud_sync::personal::SyncStoreError> {
+            Err(crate::cloud_sync::personal::SyncStoreError::Io(
+                "injected cloud note write failure".into(),
+            ))
+        }
+
+        fn delete(
+            &self,
+            _document_id: &str,
+        ) -> Result<(), crate::cloud_sync::personal::SyncStoreError> {
+            Err(crate::cloud_sync::personal::SyncStoreError::Io(
+                "injected cloud note delete failure".into(),
+            ))
+        }
+    }
+
+    #[test]
+    fn cloud_note_failures_do_not_create_deletions_or_fake_state() {
+        let storage = test_storage();
+        let handler = test_handler_with_notes(
+            &storage,
+            data_type::NOTE,
+            Some(std::sync::Arc::new(TestNotes {
+                items: Vec::new(),
+                fail: true,
+            })),
+        );
+        let engine = sync_engine_for(&storage);
+        handler
+            .on_uploaded_with_key("doc-1", "cloud-doc-1", "checksum")
+            .expect("seed state");
+        assert!(handler.list_local(&engine).is_err());
+        assert!(handler.state_of("doc-1").is_some());
+        let pending = storage.get::<PendingCloudDeletionRepository>().unwrap();
+        assert!(
+            pending
+                .list_by_entity_type(data_type::NOTE)
+                .expect("pending")
+                .is_empty()
+        );
+
+        let mut item = ScopeSyncItem {
+            record_type: data_type::NOTE.into(),
+            key: String::new(),
+            id: 0,
+            name: "note".into(),
+            checksum: "remote-checksum".into(),
+            updated_at: 1,
+            cloud_id: Some("cloud-new-note".into()),
+            payload: Some(serde_json::json!({
+                "format_version": 1,
+                "notebook_id": "",
+                "notebook_name": "",
+                "document_id": "doc-new",
+                "relative_path": "note.md",
+                "title": "note",
+                "content": "content"
+            })),
+        };
+        assert!(handler.insert_local(&engine, &mut item).is_err());
+        assert!(handler.state_of("doc-new").is_none());
+        assert!(handler.delete_local_with_key(&engine, "doc-1").is_err());
+        assert!(handler.state_of("doc-1").is_some());
+    }
+
+    #[test]
+    fn cloud_oversized_note_is_protected_across_multiple_snapshots() {
+        let storage = test_storage();
+        let handler = test_handler_with_notes(
+            &storage,
+            data_type::NOTE,
+            Some(std::sync::Arc::new(TestNotes {
+                items: vec![NoteSyncItem {
+                    document_id: "doc-large".into(),
+                    relative_path: "large.md".into(),
+                    modified_at: 1,
+                    content: "x".repeat(NOTE_MAX_CONTENT_BYTES + 1),
+                }],
+                fail: false,
+            })),
+        );
+        let engine = sync_engine_for(&storage);
+        handler
+            .on_uploaded_with_key("doc-large", "cloud-large", "checksum")
+            .expect("seed state");
+        for _ in 0..2 {
+            assert!(handler.list_local(&engine).expect("snapshot").is_empty());
+        }
+        assert!(handler.state_of("doc-large").is_some());
+        assert!(
+            storage
+                .get::<PendingCloudDeletionRepository>()
+                .unwrap()
+                .list_by_entity_type(data_type::NOTE)
+                .expect("pending")
+                .is_empty()
+        );
     }
 
     /// 键控回写：首传前无 state 行也能直接落 cloud_id（占位行由 ensure_state_row 保证，
@@ -1409,12 +1720,189 @@ mod tests {
 
         let remote_ms: i64 = 1_700_000_123_456; // 2023-11-14T22:15:23Z 左右
         handler
-            .persist_watermark("7", "cloud-old", remote_ms)
+            .persist_watermark("7", "cloud-old", remote_ms, "checksum-7")
             .expect("水位回写");
 
         let state = handler.state_of("7").expect("state 行");
         assert_eq!(state.content_ts, remote_ms / 1000, "content_ts 应取远端秒");
+        assert_eq!("checksum-7", state.checksum);
         assert!(state.last_synced_at.is_some());
+    }
+
+    #[test]
+    fn cloud_settings_merge_disjoint_fields_and_stage_local_upload() {
+        let storage = test_storage();
+        let mut handler = test_handler(&storage, data_type::SETTINGS_GENERAL);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("settings.json");
+        crate::settings::AppSettings::default()
+            .try_save_to(&path)
+            .expect("seed settings");
+        handler.settings = FileSettingsStore::at(path);
+        let engine = sync_engine_for(&storage);
+        let base = handler.settings.read(SettingsGroup::General).expect("base");
+        let mut local = base.clone();
+        local["font_size"] = serde_json::json!(20);
+        handler
+            .settings
+            .write(SettingsGroup::General, &local)
+            .expect("local edit");
+        let mut remote = base.clone();
+        remote["locale"] = serde_json::json!("zh-CN");
+        let remote_checksum = settings_group_checksum("general", &remote);
+        let mut state = handler.base_state("general");
+        state.cloud_id = Some("cloud-settings".into());
+        state.base_payload = Some(base.to_string());
+        state.checksum = settings_group_checksum("general", &base);
+        handler.state.upsert(&state).expect("baseline");
+        let cloud = CloudSyncData {
+            id: "cloud-settings".into(),
+            owner_id: "user-1".into(),
+            team_id: None,
+            data_type: data_type::SETTINGS_GENERAL.into(),
+            encrypted_data: String::new(),
+            key_version: 1,
+            checksum: remote_checksum,
+            version: 2,
+            updated_at: 2_000,
+            deleted_at: None,
+        };
+        let mut item = ScopeSyncItem {
+            record_type: data_type::SETTINGS_GENERAL.into(),
+            key: String::new(),
+            id: 0,
+            name: "general".into(),
+            checksum: cloud.checksum.clone(),
+            updated_at: 2,
+            cloud_id: Some(cloud.id.clone()),
+            payload: Some(
+                serde_json::to_value(SettingsPlainData {
+                    format_version: PAYLOAD_FORMAT_VERSION,
+                    group: "general".into(),
+                    payload: remote,
+                })
+                .expect("payload"),
+            ),
+        };
+        handler
+            .insert_local(&engine, &mut item)
+            .expect("merge settings");
+        let merged = handler
+            .settings
+            .read(SettingsGroup::General)
+            .expect("merged");
+        assert_eq!(Some(20.0), merged["font_size"].as_f64());
+        assert_eq!("zh-CN", merged["locale"]);
+
+        let local_item = handler.list_local(&engine).expect("local items")[0].clone();
+        let mut plan = crate::cloud_sync::sync_type::GenericSyncPlan::default();
+        plan.to_update_local.push((cloud.clone(), local_item));
+        handler.adjust_plan(&engine, &mut plan, &[cloud]);
+        assert_eq!(
+            1,
+            plan.to_update_cloud.len(),
+            "合并后的本地字段必须继续上传"
+        );
+    }
+
+    #[test]
+    fn cloud_settings_same_field_conflict_does_not_overwrite_or_advance_state() {
+        let storage = test_storage();
+        let mut handler = test_handler(&storage, data_type::SETTINGS_GENERAL);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("settings.json");
+        crate::settings::AppSettings::default()
+            .try_save_to(&path)
+            .expect("seed settings");
+        handler.settings = FileSettingsStore::at(path);
+        let base = handler.settings.read(SettingsGroup::General).expect("base");
+        let mut local = base.clone();
+        local["font_size"] = serde_json::json!(20);
+        handler
+            .settings
+            .write(SettingsGroup::General, &local)
+            .expect("local edit");
+        let mut remote = base.clone();
+        remote["font_size"] = serde_json::json!(22);
+        let mut state = handler.base_state("general");
+        state.cloud_id = Some("cloud-settings".into());
+        state.base_payload = Some(base.to_string());
+        state.checksum = "old-checksum".into();
+        handler.state.upsert(&state).expect("baseline");
+        let mut item = ScopeSyncItem {
+            record_type: data_type::SETTINGS_GENERAL.into(),
+            key: String::new(),
+            id: 0,
+            name: "general".into(),
+            checksum: "remote-checksum".into(),
+            updated_at: 2,
+            cloud_id: Some("cloud-settings".into()),
+            payload: Some(
+                serde_json::to_value(SettingsPlainData {
+                    format_version: PAYLOAD_FORMAT_VERSION,
+                    group: "general".into(),
+                    payload: remote,
+                })
+                .expect("payload"),
+            ),
+        };
+        let engine = sync_engine_for(&storage);
+        assert!(handler.insert_local(&engine, &mut item).is_err());
+        assert_eq!(
+            Some(20.0),
+            handler
+                .settings
+                .read(SettingsGroup::General)
+                .expect("local preserved")["font_size"]
+                .as_f64()
+        );
+        assert_eq!(
+            "old-checksum",
+            handler.state_of("general").expect("state").checksum
+        );
+    }
+
+    #[test]
+    fn saved_sql_local_edit_after_download_wins_even_with_older_mtime() {
+        let storage = test_storage();
+        let handler = test_handler(&storage, data_type::SAVED_SQL);
+        let engine = sync_engine_for(&storage);
+        handler
+            .on_uploaded_with_key("doc-1", "cloud-sql-1", "base-checksum")
+            .expect("seed downloaded baseline");
+        let remote = CloudSyncData {
+            id: "cloud-sql-1".into(),
+            owner_id: "user-1".into(),
+            team_id: None,
+            data_type: data_type::SAVED_SQL.into(),
+            encrypted_data: String::new(),
+            key_version: 1,
+            checksum: "base-checksum".into(),
+            version: 1,
+            updated_at: 2_000_000,
+            deleted_at: None,
+        };
+        let item = ScopeSyncItem {
+            record_type: data_type::SAVED_SQL.into(),
+            key: "doc-1".into(),
+            id: synthetic_id(data_type::SAVED_SQL, "doc-1"),
+            name: "query.sql".into(),
+            checksum: "local-edit".into(),
+            updated_at: 1,
+            cloud_id: Some(remote.id.clone()),
+            payload: None,
+        };
+        let mut plan = crate::cloud_sync::sync_type::GenericSyncPlan::default();
+        plan.to_update_local.push((remote.clone(), item));
+
+        handler.adjust_plan(&engine, &mut plan, &[remote]);
+
+        assert!(plan.to_update_local.is_empty());
+        assert_eq!(
+            1,
+            plan.to_update_cloud.len(),
+            "本地再编辑必须上传，不能被旧云端覆盖"
+        );
     }
 
     /// 差分删除：state 里有、本地存活的 key 集合里没有 → 该行进入
@@ -1425,11 +1913,11 @@ mod tests {
         let handler = test_handler(&storage, data_type::QUICK_COMMAND);
 
         // 本地存活：id=1；已删除：id=2（带 cloud_id）、id=3（从未上传）
-        handler.ensure_state_row("1");
+        handler.ensure_state_row("1").expect("placeholder");
         handler
             .on_uploaded_with_key("2", "cloud-deleted", "")
             .expect("回写已删除项");
-        handler.ensure_state_row("3");
+        handler.ensure_state_row("3").expect("placeholder");
 
         // 模拟 list_local 返回（只含存活项 1）
         let items = [ScopeSyncItem {
@@ -1509,7 +1997,9 @@ mod tests {
         command.name = Some("Disk Usage".to_string());
         let id = repo.insert(&mut command).expect("插入快捷命令");
 
-        handler.ensure_state_row(&id.to_string());
+        handler
+            .ensure_state_row(&id.to_string())
+            .expect("placeholder");
         handler
             .delete_local_with_key(&engine, &id.to_string())
             .expect("键控删除");
@@ -1574,6 +2064,13 @@ mod tests {
             Some(connection_id),
             "下载应恢复连接外键"
         );
+        assert_eq!(
+            quick_plain(&engine, &created)
+                .connection_cloud_id
+                .as_deref(),
+            Some("cloud-conn-1"),
+            "上传必须恢复同一个稳定连接 cloud_id"
+        );
 
         // 场景 2：连接缺失 → 全局命令（None）+ 不报错
         let mut orphan = ScopeSyncItem {
@@ -1607,10 +2104,9 @@ mod tests {
         assert_eq!(created.connection_id, None, "连接缺失按全局命令落地");
     }
 
-    /// SFTP insert_row 冲突语义：同 (connection_key, path) 重复插入不报错、
-    /// 返回已有行 id；非法路径返回 0
+    /// SFTP 同步插入必须拒绝重复业务键和非法路径，不能冒用既有行 id。
     #[test]
-    fn sftp_insert_row_conflict_returns_existing_id() {
+    fn sftp_insert_row_rejects_conflicts_and_invalid_paths() {
         let storage = test_storage();
         let repo = storage.get::<SftpFavoritePathRepository>().unwrap();
 
@@ -1626,16 +2122,35 @@ mod tests {
         let first = repo.insert_row(&row).expect("首次插入");
         assert!(first > 0);
 
-        let second = repo.insert_row(&row).expect("冲突插入");
-        assert_eq!(second, first, "冲突应返回已有行 id 而不是报错");
+        let second = repo.insert_row(&row);
+        assert!(second.is_err(), "重复业务键不得冒用已有行 id");
 
-        let invalid = repo
-            .insert_row(&SftpFavoriteRow {
-                path: "   ".to_string(),
-                ..row
+        let invalid = repo.insert_row(&SftpFavoriteRow {
+            path: "   ".to_string(),
+            ..row.clone()
+        });
+        assert!(invalid.is_err(), "非法路径必须返回错误");
+        assert!(
+            repo.update_row(&SftpFavoriteRow {
+                id: 999_999,
+                ..row.clone()
             })
-            .expect("非法路径");
-        assert_eq!(invalid, 0, "非法路径应返回 0（跳过）");
+            .is_err()
+        );
+        let second_row = SftpFavoriteRow {
+            path: "/srv/other".into(),
+            ..row.clone()
+        };
+        let second_id = repo.insert_row(&second_row).expect("second row");
+        let conflict_update = repo.update_row(&SftpFavoriteRow {
+            id: second_id,
+            ..row.clone()
+        });
+        assert!(conflict_update.is_err(), "更新不得覆盖重复业务键");
+        assert_eq!(
+            "/srv/other",
+            repo.get_row(second_id).expect("query").expect("row").path
+        );
     }
 
     /// 连接 cloud_id 解析：仅依赖 StorageManager 的两个纯函数不需要完整引擎——
@@ -1716,17 +2231,35 @@ mod tests {
             let mut disabled = personal.clone();
             disabled.name = "关同步的凭据".to_string();
             disabled.sync_enabled = false;
-            repo.insert(&mut disabled).expect("插入关闭同步的凭据");
+            let disabled_id = repo.insert(&mut disabled).expect("插入关闭同步的凭据");
 
             let mut team = personal.clone();
             team.name = "团队凭据".to_string();
             team.team_id = Some("team-1".to_string());
-            repo.insert(&mut team).expect("插入团队凭据");
+            let team_id = repo.insert(&mut team).expect("插入团队凭据");
+            for (key, cloud_id) in [
+                (disabled_id.to_string(), "cloud-disabled"),
+                (team_id.to_string(), "cloud-team"),
+            ] {
+                handler
+                    .on_uploaded_with_key(&key, cloud_id, "checksum")
+                    .expect("seed filtered credential state");
+            }
 
             let items = handler.list_local(&engine).expect("枚举钥匙串");
             assert_eq!(items.len(), 1, "只应枚举出开启同步的个人凭据");
             assert_eq!(items[0].key, personal_id.to_string());
             assert_eq!(items[0].name, "个人服务器");
+            assert!(handler.state_of(&disabled_id.to_string()).is_some());
+            assert!(handler.state_of(&team_id.to_string()).is_some());
+            assert!(
+                storage
+                    .get::<PendingCloudDeletionRepository>()
+                    .unwrap()
+                    .list_by_entity_type(data_type::CREDENTIAL)
+                    .expect("pending")
+                    .is_empty()
+            );
         })
     }
 

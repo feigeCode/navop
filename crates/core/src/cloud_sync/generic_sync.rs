@@ -116,12 +116,12 @@ pub(crate) async fn generic_sync<H: SyncTypeHandler>(
         let key = item.sync_key();
         if !key.is_empty() {
             if let Err(e) = handler.touch_synced(key) {
-                tracing::warn!(
+                result.errors.push(format!(
                     "[{}] 刷新同步时间失败 {}: {}",
                     type_name,
                     item.item_name(),
                     e
-                );
+                ));
             }
         }
     }
@@ -203,7 +203,13 @@ pub(crate) async fn generic_sync<H: SyncTypeHandler>(
                 };
 
                 match upload_item(engine, handler, local_item).await {
-                    Ok(cloud_id) => {
+                    Ok(created) => {
+                        let cloud_id = created.id.clone();
+                        let uploaded_checksum = if created.checksum.is_empty() {
+                            local_item.local_checksum().unwrap_or_default()
+                        } else {
+                            created.checksum.clone()
+                        };
                         // 优先键控回写：计划器手里的 item 自带 local_key，
                         // 无主键类型（设置/SQL/笔记）的 local_id 是合成 ID，
                         // 走 on_uploaded 反查会静默丢 cloud_id。
@@ -213,9 +219,11 @@ pub(crate) async fn generic_sync<H: SyncTypeHandler>(
                         let keyed = if local_item.sync_key().is_empty() {
                             handler.on_uploaded(engine, local_id, &cloud_id)
                         } else {
-                            handler
-                                .on_uploaded_with_key(local_item.sync_key(), &cloud_id, "")
-                                .or_else(|_| handler.on_uploaded(engine, local_id, &cloud_id))
+                            handler.on_uploaded_with_key(
+                                local_item.sync_key(),
+                                &cloud_id,
+                                &uploaded_checksum,
+                            )
                         };
                         match keyed {
                             Ok(()) => {
@@ -266,19 +274,28 @@ pub(crate) async fn generic_sync<H: SyncTypeHandler>(
                     Ok(server_row) => {
                         // 落水位：取服务端返回的 updated_at（毫秒），不写本地 now——
                         // 否则下一轮 local > cloud 又重传一遍（乒乓）。
+                        let server_checksum = if server_row.checksum.is_empty() {
+                            local_item.local_checksum().unwrap_or_default()
+                        } else {
+                            server_row.checksum.clone()
+                        };
                         // 键为空的类型没有水位语义，跳过即可。
                         if !local_item.sync_key().is_empty() {
                             if let Err(e) = handler.persist_watermark(
                                 local_item.sync_key(),
                                 &cloud_id,
                                 server_row.updated_at,
+                                &server_checksum,
                             ) {
-                                tracing::warn!(
-                                    "[更新云端{}] 水位回写失败 {}: {}",
+                                let msg = format!(
+                                    "更新云端{}后回写状态失败 {}: {}",
                                     type_name,
                                     local_item.item_name(),
                                     e
                                 );
+                                result.errors.push(msg.clone());
+                                queue.mark_failed(queued_operation, msg);
+                                continue;
                             }
                         }
                         result.uploaded += 1;
@@ -321,6 +338,13 @@ pub(crate) async fn generic_sync<H: SyncTypeHandler>(
                         result.downloaded += 1;
                         tracing::info!("[更新本地{}] 成功: {}", type_name, name);
                     }
+                    Err(e)
+                        if crate::cloud_sync::scope::payloads::is_unsupported_payload_version(
+                            &e,
+                        ) =>
+                    {
+                        tracing::warn!(cloud_id, error = %e, "跳过未来版本的同步载荷");
+                    }
                     Err(e) => {
                         let msg = format!("更新本地{}失败 {}: {}", type_name, name, e);
                         result.errors.push(msg.clone());
@@ -345,6 +369,13 @@ pub(crate) async fn generic_sync<H: SyncTypeHandler>(
                     Ok(()) => {
                         result.downloaded += 1;
                         tracing::info!("[下载{}] 成功: {}", type_name, name);
+                    }
+                    Err(e)
+                        if crate::cloud_sync::scope::payloads::is_unsupported_payload_version(
+                            &e,
+                        ) =>
+                    {
+                        tracing::warn!(cloud_id, error = %e, "跳过未来版本的同步载荷");
                     }
                     Err(e) => {
                         let msg = format!("下载{}失败 {}: {}", type_name, name, e);
@@ -504,12 +535,7 @@ fn process_soft_deletions<H: SyncTypeHandler>(
                 // 优先键控删除：按稳定 key 定位业务行；无主键类型的合成 ID
                 // 反查不可靠。键为空或键控失败再回落按 id 删。
                 let deleted = if !local_item.sync_key().is_empty() {
-                    handler
-                        .delete_local_with_key(engine, local_item.sync_key())
-                        .or_else(|_| match local_item.local_id() {
-                            Some(id) => handler.delete_local(engine, id),
-                            None => Ok(()),
-                        })
+                    handler.delete_local_with_key(engine, local_item.sync_key())
                 } else {
                     match local_item.local_id() {
                         Some(id) => handler.delete_local(engine, id),
@@ -524,6 +550,7 @@ fn process_soft_deletions<H: SyncTypeHandler>(
                             local_item.item_name(),
                             e
                         );
+                        return Err(e);
                     }
                 }
             }
@@ -582,11 +609,19 @@ fn calculate_sync_plan<H: SyncTypeHandler>(
 
                     let local_updated = local_item.updated_at().unwrap_or(0);
                     let cloud_updated = cloud_data.updated_at / 1000;
-
+                    let checksum_changed = local_item.local_checksum().is_some_and(|checksum| {
+                        !checksum.is_empty()
+                            && !cloud_data.checksum.is_empty()
+                            && checksum != cloud_data.checksum
+                    });
                     if local_updated > cloud_updated {
                         plan.to_update_cloud
                             .push((local_item.clone(), (*cloud_data).clone()));
                     } else if cloud_updated > local_updated {
+                        plan.to_update_local
+                            .push(((*cloud_data).clone(), local_item.clone()));
+                    } else if checksum_changed {
+                        // 同秒编辑交给 handler 用上次成功 checksum 判断变更方向。
                         plan.to_update_local
                             .push(((*cloud_data).clone(), local_item.clone()));
                     }
@@ -675,7 +710,7 @@ async fn upload_item<H: SyncTypeHandler>(
     engine: &SyncEngine,
     handler: &H,
     item: &H::Item,
-) -> Result<String, SyncError> {
+) -> Result<CloudSyncData, SyncError> {
     let teams = engine.get_cached_teams();
     let cloud_data = {
         let service = engine
@@ -691,7 +726,7 @@ async fn upload_item<H: SyncTypeHandler>(
         .await
         .map_err(|e| SyncError::NetworkError(e.to_string()))?;
 
-    Ok(created.id)
+    Ok(created)
 }
 
 /// 更新云端数据项

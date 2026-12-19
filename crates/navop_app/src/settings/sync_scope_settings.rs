@@ -16,8 +16,8 @@ use gpui_component::{ActiveTheme as _, Disableable, Sizable, WindowExt as _, h_f
 use one_core::cloud_sync::scope::state::SyncTypeStatusRepository;
 use one_core::crypto;
 use one_core::settings::{
-    AppSettings, LockMode, SYNC_SCOPE_DESCRIPTORS, SyncProvider, SyncScopeDescriptor, SyncScopeKey,
-    SyncScopeSettings,
+    AppSettings, GlobalCurrentUser, LockMode, SYNC_SCOPE_DESCRIPTORS, SyncProvider,
+    SyncScopeDescriptor, SyncScopeKey, SyncScopeSettings,
 };
 use one_core::storage::GlobalStorageState;
 use rust_i18n::t;
@@ -172,11 +172,15 @@ fn status_text(cx: &App, record_type: &str) -> Option<(String, bool)> {
     }
 
     let storage = cx.try_global::<GlobalStorageState>()?;
+    let settings = AppSettings::global(cx);
+    let user_id = GlobalCurrentUser::get_user(cx).map(|user| user.id);
+    let (scope_env, user_id) = sync_scope_status_identity(
+        settings.sync_provider,
+        user_id,
+        one_core::config::SupabaseConfig::get().project_url,
+    )?;
     let repo = SyncTypeStatusRepository::new(storage.storage.connection());
-    let status = repo
-        .get(PERSONAL_SCOPE_ENV, PERSONAL_USER_ID, record_type)
-        .ok()
-        .flatten();
+    let status = repo.get(&scope_env, &user_id, record_type).ok().flatten();
 
     // 从未同步过的类型也要给出状态，不能整行空白：
     // 需求要求「每个同步数据都显示上次同步时间或失败报错信息」。
@@ -205,6 +209,19 @@ fn status_text(cx: &App, record_type: &str) -> Option<(String, bool)> {
         .to_string(),
         false,
     ))
+}
+
+fn sync_scope_status_identity(
+    provider: SyncProvider,
+    current_user_id: Option<String>,
+    project_url: String,
+) -> Option<(String, String)> {
+    match provider {
+        SyncProvider::Personal => {
+            Some((PERSONAL_SCOPE_ENV.to_string(), PERSONAL_USER_ID.to_string()))
+        }
+        SyncProvider::NavopCloud => current_user_id.map(|user_id| (project_url, user_id)),
+    }
 }
 
 /// 上次同步时间：按**本地时区**输出 `YYYY/MM/DD HH:MM:SS`。
@@ -260,4 +277,37 @@ fn apply_toggle(key: SyncScopeKey, enabled: bool, cx: &mut App) {
             settings.sync_scope.mark_enabled(key);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_identity_matches_the_selected_provider() {
+        assert_eq!(
+            Some(("personal".into(), "personal".into())),
+            sync_scope_status_identity(
+                SyncProvider::Personal,
+                Some("cloud-user".into()),
+                "https://project.example".into(),
+            )
+        );
+        assert_eq!(
+            Some(("https://project.example".into(), "cloud-user".into())),
+            sync_scope_status_identity(
+                SyncProvider::NavopCloud,
+                Some("cloud-user".into()),
+                "https://project.example".into(),
+            )
+        );
+        assert_eq!(
+            None,
+            sync_scope_status_identity(
+                SyncProvider::NavopCloud,
+                None,
+                "https://project.example".into(),
+            )
+        );
+    }
 }

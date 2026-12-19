@@ -10,7 +10,12 @@
 //! 相对路径仅用于还原树形结构，不再承担身份职责。
 
 use notes::{NoteDocument, NotesStorage};
+use one_core::cloud_sync::personal::SyncStoreError;
 use one_core::cloud_sync::scope::notes::{NoteSyncAdapter, NoteSyncItem};
+
+fn sync_error(error: impl std::fmt::Display) -> SyncStoreError {
+    SyncStoreError::Io(error.to_string())
+}
 
 /// 基于文件系统的笔记数据源
 #[derive(Default)]
@@ -18,48 +23,46 @@ pub struct FileSystemNoteAdapter;
 
 impl FileSystemNoteAdapter {
     /// 打开配置里的笔记存储；未配置时退回默认位置。
-    fn storage() -> Option<NotesStorage> {
+    fn storage() -> Result<NotesStorage, SyncStoreError> {
         let (root, use_files_subdir) = NotesStorage::configured_location()
             .or_else(|_| NotesStorage::default_root().map(|root| (root, true)))
-            .ok()?;
-        NotesStorage::open_with_layout(root, use_files_subdir).ok()
+            .map_err(sync_error)?;
+        NotesStorage::open_with_layout(root, use_files_subdir).map_err(sync_error)
     }
 }
 
 impl NoteSyncAdapter for FileSystemNoteAdapter {
-    fn list(&self) -> Vec<NoteSyncItem> {
-        let Some(storage) = Self::storage() else {
-            return Vec::new();
-        };
-        storage
+    fn list(&self) -> Result<Vec<NoteSyncItem>, SyncStoreError> {
+        Self::storage()?
             .sync_documents()
-            .unwrap_or_default()
+            .map_err(sync_error)?
             .into_iter()
-            .map(|document| NoteSyncItem {
-                document_id: document.document_id,
-                relative_path: document.relative_path,
-                modified_at: document.modified_at,
-                content: document.content,
+            .map(|document| {
+                Ok(NoteSyncItem {
+                    document_id: document.document_id,
+                    relative_path: document.relative_path,
+                    modified_at: document.modified_at,
+                    content: document.content,
+                })
             })
             .collect()
     }
 
-    fn write(&self, item: &NoteSyncItem) {
-        let Some(storage) = Self::storage() else {
-            return;
-        };
-        let _ = storage.sync_write_document(&NoteDocument {
-            document_id: item.document_id.clone(),
-            relative_path: item.relative_path.clone(),
-            modified_at: item.modified_at,
-            content: item.content.clone(),
-        });
+    fn write(&self, item: &NoteSyncItem) -> Result<(), SyncStoreError> {
+        Self::storage()?
+            .sync_write_document(&NoteDocument {
+                document_id: item.document_id.clone(),
+                relative_path: item.relative_path.clone(),
+                modified_at: item.modified_at,
+                content: item.content.clone(),
+            })
+            .map_err(sync_error)
     }
 
-    fn delete(&self, document_id: &str) {
-        let Some(storage) = Self::storage() else {
-            return;
-        };
-        let _ = storage.sync_delete_document(document_id);
+    fn delete(&self, document_id: &str) -> Result<(), SyncStoreError> {
+        Self::storage()?
+            .sync_delete_document(document_id)
+            .map_err(sync_error)?;
+        Ok(())
     }
 }

@@ -12,6 +12,32 @@ use crate::cloud_sync::service::{CloudSyncService, SyncError};
 /// 载荷格式版本
 pub const PAYLOAD_FORMAT_VERSION: u32 = 1;
 
+fn default_format_version() -> u32 {
+    PAYLOAD_FORMAT_VERSION
+}
+
+pub trait SupportedPayload {
+    const SUPPORTED_FORMAT_VERSION: u32;
+}
+
+pub fn validate_payload_version(
+    value: &serde_json::Value,
+    supported: u32,
+) -> Result<(), SyncError> {
+    let found = value
+        .get("format_version")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(PAYLOAD_FORMAT_VERSION as u64) as u32;
+    if found > supported {
+        return Err(SyncError::UnsupportedPayloadVersion { found, supported });
+    }
+    Ok(())
+}
+
+pub fn is_unsupported_payload_version(error: &SyncError) -> bool {
+    matches!(error, SyncError::UnsupportedPayloadVersion { .. })
+}
+
 fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -67,12 +93,15 @@ pub fn build_record_with_id(
 }
 
 /// 解密云端记录为明文载荷
-pub fn parse_record<T: DeserializeOwned>(
+pub fn parse_record<T: DeserializeOwned + SupportedPayload>(
     service: &CloudSyncService,
     data: &CloudSyncData,
 ) -> Result<T, SyncError> {
     let plaintext = service.decrypt_blob(&data.encrypted_data, None)?;
-    serde_json::from_str(&plaintext).map_err(|e| SyncError::DataFormatError(e.to_string()))
+    let value: serde_json::Value =
+        serde_json::from_str(&plaintext).map_err(|e| SyncError::DataFormatError(e.to_string()))?;
+    validate_payload_version(&value, T::SUPPORTED_FORMAT_VERSION)?;
+    serde_json::from_value(value).map_err(|e| SyncError::DataFormatError(e.to_string()))
 }
 
 // ============================================================================
@@ -81,16 +110,25 @@ pub fn parse_record<T: DeserializeOwned>(
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuickCommandPlainData {
+    #[serde(default = "default_format_version")]
     pub format_version: u32,
+    #[serde(default)]
     pub name: Option<String>,
     pub command: String,
+    #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
     pub shortcut: Option<String>,
+    #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
     pub sort_order: i32,
+    #[serde(default)]
     pub group_name: Option<String>,
+    #[serde(default)]
     pub group_color: Option<String>,
     /// 关联连接的云端 ID；本地整数 ID 跨设备无意义
+    #[serde(default)]
     pub connection_cloud_id: Option<String>,
 }
 
@@ -106,12 +144,16 @@ impl QuickCommandPlainData {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SftpFavoritePlainData {
+    #[serde(default = "default_format_version")]
     pub format_version: u32,
     pub path: String,
+    #[serde(default)]
     pub sort_order: i32,
     /// 关联连接的云端 ID
+    #[serde(default)]
     pub connection_cloud_id: Option<String>,
     /// 业务唯一键的兜底：连接不可同步时按连接名匹配
+    #[serde(default)]
     pub connection_name: Option<String>,
 }
 
@@ -127,14 +169,17 @@ impl SftpFavoritePlainData {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedSqlPlainData {
+    #[serde(default = "default_format_version")]
     pub format_version: u32,
     /// 稳定身份：跨重命名/移动保持不变，同步用它当键
     pub document_id: String,
     /// 数据库类型（复合键 part 1）
     pub db_type: String,
     /// 连接名（复合键 part 2，跨设备稳定）
+    #[serde(default)]
     pub connection_cloud_id: Option<String>,
     /// 库名（复合键 part 3）
+    #[serde(default)]
     pub database: Option<String>,
     /// 文件名（不含扩展名，复合键 part 4）
     pub name: String,
@@ -164,6 +209,7 @@ impl SavedSqlPlainData {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotePlainData {
+    #[serde(default = "default_format_version")]
     pub format_version: u32,
     pub notebook_id: String,
     pub notebook_name: String,
@@ -190,6 +236,7 @@ pub const NOTE_MAX_CONTENT_BYTES: usize = 1024 * 1024;
 /// ⚠️ 含 api_key，**不派生 Debug**，避免密钥被调试日志输出
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmProviderPlainData {
+    #[serde(default = "default_format_version")]
     pub format_version: u32,
     pub name: String,
     pub provider_type: String,
@@ -254,6 +301,7 @@ impl LlmProviderPlainData {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsPlainData {
+    #[serde(default = "default_format_version")]
     pub format_version: u32,
     /// 分组名，与 `SettingsGroup` 对应
     pub group: String,
@@ -270,9 +318,51 @@ impl SettingsPlainData {
     }
 }
 
+impl SupportedPayload for QuickCommandPlainData {
+    const SUPPORTED_FORMAT_VERSION: u32 = PAYLOAD_FORMAT_VERSION;
+}
+impl SupportedPayload for SftpFavoritePlainData {
+    const SUPPORTED_FORMAT_VERSION: u32 = PAYLOAD_FORMAT_VERSION;
+}
+impl SupportedPayload for SavedSqlPlainData {
+    const SUPPORTED_FORMAT_VERSION: u32 = PAYLOAD_FORMAT_VERSION;
+}
+impl SupportedPayload for NotePlainData {
+    const SUPPORTED_FORMAT_VERSION: u32 = PAYLOAD_FORMAT_VERSION;
+}
+impl SupportedPayload for LlmProviderPlainData {
+    const SUPPORTED_FORMAT_VERSION: u32 = PAYLOAD_FORMAT_VERSION;
+}
+impl SupportedPayload for SettingsPlainData {
+    const SUPPORTED_FORMAT_VERSION: u32 = PAYLOAD_FORMAT_VERSION;
+}
+impl SupportedPayload for crate::cloud_sync::models::CredentialPlainData {
+    const SUPPORTED_FORMAT_VERSION: u32 = 2;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn future_payload_version_is_rejected_for_item_level_skip() {
+        let error = validate_payload_version(&serde_json::json!({"format_version": 99}), 1)
+            .expect_err("future version must not be applied");
+        assert!(is_unsupported_payload_version(&error));
+        assert!(validate_payload_version(&serde_json::json!({"format_version": 1}), 1).is_ok());
+        assert!(validate_payload_version(&serde_json::json!({}), 1).is_ok());
+    }
+
+    #[test]
+    fn legacy_quick_command_new_fields_use_safe_defaults() {
+        let plain: QuickCommandPlainData = serde_json::from_value(serde_json::json!({
+            "command": "df -h"
+        }))
+        .expect("legacy quick command");
+        assert_eq!(PAYLOAD_FORMAT_VERSION, plain.format_version);
+        assert_eq!(None, plain.connection_cloud_id);
+        assert!(!plain.pinned);
+    }
 
     #[test]
     fn saved_sql_business_key_is_stable_across_field_order() {

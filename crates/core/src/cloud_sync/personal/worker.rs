@@ -102,6 +102,15 @@ pub trait PersonalSyncLocalSource: Send + Sync {
         local: Option<&PersonalSyncItemSnapshot>,
     ) -> Result<(), SyncStoreError>;
 
+    /// 显式 UseCloud：与普通的远端增量应用区分，设置组必须直接采用远端值。
+    async fn apply_cloud_version(
+        &self,
+        record: &CloudSyncData,
+        local: Option<&PersonalSyncItemSnapshot>,
+    ) -> Result<(), SyncStoreError> {
+        self.apply_remote(record, local).await
+    }
+
     /// 一轮同步的收尾（在本地写入全部完成后调用）
     ///
     /// 用于解析跨记录的云端引用，例如按本次拉取到的云端记录对齐分组层级。
@@ -122,6 +131,18 @@ pub trait PersonalSyncLocalSource: Send + Sync {
         checksum: &str,
         synced_at: i64,
     ) -> Result<(), SyncStoreError>;
+
+    /// 上传/UseLocal 已成功后才把当前本地载荷登记为共同 base。
+    async fn mark_uploaded(
+        &self,
+        local_id: &str,
+        cloud_id: &str,
+        checksum: &str,
+        synced_at: i64,
+    ) -> Result<(), SyncStoreError> {
+        self.mark_synced(local_id, cloud_id, checksum, synced_at)
+            .await
+    }
 
     async fn delete_item(&self, item: &PersonalSyncItemSnapshot) -> Result<(), SyncStoreError>;
 }
@@ -531,7 +552,7 @@ where
         // 返回本轮真正写入云端存储的记录，供收尾阶段使用（而不是 pass 开始前的旧快照）。
         let mut written_records = self.apply_uploads(plan).await?;
         written_records.extend(self.apply_cloud_updates(plan).await?);
-        self.apply_local_updates(plan).await?;
+        written_records.extend(self.apply_local_updates(plan).await?);
         self.apply_downloads(plan).await?;
         self.apply_synced_marks(plan, local_items, remote_records)
             .await?;
@@ -548,7 +569,7 @@ where
         for item in &plan.to_upload {
             let record = self.local.export_item(item).await?;
             let stored = self.store.upsert_record(&record, None).await?;
-            self.mark_synced(item, &stored).await?;
+            self.mark_uploaded(item, &stored).await?;
             written.push(stored);
         }
         Ok(written)
@@ -565,23 +586,97 @@ where
                 .store
                 .upsert_record(&record, Some(remote.version))
                 .await?;
-            self.mark_synced(item, &stored).await?;
+            self.mark_uploaded(item, &stored).await?;
             written.push(stored);
         }
         Ok(written)
     }
 
-    async fn apply_local_updates(&self, plan: &PersonalSyncPlan) -> Result<(), SyncStoreError> {
+    async fn apply_local_updates(
+        &self,
+        plan: &PersonalSyncPlan,
+    ) -> Result<Vec<CloudSyncData>, SyncStoreError> {
+        let mut written = Vec::new();
+        let mut settings_conflicts = 0;
         for (record, item) in &plan.to_update_local {
-            self.local.apply_remote(record, Some(item)).await?;
-            self.mark_synced(item, record).await?;
+            match self.local.apply_remote(record, Some(item)).await {
+                Ok(())
+                    if crate::cloud_sync::scope::SettingsGroup::from_data_type(
+                        &record.data_type,
+                    )
+                    .is_some() =>
+                {
+                    let merged = self.local.export_item(item).await?;
+                    if merged.checksum == record.checksum {
+                        self.mark_synced(item, record).await?;
+                    } else {
+                        let stored = self
+                            .store
+                            .upsert_record(&merged, Some(record.version))
+                            .await?;
+                        self.mark_uploaded(item, &stored).await?;
+                        written.push(stored);
+                    }
+                }
+                Ok(()) => self.mark_synced(item, record).await?,
+                Err(SyncStoreError::Deferred(message)) => {
+                    tracing::debug!(%message, "依赖未就绪，延迟应用远端记录");
+                }
+                Err(SyncStoreError::SchemaUnsupported { found }) => {
+                    tracing::warn!(found, data_type = %record.data_type, cloud_id = %record.id, "跳过未来版本的同步载荷");
+                }
+                Err(SyncStoreError::Conflict(message))
+                    if crate::cloud_sync::scope::SettingsGroup::from_data_type(
+                        &record.data_type,
+                    )
+                    .is_some() =>
+                {
+                    self.pause_tombstone_conflict(item, record, PersonalConflictType::BothModified)
+                        .await?;
+                    tracing::warn!(%message, "设置字段冲突已挂起，等待用户选择");
+                    settings_conflicts += 1;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        Ok(())
+        if settings_conflicts > 0 {
+            return Err(SyncStoreError::Conflict(format!(
+                "{settings_conflicts} settings conflict(s) paused"
+            )));
+        }
+        Ok(written)
     }
 
     async fn apply_downloads(&self, plan: &PersonalSyncPlan) -> Result<(), SyncStoreError> {
         for record in &plan.to_download {
-            self.local.apply_remote(record, None).await?;
+            match self.local.apply_remote(record, None).await {
+                Ok(())
+                    if crate::cloud_sync::scope::SettingsGroup::from_data_type(
+                        &record.data_type,
+                    )
+                    .is_some() =>
+                {
+                    let group =
+                        crate::cloud_sync::scope::SettingsGroup::from_data_type(&record.data_type)
+                            .expect("checked settings group");
+                    self.local
+                        .mark_synced(
+                            &format!("{}:{}", record.data_type, group.type_name()),
+                            &record.id,
+                            &record.checksum,
+                            record.updated_at / 1000,
+                        )
+                        .await?;
+                }
+                Ok(()) => {}
+                Err(SyncStoreError::Deferred(message)) => {
+                    tracing::debug!(%message, "依赖未就绪，延迟下载远端记录");
+                }
+                Err(SyncStoreError::SchemaUnsupported { found }) => {
+                    tracing::warn!(found, data_type = %record.data_type, cloud_id = %record.id, "跳过未来版本的同步载荷");
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -640,6 +735,20 @@ where
     ) -> Result<(), SyncStoreError> {
         self.local
             .mark_synced(
+                &item.local_id,
+                &record.id,
+                &record.checksum,
+                record.updated_at / 1000,
+            )
+            .await
+    }
+    async fn mark_uploaded(
+        &self,
+        item: &PersonalSyncItemSnapshot,
+        record: &CloudSyncData,
+    ) -> Result<(), SyncStoreError> {
+        self.local
+            .mark_uploaded(
                 &item.local_id,
                 &record.id,
                 &record.checksum,

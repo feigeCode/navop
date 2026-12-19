@@ -214,7 +214,7 @@ impl SettingsMerge {
 /// - 只有一边变 → 采用该边
 /// - 两边都变且值相同 → 采用该值
 /// - 两边都变且值不同 → 记为冲突字段
-/// - base 缺失（清库 / 首次 / 跨通道切换）→ **降级为整体采用远端**，绝不静默丢数据（R14）
+/// - base 缺失且两边不同 → 明确冲突，等待用户选择（R14），不静默采用任一边
 pub fn merge_three_way(
     group: SettingsGroup,
     base: Option<&Value>,
@@ -222,9 +222,32 @@ pub fn merge_three_way(
     remote: &Value,
 ) -> SettingsMerge {
     let Some(base) = base else {
+        if local == remote {
+            return SettingsMerge {
+                merged: remote.clone(),
+                conflicts: Vec::new(),
+            };
+        }
+        let local_map = flatten(group, local);
+        let remote_map = flatten(group, remote);
+        let mut keys = local_map
+            .keys()
+            .chain(remote_map.keys())
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys.dedup();
+        let conflicts = keys
+            .into_iter()
+            .filter(|key| local_map.get(*key) != remote_map.get(*key))
+            .map(|key| SettingsFieldConflict {
+                field: key.clone(),
+                local: local_map.get(key).cloned().unwrap_or(Value::Null),
+                remote: remote_map.get(key).cloned().unwrap_or(Value::Null),
+            })
+            .collect();
         return SettingsMerge {
-            merged: remote.clone(),
-            conflicts: Vec::new(),
+            merged: local.clone(),
+            conflicts,
         };
     };
 
@@ -244,34 +267,29 @@ pub fn merge_three_way(
     keys.dedup();
 
     for key in keys {
-        let base_value = base_map.get(key).cloned().unwrap_or(Value::Null);
-        let local_value = local_map.get(key).cloned().unwrap_or(Value::Null);
-        let remote_value = remote_map.get(key).cloned().unwrap_or(Value::Null);
+        let base_value = base_map.get(key);
+        let local_value = local_map.get(key);
+        let remote_value = remote_map.get(key);
 
         let local_changed = local_value != base_value;
         let remote_changed = remote_value != base_value;
-
-        match (local_changed, remote_changed) {
-            (true, true) if local_value == remote_value => {
-                merged.insert(key.clone(), local_value);
-            }
+        let selected = match (local_changed, remote_changed) {
+            (true, true) if local_value == remote_value => local_value,
             (true, true) => {
-                merged.insert(key.clone(), local_value.clone());
                 conflicts.push(SettingsFieldConflict {
                     field: key.clone(),
-                    local: local_value,
-                    remote: remote_value,
+                    local: local_value.cloned().unwrap_or(Value::Null),
+                    remote: remote_value.cloned().unwrap_or(Value::Null),
                 });
+                local_value
             }
-            (true, false) => {
-                merged.insert(key.clone(), local_value);
-            }
-            (false, true) => {
-                merged.insert(key.clone(), remote_value);
-            }
-            (false, false) => {
-                merged.insert(key.clone(), base_value);
-            }
+            (true, false) => local_value,
+            (false, true) => remote_value,
+            (false, false) => base_value,
+        };
+        // None 表示键不存在；真实 JSON null 是 Some(Value::Null)，必须保留。
+        if let Some(value) = selected {
+            merged.insert(key.clone(), value.clone());
         }
     }
 
@@ -307,6 +325,11 @@ fn unflatten(group: SettingsGroup, flat: Map<String, Value>) -> Value {
         return Value::Object(flat);
     }
     let mut out = Map::new();
+    if group.merge_per_subkey() {
+        for field in group.fields() {
+            out.insert((*field).to_string(), Value::Object(Map::new()));
+        }
+    }
     for (key, value) in flat {
         match key.split_once("::") {
             Some((field, sub)) => {
@@ -371,14 +394,21 @@ mod tests {
     }
 
     #[test]
-    fn missing_base_falls_back_to_remote_without_dropping_data() {
+    fn missing_base_with_different_values_is_an_explicit_conflict() {
         let local = json!({"font_size": 16});
         let remote = json!({"font_size": 20, "locale": "en"});
 
         let merge = merge_three_way(general(), None, &local, &remote);
 
-        assert!(merge.is_clean());
-        assert_eq!(remote, merge.merged);
+        assert!(!merge.is_clean());
+        assert_eq!(local, merge.merged);
+        assert_eq!(2, merge.conflicts.len());
+    }
+
+    #[test]
+    fn missing_base_with_identical_values_is_clean() {
+        let value = json!({"font_size": 16});
+        assert!(merge_three_way(general(), None, &value, &value).is_clean());
     }
 
     #[test]
@@ -397,6 +427,70 @@ mod tests {
             json!({"custom_keybindings": {"app.quit": ["ctrl-w"], "sql.run_query": ["ctrl-e"]}}),
             merge.merged
         );
+    }
+
+    #[test]
+    fn keybinding_deletions_do_not_materialize_json_null() {
+        let base =
+            json!({"custom_keybindings": {"app.quit": ["ctrl-q"], "sql.run_query": ["ctrl-r"]}});
+        let local = json!({"custom_keybindings": {"sql.run_query": ["ctrl-r"]}});
+        let remote = base.clone();
+        let merged = merge_three_way(SettingsGroup::Keybindings, Some(&base), &local, &remote);
+        assert!(merged.is_clean());
+        assert_eq!(local, merged.merged);
+        assert!(
+            merged.merged["custom_keybindings"]
+                .get("app.quit")
+                .is_none()
+        );
+
+        let both_deleted = json!({"custom_keybindings": {}});
+        let merged = merge_three_way(
+            SettingsGroup::Keybindings,
+            Some(&base),
+            &both_deleted,
+            &both_deleted,
+        );
+        assert!(merged.is_clean());
+        assert_eq!(both_deleted, merged.merged);
+    }
+
+    #[test]
+    fn keybinding_remote_delete_and_delete_modify_conflict_apply_cleanly() {
+        let base =
+            json!({"custom_keybindings": {"app.quit": ["ctrl-q"], "sql.run_query": ["ctrl-r"]}});
+        let local = base.clone();
+        let remote = json!({"custom_keybindings": {"sql.run_query": ["ctrl-r"]}});
+        let merged = merge_three_way(SettingsGroup::Keybindings, Some(&base), &local, &remote);
+        assert_eq!(remote, merged.merged);
+
+        let local_modified = json!({"custom_keybindings": {"app.quit": ["ctrl-w"]}});
+        let remote_deleted = json!({"custom_keybindings": {}});
+        let merged = merge_three_way(
+            SettingsGroup::Keybindings,
+            Some(&base),
+            &local_modified,
+            &remote_deleted,
+        );
+        assert_eq!(1, merged.conflicts.len());
+        assert_eq!(
+            merged.merged["custom_keybindings"]["sql.run_query"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn keybinding_delete_round_trip_clears_app_settings() {
+        let mut settings = AppSettings::default();
+        settings
+            .custom_keybindings
+            .insert("app.quit".into(), vec!["ctrl-q".into()]);
+        let base = extract_payload(SettingsGroup::Keybindings, &settings).expect("extract base");
+        let empty = json!({"custom_keybindings": {}});
+        let merged = merge_three_way(SettingsGroup::Keybindings, Some(&base), &empty, &base);
+        apply_payload(SettingsGroup::Keybindings, &mut settings, &merged.merged)
+            .expect("apply deletion");
+        assert!(settings.custom_keybindings.is_empty());
     }
 
     #[test]

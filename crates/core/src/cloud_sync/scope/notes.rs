@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 
+use crate::cloud_sync::personal::SyncStoreError;
+
 /// 一篇笔记的同步单元
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteSyncItem {
@@ -34,17 +36,17 @@ impl NoteSyncItem {
 
 /// 笔记数据源
 pub trait NoteSyncAdapter: Send + Sync {
-    /// 枚举本机全部笔记
-    fn list(&self) -> Vec<NoteSyncItem>;
+    /// 枚举本机全部笔记。任何读取失败都会中止快照，不能让缺项被误判为删除。
+    fn list(&self) -> Result<Vec<NoteSyncItem>, SyncStoreError>;
 
     /// 写入一篇笔记
     ///
     /// 以 `document_id` 为身份：该 id 已存在但路径不同时移动文件（重命名），
     /// 目录不存在时自动创建。
-    fn write(&self, item: &NoteSyncItem);
+    fn write(&self, item: &NoteSyncItem) -> Result<(), SyncStoreError>;
 
     /// 按稳定 `document_id` 删除一篇笔记
-    fn delete(&self, document_id: &str);
+    fn delete(&self, document_id: &str) -> Result<(), SyncStoreError>;
 }
 
 /// 类型别名，便于持有

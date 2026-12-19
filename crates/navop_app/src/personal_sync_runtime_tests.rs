@@ -14,11 +14,11 @@ use one_core::storage::{GlobalStorageState, StorageManager};
 use std::time::Instant;
 
 use crate::personal_sync_runtime::{
-    actions_enabled, build_conflict_sink, forget_personal_conflict, list_personal_conflicts,
-    missed_startup_pass, personal_conflict_display_info, personal_sync_cooldown_elapsed,
-    personal_sync_event_from_connection_event, personal_sync_idle_elapsed,
-    resolve_personal_conflict, resolve_personal_conflicts, runtime_status,
-    should_start_drain_after_enqueue,
+    actions_enabled, build_conflict_sink, changed_scope_types, forget_personal_conflict,
+    list_personal_conflicts, missed_startup_pass, personal_conflict_display_info,
+    personal_sync_cooldown_elapsed, personal_sync_event_from_connection_event,
+    personal_sync_idle_elapsed, resolve_personal_conflict, resolve_personal_conflicts,
+    runtime_status, should_start_drain_after_enqueue,
 };
 use crate::personal_sync_status::PersonalSyncRuntimeStatus;
 
@@ -82,6 +82,28 @@ fn personal_sync_actions_disabled_when_navop_cloud_provider_selected(cx: &mut Te
     cx.update(|cx| {
         assert!(!actions_enabled(cx));
     });
+}
+
+#[test]
+fn personal_sync_scope_changes_during_grace_remain_detectable() {
+    let baseline = std::collections::HashMap::from([(
+        one_core::cloud_sync::data_type::NOTE.to_string(),
+        "doc-1@1".to_string(),
+    )]);
+    assert_eq!(
+        vec![one_core::cloud_sync::data_type::NOTE.to_string()],
+        changed_scope_types(
+            &baseline,
+            &[(
+                one_core::cloud_sync::data_type::NOTE.to_string(),
+                "doc-1@2".to_string(),
+            )],
+        )
+    );
+    assert!(
+        changed_scope_types(&baseline, &baseline.clone().into_iter().collect::<Vec<_>>())
+            .is_empty()
+    );
 }
 
 #[test]
