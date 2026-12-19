@@ -139,51 +139,20 @@ fn count_command(connection: &Connection, command: &str) -> i64 {
 }
 
 #[test]
-fn is_builtin_backfill_keeps_user_commands_syncable() {
+fn is_builtin_backfill_marks_only_unmodified_defaults() {
     use crate::storage::migration::MIGRATIONS;
     use rusqlite::params;
 
     let connection = Connection::open_in_memory().expect("open memory sqlite");
-
     connection
         .execute_batch(
             "CREATE TABLE _migrations (
                 version TEXT PRIMARY KEY,
                 applied_at INTEGER NOT NULL
-            );",
-        )
-        .expect("create migrations table");
-
-    // 手工构造三类命令：
-    // 1. 与内置同名同文本的默认命令（应标记 is_builtin=1）；
-    // 2. 用户自建的、与内置同文本但不同名的命令（应保持 is_builtin=0 参与同步）；
-    // 3. 用户自建且置顶的同名同文本命令（应保持 is_builtin=0）。
-    fn mark_all_migrations_except(conn: &Connection, targets: &[&str]) {
-        let mut found: Vec<&str> = Vec::new();
-        for (version, _) in MIGRATIONS {
-            if targets.contains(version) {
-                found.push(version);
-                continue;
-            }
-            conn.execute(
-                "INSERT INTO _migrations (version, applied_at) VALUES (?1, ?2)",
-                params![version, 1i64],
-            )
-            .expect("mark unrelated migration as applied");
-        }
-        assert_eq!(
-            found.len(),
-            targets.len(),
-            "所有目标迁移都必须已注册: 找到 {found:?}, 期望 {targets:?}"
-        );
-    }
-
-    mark_all_migrations_except(&connection, &["20261014000001", "20260720000001"]);
-    connection
-        .execute_batch(
-            "CREATE TABLE quick_commands (
+            );
+            CREATE TABLE quick_commands (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
+                name TEXT,
                 command TEXT NOT NULL,
                 description TEXT,
                 pinned INTEGER NOT NULL DEFAULT 0,
@@ -194,13 +163,66 @@ fn is_builtin_backfill_keeps_user_commands_syncable() {
                 group_name TEXT,
                 group_color TEXT,
                 shortcut TEXT
-            );
-            INSERT INTO quick_commands (name, command, pinned, created_at, updated_at) VALUES
-                ('Disk Usage', 'df -h', 0, 1, 1),
-                ('我的磁盘检查', 'df -h', 0, 1, 1),
-                ('Disk Usage', 'df -h', 1, 1, 1);",
+            );",
         )
-        .expect("create pre-migration quick commands");
+        .expect("create pre-migration schema");
+
+    for (version, sql) in MIGRATIONS {
+        if *version == "20260720000001" {
+            connection.execute_batch(sql).expect("seed default quick commands");
+            connection
+                .execute(
+                    "INSERT INTO _migrations (version, applied_at) VALUES (?1, ?2)",
+                    params![version, 1i64],
+                )
+                .expect("record default migration");
+        } else if *version != "20261014000001" {
+            connection
+                .execute(
+                    "INSERT INTO _migrations (version, applied_at) VALUES (?1, ?2)",
+                    params![version, 1i64],
+                )
+                .expect("mark unrelated migration as applied");
+        }
+    }
+
+    // 30 条默认命令里，逐字段改掉 9 条模拟升级前的用户修改（每个可变字段各一条）。
+    let modified_commands = [
+        ("df -h", "UPDATE quick_commands SET name = '我的磁盘' WHERE command = 'df -h'"),
+        ("free -h", "UPDATE quick_commands SET command = 'free -m' WHERE command = 'free -h'"),
+        ("uptime", "UPDATE quick_commands SET pinned = 1 WHERE command = 'uptime'"),
+        ("whoami", "UPDATE quick_commands SET connection_id = 7 WHERE command = 'whoami'"),
+        ("uname -a", "UPDATE quick_commands SET description = '自定义描述' WHERE command = 'uname -a'"),
+        ("ps aux", "UPDATE quick_commands SET group_name = 'Custom' WHERE command = 'ps aux'"),
+        ("env | sort", "UPDATE quick_commands SET group_color = 'red' WHERE command = 'env | sort'"),
+        ("journalctl -xe --no-pager", "UPDATE quick_commands SET shortcut = 'ctrl-alt-j' WHERE command = 'journalctl -xe --no-pager'"),
+        ("ip addr", "UPDATE quick_commands SET sort_order = 999 WHERE command = 'ip addr'"),
+    ];
+    let mut modified_ids = Vec::new();
+    for (command, update_sql) in modified_commands {
+        let id: i64 = connection
+            .query_row(
+                "SELECT id FROM quick_commands WHERE command = ?1",
+                [command],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|_| panic!("missing seeded command {command}"));
+        connection.execute(update_sql, []).expect("apply user edit");
+        modified_ids.push((command, id));
+    }
+
+    // 用户自建的、与默认命令同名同文本但排序不同的命令不能被误标为内置。
+    connection
+        .execute(
+            "INSERT INTO quick_commands
+             (name, command, description, pinned, sort_order, connection_id,
+              created_at, updated_at, group_name, group_color)
+             VALUES ('Disk Usage', 'df -h', 'Show mounted filesystem usage.', 0, 999,
+                     NULL, 2, 2, 'System', 'blue')",
+            [],
+        )
+        .expect("insert user command duplicating default content");
+    let user_id = connection.last_insert_rowid();
 
     run_migrations(&connection).expect("run is_builtin migration");
 
@@ -211,27 +233,34 @@ fn is_builtin_backfill_keeps_user_commands_syncable() {
             |row| row.get(0),
         )
         .expect("count builtin commands");
-    // 20260720000001 按 command 文本 NOT EXISTS 判重：预置的 'df -h' 挡住默认
-    // 'Disk Usage'，其余 29 条默认照插 → 内置标记 = 29 默认 + 预置第 1 条（同名同文本未置顶）。
-    assert_eq!(
-        builtin_count, 30,
-        "29 条默认 + 1 条同名同文本预置应标记内置"
-    );
-    let total: i64 = connection
-        .query_row("SELECT COUNT(*) FROM quick_commands", [], |row| row.get(0))
-        .expect("count total");
-    assert_eq!(total, 32, "3 预置 + 29 条默认");
+    assert_eq!(builtin_count, 21, "只有 21 条未改动的默认命令应标记为内置");
 
-    let user_rows: i64 = connection
+    for (command, id) in &modified_ids {
+        let is_builtin: i64 = connection
+            .query_row(
+                "SELECT is_builtin FROM quick_commands WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .expect("read is_builtin");
+        assert_eq!(0, is_builtin, "改过的内置命令 {command} 应按用户数据同步");
+    }
+    let user_is_builtin: i64 = connection
         .query_row(
-            "SELECT COUNT(*) FROM quick_commands
-             WHERE is_builtin = 0 AND (name = '我的磁盘检查' OR pinned = 1)",
+            "SELECT is_builtin FROM quick_commands WHERE id = ?1",
+            [user_id],
+            |row| row.get(0),
+        )
+        .expect("read user command flag");
+    assert_eq!(0, user_is_builtin, "用户自建命令不能被误标为内置");
+
+    // 未改动的默认命令仍应保持内置，不参与同步。
+    let untouched: i64 = connection
+        .query_row(
+            "SELECT is_builtin FROM quick_commands WHERE command = 'ls -la'",
             [],
             |row| row.get(0),
         )
-        .expect("count user commands");
-    assert_eq!(
-        user_rows, 2,
-        "用户自建命令（不同名或已置置顶）必须保持可同步"
-    );
+        .expect("read untouched default flag");
+    assert_eq!(1, untouched, "未改动的默认命令应标记为内置");
 }

@@ -286,7 +286,8 @@ impl SyncScopeSource {
             .list()
             .map_err(|e| SyncStoreError::Io(e.to_string()))?
         {
-            // 只同步用户自建命令：内置默认命令每台设备本地已有（R1）
+            // 只同步用户数据：未改动的内置默认命令每台设备本地已有（R1）；
+            // 用户改过的内置命令会清除 is_builtin，按用户命令正常同步
             if command.is_builtin {
                 continue;
             }
@@ -1226,7 +1227,7 @@ mod tests {
     use crate::storage::sftp_favorite_path::SftpFavoritePathRepository;
     use crate::storage::traits::Repository;
 
-    use super::{SettingsGroup, SyncScopeSource};
+    use super::{PersonalSyncLocalSource, SettingsGroup, SyncScopeSource};
 
     fn test_source(enabled: &[&str]) -> (SyncScopeSource, StorageManager) {
         let unique = std::time::SystemTime::now()
@@ -1368,6 +1369,37 @@ mod tests {
                 group.data_type()
             );
         }
+    }
+
+    /// 未改动的内置命令不上传；用户改过的内置命令会清除 is_builtin 并进入同步列表。
+    #[tokio::test]
+    async fn list_quick_commands_includes_modified_builtin_command() {
+        let (source, _storage) = test_source(&[data_type::QUICK_COMMAND]);
+        let mut command = source
+            .quick_commands()
+            .list()
+            .expect("list quick commands")
+            .into_iter()
+            .find(|item| item.is_builtin && item.command == "df -h")
+            .expect("builtin df -h");
+        assert!(
+            source.list_items().await.expect("list items").is_empty(),
+            "未改动的内置命令不应同步"
+        );
+
+        command.name = Some("磁盘 inode".to_string());
+        command.command = "df -i".to_string();
+        source
+            .quick_commands()
+            .update(&command)
+            .expect("edit builtin command");
+
+        let items = source.list_items().await.expect("list items");
+        assert_eq!(1, items.len(), "改过的内置命令应按用户数据同步");
+        assert_eq!(
+            format!("quick_command:{}", command.id.unwrap_or_default()),
+            items[0].local_id
+        );
     }
 
     /// 上传前 base 登记的是明文 payload（三方合并的公共起点），

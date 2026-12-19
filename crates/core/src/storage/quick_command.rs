@@ -45,7 +45,8 @@ pub struct QuickCommand {
     /// 内置命令由迁移 `20260720000001_default_quick_commands.sql` 直接 INSERT 进本表，
     /// 与用户自建命令混在一起。云同步**只处理 `is_builtin = false` 的行**：否则每台
     /// 设备都会把各自的默认副本推上云端并拉回其他设备，造成「同步一次多 30 条」的
-    /// 指数级重复。标记由迁移 `20261014000001_quick_command_is_builtin.sql` 回填。
+    /// 指数级重复。未改动的默认命令由迁移 `20261014000001_quick_command_is_builtin.sql`
+    /// 回填为 `true`；内置命令一旦被用户修改就会被清回 `false`，作为用户数据参与同步。
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_builtin: bool,
     /// 创建时间
@@ -196,7 +197,7 @@ impl QuickCommandRepository {
         self.conn.with_connection(|conn| {
             conn.execute(
                 "UPDATE quick_commands
-                 SET group_name = ?1, updated_at = ?2
+                 SET group_name = ?1, is_builtin = 0, updated_at = ?2
                  WHERE TRIM(COALESCE(group_name, '')) = ?3",
                 params![to, ts, from],
             )?;
@@ -214,7 +215,7 @@ impl QuickCommandRepository {
         self.conn.with_connection(|conn| {
             conn.execute(
                 "UPDATE quick_commands
-                 SET group_color = ?1, updated_at = ?2
+                 SET group_color = ?1, is_builtin = 0, updated_at = ?2
                  WHERE TRIM(COALESCE(group_name, '')) = ?3",
                 params![color, ts, group_name],
             )?;
@@ -233,6 +234,7 @@ impl QuickCommandRepository {
                 "UPDATE quick_commands
                  SET group_name = NULL,
                      group_color = NULL,
+                     is_builtin = 0,
                      updated_at = ?1
                  WHERE TRIM(COALESCE(group_name, '')) = ?2",
                 params![ts, group_name],
@@ -321,7 +323,9 @@ impl QuickCommandRepository {
             let new_pinned = if current == 0 { 1 } else { 0 };
             let ts = now();
             conn.execute(
-                "UPDATE quick_commands SET pinned = ?1, updated_at = ?2 WHERE id = ?3",
+                "UPDATE quick_commands
+                 SET pinned = ?1, is_builtin = 0, updated_at = ?2
+                 WHERE id = ?3",
                 params![new_pinned, ts, id],
             )?;
             Ok(new_pinned != 0)
@@ -333,7 +337,9 @@ impl QuickCommandRepository {
         let ts = now();
         self.conn.with_connection(|conn| {
             conn.execute(
-                "UPDATE quick_commands SET sort_order = ?1, updated_at = ?2 WHERE id = ?3",
+                "UPDATE quick_commands
+                 SET sort_order = ?1, is_builtin = 0, updated_at = ?2
+                 WHERE id = ?3",
                 params![sort_order, ts, id],
             )?;
             Ok(())
@@ -420,9 +426,9 @@ impl Repository for QuickCommandRepository {
                      pinned = ?7,
                      sort_order = ?8,
                      connection_id = ?9,
-                     is_builtin = ?10,
-                     updated_at = ?11
-                 WHERE id = ?12",
+                     is_builtin = 0,
+                     updated_at = ?10
+                 WHERE id = ?11",
                 params![
                     item.name,
                     item.group_name,
@@ -433,7 +439,6 @@ impl Repository for QuickCommandRepository {
                     pinned,
                     item.sort_order,
                     item.connection_id,
-                    if item.is_builtin { 1 } else { 0 },
                     ts,
                     id
                 ],
@@ -622,6 +627,72 @@ mod tests {
 
         assert_eq!(before, count_builtin(&repository), "重复回填改变了标记数量");
         assert!(!is_builtin(&repository, user_id), "用户命令被误标为内置");
+    }
+
+    fn find_builtin_id(repository: &QuickCommandRepository, command: &str) -> i64 {
+        repository
+            .list()
+            .expect("list")
+            .into_iter()
+            .find(|item| item.is_builtin && item.command == command)
+            .and_then(|item| item.id)
+            .unwrap_or_else(|| panic!("missing builtin command {command}"))
+    }
+
+    /// 用户通过编辑保存改过的内置命令：清除 is_builtin，转为用户数据同步。
+    #[test]
+    fn updating_builtin_command_marks_it_as_user_data() {
+        let repository = test_repository();
+        let id = find_builtin_id(&repository, "df -h");
+        let mut command = repository.get(id).expect("load").expect("command");
+        assert!(command.is_builtin);
+
+        command.command = "df -i".to_string();
+        repository.update(&command).expect("update builtin command");
+
+        let saved = repository.get(id).expect("load").expect("command");
+        assert!(!saved.is_builtin, "编辑后的内置命令应按用户数据同步");
+    }
+
+    /// 置顶内置命令同样算用户修改。
+    #[test]
+    fn pinning_builtin_command_marks_it_as_user_data() {
+        let repository = test_repository();
+        let id = find_builtin_id(&repository, "git status");
+
+        repository.toggle_pin(id).expect("pin builtin command");
+
+        let saved = repository.get(id).expect("load").expect("command");
+        assert!(saved.pinned);
+        assert!(!saved.is_builtin, "置顶后的内置命令应按用户数据同步");
+    }
+
+    /// 分组、颜色、排序变更都会把受影响的内置命令转成用户数据。
+    #[test]
+    fn group_and_order_mutations_mark_builtin_commands_as_user_data() {
+        let repository = test_repository();
+        let df_id = find_builtin_id(&repository, "df -h");
+        let git_id = find_builtin_id(&repository, "git status");
+        let docker_id = find_builtin_id(&repository, "docker ps");
+        let files_id = find_builtin_id(&repository, "ls -la");
+
+        repository
+            .update_sort_order(git_id, 9999)
+            .expect("reorder builtin command");
+        assert!(!repository.get(git_id).unwrap().unwrap().is_builtin);
+
+        repository
+            .rename_group("System", Some("System 2"))
+            .expect("rename group");
+        assert!(!repository.get(df_id).unwrap().unwrap().is_builtin);
+
+        repository
+            .recolor_group("Docker", Some("green"))
+            .expect("recolor group");
+        assert!(!repository.get(docker_id).unwrap().unwrap().is_builtin);
+
+        repository.clear_group("Files").expect("clear group");
+        assert!(!repository.get(files_id).unwrap().unwrap().is_builtin);
     }
 
     /// 新插入的命令默认 `is_builtin = 0` —— 依赖列上的 DEFAULT 约束。
