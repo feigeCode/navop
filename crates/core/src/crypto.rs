@@ -1056,7 +1056,7 @@ pub fn decrypt_with_key(encrypted: &str, master_key: &str) -> Result<String, Cry
 
     // 自描述密文：按密文自带的规范派生，跨设备/重启都能解
     if let Some((spec, nonce, ciphertext)) = parse_encrypted_blob(encrypted) {
-        let key = derive_key_with_spec(master_key, &spec).ok_or(CryptoError::DecryptionFailed)?;
+        let key = derive_key_with_cache(master_key, &spec).ok_or(CryptoError::DecryptionFailed)?;
         let plaintext =
             decrypt_fields(&nonce, &ciphertext, &[key]).ok_or(CryptoError::DecryptionFailed)?;
         return String::from_utf8(plaintext).map_err(|_| CryptoError::EncodingFailed);

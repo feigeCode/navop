@@ -213,24 +213,14 @@ fn list_notes(storage: &NotesStorage) -> Result<Value, ToolError> {
 
 fn read_note(storage: &NotesStorage, input: &Value) -> Result<Value, ToolError> {
     let relative_path = required_path(input)?;
-    let descriptor = storage.descriptor(&relative_path).map_err(tool_error)?;
-    let metadata = std::fs::metadata(&descriptor.absolute_path).map_err(tool_error)?;
-    if metadata.len() > MAX_NOTE_BYTES {
-        return Err(ToolError::Failed {
-            message: format!(
-                "Note is too large to read through MCP ({} bytes, limit {} bytes)",
-                metadata.len(),
-                MAX_NOTE_BYTES
-            ),
-        });
-    }
     let (descriptor, content) = storage.read_document(&relative_path).map_err(tool_error)?;
+    validate_content_size(&content)?;
     Ok(json!({
         "path": display_path(&descriptor.relative_path),
         "documentId": descriptor.document_id,
         "format": descriptor.format,
         "content": content,
-        "bytes": metadata.len()
+        "bytes": content.len()
     }))
 }
 
@@ -327,7 +317,8 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, ToolRegistry) {
         let temp = tempfile::tempdir().expect("temporary notes root");
         let storage = NotesStorage::open_with_layout(temp.path().join("notes"), false)
-            .expect("notes storage");
+            .expect("notes storage")
+            .with_test_key_for_testing("mcp-notes-test-key");
         storage.create_notebook("Team Notes", "").expect("notebook");
         let registry = notes_tool_registry_with_storage(Some(storage));
         (temp, registry)

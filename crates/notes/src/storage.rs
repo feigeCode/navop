@@ -3,10 +3,18 @@ use crate::model::{
     DeleteSummary, DocumentDescriptor, DocumentFormat, FileNode, NoteDocument, NotebookMetadata,
     NotebookUiState,
 };
+use crate::note_crypto::{
+    NoteKeySource, read_note, with_read_access, write_note, write_note_unlocked,
+};
+#[cfg(test)]
+use crate::note_rotation::decrypt_notes;
+use crate::note_rotation::{
+    preserve_notes_for_reset, reencrypt_notes, resume_notes_rotation, rotate_notes,
+};
 use crate::path_policy::{document_file_name, validate_node_name, validate_relative_path};
 use crate::storage_support::{
     collect_documents, collect_sync_documents, count_nodes, document_format, read_optional_json,
-    recover_pending_operation, scan_directory, write_json_atomic, write_text_atomic,
+    recover_pending_operation, scan_directory, write_bytes_atomic, write_json_atomic,
 };
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -21,6 +29,7 @@ const FILES_DIR: &str = "files";
 #[derive(Debug, Clone)]
 pub struct NotesStorage {
     root: PathBuf,
+    key_source: NoteKeySource,
     /// 内容树是否放在 root 下的 `files/` 子目录。
     ///
     /// 默认存储位置保持 `files/` 布局；用户显式选择的自定义目录直接作为
@@ -42,8 +51,146 @@ impl NotesStorage {
         fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
         Ok(Self {
             root,
+            key_source: NoteKeySource::MasterKey,
             use_files_subdir,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_key(self, key: &str) -> Self {
+        self.with_test_key_for_testing(key)
+    }
+
+    /// Explicit key injection for cross-crate tests. Production callers use the
+    /// process-wide unlocked master key and should not call this hidden API.
+    #[doc(hidden)]
+    pub fn with_test_key_for_testing(mut self, key: &str) -> Self {
+        self.key_source = NoteKeySource::TestKey(key.to_owned());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_locked_test_key(mut self) -> Self {
+        self.key_source = NoteKeySource::TestLocked;
+        self
+    }
+
+    pub(crate) fn markdown_file_store(
+        &self,
+        path: PathBuf,
+    ) -> crate::markdown_file_store::MarkdownFileStore {
+        crate::markdown_file_store::MarkdownFileStore::managed(path, self.key_source.clone())
+    }
+
+    /// Re-encrypt all managed notes after a master-key change. Existing plaintext
+    /// notes are included so the rotation also completes the at-rest migration.
+    pub fn reencrypt_configured(old_key: &str, new_key: &str) -> Result<usize> {
+        let Some(storage) = Self::configured_existing()? else {
+            return Ok(0);
+        };
+        storage.reencrypt_documents(old_key, new_key)
+    }
+
+    pub fn rotate_configured(
+        old_key: &str,
+        new_key: &str,
+        switch: impl FnOnce() -> Result<(), String>,
+    ) -> Result<crate::NotesRotationResult, String> {
+        let Some(storage) = Self::configured_existing().map_err(|error| format!("{error:#}"))?
+        else {
+            switch()?;
+            return Ok(crate::NotesRotationResult {
+                notes: 0,
+                pending: None,
+            });
+        };
+        storage.rotate_documents(old_key, new_key, switch)
+    }
+
+    pub fn resume_configured_rotation(current_key: &str) -> Result<Option<usize>, String> {
+        let Some(storage) = Self::configured_existing().map_err(|error| format!("{error:#}"))?
+        else {
+            return Ok(None);
+        };
+        storage.resume_documents_rotation(current_key)
+    }
+
+    /// Preserve Notes across a full master-key reset by decrypting them while
+    /// the old key is still available. The reset dialog explicitly offers this
+    /// plaintext-preservation choice; locked encrypted notes abort the reset.
+    pub fn preserve_configured_for_reset(
+        reset: impl FnOnce() -> Result<(), String>,
+    ) -> Result<usize, String> {
+        let Some(storage) = Self::configured_existing().map_err(|error| format!("{error:#}"))?
+        else {
+            reset()?;
+            return Ok(0);
+        };
+        let key = one_core::crypto::get_raw_master_key();
+        preserve_notes_for_reset(&storage.root, &storage.files_root(), key.as_deref(), reset)
+    }
+
+    fn configured_existing() -> Result<Option<Self>> {
+        let (root, use_files_subdir) = Self::configured_location()?;
+        if !root.exists() {
+            if Self::has_configured_root()? {
+                bail!("configured notes root is unavailable: {}", root.display());
+            }
+            return Ok(None);
+        }
+        Self::open_with_layout(root, use_files_subdir).map(Some)
+    }
+
+    pub(crate) fn configured_storage_for_path(path: &Path) -> Result<Option<Self>> {
+        let Some(storage) = Self::configured_existing().unwrap_or(None) else {
+            return Ok(None);
+        };
+        if storage.contains_document_path(path)? {
+            Ok(Some(storage))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn contains_document_path(&self, path: &Path) -> Result<bool> {
+        let root = self.files_root();
+        let (Ok(root), Ok(path)) = (root.canonicalize(), path.canonicalize()) else {
+            return Ok(false);
+        };
+        Ok(path.starts_with(root))
+    }
+
+    pub(crate) fn rotate_documents(
+        &self,
+        old_key: &str,
+        new_key: &str,
+        switch: impl FnOnce() -> Result<(), String>,
+    ) -> Result<crate::NotesRotationResult, String> {
+        rotate_notes(&self.root, &self.files_root(), old_key, new_key, switch)
+    }
+
+    pub(crate) fn resume_documents_rotation(
+        &self,
+        current_key: &str,
+    ) -> Result<Option<usize>, String> {
+        resume_notes_rotation(&self.root, &self.files_root(), current_key)
+    }
+
+    pub(crate) fn reencrypt_documents(&self, old_key: &str, new_key: &str) -> Result<usize> {
+        let root = self.files_root();
+        if !root.exists() {
+            return Ok(0);
+        }
+        reencrypt_notes(&root, old_key, new_key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decrypt_documents_for_reset(&self) -> Result<usize> {
+        let root = self.files_root();
+        if !root.exists() {
+            return Ok(0);
+        }
+        decrypt_notes(&root, self.key_source.key().as_deref())
     }
 
     pub fn create_notebook(&self, name: &str, description: &str) -> Result<NotebookMetadata> {
@@ -103,7 +250,7 @@ impl NotesStorage {
             bail!("document already exists: {}", path.display());
         }
         let document_id = Uuid::new_v4().to_string();
-        write_text_atomic(&path, "")?;
+        write_note(&path, "", &self.key_source)?;
         let descriptor = DocumentDescriptor {
             document_id,
             format,
@@ -132,14 +279,13 @@ impl NotesStorage {
 
     pub fn read_document(&self, relative_path: &Path) -> Result<(DocumentDescriptor, String)> {
         let descriptor = self.descriptor(relative_path)?;
-        let source = fs::read_to_string(&descriptor.absolute_path)
-            .with_context(|| format!("read {}", descriptor.absolute_path.display()))?;
+        let source = read_note(&descriptor.absolute_path, &self.key_source)?;
         Ok((descriptor, source))
     }
 
     pub fn write_document(&self, relative_path: &Path, source: &str) -> Result<DocumentDescriptor> {
         let descriptor = self.descriptor(relative_path)?;
-        write_text_atomic(&descriptor.absolute_path, source)?;
+        write_note(&descriptor.absolute_path, source, &self.key_source)?;
         Ok(descriptor)
     }
 
@@ -274,8 +420,7 @@ impl NotesStorage {
         for (relative_path, format) in documents_on_disk {
             let absolute = self.contained_sync_path(&relative_path)?;
             // 单篇不可读必须让整份快照失败，不能把缺项解释成用户删除。
-            let content = fs::read_to_string(&absolute)
-                .with_context(|| format!("read {}", absolute.display()))?;
+            let content = read_note(&absolute, &self.key_source)?;
             let known = index.documents.get(&relative_path).map(|record| record.id);
             let id = match known {
                 Some(id) => id,
@@ -311,6 +456,10 @@ impl NotesStorage {
     ///
     /// 这样对端把「同一篇笔记换了路径」同步过来时，本地表现为重命名而非新增。
     pub fn sync_write_document(&self, document: &NoteDocument) -> Result<()> {
+        with_read_access(|| self.sync_write_document_locked(document))
+    }
+
+    fn sync_write_document_locked(&self, document: &NoteDocument) -> Result<()> {
         // 同步身份绝不能悄悄换成随机 UUID，否则 state 仍指向原 id。
         let id = Uuid::parse_str(&document.document_id)
             .context("sync document_id must be a valid UUID")?;
@@ -360,7 +509,7 @@ impl NotesStorage {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        if let Err(error) = write_text_atomic(&target, &document.content) {
+        if let Err(error) = write_note_unlocked(&target, &document.content, &self.key_source) {
             rollback_sync_write(
                 &target,
                 if renaming { source.clone() } else { None },
@@ -388,6 +537,10 @@ impl NotesStorage {
 
     /// 按稳定 `document_id` 删除一篇笔记；返回是否确实删掉了。
     pub fn sync_delete_document(&self, document_id: &str) -> Result<bool> {
+        with_read_access(|| self.sync_delete_document_locked(document_id))
+    }
+
+    fn sync_delete_document_locked(&self, document_id: &str) -> Result<bool> {
         let id = Uuid::parse_str(document_id).context("sync document_id must be a valid UUID")?;
         let mut index = self.load_index()?;
         let Some(path) = index_path_by_id(&index, id) else {
@@ -404,7 +557,7 @@ impl NotesStorage {
         index.documents.remove(&path);
         if let Err(error) = index.save(&self.index_path()) {
             if let Some(bytes) = backup {
-                let _ = fs::write(&absolute, bytes);
+                let _ = write_bytes_atomic(&absolute, &bytes);
             }
             return Err(error);
         }
@@ -512,10 +665,10 @@ fn rollback_sync_write(
     if let Some(source) = rename_source {
         let _ = fs::rename(target, &source);
         if let Some(bytes) = source_backup {
-            let _ = fs::write(source, bytes);
+            let _ = write_bytes_atomic(&source, &bytes);
         }
     } else if let Some(bytes) = target_backup {
-        let _ = fs::write(target, bytes);
+        let _ = write_bytes_atomic(target, &bytes);
     } else {
         let _ = fs::remove_file(target);
     }

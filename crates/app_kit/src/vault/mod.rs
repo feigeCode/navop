@@ -7,8 +7,8 @@
 //!
 //! # 宿主钩子
 //!
-//! 有 4 件事依赖宿主产品（全量产品有云同步与笔记，独立产品没有），通过
-//! [`VaultHostHooks`] 注入，未注入时全部 no-op：
+//! 以下能力依赖宿主产品（全量产品有云同步与笔记，独立产品没有），通过
+//! [`VaultHostHooks`] 注入，未注入时使用默认实现：
 //!
 //! - **云端重加密**（[`VaultHostHooks::reencrypt_cloud`]）：修改主密钥 / 升级 KDF
 //!   之后，把云端密文用新密钥重写一遍。默认不启动，返回 `false`。
@@ -16,8 +16,9 @@
 //!   同步数据与团队数据。默认什么都不做。
 //! - **密钥版本上报**（[`VaultHostHooks::report_key_version`]）：把当前主密钥的
 //!   验证数据与版本号写到云端，其他设备据此识别"云端密钥被改过"。默认不上报。
-//! - **笔记目录**（[`VaultHostHooks::notes_root`]）：重置时删除的笔记目录。默认
-//!   没有笔记功能，返回 `None`。
+//! - **笔记目录与密钥生命周期**（[`VaultHostHooks::notes_root`]）：重置时删除笔记；
+//!   换钥时执行带日志的本地重加密、解锁恢复，以及重置保留前的解密。
+//!   独立产品默认没有笔记，相关操作为空。
 //!
 //! 注意：钩子只覆盖"宿主专有能力"。主密钥解锁、KDF 迁移、本地密文轮换、凭据库
 //! 读写都在本模块内完成，钩子为空不会跳过这些逻辑。
@@ -29,7 +30,7 @@ use gpui::{App, AppContext as _, Entity, ParentElement as _, Styled as _, Window
 use gpui_component::h_flex;
 use gpui_component::input::{Input, InputState};
 
-use crate::vault::master_key_flow::CloudReencryptNotifier;
+use crate::vault::master_key_flow::{CloudReencryptNotifier, NotesKeySwitch, NotesRotationOutcome};
 
 pub mod credential_form;
 pub mod credential_list;
@@ -61,6 +62,18 @@ pub struct VaultHostHooks {
     pub report_key_version: Arc<dyn Fn(&mut App) + Send + Sync>,
     /// 笔记目录；`None` 表示该产品没有笔记功能。
     pub notes_root: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    /// 用新主密钥重加密本地笔记，返回实际改写的文件数。
+    pub reencrypt_notes: Arc<dyn Fn(&str, &str) -> Result<usize, String> + Send + Sync>,
+    /// 在 Notes 写锁内执行数据库与主密钥切换，再重加密文件。
+    pub rotate_notes: Arc<
+        dyn Fn(&str, &str, NotesKeySwitch<'_>) -> Result<NotesRotationOutcome, String>
+            + Send
+            + Sync,
+    >,
+    /// 解锁后恢复上次中断的 Notes 换钥。
+    pub resume_notes_rotation: Arc<dyn Fn(&str) -> Result<Option<usize>, String> + Send + Sync>,
+    /// 重置但保留笔记时，在写锁内解密为明文并执行传入的密钥清理。
+    pub preserve_notes: Arc<dyn Fn(reset::NotesReset<'_>) -> Result<usize, String> + Send + Sync>,
 }
 
 impl Default for VaultHostHooks {
@@ -70,6 +83,19 @@ impl Default for VaultHostHooks {
             wipe_cloud: Arc::new(|_, _| {}),
             report_key_version: Arc::new(|_| {}),
             notes_root: Arc::new(|| None),
+            reencrypt_notes: Arc::new(|_, _| Ok(0)),
+            rotate_notes: Arc::new(|_, _, switch| {
+                switch()?;
+                Ok(NotesRotationOutcome {
+                    notes: 0,
+                    pending: None,
+                })
+            }),
+            resume_notes_rotation: Arc::new(|_| Ok(None)),
+            preserve_notes: Arc::new(|reset| {
+                reset()?;
+                Ok(0)
+            }),
         }
     }
 }
