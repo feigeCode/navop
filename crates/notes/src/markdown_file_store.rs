@@ -1,8 +1,10 @@
-use crate::storage_support::write_text_atomic;
-use anyhow::{Context, Result};
+use crate::note_crypto::{
+    NoteKeySource, read_note_unlocked, with_read_access, write_note_unlocked,
+};
+use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -34,6 +36,7 @@ pub(crate) struct MarkdownFileStore {
 struct MarkdownStoreState {
     path: PathBuf,
     fingerprint: Option<FileFingerprint>,
+    key_source: NoteKeySource,
 }
 
 impl MarkdownFileStore {
@@ -42,10 +45,39 @@ impl MarkdownFileStore {
     }
 
     pub(crate) fn new(path: PathBuf) -> Self {
+        Self::with_key_source(path, NoteKeySource::Plaintext)
+    }
+
+    pub(crate) fn managed(path: PathBuf, key_source: NoteKeySource) -> Self {
+        Self::with_key_source(path, key_source)
+    }
+
+    pub(crate) fn standalone(path: PathBuf) -> Result<Self> {
+        let storage = crate::NotesStorage::configured_storage_for_path(&path)?;
+        Ok(Self::standalone_with_storage(path, storage.as_ref()))
+    }
+
+    pub(crate) fn standalone_with_storage(
+        path: PathBuf,
+        storage: Option<&crate::NotesStorage>,
+    ) -> Self {
+        match storage {
+            Some(storage) => storage.markdown_file_store(path),
+            None => Self::new(path),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_encrypted_for_tests(path: PathBuf, key: &str) -> Self {
+        Self::with_key_source(path, NoteKeySource::TestKey(key.to_owned()))
+    }
+
+    fn with_key_source(path: PathBuf, key_source: NoteKeySource) -> Self {
         Self {
             state: Arc::new(Mutex::new(MarkdownStoreState {
                 path,
                 fingerprint: None,
+                key_source,
             })),
         }
     }
@@ -56,13 +88,12 @@ impl MarkdownFileStore {
     }
 
     pub(crate) fn load(&self) -> Result<MarkdownSnapshot> {
-        let mut state = self.state()?;
-        let path = state.path.clone();
-        let source = fs::read_to_string(&path)
-            .with_context(|| format!("read Markdown {}", path.display()))?;
-        let snapshot = snapshot(&path, source)?;
-        state.fingerprint = Some(snapshot.fingerprint.clone());
-        Ok(snapshot)
+        with_read_access(|| {
+            let mut state = self.state()?;
+            let snapshot = read_snapshot(&state)?;
+            state.fingerprint = Some(snapshot.fingerprint.clone());
+            Ok(snapshot)
+        })
     }
 
     /// Load a watcher event only when the on-disk content differs from the
@@ -75,38 +106,39 @@ impl MarkdownFileStore {
     /// edit merely because the current editor source is newer than the bytes
     /// that were just written.
     pub(crate) fn load_external_change(&self) -> Result<Option<MarkdownSnapshot>> {
-        let mut state = self.state()?;
-        let path = state.path.clone();
-        let snapshot = snapshot(
-            &path,
-            fs::read_to_string(&path)
-                .with_context(|| format!("read Markdown {}", path.display()))?,
-        )?;
-        if state
-            .fingerprint
-            .as_ref()
-            .is_some_and(|known| known.content_hash == snapshot.fingerprint.content_hash)
-        {
-            state.fingerprint = Some(snapshot.fingerprint);
-            return Ok(None);
-        }
-        state.fingerprint = Some(snapshot.fingerprint.clone());
-        Ok(Some(snapshot))
+        with_read_access(|| {
+            let mut state = self.state()?;
+            let snapshot = read_snapshot(&state)?;
+            if state
+                .fingerprint
+                .as_ref()
+                .is_some_and(|known| known.content_hash == snapshot.fingerprint.content_hash)
+            {
+                state.fingerprint = Some(snapshot.fingerprint);
+                return Ok(None);
+            }
+            state.fingerprint = Some(snapshot.fingerprint.clone());
+            Ok(Some(snapshot))
+        })
     }
 
     pub(crate) fn save(&self, source: &str) -> Result<MarkdownSaveOutcome> {
-        let mut state = self.state()?;
-        let path = state.path.clone();
-        if let Some(expected) = state.fingerprint.as_ref() {
-            let disk = snapshot(&path, fs::read_to_string(&path)?)?;
-            if disk.fingerprint != *expected {
-                return Ok(MarkdownSaveOutcome::Conflict(disk));
+        with_read_access(|| {
+            let mut state = self.state()?;
+            if let Some(expected) = state.fingerprint.as_ref() {
+                let disk = read_snapshot(&state)?;
+                let content_changed = disk.fingerprint.content_hash != expected.content_hash;
+                let unmanaged_metadata_changed =
+                    !state.key_source.is_managed() && disk.fingerprint != *expected;
+                if content_changed || unmanaged_metadata_changed {
+                    return Ok(MarkdownSaveOutcome::Conflict(disk));
+                }
             }
-        }
-        write_text_atomic(&path, source)?;
-        let fingerprint = snapshot(&path, source.to_owned())?.fingerprint;
-        state.fingerprint = Some(fingerprint.clone());
-        Ok(MarkdownSaveOutcome::Saved(fingerprint))
+            write_note_unlocked(&state.path, source, &state.key_source)?;
+            let fingerprint = snapshot(&state.path, source.to_owned())?.fingerprint;
+            state.fingerprint = Some(fingerprint.clone());
+            Ok(MarkdownSaveOutcome::Saved(fingerprint))
+        })
     }
 
     /// Overwrite the file on disk regardless of external changes.
@@ -114,12 +146,18 @@ impl MarkdownFileStore {
     /// Used when the user explicitly chooses to keep their local changes
     /// after an external-modification conflict.
     pub(crate) fn force_save(&self, source: &str) -> Result<FileFingerprint> {
-        let mut state = self.state()?;
-        let path = state.path.clone();
-        write_text_atomic(&path, source)?;
-        let fingerprint = snapshot(&path, source.to_owned())?.fingerprint;
-        state.fingerprint = Some(fingerprint.clone());
-        Ok(fingerprint)
+        with_read_access(|| {
+            let mut state = self.state()?;
+            write_note_unlocked(&state.path, source, &state.key_source)?;
+            let fingerprint = snapshot(&state.path, source.to_owned())?.fingerprint;
+            state.fingerprint = Some(fingerprint.clone());
+            Ok(fingerprint)
+        })
+    }
+
+    #[cfg(test)]
+    fn set_key_source_for_tests(&self, key: &str) {
+        self.state().expect("store state").key_source = NoteKeySource::TestKey(key.to_owned());
     }
 
     fn state(&self) -> Result<std::sync::MutexGuard<'_, MarkdownStoreState>> {
@@ -129,7 +167,12 @@ impl MarkdownFileStore {
     }
 }
 
-fn snapshot(path: &PathBuf, source: String) -> Result<MarkdownSnapshot> {
+fn read_snapshot(state: &MarkdownStoreState) -> Result<MarkdownSnapshot> {
+    let source = read_note_unlocked(&state.path, &state.key_source)?;
+    snapshot(&state.path, source)
+}
+
+fn snapshot(path: &Path, source: String) -> Result<MarkdownSnapshot> {
     let metadata = fs::metadata(path)?;
     let content_hash: [u8; 32] = Sha256::digest(source.as_bytes()).into();
     Ok(MarkdownSnapshot {
@@ -203,6 +246,22 @@ mod tests {
             store.load_external_change()?.is_none(),
             "metadata-only watcher events must not become Markdown conflicts"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn same_plaintext_rekey_is_not_an_external_edit_conflict() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("note.md");
+        fs::write(&path, "secret")?;
+        let store = MarkdownFileStore::new_encrypted_for_tests(path.clone(), "old");
+        store.load()?;
+        store.state()?.fingerprint.as_mut().unwrap().modified_at = Some(SystemTime::UNIX_EPOCH);
+        crate::note_rotation::reencrypt_notes(temp.path(), "old", "new")?;
+        store.set_key_source_for_tests("new");
+
+        let outcome = store.save("secret")?;
+        assert!(matches!(outcome, MarkdownSaveOutcome::Saved(_)));
         Ok(())
     }
 

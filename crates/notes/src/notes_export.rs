@@ -181,9 +181,7 @@ impl NotesView {
             return ExportSource::new(source, path.parent());
         }
 
-        let descriptor = self.storage()?.descriptor(&row.relative_path)?;
-        let source = fs::read_to_string(&descriptor.absolute_path)
-            .with_context(|| format!("read Markdown {}", descriptor.absolute_path.display()))?;
+        let (descriptor, source) = self.storage()?.read_document(&row.relative_path)?;
         ExportSource::new(source, descriptor.absolute_path.parent())
     }
 }

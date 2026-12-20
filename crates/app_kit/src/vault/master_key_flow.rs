@@ -27,11 +27,22 @@ pub const RESET_CONFIRM_WORD: &str = "RESET";
 /// 云端重加密结束后的结果通知：参数是给用户看的提示文案。
 pub type CloudReencryptNotifier = Box<dyn Fn(&mut App, String) + 'static>;
 
+/// 主密钥修改时宿主需要执行的本地切换（数据库 + 全局主密钥）。
+pub type NotesKeySwitch<'a> = &'a mut dyn FnMut() -> Result<(), String>;
+
+/// 笔记换钥结果；切换后的失败保留恢复日志，并在下次解锁时重试。
+pub struct NotesRotationOutcome {
+    pub notes: usize,
+    pub pending: Option<String>,
+}
+
 /// 修改主密钥的结果。
 pub struct ChangeOutcome {
     pub connections: usize,
     pub credentials: usize,
     pub team_key_caches: usize,
+    pub notes: usize,
+    pub notes_pending: Option<String>,
     pub key_version: u32,
     /// 本次是否真的启动了云端重加密：启动了才会有"云端重写完成 / 失败"的后续提示
     pub cloud_reencrypt_started: bool,
@@ -53,23 +64,23 @@ pub fn apply_change_master_key(
 
     let storage = cx.global::<GlobalStorageState>().storage.clone();
     let connection = storage.connection();
-    let stats = one_core::storage::re_encrypt_secrets(&connection, old_key, new_key)
-        .map_err(|error| format!("{error:#}"))?;
-
-    // 启动锁模式下密钥只保存在内存里，不落盘
     let session_only = AppSettings::global(cx).master_key_on_startup_required();
-    let switched = if session_only {
-        crypto::change_master_key_for_session(old_key, new_key, new_key)
-    } else {
-        crypto::change_master_key(old_key, new_key, new_key)
-    };
-    if let Err(error) = switched {
-        // 密钥切换失败：把数据库密文退回旧密钥，避免本地出现两套密文
-        return match one_core::storage::re_encrypt_secrets(&connection, new_key, old_key) {
-            Ok(_) => Err(error.to_string()),
-            Err(rollback) => Err(format!("{error}; 数据库密钥回滚也失败: {rollback}")),
-        };
-    }
+    let mut stats = None;
+    let rotation = rotate_local_notes(old_key, new_key, &mut || {
+        let rotated = one_core::storage::re_encrypt_secrets(&connection, old_key, new_key)
+            .map_err(|error| format!("{error:#}"))?;
+        if let Err(error) = switch_master_key(old_key, new_key, session_only) {
+            return match one_core::storage::re_encrypt_secrets(&connection, new_key, old_key) {
+                Ok(_) => Err(error.to_string()),
+                Err(rollback) => Err(format!("{error}; 数据库密钥回滚也失败: {rollback}")),
+            };
+        }
+        stats = Some(rotated);
+        Ok(())
+    })?;
+    let stats = stats.expect("successful Notes rotation must switch the local master key");
+    let notes = rotation.notes;
+    let notes_pending = rotation.pending;
 
     reseal_webdav_password(old_key, new_key, cx);
     master_key_meta::set_pending_kdf_upgrade(false);
@@ -81,9 +92,55 @@ pub fn apply_change_master_key(
         connections: stats.connections,
         credentials: stats.credentials,
         team_key_caches: stats.team_key_caches,
+        notes,
+        notes_pending,
         key_version,
         cloud_reencrypt_started,
     })
+}
+
+/// 本地验证数据是否仍是旧版固定盐格式。
+fn switch_master_key(
+    old_key: &str,
+    new_key: &str,
+    session_only: bool,
+) -> Result<(), crypto::CryptoError> {
+    if session_only {
+        crypto::change_master_key_for_session(old_key, new_key, new_key)
+    } else {
+        crypto::change_master_key(old_key, new_key, new_key)
+    }
+}
+
+fn reencrypt_local_notes(old_key: &str, new_key: &str) -> Result<usize, String> {
+    match host_hooks() {
+        Some(hooks) => (hooks.reencrypt_notes)(old_key, new_key),
+        None => Ok(0),
+    }
+}
+
+fn rotate_local_notes(
+    old_key: &str,
+    new_key: &str,
+    switch: NotesKeySwitch<'_>,
+) -> Result<NotesRotationOutcome, String> {
+    match host_hooks() {
+        Some(hooks) => (hooks.rotate_notes)(old_key, new_key, switch),
+        None => {
+            switch()?;
+            Ok(NotesRotationOutcome {
+                notes: 0,
+                pending: None,
+            })
+        }
+    }
+}
+
+fn resume_local_notes_rotation(current_key: &str) -> Result<Option<usize>, String> {
+    match host_hooks() {
+        Some(hooks) => (hooks.resume_notes_rotation)(current_key),
+        None => Ok(None),
+    }
 }
 
 /// 本地验证数据是否仍是旧版固定盐格式。
@@ -145,6 +202,7 @@ pub fn ensure_kdf_upgraded(
     // 旧密文用 legacy 派生兜底解密，新密文一律使用 Argon2id
     one_core::storage::re_encrypt_secrets(&connection, &master_key, &master_key)
         .map_err(|error| format!("{error:#}"))?;
+    reencrypt_local_notes(&master_key, &master_key)?;
     reseal_webdav_password(&master_key, &master_key, cx);
     master_key_meta::set_pending_kdf_upgrade(false);
 
@@ -156,6 +214,11 @@ pub fn ensure_kdf_upgraded(
 
 /// 解锁成功后触发 KDF 迁移；失败只记录日志，不阻塞解锁/首次设置。
 pub fn run_kdf_upgrade_after_unlock(cx: &mut App) {
+    if let Some(master_key) = crypto::get_raw_master_key()
+        && let Err(error) = resume_local_notes_rotation(&master_key)
+    {
+        tracing::warn!("Notes 主密钥轮换恢复未完成，下次解锁重试: {error}");
+    }
     if let Err(error) = ensure_kdf_upgraded(None, cx) {
         tracing::warn!("主密钥 KDF 升级未完成（旧数据仍可读，下次解锁重试）: {error}");
     }

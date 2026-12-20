@@ -41,7 +41,10 @@ impl NotesView {
                 .entry(document_id.clone())
                 .or_insert(mode);
 
-            let store = MarkdownFileStore::new(descriptor.absolute_path.clone());
+            let store = match &self.storage {
+                Some(storage) => storage.markdown_file_store(descriptor.absolute_path.clone()),
+                None => MarkdownFileStore::standalone(descriptor.absolute_path.clone())?,
+            };
             let snapshot = store.load()?;
             let host_services = markdown_editor::markdown_editor_host_services(
                 crate::markdown_renderer::markdown_editor_theme(self.resolved_editor_theme(cx)),
