@@ -335,6 +335,38 @@ ConnectionForm:
     en: SSH
     zh-CN: SSH
     zh-HK: SSH
+  http:
+    en: HTTP
+    zh-CN: HTTP
+    zh-HK: HTTP
+  http_tunnel_use:
+    en: Use HTTP Tunnel
+    zh-CN: 使用 HTTP 隧道
+    zh-HK: 使用 HTTP 通道
+  http_tunnel_url:
+    en: Tunnel URL
+    zh-CN: 隧道 URL
+    zh-HK: 通道 URL
+  http_tunnel_allow_insecure:
+    en: "Allow plaintext HTTP (warning: credentials and data are unencrypted)"
+    zh-CN: 允许明文 HTTP（警告：凭据和数据不会加密）
+    zh-HK: 允許明文 HTTP（警告：憑證和資料不會加密）
+  http_tunnel_username:
+    en: HTTP Basic Username (optional)
+    zh-CN: HTTP Basic 用户名（可选）
+    zh-HK: HTTP Basic 使用者名稱（可選）
+  http_tunnel_password:
+    en: HTTP Basic Password (optional)
+    zh-CN: HTTP Basic 密码（可选）
+    zh-HK: HTTP Basic 密碼（可選）
+  http_tunnel_timeout_secs:
+    en: Request Timeout (seconds, 1-300)
+    zh-CN: 请求超时（秒，1-300）
+    zh-HK: 請求逾時（秒，1-300）
+  http_tunnel_invalid:
+    en: Invalid SQLite HTTP tunnel settings
+    zh-CN: SQLite HTTP 隧道设置无效
+    zh-HK: SQLite HTTP 通道設定無效
   notes:
     en: Notes
     zh-CN: 备注

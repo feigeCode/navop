@@ -3724,6 +3724,7 @@ mod tests {
         assert!(is_sensitive_field("private_key"));
         assert!(is_sensitive_field("private_key_content"));
         assert!(is_sensitive_field("ssh_private_key_content"));
+        assert!(is_sensitive_field("http_tunnel_password"));
     }
 
     #[test]
@@ -5831,6 +5832,10 @@ mod serial_tests {
             "nested": { "private_key": "key", "passphrase": "phrase" },
             "login_script": [{ "send": "enable-pass" }],
             "api_password": "token",
+            "extra_params": {
+                "http_tunnel_password": "basic-secret",
+                "http_tunnel_url": "https://db.internal/ntunnel_sqlite.php"
+            },
             "secrets": { "api_key": "extension-secret", "region": "cn" },
             "save_password": true
         })
@@ -5842,6 +5847,11 @@ mod serial_tests {
         assert_eq!(value["host"], "db.internal");
         assert_eq!(value["port"], 5432);
         assert_eq!(value["save_password"], true, "非字符串配置不应被改写");
+        assert_eq!(value["extra_params"]["http_tunnel_password"], "");
+        assert_eq!(
+            value["extra_params"]["http_tunnel_url"],
+            "https://db.internal/ntunnel_sqlite.php"
+        );
         for (pointer, expected) in [
             ("/password", ""),
             ("/nested/private_key", ""),
@@ -5869,6 +5879,7 @@ mod serial_tests {
             "host": "db.internal",
             "password": crypto::encrypt_with_key("p@ss", "source-master"),
             "nested": {"private_key_content": crypto::encrypt_with_key("key", "source-master")},
+            "extra_params": {"http_tunnel_password": crypto::encrypt_with_key("basic-secret", "source-master")},
             "save_password": true
         })
         .to_string();
@@ -5880,6 +5891,10 @@ mod serial_tests {
         assert_eq!(value["host"], "db.internal");
         assert_eq!(value["password"], "p@ss");
         assert_eq!(value["nested"]["private_key_content"], "key");
+        assert_eq!(
+            value["extra_params"]["http_tunnel_password"],
+            "basic-secret"
+        );
         assert_eq!(value["save_password"], true);
         assert!(!has_encrypted_sensitive_fields(&decrypted));
 

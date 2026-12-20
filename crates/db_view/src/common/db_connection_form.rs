@@ -2072,6 +2072,7 @@ impl DbConnectionForm {
         }
 
         self.validate_oracle_client(cx)?;
+        self.validate_sqlite_http_tunnel(cx)?;
         self.validate_ssh_tunnel(cx)?;
         self.validate_proxy(cx)?;
         Ok(())
@@ -2102,6 +2103,20 @@ impl DbConnectionForm {
                 "{}: {}",
                 t!("ConnectionForm.proxy_invalid"),
                 self.field_label(field)
+            )
+        })
+    }
+
+    fn validate_sqlite_http_tunnel(&self, cx: &App) -> Result<(), String> {
+        if self.effective_database_type(cx) != DatabaseType::SQLite {
+            return Ok(());
+        }
+        let connection = self.build_connection(cx);
+        db::sqlite::validate_http_tunnel_config(&connection).map_err(|error| {
+            let field = self.field_label(error.field());
+            format!(
+                "{}: {field} ({error})",
+                t!("ConnectionForm.http_tunnel_invalid")
             )
         })
     }
@@ -3980,6 +3995,139 @@ mod tests {
             ),
             Some("ssh_password")
         );
+    }
+
+    fn sqlite_manifest_form_config() -> DbFormConfig {
+        use db::plugin::DatabasePlugin as _;
+        use db::plugin_manifest::DatabaseFormKind;
+
+        let plugin = db::sqlite::SqlitePlugin::new();
+        let manifest = plugin.ui_manifest();
+        let form = manifest
+            .forms
+            .iter()
+            .find(|form| form.kind == DatabaseFormKind::Connection)
+            .expect("SQLite connection form should exist");
+        crate::common::manifest_bridge::to_connection_form_config(
+            DatabaseType::SQLite,
+            form,
+            &plugin,
+        )
+    }
+
+    #[test]
+    fn sqlite_http_manifest_exposes_conditional_fields_and_insecure_warning() {
+        let config = sqlite_manifest_form_config();
+        let http = config
+            .tab_groups
+            .iter()
+            .find(|group| group.name == "http")
+            .expect("SQLite should include an HTTP tab");
+        assert_eq!(
+            field_names(http),
+            vec![
+                "http_tunnel_enabled",
+                "http_tunnel_url",
+                "http_tunnel_allow_insecure",
+                "http_tunnel_username",
+                "http_tunnel_password",
+                "http_tunnel_timeout_secs",
+            ]
+        );
+        for field in &http.fields[1..] {
+            assert!(field.visible_when.iter().any(|rule| {
+                rule.when_field == "http_tunnel_enabled"
+                    && rule.condition == FormValueCondition::Equals("true".into())
+            }));
+        }
+        let enabled = field_by_name(http, "http_tunnel_enabled");
+        assert_eq!("Use HTTP Tunnel", enabled.label);
+        assert!(!enabled.label.contains("Navicat"));
+        assert_eq!(
+            FormFieldType::Password,
+            field_by_name(http, "http_tunnel_password").field_type
+        );
+        assert_eq!(
+            db::translate_or_raw_for_locale("en", "ConnectionForm.http_tunnel_allow_insecure"),
+            field_by_name(http, "http_tunnel_allow_insecure").label
+        );
+    }
+
+    #[gpui::test]
+    fn sqlite_http_form_validates_opt_in_and_basic_credentials(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                cx.new(|cx| {
+                    let mut form = DbConnectionForm::new(sqlite_manifest_form_config(), window, cx);
+                    form.set_field_value("http_tunnel_enabled", "true", window, cx);
+                    form.set_field_value(
+                        "http_tunnel_url",
+                        "http://10.0.0.8/ntunnel_sqlite.php",
+                        window,
+                        cx,
+                    );
+                    form
+                })
+            })
+            .expect("SQLite HTTP form should open")
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let form = window.root(&mut cx).expect("form should be mounted");
+
+        let error = form
+            .read_with(&cx, |form, cx| form.validate(cx))
+            .unwrap_err();
+        assert!(error.contains("insecure HTTP opt-in"), "{error}");
+        assert!(
+            !error.contains("ConnectionForm.http_tunnel_invalid"),
+            "{error}"
+        );
+        window
+            .update(&mut cx, |form, window, cx| {
+                form.set_field_value("http_tunnel_allow_insecure", "true", window, cx);
+                form.set_field_value("http_tunnel_password", "secret", window, cx);
+            })
+            .expect("SQLite HTTP security fields should update");
+        let error = form
+            .read_with(&cx, |form, cx| form.validate(cx))
+            .unwrap_err();
+        assert!(error.contains("requires a username"), "{error}");
+        window
+            .update(&mut cx, |form, window, cx| {
+                form.set_field_value("http_tunnel_username", "alice", window, cx);
+            })
+            .expect("SQLite HTTP username should update");
+        form.read_with(&cx, |form, cx| form.validate(cx)).unwrap();
+    }
+
+    #[gpui::test]
+    fn disabled_sqlite_http_fields_do_not_affect_legacy_form_validation(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                cx.new(|cx| {
+                    let mut form = DbConnectionForm::new(sqlite_manifest_form_config(), window, cx);
+                    form.set_field_value("http_tunnel_url", "not a URL", window, cx);
+                    form.set_field_value("http_tunnel_timeout_secs", "invalid", window, cx);
+                    form
+                })
+            })
+            .expect("SQLite form should open")
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let form = window.root(&mut cx).expect("form should be mounted");
+
+        form.read_with(&cx, |form, cx| form.validate(cx)).unwrap();
+        let config = form.read_with(&cx, |form, cx| form.build_connection(cx));
+        assert!(!config.extra_params.contains_key("http_tunnel_url"));
+        assert!(!config.extra_params.contains_key("http_tunnel_timeout_secs"));
     }
 }
 
