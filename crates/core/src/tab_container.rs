@@ -1336,6 +1336,15 @@ fn with_tab_bar_window_drag(
 /// Represents a tab being dragged, used for visual feedback
 pub trait ExternalTabDragSource {
     fn take_tab(&self, window: &mut Window, cx: &mut App) -> Option<TabItem>;
+
+    /// 内容类型用于目标在 detach 前拒绝不支持的 external pane，避免先搬出再回滚。
+    fn content_key(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn source_entity_id(&self) -> Option<EntityId> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -1373,6 +1382,14 @@ impl DragTab {
 
     pub fn is_external(&self) -> bool {
         self.external_source.is_some()
+    }
+
+    pub fn external_content_key(&self) -> Option<&'static str> {
+        self.external_source.as_ref()?.content_key()
+    }
+
+    pub fn external_source_entity_id(&self) -> Option<EntityId> {
+        self.external_source.as_ref()?.source_entity_id()
     }
 
     pub fn take_external_tab(&self, window: &mut Window, cx: &mut App) -> Option<TabItem> {

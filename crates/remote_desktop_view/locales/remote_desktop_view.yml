@@ -1,5 +1,15 @@
 _version: 2
 
+RemoteDesktopWorkspace:
+  cancel_split:
+    en: Return Pane to Tab Bar
+    zh-CN: 取消分屏并返回标签栏
+    zh-HK: 取消分屏並返回標籤列
+  close_pane:
+    en: Close Remote Desktop Pane
+    zh-CN: 关闭远程桌面分屏
+    zh-HK: 關閉遠端桌面分屏
+
 RemoteDesktop:
   status_waiting_layout:
     en: Waiting for layout

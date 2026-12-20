@@ -1,0 +1,104 @@
+use one_core::tab_container::DragTab;
+
+use super::*;
+
+#[gpui::test]
+fn concurrent_pane_closes_leave_only_one_whole_tab_close_pending(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (workspace, visual) = cx.add_window_view(|window, cx| canvas_workspace("one", window, cx));
+    visual.update(|window, cx| {
+        let pane = new_view(RemoteDesktopProtocol::Vnc, "two", window, cx);
+        workspace.update(cx, |workspace, cx| {
+            assert!(workspace.insert_pane(insertion(pane, "vnc-2"), window, cx));
+            workspace.request_close_pane(RemoteDesktopPaneId::new(1), window, cx);
+            workspace.request_close_pane(RemoteDesktopPaneId::new(2), window, cx);
+        });
+    });
+    visual.run_until_parked();
+
+    visual.read(|cx| {
+        let workspace = workspace.read(cx);
+        assert_eq!(1, workspace.panes.len());
+        assert_eq!(1, workspace.closing_panes.len());
+        assert!(
+            workspace
+                .panes
+                .keys()
+                .all(|pane_id| workspace.closing_panes.contains(pane_id))
+        );
+    });
+    let close = visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.try_close("vnc-workspace", window, cx)
+        })
+    });
+    assert!(futures::executor::block_on(close));
+}
+
+#[gpui::test]
+fn deferred_close_is_not_lost_after_the_other_pane_detaches(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (workspace, visual) = cx.add_window_view(|window, cx| canvas_workspace("one", window, cx));
+    visual.update(|window, cx| {
+        let pane = new_view(RemoteDesktopProtocol::Vnc, "two", window, cx);
+        workspace.update(cx, |workspace, cx| {
+            assert!(workspace.insert_pane(insertion(pane, "vnc-2"), window, cx));
+            workspace.defer_close_pane(RemoteDesktopPaneId::new(1), window, cx);
+            let detached = workspace
+                .detach_pane_as_tab(RemoteDesktopPaneId::new(2), window, cx)
+                .expect("second pane should detach before the deferred close");
+            drop(detached);
+        });
+    });
+    visual.run_until_parked();
+
+    visual.read(|cx| {
+        let workspace = workspace.read(cx);
+        assert_eq!(1, workspace.panes.len());
+        assert!(
+            workspace
+                .closing_panes
+                .contains(&RemoteDesktopPaneId::new(1))
+        );
+    });
+}
+
+#[gpui::test]
+fn external_self_drop_does_not_detach_the_source_pane(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let (workspace, visual) = cx.add_window_view(|window, cx| canvas_workspace("one", window, cx));
+    visual.update(|window, cx| {
+        let pane = new_view(RemoteDesktopProtocol::Vnc, "two", window, cx);
+        workspace.update(cx, |workspace, cx| {
+            assert!(workspace.insert_pane(insertion(pane, "vnc-2"), window, cx));
+        });
+    });
+
+    let drag = visual.update(|_window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let source = workspace
+                .external_tab_drag_source(RemoteDesktopPaneId::new(2), cx.entity().downgrade())
+                .expect("remote desktop external drag source");
+            DragTab::from_external("two".into(), source)
+        })
+    });
+    visual.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.drop_remote_desktop_tab(
+                RemoteDesktopPaneId::new(1),
+                Placement::Right,
+                &drag,
+                window,
+                cx,
+            );
+        });
+    });
+    visual.run_until_parked();
+
+    visual.read(|cx| {
+        let workspace = workspace.read(cx);
+        assert_eq!(2, workspace.panes.len());
+        assert!(workspace.panes.contains_key(&RemoteDesktopPaneId::new(1)));
+        assert!(workspace.panes.contains_key(&RemoteDesktopPaneId::new(2)));
+    });
+}

@@ -12,7 +12,9 @@ use one_core::storage::traits::Repository as _;
 use one_core::storage::{ConnectionRepository, GlobalStorageState, StoredConnection};
 use one_core::tab_container::{TabContentView, TabItemState};
 use remote_desktop::RemoteDesktopProtocol;
-use remote_desktop_view::{RemoteDesktopView, RemoteDesktopViewConfig};
+use remote_desktop_view::{
+    RemoteDesktopViewConfig, RemoteDesktopWorkspace, RemoteDesktopWorkspaceConfig,
+};
 use sftp_view::{SftpView, SftpViewEvent};
 use std::sync::Arc;
 use terminal::local_config_from_settings;
@@ -191,17 +193,21 @@ fn restore_remote_desktop(
     // 与打开时一致：先解析凭据，解析失败就不恢复该标签。
     let connection = resolve_credentials(&connection, cx)?;
     let options = crate::remote_desktop_options(&connection, protocol)?;
-    let window_handle = window.window_handle();
     let title = connection.name.clone();
     let view = cx.new(|cx| {
-        RemoteDesktopView::new(
-            RemoteDesktopViewConfig {
-                options,
-                title,
-                // 恢复的标签在容器内，不能传 None（那是独立全屏窗口模式）。
-                tab_index: Some(0),
+        RemoteDesktopWorkspace::new(
+            RemoteDesktopWorkspaceConfig {
+                view: RemoteDesktopViewConfig {
+                    options,
+                    title,
+                    // 恢复的标签在容器内，不能传 None（那是独立全屏窗口模式）。
+                    tab_index: Some(0),
+                },
+                tab_id: state.id.to_string(),
+                tab_from: state.from.to_string(),
+                tab_metadata: state.metadata.clone(),
             },
-            window_handle,
+            window,
             cx,
         )
     });

@@ -234,6 +234,29 @@ impl Focusable for RemoteDesktopView {
 }
 
 impl EventEmitter<TabContentEvent> for RemoteDesktopView {}
+impl EventEmitter<RemoteDesktopPaneEvent> for RemoteDesktopView {}
+
+impl RemoteDesktopView {
+    pub(crate) fn set_workspace_tab_active(
+        &mut self,
+        active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_canvas_presentation() {
+            self.set_canvas_tab_active(active);
+        } else if active {
+            self.on_activate(window, cx);
+        } else {
+            self.on_deactivate(window, cx);
+        }
+    }
+
+    pub(crate) fn set_canvas_tab_active(&mut self, active: bool) {
+        debug_assert!(self.is_canvas_presentation());
+        self.tab_active = active;
+    }
+}
 
 impl TabContent for RemoteDesktopView {
     fn content_key(&self) -> &'static str {
@@ -466,7 +489,7 @@ impl Render for RemoteDesktopView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                window.focus(&this.focus_handle, cx);
+                                this.focus_pane(window, cx);
                                 this.send_pointer_move(event.position, window, cx);
                                 this.send_mouse_button(event.button, true);
                                 cx.stop_propagation();
@@ -475,7 +498,7 @@ impl Render for RemoteDesktopView {
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                window.focus(&this.focus_handle, cx);
+                                this.focus_pane(window, cx);
                                 this.send_pointer_move(event.position, window, cx);
                                 this.send_mouse_button(event.button, true);
                                 cx.stop_propagation();
@@ -484,7 +507,7 @@ impl Render for RemoteDesktopView {
                         .on_mouse_down(
                             MouseButton::Middle,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                window.focus(&this.focus_handle, cx);
+                                this.focus_pane(window, cx);
                                 this.send_pointer_move(event.position, window, cx);
                                 this.send_mouse_button(event.button, true);
                                 cx.stop_propagation();

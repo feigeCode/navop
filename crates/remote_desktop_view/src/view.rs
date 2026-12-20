@@ -869,6 +869,11 @@ pub struct RemoteDesktopViewConfig {
     pub tab_index: Option<usize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteDesktopPaneEvent {
+    Focused,
+}
+
 pub struct RemoteDesktopView {
     options: RemoteDesktopConnectionOptions,
     title: String,
@@ -1230,6 +1235,19 @@ impl RemoteDesktopView {
     fn reset_presentation_pacing(&mut self) {
         self.presentation_pacer.reset();
         self._presentation_pacing_task.take();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disable_runtime_for_test(&mut self) {
+        let (input_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        self.input_tx = Some(input_tx);
+    }
+
+    pub(crate) fn is_canvas_presentation(&self) -> bool {
+        matches!(
+            self.presentation_initialization,
+            presentation::RemoteDesktopPresentationInitialization::Canvas { .. }
+        )
     }
 
     pub(super) fn uses_windows_native_presentation(&self) -> bool {

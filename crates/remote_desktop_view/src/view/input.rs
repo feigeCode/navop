@@ -5,6 +5,11 @@ use super::clipboard::{
 use super::*;
 
 impl RemoteDesktopView {
+    pub(super) fn focus_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        cx.emit(RemoteDesktopPaneEvent::Focused);
+    }
+
     pub(super) fn send_input(&self, input: RemoteDesktopInput) {
         if self.options.read_only
             && !matches!(
