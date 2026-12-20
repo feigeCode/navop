@@ -1741,6 +1741,7 @@ impl ServerMonitorPanel {
                     .items_start()
                     .w_full()
                     .min_w(px(0.0))
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(self.render_process_column(
                         ProcessColumn::Cpu,
                         t!("ServerMonitor.by_cpu").to_string(),
@@ -3834,6 +3835,21 @@ accelerators:
             "不得保留向远端部署 collect.sh 的写入逻辑"
         );
         assert!(source.contains("sh -s"), "采集必须走 sh -s 会话推送");
+    }
+
+    #[test]
+    fn process_lists_do_not_chain_scroll_to_monitor_panel() {
+        let source = include_str!("server_monitor_panel.rs");
+        let process_lists = source
+            .split("fn render_process_lists")
+            .nth(1)
+            .and_then(|source| source.split("fn render_process_column").next())
+            .expect("process list renderer should exist");
+
+        assert!(
+            process_lists.contains(".on_scroll(|_, _, cx| cx.stop_propagation())"),
+            "进程列表应消费滚轮事件，避免同时滚动外层监控面板"
+        );
     }
 
     /// 监控面板是终端侧边栏的一部分，内联文字必须用终端配色：
