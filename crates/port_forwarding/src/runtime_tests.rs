@@ -20,7 +20,7 @@ fn ssh_connection(id: i64) -> StoredConnection {
             host: "bastion.example.com".to_string(),
             port: 22,
             username: "deploy".to_string(),
-            auth_method: SshAuthMethod::Agent,
+            auth_method: SshAuthMethod::Agent { endpoint: None },
             prompt_username: None,
             prompt_password: None,
             keyboard_interactive: None,
@@ -110,7 +110,7 @@ fn local_request_uses_referenced_ssh_connection_and_forwarding_params() {
     assert_eq!(request.ssh_config.port, 22);
     assert_eq!(request.ssh_config.username, "deploy");
     assert_eq!(request.ssh_config.timeout.unwrap().as_secs(), 12);
-    assert!(matches!(request.ssh_config.auth, ssh::SshAuth::Agent));
+    assert!(matches!(request.ssh_config.auth, ssh::SshAuth::Agent { .. }));
 }
 
 #[test]

@@ -220,6 +220,104 @@ impl SelectItem for TerminalTypeSelectItem {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AgentEndpointSelection {
+    #[default]
+    SystemDefault,
+    OnePassword,
+    Bitwarden,
+    Custom,
+}
+
+#[cfg(target_os = "macos")]
+const ONE_PASSWORD_AGENT_ENDPOINT: &str =
+    "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock";
+#[cfg(all(not(target_os = "macos"), not(windows)))]
+const ONE_PASSWORD_AGENT_ENDPOINT: &str = "~/.1password/agent.sock";
+#[cfg(not(windows))]
+const BITWARDEN_AGENT_ENDPOINT: &str = "~/.bitwarden-ssh-agent.sock";
+
+impl AgentEndpointSelection {
+    fn preset_endpoint(self) -> Option<&'static str> {
+        match self {
+            Self::SystemDefault | Self::Custom => None,
+            #[cfg(not(windows))]
+            Self::OnePassword => Some(ONE_PASSWORD_AGENT_ENDPOINT),
+            #[cfg(not(windows))]
+            Self::Bitwarden => Some(BITWARDEN_AGENT_ENDPOINT),
+            #[cfg(windows)]
+            Self::OnePassword | Self::Bitwarden => None,
+        }
+    }
+
+    fn from_endpoint(endpoint: Option<&str>) -> Self {
+        let Some(endpoint) = endpoint.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Self::SystemDefault;
+        };
+        #[cfg(not(windows))]
+        {
+            if endpoint == ONE_PASSWORD_AGENT_ENDPOINT {
+                return Self::OnePassword;
+            }
+            if endpoint == BITWARDEN_AGENT_ENDPOINT {
+                return Self::Bitwarden;
+            }
+        }
+        Self::Custom
+    }
+
+    fn endpoint(self, custom_path: &str) -> Option<String> {
+        match self {
+            Self::SystemDefault => None,
+            Self::Custom => Some(custom_path.trim().to_string()).filter(|path| !path.is_empty()),
+            preset => preset.preset_endpoint().map(str::to_string),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AgentEndpointSelectItem {
+    endpoint: AgentEndpointSelection,
+}
+
+impl SelectItem for AgentEndpointSelectItem {
+    type Value = AgentEndpointSelection;
+
+    fn title(&self) -> SharedString {
+        match self.endpoint {
+            AgentEndpointSelection::SystemDefault => t!("SSH.agent_endpoint_default"),
+            AgentEndpointSelection::OnePassword => "1Password".into(),
+            AgentEndpointSelection::Bitwarden => "Bitwarden".into(),
+            AgentEndpointSelection::Custom => t!("SSH.agent_endpoint_custom"),
+        }
+        .to_string()
+        .into()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.endpoint
+    }
+}
+
+fn agent_endpoint_items() -> Vec<AgentEndpointSelectItem> {
+    #[cfg(not(windows))]
+    let endpoints = [
+        AgentEndpointSelection::SystemDefault,
+        AgentEndpointSelection::OnePassword,
+        AgentEndpointSelection::Bitwarden,
+        AgentEndpointSelection::Custom,
+    ];
+    #[cfg(windows)]
+    let endpoints = [
+        AgentEndpointSelection::SystemDefault,
+        AgentEndpointSelection::Custom,
+    ];
+    endpoints
+        .into_iter()
+        .map(|endpoint| AgentEndpointSelectItem { endpoint })
+        .collect()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AuthMethodSelectItem {
     method: AuthMethodSelection,
@@ -294,6 +392,9 @@ pub struct SshFormWindow {
     auth_method: AuthMethodSelection,
     /// 认证方式下拉框；比原来一整排单选按钮窄，默认停在「密码」。
     auth_method_select: Entity<SelectState<Vec<AuthMethodSelectItem>>>,
+    agent_endpoint: AgentEndpointSelection,
+    agent_endpoint_select: Entity<SelectState<Vec<AgentEndpointSelectItem>>>,
+    agent_endpoint_input: Entity<InputState>,
     save_username: bool,
     save_password: bool,
     keyboard_interactive: bool,
@@ -319,6 +420,8 @@ pub struct SshFormWindow {
     jump_auth_method: AuthMethodSelection,
     /// 跳板机认证方式下拉框；与目标主机认证方式共用同一套选项，避免一整排单选把表单撑宽。
     jump_auth_method_select: Entity<SelectState<Vec<AuthMethodSelectItem>>>,
+    /// 跳板机 Agent 端点暂不提供独立预设 UI，但编辑保存时必须保留。
+    jump_agent_endpoint: Option<String>,
     /// 堡垒机直连模式下的目标资产 ID（如 JumpServer 的资产 UUID）。
     bastion_asset_input: Entity<InputState>,
     /// 堡垒机直连模式下的资产登录账号（如 root）。
@@ -470,7 +573,7 @@ fn agent_identities_from_auth(auth: &SshAuthMethod) -> Vec<AgentIdentity> {
         }],
         SshAuthMethod::Chain(steps) => steps.iter().flat_map(agent_identities_from_auth).collect(),
         SshAuthMethod::Password { .. }
-        | SshAuthMethod::Agent
+        | SshAuthMethod::Agent { .. }
         | SshAuthMethod::Pageant
         | SshAuthMethod::AutoPublicKey
         | SshAuthMethod::None => Vec::new(),
@@ -759,7 +862,7 @@ fn load_jump_server_into_form(
                 .update(cx, |s, cx| s.set_value(&chain_private_key, window, cx));
             jump_passphrase_input.update(cx, |s, cx| s.set_value(&chain_passphrase, window, cx));
         }
-        SshAuthMethod::Agent => {
+        SshAuthMethod::Agent { .. } => {
             *jump_auth_method = AuthMethodSelection::Agent;
         }
         SshAuthMethod::Pageant => {
@@ -804,7 +907,7 @@ fn build_jump_auth_method(
                 Some(passphrase)
             },
         },
-        AuthMethodSelection::Agent => SshAuthMethod::Agent,
+        AuthMethodSelection::Agent => SshAuthMethod::Agent { endpoint: None },
         AuthMethodSelection::Pageant => SshAuthMethod::Pageant,
         AuthMethodSelection::AutoPublicKey => SshAuthMethod::AutoPublicKey,
     }
@@ -974,6 +1077,9 @@ impl SshFormWindow {
                 .placeholder(t!("SSH.passphrase_placeholder"))
                 .masked(true)
         });
+        let agent_endpoint_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!("SSH.agent_endpoint_placeholder"))
+        });
 
         // 跳板机设置
         let jump_host_input =
@@ -1138,6 +1244,8 @@ impl SshFormWindow {
         let mut ftp_credential_reference = None;
 
         let mut auth_method = AuthMethodSelection::Password;
+        let mut agent_endpoint = AgentEndpointSelection::default();
+        let mut jump_agent_endpoint = None;
         let mut save_username = true;
         let mut save_password = true;
         let mut keyboard_interactive = true;
@@ -1246,8 +1354,14 @@ impl SshFormWindow {
                         passphrase_input
                             .update(cx, |s, cx| s.set_value(&chain_passphrase, window, cx));
                     }
-                    SshAuthMethod::Agent => {
+                    SshAuthMethod::Agent { ref endpoint } => {
                         auth_method = AuthMethodSelection::Agent;
+                        agent_endpoint = AgentEndpointSelection::from_endpoint(endpoint.as_deref());
+                        if let Some(endpoint) = endpoint {
+                            agent_endpoint_input.update(cx, |state, cx| {
+                                state.set_value(endpoint, window, cx);
+                            });
+                        }
                     }
                     SshAuthMethod::Pageant => {
                         auth_method = AuthMethodSelection::Pageant;
@@ -1298,6 +1412,7 @@ impl SshFormWindow {
 
                 // 加载跳板机设置：启用与停用保留的配置都回填表单，仅启用状态不同
                 if let Some(ref jump) = params.jump_server {
+                    jump_agent_endpoint = jump.auth_method.agent_endpoint().map(str::to_string);
                     load_jump_server_into_form(
                         jump,
                         &mut jump_auth_method,
@@ -1318,6 +1433,7 @@ impl SshFormWindow {
                     );
                 }
                 if let Some(ref jump) = params.disabled_jump_server {
+                    jump_agent_endpoint = jump.auth_method.agent_endpoint().map(str::to_string);
                     // 停用保留的配置只回填输入框，不改变连接方式（保持直连）。
                     let mut ignored_mode = ConnectionMode::Direct;
                     load_jump_server_into_form(
@@ -1436,6 +1552,11 @@ impl SshFormWindow {
             state.set_selected_value(&auth_method, window, cx);
             state
         });
+        let agent_endpoint_select = cx.new(|cx| {
+            let mut state = SelectState::new(agent_endpoint_items(), None, window, cx);
+            state.set_selected_value(&agent_endpoint, window, cx);
+            state
+        });
         // 跳板机认证方式与目标主机同构，也用下拉框，省掉一整排单选按钮。
         let jump_auth_method_select = cx.new(|cx| {
             let mut state = SelectState::new(auth_method_items(), None, window, cx);
@@ -1509,6 +1630,15 @@ impl SshFormWindow {
                 },
             ),
             cx.subscribe_in(
+                &agent_endpoint_select,
+                window,
+                |this, _, event: &SelectEvent<Vec<AgentEndpointSelectItem>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(endpoint)) = event {
+                        this.set_agent_endpoint(*endpoint, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
                 &jump_auth_method_select,
                 window,
                 |this, _, event: &SelectEvent<Vec<AuthMethodSelectItem>>, window, cx| {
@@ -1555,6 +1685,9 @@ impl SshFormWindow {
             credential_picker,
             auth_method_select,
             auth_method,
+            agent_endpoint,
+            agent_endpoint_select,
+            agent_endpoint_input,
             jump_auth_method_select,
             save_username,
             save_password,
@@ -1570,6 +1703,7 @@ impl SshFormWindow {
             team_select,
             connection_mode,
             jump_auth_method,
+            jump_agent_endpoint,
             bastion_asset_input,
             bastion_account_input,
             bastion_user_format,
@@ -1666,6 +1800,19 @@ impl SshFormWindow {
         cx.notify();
     }
 
+    fn set_agent_endpoint(
+        &mut self,
+        endpoint: AgentEndpointSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_endpoint = endpoint;
+        self.agent_endpoint_select.update(cx, |select, cx| {
+            select.set_selected_value(&endpoint, window, cx);
+        });
+        cx.notify();
+    }
+
     /// 切换连接方式：离开「跳板机」时清掉该页的 MFA 状态，避免带着上一次的交互残留。
     fn set_connection_mode(&mut self, mode: ConnectionMode, cx: &mut Context<Self>) {
         if self.connection_mode == mode {
@@ -1733,18 +1880,22 @@ impl SshFormWindow {
             .text()
             .to_string();
         let jump_passphrase = self.jump_passphrase_input.read(cx).text().to_string();
+        let mut auth_method = build_jump_auth_method(
+            self.jump_auth_method,
+            jump_password,
+            jump_key_path,
+            jump_private_key,
+            jump_passphrase,
+        );
+        if let SshAuthMethod::Agent { endpoint } = &mut auth_method {
+            endpoint.clone_from(&self.jump_agent_endpoint);
+        }
         Some(JumpServerConfig {
             host: jump_host,
             port: jump_port,
             username: jump_username,
             credential_reference: jump_picker.selected_reference(),
-            auth_method: build_jump_auth_method(
-                self.jump_auth_method,
-                jump_password,
-                jump_key_path,
-                jump_private_key,
-                jump_passphrase,
-            ),
+            auth_method,
             mode: StorageJumpMode::ProxyJump,
             bastion: None,
         })
@@ -1822,6 +1973,19 @@ impl SshFormWindow {
         if host.is_empty() || needs_username {
             return None;
         }
+        if credential_reference.is_none()
+            && self.auth_method == AuthMethodSelection::Agent
+            && self.agent_endpoint == AgentEndpointSelection::Custom
+            && self
+                .agent_endpoint_input
+                .read(cx)
+                .text()
+                .to_string()
+                .trim()
+                .is_empty()
+        {
+            return None;
+        }
         // 堡垒机直连没有资产或账号就渲染不出「用户#账号#资产」登录名，拦住半成品配置。
         if self.connection_mode == ConnectionMode::BastionDirect
             && self.collect_bastion_target(cx).is_none()
@@ -1867,7 +2031,11 @@ impl SshFormWindow {
                     combined_key_factor(key_path, private_key, passphrase),
                 ])
             }
-            AuthMethodSelection::Agent => SshAuthMethod::Agent,
+            AuthMethodSelection::Agent => SshAuthMethod::Agent {
+                endpoint: self
+                    .agent_endpoint
+                    .endpoint(&self.agent_endpoint_input.read(cx).text().to_string()),
+            },
             AuthMethodSelection::Pageant => SshAuthMethod::Pageant,
             AuthMethodSelection::AutoPublicKey => SshAuthMethod::AutoPublicKey,
         };
@@ -3331,6 +3499,7 @@ impl SshFormWindow {
     /// 渲染基本信息标签页
     fn render_basic_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let auth_method = self.auth_method;
+        let agent_endpoint = self.agent_endpoint;
         let connection_mode = self.connection_mode;
         let credential_is_manual = self
             .credential_picker
@@ -3470,6 +3639,30 @@ impl SshFormWindow {
                     Select::new(&self.auth_method_select).w_full(),
                 ))
             })
+            .when(
+                credential_is_manual && auth_method == AuthMethodSelection::Agent,
+                |form| {
+                    form.child(
+                        self.render_form_row(
+                            &t!("SSH.agent_endpoint"),
+                            Select::new(&self.agent_endpoint_select).w_full(),
+                        )
+                        .debug_selector(|| "ssh-agent-endpoint-row".to_string()),
+                    )
+                    .when(
+                        agent_endpoint == AgentEndpointSelection::Custom,
+                        |form| {
+                            form.child(
+                                self.render_form_row(
+                                    &t!("SSH.agent_endpoint_path"),
+                                    self.render_form_input(&self.agent_endpoint_input),
+                                )
+                                .debug_selector(|| "ssh-agent-custom-path-row".to_string()),
+                            )
+                        },
+                    )
+                },
+            )
             .when(!username_from_keychain, |form| {
                 form.child(
                     self.render_form_row(
@@ -4863,11 +5056,12 @@ fn clipboard_otp_image_bytes(cx: &App) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthMethodSelection, build_connection_test_signature, build_jump_auth_method,
-        connection_test_host_key_request, connection_test_needs_xquartz_warning,
-        credential_capabilities_for_auth, format_connection_error,
-        format_connection_error_for_platform, parse_os_release_id, parse_uname_os_id,
-        preferred_open_mode_from_form, validate_save_state, xquartz_installation_warning_required,
+        AgentEndpointSelection, AuthMethodSelection, build_connection_test_signature,
+        build_jump_auth_method, connection_test_host_key_request,
+        connection_test_needs_xquartz_warning, credential_capabilities_for_auth,
+        format_connection_error, format_connection_error_for_platform, parse_os_release_id,
+        parse_uname_os_id, preferred_open_mode_from_form, validate_save_state,
+        xquartz_installation_warning_required,
     };
     use anyhow::Context as _;
     use connection_form::credential::CredentialCapabilities;
@@ -4895,7 +5089,7 @@ mod tests {
             host: "127.0.0.1".to_string(),
             port: 22,
             username: "root".to_string(),
-            auth_method: SshAuthMethod::Agent,
+            auth_method: SshAuthMethod::Agent { endpoint: None },
             credential_reference: None,
             prompt_username: None,
             prompt_password: None,
@@ -5461,6 +5655,141 @@ mod tests {
     }
 
     #[gpui::test]
+    fn ssh_agent_endpoint_controls_follow_auth_selection(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            super::SshFormWindow::new(
+                super::SshFormWindowConfig {
+                    initial_workspace_id: None,
+                    editing_connection: None,
+                    initial_connection: None,
+                    on_saved: None,
+                    workspaces: Vec::new(),
+                    teams: Vec::new(),
+                },
+                window,
+                cx,
+            )
+        });
+
+        form.update_in(cx, |form, window, cx| {
+            form.set_auth_method(AuthMethodSelection::Agent, window, cx);
+            form.set_agent_endpoint(AgentEndpointSelection::Custom, window, cx);
+        });
+        assert!(cx.debug_bounds("ssh-agent-endpoint-row").is_some());
+        assert!(cx.debug_bounds("ssh-agent-custom-path-row").is_some());
+
+        #[cfg(not(windows))]
+        form.update_in(cx, |form, window, cx| {
+            form.set_agent_endpoint(AgentEndpointSelection::Bitwarden, window, cx);
+        });
+        #[cfg(not(windows))]
+        assert!(cx.debug_bounds("ssh-agent-custom-path-row").is_none());
+
+        form.update_in(cx, |form, window, cx| {
+            form.set_auth_method(AuthMethodSelection::Password, window, cx);
+        });
+        assert!(cx.debug_bounds("ssh-agent-endpoint-row").is_none());
+    }
+
+    #[test]
+    fn agent_endpoint_presets_normalize_and_classify_paths() {
+        assert_eq!(AgentEndpointSelection::SystemDefault.endpoint(""), None);
+        assert_eq!(
+            AgentEndpointSelection::Custom.endpoint("  ~/custom-agent.sock  "),
+            Some("~/custom-agent.sock".to_string())
+        );
+        assert_eq!(AgentEndpointSelection::Custom.endpoint("  "), None);
+        assert_eq!(
+            AgentEndpointSelection::from_endpoint(Some("/tmp/agent.sock")),
+            AgentEndpointSelection::Custom
+        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                AgentEndpointSelection::from_endpoint(Some(super::ONE_PASSWORD_AGENT_ENDPOINT)),
+                AgentEndpointSelection::OnePassword
+            );
+            assert_eq!(
+                AgentEndpointSelection::from_endpoint(Some(super::BITWARDEN_AGENT_ENDPOINT)),
+                AgentEndpointSelection::Bitwarden
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn ssh_form_saves_and_restores_custom_agent_endpoint(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let mut params = sample_params();
+        params.auth_method = SshAuthMethod::Agent {
+            endpoint: Some("~/custom-agent.sock".to_string()),
+        };
+        let initial_connection = StoredConnection::new_ssh("agent".to_string(), params, None);
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            super::SshFormWindow::new(
+                super::SshFormWindowConfig {
+                    initial_workspace_id: None,
+                    editing_connection: None,
+                    initial_connection: Some(initial_connection),
+                    on_saved: None,
+                    workspaces: Vec::new(),
+                    teams: Vec::new(),
+                },
+                window,
+                cx,
+            )
+        });
+
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.agent_endpoint, AgentEndpointSelection::Custom);
+            assert_eq!(
+                form.agent_endpoint_input.read(cx).text(),
+                "~/custom-agent.sock"
+            );
+        });
+        let built = form
+            .read_with(cx, |form, cx| form.build_ssh_params(cx))
+            .expect("自定义 Agent 端点应能保存");
+        assert_eq!(
+            built.auth_method.agent_endpoint(),
+            Some("~/custom-agent.sock")
+        );
+
+        #[cfg(not(windows))]
+        form.update_in(cx, |form, window, cx| {
+            form.set_agent_endpoint(AgentEndpointSelection::OnePassword, window, cx);
+        });
+        #[cfg(not(windows))]
+        {
+            let built = form
+                .read_with(cx, |form, cx| form.build_ssh_params(cx))
+                .expect("1Password 预设应能保存");
+            assert_eq!(
+                built.auth_method.agent_endpoint(),
+                Some(super::ONE_PASSWORD_AGENT_ENDPOINT)
+            );
+        }
+
+        form.update_in(cx, |form, window, cx| {
+            form.set_agent_endpoint(AgentEndpointSelection::Custom, window, cx);
+            form.agent_endpoint_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+        });
+        assert!(
+            form.read_with(cx, |form, cx| form.build_ssh_params(cx))
+                .is_none(),
+            "自定义端点为空时不能保存"
+        );
+    }
+
+    #[gpui::test]
     fn ssh_form_prefills_and_builds_elevation_password(cx: &mut TestAppContext) {
         cx.update(|cx| {
             cx.set_global(AppSettings::default());
@@ -5929,7 +6258,10 @@ mod tests {
             .expect("Agent 认证表单应能构建");
 
         assert_eq!(None, built.prompt_password);
-        assert!(matches!(built.auth_method, SshAuthMethod::Agent));
+        assert!(matches!(
+            built.auth_method,
+            SshAuthMethod::Agent { endpoint: None }
+        ));
     }
 
     #[gpui::test]

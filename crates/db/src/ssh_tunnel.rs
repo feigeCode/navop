@@ -11,6 +11,7 @@ const SSH_HOST: &str = "ssh_host";
 const SSH_PORT: &str = "ssh_port";
 const SSH_USERNAME: &str = "ssh_username";
 const SSH_AUTH_TYPE: &str = "ssh_auth_type";
+const SSH_AGENT_ENDPOINT: &str = "ssh_agent_endpoint";
 const SSH_PASSWORD: &str = "ssh_password";
 const SSH_PRIVATE_KEY_PATH: &str = "ssh_private_key_path";
 const SSH_PRIVATE_KEY_CONTENT: &str = "ssh_private_key_content";
@@ -96,6 +97,7 @@ fn tunnel_config_from_db_config(config: &DbConnectionConfig) -> Option<SshTunnel
         port: optional_u16_param(config, SSH_PORT).unwrap_or(22),
         username: string_param(config, SSH_USERNAME),
         auth_type: string_param(config, SSH_AUTH_TYPE),
+        agent_endpoint: optional_string_param(config, SSH_AGENT_ENDPOINT),
         password: optional_string_param(config, SSH_PASSWORD),
         private_key_path: optional_string_param(config, SSH_PRIVATE_KEY_PATH),
         private_key_content: optional_string_param(config, SSH_PRIVATE_KEY_CONTENT),
@@ -171,11 +173,19 @@ mod tests {
         let mut extra_params = HashMap::new();
         extra_params.insert(SSH_TUNNEL_ENABLED.to_string(), "true".to_string());
         extra_params.insert(SSH_AUTH_TYPE.to_string(), "agent".to_string());
+        extra_params.insert(
+            SSH_AGENT_ENDPOINT.to_string(),
+            "~/.bitwarden-ssh-agent.sock".to_string(),
+        );
         let config = build_config(extra_params);
 
         let tunnel = tunnel_config_from_db_config(&config).expect("tunnel should be enabled");
 
         assert_eq!("agent", tunnel.auth_type);
+        assert_eq!(
+            tunnel.agent_endpoint.as_deref(),
+            Some("~/.bitwarden-ssh-agent.sock")
+        );
     }
 
     #[test]

@@ -256,7 +256,7 @@ mod tests {
                 host: format!("{name}.internal"),
                 port: 22,
                 username: "deploy".to_string(),
-                auth_method: SshAuthMethod::Agent,
+                auth_method: SshAuthMethod::Agent { endpoint: None },
                 credential_reference: None,
                 prompt_username: None,
                 prompt_password: None,

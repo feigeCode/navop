@@ -301,6 +301,26 @@ SSH:
     en: Authentication Method
     zh-CN: 认证方式
     zh-HK: 認證方式
+  agent_endpoint:
+    en: SSH Agent
+    zh-CN: SSH Agent
+    zh-HK: SSH Agent
+  agent_endpoint_default:
+    en: System default
+    zh-CN: 系统默认
+    zh-HK: 系統預設
+  agent_endpoint_custom:
+    en: Custom path
+    zh-CN: 自定义路径
+    zh-HK: 自訂路徑
+  agent_endpoint_path:
+    en: Socket / Pipe Path
+    zh-CN: Socket / 命名管道路径
+    zh-HK: Socket / 具名管道路徑
+  agent_endpoint_placeholder:
+    en: "~/.1password/agent.sock or \\\\.\\pipe\\openssh-ssh-agent"
+    zh-CN: "~/.1password/agent.sock 或 \\\\.\\pipe\\openssh-ssh-agent"
+    zh-HK: "~/.1password/agent.sock 或 \\\\.\\pipe\\openssh-ssh-agent"
   keyboard_interactive:
     en: Two-factor authentication
     zh-CN: 双因素认证

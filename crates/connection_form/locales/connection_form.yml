@@ -69,6 +69,14 @@ ConnectionForm:
     en: SSH Agent
     zh-CN: SSH Agent
     zh-HK: SSH Agent
+  ssh_agent_endpoint:
+    en: Agent Socket / Pipe (optional)
+    zh-CN: Agent Socket / 管道（可选）
+    zh-HK: Agent Socket / 管道（可選）
+  ssh_agent_endpoint_placeholder:
+    en: System default; e.g. ~/.1password/agent.sock
+    zh-CN: 留空使用系统默认；如 ~/.1password/agent.sock
+    zh-HK: 留空使用系統預設；如 ~/.1password/agent.sock
   ssh_auth_pageant:
     en: Pageant (Windows)
     zh-CN: Pageant（Windows）

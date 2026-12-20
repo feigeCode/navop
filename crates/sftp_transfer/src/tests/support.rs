@@ -184,7 +184,7 @@ fn test_config() -> SshConnectConfig {
         host: "example.com".to_string(),
         port: 22,
         username: "tester".to_string(),
-        auth: SshAuth::Agent,
+        auth: SshAuth::Agent { endpoint: None },
         timeout: None,
         keepalive_interval: None,
         keepalive_max: None,
