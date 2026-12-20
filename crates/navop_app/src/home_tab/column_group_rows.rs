@@ -1,4 +1,5 @@
 use super::*;
+use crate::persistent_connection_sidebar::{DragConnection, build_workspace_context_menu};
 
 pub(super) struct WorkspaceColumnRow<'a> {
     pub depth: usize,
@@ -23,6 +24,8 @@ impl HomePage {
     ) -> AnyElement {
         let depth = input.depth;
         let id = input.id;
+        let home_for_menu = cx.entity();
+        let drop_hover = cx.theme().list_hover;
         h_flex()
             .id(column_workspace_element_id(depth, id))
             .w_full()
@@ -34,12 +37,20 @@ impl HomePage {
                 row.hover(|row| row.bg(cx.theme().list_hover))
             })
             .when(input.selected, |row| row.bg(cx.theme().list_active))
+            .drag_over::<DragConnection>(move |row, _, _, _| row.bg(drop_hover))
+            .on_drop(cx.listener(move |home, drag: &DragConnection, _, cx| {
+                home.move_connection_to_workspace(drag.connection_id, Some(id), cx);
+                cx.notify();
+            }))
             .on_click(cx.listener(move |home, _, _, cx| {
                 home.column_path.select_workspace(depth, id);
                 home.selected_connection_id = None;
                 home.pending_column_reveal = Some(depth + 1);
                 cx.notify();
             }))
+            .context_menu(move |menu, window, cx| {
+                build_workspace_context_menu(menu, &home_for_menu, id, None, window, cx)
+            })
             .child(
                 Icon::new(IconName::FolderOpen)
                     .with_size(one_ui::IconSize::Default)

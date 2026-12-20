@@ -1,6 +1,7 @@
 use super::column_model::{ColumnProjection, ColumnProjectionInput, project_columns};
 use super::*;
 use crate::persistent_connection_sidebar::tree_model::{ConnectionNodeInput, WorkspaceNodeInput};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 
 const CONNECTION_COLUMN_WIDTH_REMS: f32 = 16.0;
 
@@ -191,9 +192,15 @@ impl HomePage {
         scroll
             .id("home-connection-columns-scroll")
             .debug_selector(|| "home-connection-columns".to_owned())
+            .pb(Scrollbar::width())
             .overflow_x_scroll()
             .track_scroll(&self.column_scroll_handle)
             .children(columns)
+            .child(
+                Scrollbar::horizontal(&self.column_scroll_handle)
+                    .mode(ScrollbarMode::Always)
+                    .viewport_from_layout(),
+            )
             .into_any_element()
     }
 }
