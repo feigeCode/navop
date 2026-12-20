@@ -11,15 +11,14 @@ use gpui::{
     linear_color_stop, linear_gradient, px, uniform_list,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Sizable, Size, StyledExt,
-    button::Button,
+    ActiveTheme, Disableable, Selectable, Sizable, Size, StyledExt,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     chart::{AreaChart, LineChart, PieChart},
     h_flex,
     input::{InputEvent, InputState, NumberInputEvent, StepAction},
     progress::Progress,
     spinner::Spinner,
     switch::Switch,
-    tab::{Tab, TabBar},
     tooltip::Tooltip,
     v_flex,
 };
@@ -1289,39 +1288,52 @@ impl ServerMonitorPanel {
     }
 
     fn render_monitor_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let tabs = self.available_monitor_tabs();
-        let selected_index = tabs
-            .iter()
-            .position(|tab| *tab == self.active_monitor_tab)
-            .unwrap_or(0);
-        let tabs_for_click = tabs.clone();
-
-        let mut tab_bar = TabBar::new("server-monitor-tabs")
-            .with_size(Size::Small)
-            .underline()
-            .selected_index(selected_index)
-            .on_click(cx.listener(move |this, index: &usize, _window, cx| {
-                if let Some(tab) = tabs_for_click.get(*index) {
-                    this.active_monitor_tab = *tab;
-                    cx.notify();
-                }
-            }));
-
-        for tab in tabs {
-            let label = match tab {
-                MonitorTab::Overview => t!("ServerMonitor.overview").to_string(),
-                MonitorTab::Gpu => t!("ServerMonitor.gpu").to_string(),
-                MonitorTab::Npu => t!("ServerMonitor.npu").to_string(),
+        let buttons = self.available_monitor_tabs().into_iter().map(|tab| {
+            let (id, label) = match tab {
+                MonitorTab::Overview => ("overview", t!("ServerMonitor.overview").to_string()),
+                MonitorTab::Gpu => ("gpu", t!("ServerMonitor.gpu").to_string()),
+                MonitorTab::Npu => ("npu", t!("ServerMonitor.npu").to_string()),
             };
-            tab_bar = tab_bar.child(Tab::new().label(label));
-        }
+            let selected = tab == self.active_monitor_tab;
+            let style = ButtonCustomVariant::new(cx)
+                .color(if selected {
+                    self.colors.accent.opacity(0.16)
+                } else {
+                    self.colors.background.opacity(0.0)
+                })
+                .foreground(if selected {
+                    self.colors.foreground
+                } else {
+                    self.colors.muted_foreground
+                })
+                .hover(self.colors.accent.opacity(0.12))
+                .active(self.colors.accent.opacity(0.24));
+            Button::new(format!("server-monitor-tab-{id}"))
+                .label(label)
+                .with_size(Size::Small)
+                .selected(selected)
+                .custom(style)
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.active_monitor_tab = tab;
+                    cx.notify();
+                }))
+        });
 
         h_flex()
             .w_full()
             .px_3()
+            .py_2()
             .border_b_1()
             .border_color(self.colors.border)
-            .child(tab_bar)
+            .bg(self.colors.background)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .p_1()
+                    .rounded_md()
+                    .bg(self.colors.muted)
+                    .children(buttons),
+            )
             .into_any_element()
     }
 
@@ -1741,6 +1753,7 @@ impl ServerMonitorPanel {
                     .items_start()
                     .w_full()
                     .min_w(px(0.0))
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(self.render_process_column(
                         ProcessColumn::Cpu,
                         t!("ServerMonitor.by_cpu").to_string(),
@@ -3735,13 +3748,23 @@ accelerators:
     }
 
     #[test]
-    fn monitor_panel_exposes_gpu_and_npu_tabs() {
+    fn monitor_tabs_use_a_compact_terminal_palette() {
         let source = include_str!("server_monitor_panel.rs");
+        let tabs = source
+            .split("fn render_monitor_tabs")
+            .nth(1)
+            .and_then(|source| source.split("fn render_metrics").next())
+            .expect("monitor tab renderer should exist");
 
-        assert!(source.contains("TabBar::new(\"server-monitor-tabs\")"));
-        assert!(source.contains("MonitorTab::Gpu"));
-        assert!(source.contains("MonitorTab::Npu"));
-        assert!(source.contains("render_active_monitor_tab"));
+        assert!(!tabs.contains("TabBar::new"));
+        assert!(tabs.contains("server-monitor-tab-{id}"));
+        for variant in ["MonitorTab::Overview", "MonitorTab::Gpu", "MonitorTab::Npu"] {
+            assert!(tabs.contains(variant));
+        }
+        assert!(tabs.contains("ButtonCustomVariant::new(cx)"));
+        assert!(tabs.contains("self.colors.muted_foreground"));
+        assert!(tabs.contains("self.colors.accent.opacity"));
+        assert!(source.contains("fn render_active_monitor_tab"));
     }
 
     #[test]
@@ -3834,6 +3857,21 @@ accelerators:
             "不得保留向远端部署 collect.sh 的写入逻辑"
         );
         assert!(source.contains("sh -s"), "采集必须走 sh -s 会话推送");
+    }
+
+    #[test]
+    fn process_lists_do_not_chain_scroll_to_monitor_panel() {
+        let source = include_str!("server_monitor_panel.rs");
+        let process_lists = source
+            .split("fn render_process_lists")
+            .nth(1)
+            .and_then(|source| source.split("fn render_process_column").next())
+            .expect("process list renderer should exist");
+
+        assert!(
+            process_lists.contains(".on_scroll(|_, _, cx| cx.stop_propagation())"),
+            "进程列表应消费滚轮事件，避免同时滚动外层监控面板"
+        );
     }
 
     /// 监控面板是终端侧边栏的一部分，内联文字必须用终端配色：

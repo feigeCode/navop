@@ -17,6 +17,7 @@ impl NotesView {
     pub(crate) fn open_markdown_document(
         &mut self,
         descriptor: DocumentDescriptor,
+        autofocus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
@@ -84,7 +85,7 @@ impl NotesView {
         }
 
         self.active_document_id = Some(document_id.clone());
-        if let Some(session) = self.markdown_sessions.get(&document_id) {
+        if autofocus && let Some(session) = self.markdown_sessions.get(&document_id) {
             focus_markdown_editor(session, window, cx);
         }
         if self.outline.is_visible() {

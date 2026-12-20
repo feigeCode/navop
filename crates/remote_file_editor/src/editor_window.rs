@@ -1585,6 +1585,7 @@ impl RemoteFileEditorWindow {
         let mut tab_bar = TabBar::new("remote-file-editor-tabs")
             .menu(true)
             .with_size(Size::Small)
+            .underline()
             .selected_index(self.selected_tab_index())
             .on_click({
                 let view = cx.entity().clone();
@@ -1618,9 +1619,10 @@ impl RemoteFileEditorWindow {
         }
 
         h_flex()
+            .px_2()
             .border_b_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().tab_bar)
+            .bg(cx.theme().background)
             .child(tab_bar)
     }
 

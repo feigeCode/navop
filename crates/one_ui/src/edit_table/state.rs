@@ -3772,7 +3772,8 @@ where
                         })
                         .child(self.delegate.render_last_empty_col(window, cx)),
                 )
-                .when(is_selected, |this| {
+                // 单元格选区也要保留整行描边：活动格横向滚出视口后，仍能辨认当前记录。
+                .when(row_has_selection, |this| {
                     this.border_color(gpui::transparent_white()).child(
                         div()
                             .debug_selector(move || format!("edit-table-row-selection-{row_ix}"))

@@ -29,13 +29,16 @@ impl WorkspaceEditor {
         let mut tabs = TabBar::new("workspace-editor-tabs")
             .menu(true)
             .with_size(Size::Small)
-            .selected_index(self.active_tab)
+            .selected_index(self.selected_tab_index())
             .on_click({
                 let entity = cx.entity().downgrade();
                 move |index, window, cx| {
                     let _ = entity.update(cx, |this, cx| this.switch_tab(*index, window, cx));
                 }
             });
+        if self.embedded_terminal {
+            tabs = tabs.child(Tab::new().label(t!("WorkspaceExplorer.editor.terminal")));
+        }
         for (index, tab) in self.tabs.iter().enumerate() {
             let label = if tab.is_dirty(cx) {
                 format!("● {}", tab.display_name)
@@ -297,6 +300,16 @@ impl WorkspaceEditor {
 
 impl Render for WorkspaceEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.is_terminal_active() {
+            return v_flex()
+                .debug_selector(|| "workspace-editor-terminal-tabs".to_string())
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .child(self.render_tabs(cx))
+                .into_any_element();
+        }
+
         v_flex()
             .size_full()
             .min_w_0()
@@ -310,6 +323,7 @@ impl Render for WorkspaceEditor {
             .child(self.render_toolbar(cx))
             .child(v_flex().flex_1().min_h_0().child(self.render_body()))
             .child(self.render_status_bar(cx))
+            .into_any_element()
     }
 }
 

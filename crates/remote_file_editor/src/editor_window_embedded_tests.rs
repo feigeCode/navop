@@ -224,6 +224,23 @@ fn terminal_render_keeps_unified_tabs_and_unmounts_only_the_editor_body(
     diagnostics::wait_for_clean_editor_gauges();
 }
 
+#[test]
+fn editor_tabs_use_a_content_surface_distinct_from_window_tabs() {
+    let source = include_str!("editor_window.rs");
+    let tabs = source
+        .split("fn render_tabs")
+        .nth(1)
+        .and_then(|source| source.split("fn render_toolbar").next())
+        .expect("remote editor tab renderer should exist");
+
+    assert!(tabs.contains(".underline()"));
+    assert!(tabs.contains(".bg(cx.theme().background)"));
+    assert!(
+        !tabs.contains(".bg(cx.theme().tab_bar)"),
+        "远程文件子 Tab 不得复用顶部主 Tab 的底色"
+    );
+}
+
 #[gpui::test]
 fn floating_window_keeps_file_only_tab_indices(cx: &mut gpui::TestAppContext) {
     let _guard = diagnostics::GAUGE_LOCK.lock().unwrap();

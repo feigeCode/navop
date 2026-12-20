@@ -4,6 +4,54 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 
 <!-- NAVOP_RELEASES -->
 
+## [v0.29.0-beta.1] - 2026-12-19
+
+#### 更新内容
+
+- 云同步支持自选数据范围：设置页新增「同步数据范围」勾选列表，可按类型选择哪些数据参与同步；本次把快捷命令、SFTP 收藏路径、已保存 SQL、笔记、LLM 提供商与设置项接入同步，连接与工作空间始终参与。范围修改即时生效，新勾选的类型会立即上传；钥匙串与 LLM 提供商在两个同步通道都可勾选，并以用户主密钥端到端加密。
+- 同步改为变更驱动、状态可见：设置、连接、笔记与同步目录的变更会合并后触发同步（10 秒合并窗口、10 分钟空闲兜底、启动即同步），「立即同步」不再受冷却限制；每类数据展示上次同步时间或失败提示，冲突与合并基线可见。笔记与已保存 SQL 使用稳定的 document_id 作为同步身份，重命名后不再产生重复记录。
+- 主页新增「分栏」连接布局（Miller Columns）：工具栏布局选项新增第四项，默认仍为卡片；支持多级分组、筛选与排序，以及未分组、空分组和循环引用处理；单击连接显示安全预览（过滤 MongoDB URI 中的凭据），双击或预览按钮打开；布局选择会持久化（#712）。
+- 远程编辑器新增「终端优先」标签：标签栏最前面固定一个终端标签，新打开或请求打开的文件排在它后面；切到终端时保留所有已打开文件和未保存内容、光标与选区，关闭最后一个文件后恢复普通终端视图（#714）。
+- 新增独立无界面 MCP 服务 `navop-server`：无需 GPUI 和桌面环境，提供数据库、Redis、SFTP、SSH 与 MongoDB 工具，支持 stdio、带认证的本地 TCP 与 Streamable HTTP 传输；支持 SSH 后台任务（轮询、增量读取与取消）和命令行直接调用工具；随 Linux x64 / ARM64 发布包提供。
+- 终端服务器监控不再只显示前 5 个进程：支持按名称 / PID 筛选、1–1000 自定义显示数量与虚拟滚动，刷新后保留筛选状态。
+- 本地 Shell 退出时保留真实退出码与历史输出，并提示按 Enter 在当前标签页重启或按 Ctrl+D 关闭；每次重启独立跟踪退出状态。
+- SFTP 支持把远端文件拖出窗口：拖到 Finder 等外部位置后可选择本地目录，并复用现有下载队列完成下载。
+- AI 聊天在工具调用与推理档位冲突时自动兜底：保留原推理档位，仅在最新上游明确建议时以 `none` 重试一次；否则在支持 Responses API 时自动切换并记住该提供商 / 模型的路由，后续请求直接复用。
+- 扩展（NSH）新增数据库元数据、DDL、参数化查询、游标、事务与编辑器 / 结果集 API，并补充权限校验、句柄校验与页面资源清理（#736）。
+- 堡垒机识别 `<< USERNAME >>` / `<< PASSWORD >>` 等受控凭据提示；koko MFA 二次认证提示密码时强制手动输入，不再错误复用已保存密码（#660）。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.29.0-beta.1) 下载桌面端安装包。
+
+#### 修复与优化
+
+- 修复表格自定义行样式覆盖选中背景，以及鼠标移出、横向滚动后选中行背景消失的问题（#559）。
+- 云同步多项可靠性修复：修复并行测试下主密钥互踩导致的偶发解密失败、新设备拉取多个 LLM 提供商时撞主键、Personal 通道记录 ID 为空导致同类数据互相覆盖、云端通道身份映射与水位偏差产生重复副本，以及同步落库后设置与提供商列表不刷新等问题。
+- 修复 NSH 脚本权限校验遗漏，并补齐相应探针与回归测试。
+- 新增 Oracle 真实数据库集成测试，补充同步范围与终端的回归覆盖。
+
+#### What's New
+
+- Cloud sync now lets you choose which data types participate: Settings has a new "Sync data scope" checklist. This release adds quick commands, SFTP favorite paths, saved SQL, notes, LLM providers and settings to sync, while connections and workspaces always participate. Scope changes take effect immediately and newly checked types upload right away; credentials and LLM providers can be selected on both sync channels and are end-to-end encrypted with the user's master key.
+- Sync is now change-driven with visible status: settings, connection, notes and sync-directory changes are coalesced into a sync run (10-second merge window, 10-minute idle fallback, sync on startup) and "Sync now" is no longer throttled. Each data type shows its last sync time or failure hint, and conflicts plus merge baselines are visible. Notes and saved SQL use a stable document_id as their sync identity, so renaming no longer creates duplicate records.
+- The Home page gains a "Columns" connection layout (Miller columns): a fourth layout option in the toolbar, with Card still the default. It supports multi-level grouping, filtering and sorting, plus handling for ungrouped connections, empty groups and cyclic references. Clicking a connection shows a safe preview (credentials in MongoDB URIs are filtered); double-click or the preview button opens it; the chosen layout persists (#712).
+- The remote editor gains a "Terminal first" tab: a terminal tab stays first in the shared tab bar and newly opened or requested files are placed after it. Switching to the terminal keeps every open file, unsaved content, cursor position and selection alive; closing the last file restores the plain terminal view (#714).
+- New standalone headless MCP server `navop-server`: runs without GPUI or a desktop environment and exposes database, Redis, SFTP, SSH and MongoDB tools over stdio, authenticated loopback TCP and Streamable HTTP transports. It adds SSH background jobs (poll, incremental read and cancel) and direct CLI tool invocation, and ships as a Linux x64 / ARM64 package.
+- The terminal's server-monitor process list is no longer capped at the first five processes: it supports filtering by name / PID, a custom display count from 1 to 1000 and virtual scrolling, and keeps the filter state across refreshes.
+- Local shells now keep their real exit code and scrollback output; after exit the terminal prompts you to press Enter to restart in the same tab or Ctrl+D to close, and each restart tracks its exit state independently.
+- SFTP now supports dragging remote files out of the window: dropping onto Finder and other external targets lets you choose a local directory and reuses the existing download queue.
+- AI chat now falls back automatically when tool calls conflict with reasoning effort: the user's reasoning level is preserved, `none` is retried once only when the latest upstream explicitly suggests it, and otherwise the request switches to the Responses API when supported and remembers the provider/model route for later requests.
+- Extensions (NSH) gain database metadata, DDL, parameterized queries, cursors, transactions and editor / result-set APIs, with permission checks, handle validation and page resource cleanup (#736).
+- Bastion hosts' controlled credential prompts (`<< USERNAME >>` / `<< PASSWORD >>`) are now recognized, and koko MFA re-authentication prompts ask manually for the password instead of reusing a saved one (#660).
+
+#### Fixes and Improvements
+
+- Fixed custom row styles overriding the selected-row background and the selection background disappearing after the pointer leaves or the grid scrolls horizontally (#559).
+- Reliability fixes for cloud sync: occasional decryption failures caused by concurrent tests sharing the master key, primary-key collisions when a new device pulls multiple LLM providers, empty record IDs on the Personal channel overwriting data of the same kind, duplicate copies from cloud-channel identity mapping and watermark drift, and settings / provider lists not refreshing after a sync landed.
+- Fixed missing permission checks for NSH scripts, with targeted probe and regression coverage.
+- Added real Oracle database integration tests and regression coverage for sync scope and terminal behavior.
+
+**Full Changelog**: https://github.com/feigeCode/navop/compare/v0.28.2...v0.29.0-beta.1
+
 ## [v0.28.2] - 2026-12-17
 
 #### 更新内容
