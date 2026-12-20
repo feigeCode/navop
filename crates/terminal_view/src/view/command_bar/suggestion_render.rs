@@ -50,6 +50,7 @@ impl TerminalCommandBar {
         let title = match kind {
             CommandSuggestionKind::QuickCommand => t!("TerminalCommandBar.quick_commands"),
             CommandSuggestionKind::History => t!("TerminalCommandBar.history"),
+            CommandSuggestionKind::ShellCommand => t!("TerminalCommandBar.shell_commands"),
         };
         div()
             .w_full()
@@ -134,6 +135,10 @@ impl TerminalCommandBar {
             CommandSuggestionKind::History => (
                 IconName::TerminalHistoryColor,
                 t!("TerminalCommandBar.history_source").to_string(),
+            ),
+            CommandSuggestionKind::ShellCommand => (
+                IconName::Terminal,
+                t!("TerminalCommandBar.shell_source").to_string(),
             ),
         };
         h_flex()
