@@ -21,7 +21,7 @@ fn column_layout_uses_active_persisted_conversion() {
 fn toolbar_persists_column_without_obsolete_layout_or_manager_close() {
     let toolbar = include_str!("../toolbar.rs");
     let layout = toolbar.split("fn render_layout_button").nth(1).unwrap();
-    assert!(layout.contains("ConnectionLayout::Column => IconName::Column"));
+    assert!(layout.contains("ConnectionLayout::Column => IconName::MillerColumns"));
     assert!(layout.contains("(ConnectionLayout::Column, t!(\"Home.column_view\"))"));
     assert!(layout.contains("ConnectionManagementView::from(layout)"));
     assert!(layout.contains("settings.connection_management_view = management_view"));
@@ -199,4 +199,44 @@ fn column_scrolling_is_owned_by_one_horizontal_viewport_and_independent_columns(
     assert!(rows.contains(".overflow_y_scroll()"));
     let preview = include_str!("../column_preview.rs");
     assert!(preview.contains(".overflow_y_scroll()"));
+}
+
+#[test]
+fn column_horizontal_scrollbar_is_visible_and_does_not_cover_rows() {
+    let view = include_str!("../column_view.rs");
+    assert!(view.contains("Scrollbar::horizontal(&self.column_scroll_handle)"));
+    assert!(view.contains(".mode(ScrollbarMode::Always)"));
+    assert!(view.contains(".pb(Scrollbar::width())"));
+}
+
+#[test]
+fn column_workspace_rows_reuse_the_shared_group_context_menu() {
+    let rows = include_str!("../column_group_rows.rs");
+    assert!(rows.contains(".context_menu("));
+    assert!(rows.contains("build_workspace_context_menu("));
+
+    let menu = include_str!("../../persistent_connection_sidebar/workspace_context_menu.rs");
+    assert!(menu.contains("append_move_to_parent_submenu"));
+}
+
+#[test]
+fn column_connections_support_manual_drag_reorder_and_workspace_drop() {
+    let rows = include_str!("../column_rows.rs");
+    for expected in [
+        ".on_drag(",
+        ".drag_over::<DragConnection>",
+        ".on_drop(",
+        "ConnectionSortOrder::Manual",
+        "reorder_connection_before(",
+        "move_connection_to_workspace(",
+    ] {
+        assert!(
+            rows.contains(expected),
+            "missing column drag behavior: {expected}"
+        );
+    }
+
+    let groups = include_str!("../column_group_rows.rs");
+    assert!(groups.contains(".drag_over::<DragConnection>"));
+    assert!(groups.contains("move_connection_to_workspace("));
 }

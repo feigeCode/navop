@@ -6,7 +6,7 @@ use gpui_component::{ActiveTheme, Icon, Sizable, Size, h_flex};
 use one_assets::IconName;
 
 #[derive(Clone)]
-pub(super) struct DragConnection {
+pub(crate) struct DragConnection {
     pub connection_id: i64,
     pub name: String,
 }

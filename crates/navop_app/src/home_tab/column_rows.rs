@@ -4,11 +4,14 @@ use super::column_group_rows::{UnassignedColumnRow, WorkspaceColumnRow};
 use super::column_model::{ColumnPath, ColumnPathEntry, ConnectionColumn, ConnectionColumnEntry};
 use super::column_view::connection_column_width;
 use super::*;
+use crate::persistent_connection_sidebar::DragConnection;
+use one_core::settings::ConnectionSortOrder;
 
 struct ConnectionColumnRow<'a> {
     depth: usize,
     id: i64,
     name: &'a str,
+    workspace_id: Option<i64>,
     selected: bool,
 }
 
@@ -53,6 +56,13 @@ impl HomePage {
                     }),
             );
         }
+        let workspace_id = match depth
+            .checked_sub(1)
+            .and_then(|parent_depth| path.entries().get(parent_depth))
+        {
+            Some(ColumnPathEntry::Workspace(id)) => Some(*id),
+            _ => None,
+        };
         for entry in &column.entries {
             let selected = path
                 .entries()
@@ -89,6 +99,7 @@ impl HomePage {
                             depth,
                             id: *id,
                             name,
+                            workspace_id,
                             selected,
                         },
                         cx,
@@ -105,6 +116,7 @@ impl HomePage {
     ) -> AnyElement {
         let depth = input.depth;
         let id = input.id;
+        let workspace_id = input.workspace_id;
         let Some(connection) = self
             .connections
             .iter()
@@ -126,6 +138,11 @@ impl HomePage {
         let team_badge =
             connection_team_badge(connection.team_id.as_deref(), self.team_permissions.teams());
         let row_id = column_connection_element_id(depth, id);
+        let drag = DragConnection {
+            connection_id: id,
+            name: input.name.to_string(),
+        };
+        let drop_hover = cx.theme().list_hover;
         let mut row = h_flex()
             .id(row_id.clone())
             .group("")
@@ -138,6 +155,23 @@ impl HomePage {
                 row.hover(|row| row.bg(cx.theme().list_hover))
             })
             .when(selected, |row| row.bg(cx.theme().list_active))
+            .drag_over::<DragConnection>(move |row, _, _, _| row.bg(drop_hover))
+            .on_drop(cx.listener(move |home, drag: &DragConnection, _, cx| {
+                let manual_reorder =
+                    AppSettings::global(cx).connection_sort_order == ConnectionSortOrder::Manual;
+                if manual_reorder && drag.connection_id != id {
+                    home.reorder_connection_before(drag.connection_id, id, workspace_id, cx);
+                } else {
+                    home.move_connection_to_workspace(drag.connection_id, workspace_id, cx);
+                }
+                cx.notify();
+            }))
+            .when(can_manage, |row| {
+                row.on_drag(drag, |drag, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.new(|_| drag.clone())
+                })
+            })
             .on_double_click(cx.listener(move |home, _, window, cx| {
                 if home
                     .connection_double_click

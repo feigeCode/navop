@@ -20,66 +20,87 @@ impl PersistentConnectionSidebar {
         cx: &mut gpui::Context<PopupMenu>,
     ) -> PopupMenu {
         let home = view.read(cx).home_page.clone();
-        let Some(workspace) = home
-            .read(cx)
-            .workspaces
-            .iter()
-            .find(|workspace| workspace.id == Some(workspace_id))
-            .cloned()
-        else {
-            return menu;
-        };
-        let sort_order = home.read(cx).workspaces.len() as i32;
-        let toggle_view = view.clone();
-        let child_home = home.clone();
-        let new_home = home.clone();
-        let rename_home = home.clone();
-        let delete_home = home.clone();
-        // 重命名条目会消费掉 `workspace`，移动子菜单要用克隆的那份。
-        let move_workspace = workspace.clone();
-        let move_home = home.clone();
-
-        let menu = menu
-            .item(new_child_item(child_home, workspace_id, sort_order))
-            .item(new_connection_item(new_home, workspace_id))
-            .separator()
-            .item(
-                PopupMenuItem::new(expansion_label(expanded))
-                    .icon(expansion_icon(expanded))
-                    .on_click(window.listener_for(&toggle_view, move |this, _, _, cx| {
-                        this.toggle_workspace_collapsed(workspace_id, cx);
-                    })),
-            )
-            .item(
-                PopupMenuItem::new(t!("Workspace.rename").to_string())
-                    .icon(IconName::Edit)
-                    .on_click(move |_, window, cx| {
-                        show_workspace_dialog(
-                            rename_home.clone(),
-                            WorkspaceDialogConfig {
-                                workspace_id: Some(workspace_id),
-                                parent_id: workspace.parent_id,
-                                initial_name: workspace.name.clone(),
-                                initial_sort_order: workspace.sort_order,
-                            },
-                            window,
-                            cx,
-                        );
-                    }),
-            );
-        let menu = append_move_to_parent_submenu(menu, &move_home, &move_workspace, window, cx);
-        menu.item(
-            PopupMenuItem::new(t!("Workspace.delete").to_string())
-                .icon(IconName::Remove)
-                .on_click(move |_, window, cx| {
-                    delete_home.update(cx, |home, cx| {
-                        home.delete_workspace(workspace_id, window, cx);
-                    });
-                }),
+        build_workspace_context_menu(
+            menu,
+            &home,
+            workspace_id,
+            Some((expanded, view.clone())),
+            window,
+            cx,
         )
-        .separator()
-        .item(refresh_item(home))
     }
+}
+
+pub(crate) fn build_workspace_context_menu(
+    menu: PopupMenu,
+    home: &Entity<crate::home_tab::HomePage>,
+    workspace_id: i64,
+    expansion: Option<(bool, Entity<PersistentConnectionSidebar>)>,
+    window: &mut Window,
+    cx: &mut gpui::Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(workspace) = home
+        .read(cx)
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.id == Some(workspace_id))
+        .cloned()
+    else {
+        return menu;
+    };
+    let sort_order = home.read(cx).workspaces.len() as i32;
+    let child_home = home.clone();
+    let new_home = home.clone();
+    let rename_home = home.clone();
+    let delete_home = home.clone();
+    // 重命名条目会消费掉 `workspace`，移动子菜单要用克隆的那份。
+    let move_workspace = workspace.clone();
+    let move_home = home.clone();
+
+    let menu = menu
+        .item(new_child_item(child_home, workspace_id, sort_order))
+        .item(new_connection_item(new_home, workspace_id))
+        .separator();
+    let menu = if let Some((expanded, toggle_view)) = expansion {
+        menu.item(
+            PopupMenuItem::new(expansion_label(expanded))
+                .icon(expansion_icon(expanded))
+                .on_click(window.listener_for(&toggle_view, move |this, _, _, cx| {
+                    this.toggle_workspace_collapsed(workspace_id, cx);
+                })),
+        )
+    } else {
+        menu
+    };
+    let menu = menu.item(
+        PopupMenuItem::new(t!("Workspace.rename").to_string())
+            .icon(IconName::Edit)
+            .on_click(move |_, window, cx| {
+                show_workspace_dialog(
+                    rename_home.clone(),
+                    WorkspaceDialogConfig {
+                        workspace_id: Some(workspace_id),
+                        parent_id: workspace.parent_id,
+                        initial_name: workspace.name.clone(),
+                        initial_sort_order: workspace.sort_order,
+                    },
+                    window,
+                    cx,
+                );
+            }),
+    );
+    let menu = append_move_to_parent_submenu(menu, &move_home, &move_workspace, window, cx);
+    menu.item(
+        PopupMenuItem::new(t!("Workspace.delete").to_string())
+            .icon(IconName::Remove)
+            .on_click(move |_, window, cx| {
+                delete_home.update(cx, |home, cx| {
+                    home.delete_workspace(workspace_id, window, cx);
+                });
+            }),
+    )
+    .separator()
+    .item(refresh_item(home.clone()))
 }
 
 /// 分组右键菜单里的「移动到」：把分组（连同它的子树）挂到另一个分组下面，
