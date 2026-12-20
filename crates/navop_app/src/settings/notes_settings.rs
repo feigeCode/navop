@@ -1,3 +1,4 @@
+use super::notes_encryption_settings;
 use gpui::{
     App, AppContext, IntoElement, ParentElement, PathPromptOptions, SharedString, Styled, Window,
     div,
@@ -18,6 +19,7 @@ pub fn notes_setting_group(font_options: Vec<(SharedString, SharedString)>) -> S
     SettingGroup::new()
         .title(t!("Settings.General.Notes.group_title"))
         .item(notes_path_item())
+        .item(notes_encryption_settings::local_encryption_item())
         .item(default_view_mode_item())
         .item(markdown_code_font_item(font_options))
 }

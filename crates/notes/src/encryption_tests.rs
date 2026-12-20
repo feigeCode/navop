@@ -14,6 +14,19 @@ fn tamper_envelope(encoded: &str) -> String {
 }
 
 #[test]
+fn disabled_local_encryption_keeps_managed_notes_plaintext() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let storage = NotesStorage::open(temp.path().join("notes"))?;
+    let document = storage.create_document(Path::new(""), "Plain")?;
+    storage.write_document(&document.relative_path, "plain text")?;
+    assert_eq!(
+        "plain text",
+        std::fs::read_to_string(document.absolute_path)?
+    );
+    Ok(())
+}
+
+#[test]
 fn managed_markdown_and_text_notes_are_encrypted_at_rest() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("notes");

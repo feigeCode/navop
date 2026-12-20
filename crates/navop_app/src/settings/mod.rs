@@ -13,6 +13,7 @@ mod mcp_helper_install;
 pub mod mcp_settings;
 mod mcp_skill_install;
 pub mod mcp_status;
+mod notes_encryption_settings;
 pub mod notes_settings;
 mod notes_shortcut_capture;
 mod notes_shortcut_labels;

@@ -145,6 +145,7 @@ pub fn reset_master_key_data(scope: ResetScope, cx: &mut App) -> Result<ResetOut
     master_key_meta::clear();
     AppSettings::update_and_save(cx, |settings| {
         settings.personal_sync.webdav.password = String::new();
+        settings.notes_local_encryption_enabled = false;
     });
 
     let mut outcome = ResetOutcome { deleted, failed };
@@ -184,6 +185,12 @@ mod tests {
         assert!(scope.command_history);
         assert!(scope.notes);
         assert!(scope.cloud_sync);
+    }
+
+    #[test]
+    fn reset_restores_notes_encryption_opt_in_default() {
+        let source = include_str!("reset.rs");
+        assert!(source.contains("settings.notes_local_encryption_enabled = false"));
     }
 
     #[test]

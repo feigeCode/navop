@@ -3605,6 +3605,38 @@ Settings:
         en: "Failed to update notes location: %{error}"
         zh-CN: 更新笔记路径失败：%{error}
         zh-HK: 更新筆記路徑失敗：%{error}
+      local_encryption:
+        en: Encrypt Local Notes
+        zh-CN: 加密本地笔记
+        zh-HK: 加密本機筆記
+      local_encryption_desc:
+        en: Use the unlocked master key to encrypt Notes Markdown/Text files. Off by default; encrypted files cannot be read directly by other editors.
+        zh-CN: 使用已解锁的主密钥加密 Notes 的 Markdown/Text 文件。默认关闭；加密后无法被其他编辑器直接读取。
+        zh-HK: 使用已解鎖的主密鑰加密 Notes 的 Markdown/Text 檔案。預設關閉；加密後無法被其他編輯器直接讀取。
+      disable_encryption_title:
+        en: Disable Notes Encryption?
+        zh-CN: 关闭笔记加密？
+        zh-HK: 關閉筆記加密？
+      disable_encryption_confirm:
+        en: All encrypted notes will be decrypted to plaintext. Other applications will then be able to read and modify them directly.
+        zh-CN: 所有加密笔记将解密为明文，此后其他应用可以直接读取和修改这些文件。
+        zh-HK: 所有加密筆記將解密為明文，此後其他應用可以直接讀取和修改這些檔案。
+      encryption_enabled:
+        en: "Notes encryption enabled. Migrated %{count} files."
+        zh-CN: 已开启笔记加密，迁移了 %{count} 个文件。
+        zh-HK: 已開啟筆記加密，遷移了 %{count} 個檔案。
+      encryption_disabled:
+        en: "Notes encryption disabled. Decrypted %{count} files to plaintext."
+        zh-CN: 已关闭笔记加密，%{count} 个文件已恢复为明文。
+        zh-HK: 已關閉筆記加密，%{count} 個檔案已還原為明文。
+      encryption_pending:
+        en: "Notes migration is incomplete and will resume after the next unlock: %{error}"
+        zh-CN: 笔记迁移尚未完成，将在下次解锁后继续：%{error}
+        zh-HK: 筆記遷移尚未完成，將在下次解鎖後繼續：%{error}
+      encryption_failed:
+        en: "Failed to change Notes encryption: %{error}"
+        zh-CN: 切换笔记加密失败：%{error}
+        zh-HK: 切換筆記加密失敗：%{error}
       default_view_mode:
         en: Default Markdown View
         zh-CN: 笔记默认视图

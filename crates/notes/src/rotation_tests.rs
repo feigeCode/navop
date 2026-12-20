@@ -4,6 +4,139 @@ use anyhow::Result;
 use std::path::Path;
 
 #[test]
+fn uncommitted_preference_journals_are_discarded() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("notes");
+    let files = root.join("files");
+    std::fs::create_dir_all(&files)?;
+    let plain = files.join("plain.md");
+    std::fs::write(&plain, "plain")?;
+    crate::note_rotation::prepare_preference_journal_for_tests(&root, "key", true)?;
+
+    assert_eq!(
+        Some(0),
+        crate::note_rotation::resume_notes_rotation_with_preference(&root, &files, "key", false,)
+            .expect("discard uncommitted enable")
+    );
+    assert_eq!("plain", std::fs::read_to_string(&plain)?);
+
+    let storage = NotesStorage::open(root.clone())?.with_test_key("key");
+    let encrypted = storage.create_document(Path::new(""), "Encrypted")?;
+    storage.write_document(&encrypted.relative_path, "secret")?;
+    let before = std::fs::read_to_string(&encrypted.absolute_path)?;
+    crate::note_rotation::prepare_preference_journal_for_tests(&root, "key", false)?;
+    assert_eq!(
+        Some(0),
+        crate::note_rotation::resume_notes_rotation_with_preference(&root, &files, "key", true,)
+            .expect("discard uncommitted disable")
+    );
+    assert_eq!(before, std::fs::read_to_string(encrypted.absolute_path)?);
+    Ok(())
+}
+
+#[test]
+fn same_key_toggle_interruptions_resume_the_original_intent() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("notes");
+    let storage = NotesStorage::open(root.clone())?.with_test_key("toggle-key");
+    std::fs::create_dir_all(root.join("files"))?;
+    let path = root.join("files/note.md");
+    std::fs::write(&path, "plain")?;
+
+    let pending = storage
+        .set_documents_encryption_enabled(true, "toggle-key", || {
+            std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+            std::fs::create_dir(&path).map_err(|error| error.to_string())?;
+            Ok(())
+        })
+        .expect("enable should persist before the simulated write failure");
+    assert!(pending.pending.is_some());
+    std::fs::remove_dir(&path)?;
+    std::fs::write(&path, "plain")?;
+    assert_eq!(
+        Some(1),
+        storage
+            .resume_documents_rotation_with_preference("toggle-key", true)
+            .expect("resume enable")
+    );
+    assert!(std::fs::read_to_string(&path)?.starts_with("NAVOPNOTE1:ENC:"));
+
+    let encrypted = std::fs::read_to_string(&path)?;
+    let pending = storage
+        .set_documents_encryption_enabled(false, "toggle-key", || {
+            std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+            std::fs::create_dir(&path).map_err(|error| error.to_string())?;
+            Ok(())
+        })
+        .expect("disable should persist before the simulated write failure");
+    assert!(pending.pending.is_some());
+    std::fs::remove_dir(&path)?;
+    std::fs::write(&path, encrypted)?;
+    assert_eq!(
+        Some(1),
+        storage
+            .resume_documents_rotation_with_preference("toggle-key", false)
+            .expect("resume disable")
+    );
+    assert_eq!("plain", std::fs::read_to_string(&path)?);
+    Ok(())
+}
+
+#[test]
+fn encryption_toggle_migrates_all_notes_in_both_directions() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("notes");
+    let storage = NotesStorage::open(root.clone())?.with_test_key("toggle-key");
+    let encrypted = storage.create_document(Path::new(""), "Encrypted")?;
+    storage.write_document(&encrypted.relative_path, "secret")?;
+    std::fs::write(root.join("files/plain.md"), "plain")?;
+
+    let enabled = storage
+        .set_documents_encryption_enabled(true, "toggle-key", || Ok(()))
+        .expect("enable encryption");
+    assert!(enabled.pending.is_none());
+    assert_eq!(2, enabled.notes);
+    assert!(std::fs::read_to_string(root.join("files/plain.md"))?.starts_with("NAVOPNOTE1:ENC:"));
+
+    let disabled = storage
+        .set_documents_encryption_enabled(false, "toggle-key", || Ok(()))
+        .expect("disable encryption");
+    assert!(disabled.pending.is_none());
+    assert_eq!(2, disabled.notes);
+    assert_eq!(
+        "plain",
+        std::fs::read_to_string(root.join("files/plain.md"))?
+    );
+    assert_eq!("secret", std::fs::read_to_string(&encrypted.absolute_path)?);
+    Ok(())
+}
+
+#[test]
+fn disabled_encryption_rotation_preserves_legacy_plaintext() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("notes");
+    let old_storage = NotesStorage::open(root.clone())?.with_test_key("old-key");
+    let encrypted = old_storage.create_document(Path::new(""), "Encrypted")?;
+    old_storage.write_document(&encrypted.relative_path, "secret")?;
+    std::fs::write(root.join("files/plain.md"), "plain")?;
+
+    assert_eq!(
+        1,
+        old_storage.reencrypt_documents_with_policy("old-key", "new-key", false)?
+    );
+    assert_eq!(
+        "plain",
+        std::fs::read_to_string(root.join("files/plain.md"))?
+    );
+    let new_storage = NotesStorage::open(root)?.with_test_key("new-key");
+    assert_eq!(
+        "secret",
+        new_storage.read_document(&encrypted.relative_path)?.1
+    );
+    Ok(())
+}
+
+#[test]
 fn master_key_rotation_reencrypts_managed_and_legacy_notes() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("notes");

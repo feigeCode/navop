@@ -36,12 +36,23 @@ impl NoteKeySource {
     }
 
     fn write_key(&self) -> Result<Option<String>> {
-        let key = self.key();
-        let configured = match self {
+        let enabled = match self {
             #[cfg(not(test))]
-            Self::MasterKey => one_core::crypto::has_repo_password_set(),
+            Self::MasterKey => one_core::settings::notes_local_encryption_enabled(),
             #[cfg(test)]
             Self::MasterKey => false,
+            Self::Plaintext => false,
+            Self::TestKey(_) => true,
+            #[cfg(test)]
+            Self::TestLocked => true,
+        };
+        if !enabled {
+            return Ok(None);
+        }
+
+        let key = self.key();
+        let configured = match self {
+            Self::MasterKey => one_core::crypto::has_repo_password_set(),
             Self::Plaintext => false,
             Self::TestKey(_) => true,
             #[cfg(test)]

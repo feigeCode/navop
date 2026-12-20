@@ -9,7 +9,8 @@ use crate::note_crypto::{
 #[cfg(test)]
 use crate::note_rotation::decrypt_notes;
 use crate::note_rotation::{
-    preserve_notes_for_reset, reencrypt_notes, resume_notes_rotation, rotate_notes,
+    disable_notes_encryption, preserve_notes_for_reset, reencrypt_notes_with_policy,
+    resume_notes_rotation, rotate_notes,
 };
 use crate::path_policy::{document_file_name, validate_node_name, validate_relative_path};
 use crate::storage_support::{
@@ -82,18 +83,53 @@ impl NotesStorage {
         crate::markdown_file_store::MarkdownFileStore::managed(path, self.key_source.clone())
     }
 
-    /// Re-encrypt all managed notes after a master-key change. Existing plaintext
-    /// notes are included so the rotation also completes the at-rest migration.
+    /// Re-encrypt existing ciphertext after a master-key change. Plaintext is
+    /// migrated only when the user enabled local Notes encryption.
     pub fn reencrypt_configured(old_key: &str, new_key: &str) -> Result<usize> {
         let Some(storage) = Self::configured_existing()? else {
             return Ok(0);
         };
-        storage.reencrypt_documents(old_key, new_key)
+        storage.reencrypt_documents_with_policy(
+            old_key,
+            new_key,
+            one_core::settings::notes_local_encryption_enabled(),
+        )
+    }
+
+    pub fn set_configured_encryption_enabled(
+        enabled: bool,
+        persist: impl FnOnce() -> Result<(), String>,
+    ) -> Result<crate::NotesRotationResult, String> {
+        let key = one_core::crypto::get_raw_master_key()
+            .ok_or_else(|| "unlock the master key before changing Notes encryption".to_owned())?;
+        let Some(storage) = Self::configured_existing().map_err(|error| format!("{error:#}"))?
+        else {
+            persist()?;
+            return Ok(crate::NotesRotationResult {
+                notes: 0,
+                pending: None,
+            });
+        };
+        storage.set_documents_encryption_enabled(enabled, &key, persist)
     }
 
     pub fn rotate_configured(
         old_key: &str,
         new_key: &str,
+        switch: impl FnOnce() -> Result<(), String>,
+    ) -> Result<crate::NotesRotationResult, String> {
+        Self::rotate_configured_with_policy(
+            old_key,
+            new_key,
+            one_core::settings::notes_local_encryption_enabled(),
+            switch,
+        )
+    }
+
+    fn rotate_configured_with_policy(
+        old_key: &str,
+        new_key: &str,
+        encrypt_plaintext: bool,
         switch: impl FnOnce() -> Result<(), String>,
     ) -> Result<crate::NotesRotationResult, String> {
         let Some(storage) = Self::configured_existing().map_err(|error| format!("{error:#}"))?
@@ -104,7 +140,7 @@ impl NotesStorage {
                 pending: None,
             });
         };
-        storage.rotate_documents(old_key, new_key, switch)
+        storage.rotate_documents_with_policy(old_key, new_key, encrypt_plaintext, switch)
     }
 
     pub fn resume_configured_rotation(current_key: &str) -> Result<Option<usize>, String> {
@@ -160,13 +196,56 @@ impl NotesStorage {
         Ok(path.starts_with(root))
     }
 
+    pub(crate) fn set_documents_encryption_enabled(
+        &self,
+        enabled: bool,
+        key: &str,
+        persist: impl FnOnce() -> Result<(), String>,
+    ) -> Result<crate::NotesRotationResult, String> {
+        if enabled {
+            self.rotate_documents_with_migration(key, key, true, Some(true), persist)
+        } else {
+            disable_notes_encryption(&self.root, &self.files_root(), key, persist)
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn rotate_documents(
         &self,
         old_key: &str,
         new_key: &str,
         switch: impl FnOnce() -> Result<(), String>,
     ) -> Result<crate::NotesRotationResult, String> {
-        rotate_notes(&self.root, &self.files_root(), old_key, new_key, switch)
+        self.rotate_documents_with_policy(old_key, new_key, true, switch)
+    }
+
+    fn rotate_documents_with_policy(
+        &self,
+        old_key: &str,
+        new_key: &str,
+        encrypt_plaintext: bool,
+        switch: impl FnOnce() -> Result<(), String>,
+    ) -> Result<crate::NotesRotationResult, String> {
+        self.rotate_documents_with_migration(old_key, new_key, encrypt_plaintext, None, switch)
+    }
+
+    fn rotate_documents_with_migration(
+        &self,
+        old_key: &str,
+        new_key: &str,
+        encrypt_plaintext: bool,
+        setting_change: Option<bool>,
+        switch: impl FnOnce() -> Result<(), String>,
+    ) -> Result<crate::NotesRotationResult, String> {
+        rotate_notes(
+            &self.root,
+            &self.files_root(),
+            old_key,
+            new_key,
+            encrypt_plaintext,
+            setting_change,
+            switch,
+        )
     }
 
     pub(crate) fn resume_documents_rotation(
@@ -176,12 +255,36 @@ impl NotesStorage {
         resume_notes_rotation(&self.root, &self.files_root(), current_key)
     }
 
+    #[cfg(test)]
+    pub(crate) fn resume_documents_rotation_with_preference(
+        &self,
+        current_key: &str,
+        enabled: bool,
+    ) -> Result<Option<usize>, String> {
+        crate::note_rotation::resume_notes_rotation_with_preference(
+            &self.root,
+            &self.files_root(),
+            current_key,
+            enabled,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn reencrypt_documents(&self, old_key: &str, new_key: &str) -> Result<usize> {
+        self.reencrypt_documents_with_policy(old_key, new_key, true)
+    }
+
+    pub(crate) fn reencrypt_documents_with_policy(
+        &self,
+        old_key: &str,
+        new_key: &str,
+        encrypt_plaintext: bool,
+    ) -> Result<usize> {
         let root = self.files_root();
         if !root.exists() {
             return Ok(0);
         }
-        reencrypt_notes(&root, old_key, new_key)
+        reencrypt_notes_with_policy(&root, old_key, new_key, encrypt_plaintext)
     }
 
     #[cfg(test)]
