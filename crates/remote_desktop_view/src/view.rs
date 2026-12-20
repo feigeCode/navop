@@ -116,6 +116,8 @@ struct WindowsNativeOperation {
     event_state: native_events::NativeRdpEventState,
     bounds: Option<(Bounds<Pixels>, f32)>,
     tab_active: bool,
+    pane_active: bool,
+    activity_revision: u64,
     presentation_obscured: bool,
     allow_activation: bool,
     lifecycle_dirty: bool,
@@ -179,6 +181,7 @@ struct WindowsNativeOperationResult {
     operation: WindowsNativeOperation,
     effects: Vec<native_events::NativeRdpUiEffect>,
     requested_focus: Option<WindowsNativeFocusTarget>,
+    focus_acquired: bool,
     display_completion: Option<WindowsNativeDisplayCompletion>,
     readiness: WindowsNativeReadinessSnapshot,
 }
@@ -186,6 +189,8 @@ struct WindowsNativeOperationResult {
 #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
 struct WindowsNativeOperationCommit {
     focus_handle: Option<FocusHandle>,
+    pane_focused: bool,
+    focus_revision: u64,
     notifications: Vec<native_events::NativeRdpNotificationRequest>,
     entity_id: EntityId,
 }
@@ -459,6 +464,10 @@ fn reset_windows_native_presentation_schedule(
             this.windows_native_initialization_generation = None;
             cx.notify();
         }
+        if !this.is_native_presentation() {
+            this.queue_native_surface_removal();
+            cx.notify();
+        }
     });
 }
 
@@ -685,6 +694,11 @@ fn execute_windows_native_operation(
     let mut requested_focus = None;
     let mut allow_activation = operation.allow_activation;
     let presentation_active = operation.tab_active && !operation.presentation_obscured;
+    let focus_active = presentation::native_pane_focus_active(
+        operation.tab_active,
+        operation.pane_active,
+        operation.presentation_obscured,
+    );
 
     for effect in &effects {
         match effect {
@@ -698,7 +712,7 @@ fn execute_windows_native_operation(
             NativeRdpUiEffect::Reconnected { .. } => {
                 operation.native.mark_login_complete();
                 allow_activation = presentation_active;
-                if presentation_active {
+                if focus_active {
                     requested_focus = Some(WindowsNativeFocusTarget::NativeChild);
                 }
             }
@@ -722,7 +736,7 @@ fn execute_windows_native_operation(
             {
                 operation.native.mark_login_complete();
                 allow_activation = presentation_active;
-                if presentation_active {
+                if focus_active {
                     requested_focus = Some(WindowsNativeFocusTarget::NativeChild);
                 }
             }
@@ -753,6 +767,10 @@ fn execute_windows_native_operation(
 
     if operation.event_state.take_focus_release_pending() && requested_focus.is_none() {
         requested_focus = Some(WindowsNativeFocusTarget::Parent);
+    }
+
+    if !focus_active {
+        operation.native.cancel_pending_focus();
     }
 
     if let Some((bounds, scale_factor)) = operation.bounds
@@ -789,6 +807,7 @@ fn execute_windows_native_operation(
     }
 
     let now_presentable = operation.native.refresh_native_readiness();
+    let focus_acquired = operation.native.take_focus_acquired();
     if now_presentable
         && presentation_active
         && allow_activation
@@ -801,7 +820,7 @@ fn execute_windows_native_operation(
         );
     }
 
-    if presentation_active
+    if focus_active
         && allow_activation
         && (operation.focus_requested
             || requested_focus == Some(WindowsNativeFocusTarget::NativeChild))
@@ -813,7 +832,7 @@ fn execute_windows_native_operation(
             }
         }
     }
-    if !presentation_active {
+    if !focus_active {
         requested_focus = None;
     }
 
@@ -858,6 +877,7 @@ fn execute_windows_native_operation(
         operation,
         effects,
         requested_focus,
+        focus_acquired,
         display_completion,
         readiness,
     }
@@ -913,7 +933,15 @@ pub struct RemoteDesktopView {
     native_login_complete: bool,
     #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
     windows_native_scale_factor: Option<f32>,
+    #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+    native_composition_surface: Option<gpui::CompositionSurfaceId>,
+    #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+    native_surface_removals: Vec<gpui::CompositionSurfaceId>,
+    #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+    windows_native_composed: bool,
     tab_index: Option<usize>,
+    pane_active: bool,
+    activity_revision: u64,
     startup_started_at: Instant,
     runtime_started_at: Option<Instant>,
     startup_connected_logged: bool,
@@ -952,6 +980,25 @@ pub struct RemoteDesktopView {
     windows_native_close_requested: bool,
     #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
     windows_native_close_in_flight: Option<windows_rdp_host::WindowsRdpRegistration>,
+}
+
+#[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+fn remove_native_composition_surface(
+    window: &mut Window,
+    surface: gpui::CompositionSurfaceId,
+) -> bool {
+    if let Err(error) = window
+        .enable_window_composition()
+        .and_then(|composition| composition.remove_surface(surface))
+    {
+        tracing::warn!(
+            ?error,
+            ?surface,
+            "failed to remove retired RDP composition surface"
+        );
+        return false;
+    }
+    true
 }
 
 impl RemoteDesktopView {
@@ -1036,8 +1083,24 @@ impl RemoteDesktopView {
                             continue;
                         }
                     };
-                    if commit.focus_handle.is_some() || !commit.notifications.is_empty() {
+                    if commit.focus_handle.is_some()
+                        || commit.pane_focused
+                        || !commit.notifications.is_empty()
+                    {
                         let _ = native_event_window_handle.update(cx, |_, window, cx| {
+                            if commit.pane_focused {
+                                let this = this.clone();
+                                window.defer(cx, move |_window, cx| {
+                                    let _ = this.update(cx, |this, cx| {
+                                        if this.activity_revision == commit.focus_revision
+                                            && this.tab_active
+                                            && !this.presentation_obscured
+                                        {
+                                            cx.emit(RemoteDesktopPaneEvent::Focused);
+                                        }
+                                    });
+                                });
+                            }
                             if let Some(focus_handle) = commit.focus_handle {
                                 window.focus(&focus_handle, cx);
                             }
@@ -1131,6 +1194,12 @@ impl RemoteDesktopView {
             );
             let textures = this.retired_textures.take_all();
             let cursor_images = this.cursor.release_all_images();
+            #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+            let composition_surfaces = {
+                let mut surfaces = std::mem::take(&mut this.native_surface_removals);
+                surfaces.extend(this.native_composition_surface.take());
+                surfaces
+            };
             let _ = window_handle.update(cx, move |_, window, _| {
                 for texture in textures {
                     if let Err(error) = window.drop_dynamic_texture(texture) {
@@ -1141,6 +1210,10 @@ impl RemoteDesktopView {
                     if let Err(error) = window.drop_image(image) {
                         tracing::warn!(?error, "failed to release remote desktop cursor");
                     }
+                }
+                #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+                for surface in composition_surfaces {
+                    let _ = remove_native_composition_surface(window, surface);
                 }
             });
         })
@@ -1185,7 +1258,15 @@ impl RemoteDesktopView {
             native_login_complete: false,
             #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
             windows_native_scale_factor: None,
+            #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+            native_composition_surface: None,
+            #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+            native_surface_removals: Vec::new(),
+            #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+            windows_native_composed: false,
             tab_index: config.tab_index,
+            pane_active: standalone_window,
+            activity_revision: 0,
             startup_started_at: Instant::now(),
             runtime_started_at: None,
             startup_connected_logged: false,
@@ -1243,10 +1324,58 @@ impl RemoteDesktopView {
         self.input_tx = Some(input_tx);
     }
 
-    pub(crate) fn is_canvas_presentation(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn set_native_presentation_for_test(&mut self) {
+        self.presentation_initialization =
+            presentation::RemoteDesktopPresentationInitialization::Native;
+        #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+        {
+            self.windows_native_composed = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn presentation_activity_for_test(&self) -> (bool, bool) {
+        (self.tab_active, self.pane_active)
+    }
+
+    pub(crate) fn is_native_presentation(&self) -> bool {
+        matches!(
+            self.presentation_initialization,
+            presentation::RemoteDesktopPresentationInitialization::Native
+        )
+    }
+
+    #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+    fn queue_native_surface_removal(&mut self) {
+        if let Some(surface) = self.native_composition_surface.take() {
+            self.native_surface_removals.push(surface);
+        }
+        self.windows_native_composed = false;
+    }
+
+    #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+    fn drain_native_surface_removals(&mut self, window: &mut Window) {
+        let mut retry = Vec::new();
+        for surface in std::mem::take(&mut self.native_surface_removals) {
+            if !remove_native_composition_surface(window, surface) {
+                retry.push(surface);
+            }
+        }
+        self.native_surface_removals = retry;
+    }
+
+    /// 已确定的 Canvas/Native 才能参与分屏；Windows plain child 因无法承载
+    /// GPUI 的本地 drop/chrome 层，只能由既有单 pane 使用。
+    pub(crate) fn is_split_supported(&self) -> bool {
+        #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+        if self.is_native_presentation() && !self.windows_native_composed {
+            return false;
+        }
         matches!(
             self.presentation_initialization,
             presentation::RemoteDesktopPresentationInitialization::Canvas { .. }
+                | presentation::RemoteDesktopPresentationInitialization::Native
         )
     }
 
@@ -1638,6 +1767,9 @@ impl RemoteDesktopView {
         let Some(size) = resize::resize_dimensions(bounds, window.scale_factor()) else {
             return None;
         };
+        self.queue_native_surface_removal();
+        let composition = windows_native::enable_composition_surface(window);
+        self.native_composition_surface = composition.as_ref().map(|surface| surface.id());
         Some(WindowsNativePresentationInputs {
             owner: windows_native::WindowsNativeAdapter::parent_window_owner(window),
             generation: initialization_generation,
@@ -1647,7 +1779,7 @@ impl RemoteDesktopView {
             options: self.options.clone(),
             // Taken here rather than in the COM stage: `enable_window_composition`
             // needs the GPUI window, which the borrow-free stage must not hold.
-            composition: windows_native::enable_composition_surface(window),
+            composition,
         })
     }
 
@@ -1797,6 +1929,8 @@ impl RemoteDesktopView {
             };
         self.status = SharedString::from(t!("RemoteDesktop.failure_generic").to_string());
         self.failure_detail = failure_detail.map(SharedString::from);
+        #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+        self.queue_native_surface_removal();
     }
 
     fn use_canvas(&mut self, _: &UseCanvas, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1816,6 +1950,7 @@ impl RemoteDesktopView {
                 return;
             }
             self.windows_native_display.reset();
+            self.queue_native_surface_removal();
         }
 
         close_runtime_once(&mut self.input_tx);
@@ -1930,6 +2065,8 @@ impl RemoteDesktopView {
             event_state,
             bounds: self.pending_windows_native_bounds.take(),
             tab_active: self.tab_active,
+            pane_active: self.pane_active,
+            activity_revision: self.activity_revision,
             presentation_obscured: self.presentation_obscured,
             allow_activation: self.tab_active
                 && !self.presentation_obscured
@@ -1952,6 +2089,7 @@ impl RemoteDesktopView {
             operation,
             effects,
             requested_focus,
+            focus_acquired,
             display_completion,
             readiness,
         } = result;
@@ -1967,6 +2105,15 @@ impl RemoteDesktopView {
                 self.windows_native_operation_in_flight = None;
             }
             return WindowsNativeOperationCommitResult::Rejected(operation);
+        }
+
+        let pane_focused = focus_acquired
+            && self.tab_active
+            && !self.presentation_obscured
+            && operation.activity_revision == self.activity_revision
+            && operation.native.has_native_focus();
+        if pane_focused {
+            self.pane_active = true;
         }
 
         for effect in effects {
@@ -1999,9 +2146,14 @@ impl RemoteDesktopView {
         }
 
         let generation = operation.token.generation;
+        let native_composed = operation.native.is_composed();
         self.windows_native_operation_in_flight = None;
         self.native_event_state = Some(operation.event_state);
         self.windows_native = Some(operation.native);
+        self.windows_native_composed = native_composed;
+        if !native_composed && self.native_composition_surface.is_some() {
+            self.queue_native_surface_removal();
+        }
         if let Some(scale_factor) = applied_scale_factor {
             self.windows_native_scale_factor = Some(scale_factor);
         }
@@ -2024,15 +2176,19 @@ impl RemoteDesktopView {
             .into_iter()
             .filter(|request| request.generation() == generation)
             .collect();
-        let focus_handle =
-            if self.tab_active && requested_focus == Some(WindowsNativeFocusTarget::Parent) {
-                Some(self.focus_handle.clone())
-            } else {
-                None
-            };
+        let focus_handle = if self.tab_active
+            && self.pane_active
+            && requested_focus == Some(WindowsNativeFocusTarget::Parent)
+        {
+            Some(self.focus_handle.clone())
+        } else {
+            None
+        };
         cx.notify();
         WindowsNativeOperationCommitResult::Attached(WindowsNativeOperationCommit {
             focus_handle,
+            pane_focused,
+            focus_revision: self.activity_revision,
             notifications,
             entity_id: cx.entity_id(),
         })
@@ -2066,6 +2222,10 @@ impl RemoteDesktopView {
             return Err((presentation, registration));
         }
         let generation = presentation.generation();
+        self.windows_native_composed = presentation.is_composed();
+        if !self.windows_native_composed {
+            self.queue_native_surface_removal();
+        }
         self.windows_native_display.attach(generation);
         self.native_event_state = Some(native_events::NativeRdpEventState::new(generation));
         self.pending_windows_native_notifications.clear();
@@ -2136,7 +2296,7 @@ impl RemoteDesktopView {
                 self.native_login_complete = true;
                 self.windows_native_display
                     .reconnected(generation, Instant::now());
-                if self.tab_active {
+                if self.tab_active && self.pane_active {
                     return Some(WindowsNativeFocusTarget::NativeChild);
                 }
             }
@@ -2223,6 +2383,13 @@ impl RemoteDesktopView {
         self.failure_detail = diagnostic;
     }
 
+    #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+    fn reset_windows_native_close_intent(&mut self) {
+        self.windows_native_close_requested = false;
+        self.windows_native_close_in_flight = None;
+        self.windows_native_lifecycle_dirty = true;
+    }
+
     /// Borrow-held phase of the close state machine: only pure-Rust ownership
     /// transfer and state checks. Never calls into the native adapter, whose
     /// COM/Win32 calls pump messages and must run borrow-free.
@@ -2255,10 +2422,12 @@ impl RemoteDesktopView {
             return WindowsNativeCloseTake::Pending;
         }
         let Some(native) = self.windows_native.take() else {
+            self.reset_windows_native_close_intent();
             return WindowsNativeCloseTake::Failed;
         };
         let Some(event_state) = self.native_event_state.take() else {
             self.windows_native = Some(native);
+            self.reset_windows_native_close_intent();
             return WindowsNativeCloseTake::Failed;
         };
         if native.generation() != registration.generation()
@@ -2273,6 +2442,7 @@ impl RemoteDesktopView {
             );
             self.windows_native = Some(native);
             self.native_event_state = Some(event_state);
+            self.reset_windows_native_close_intent();
             return WindowsNativeCloseTake::Failed;
         }
 

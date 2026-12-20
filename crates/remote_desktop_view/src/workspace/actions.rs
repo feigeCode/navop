@@ -18,7 +18,10 @@ impl RemoteDesktopWorkspace {
             pane,
             metadata,
         } = insertion;
-        if !self.canvas_split_supported(cx) || !pane.read(cx).is_canvas_presentation() {
+        if self.close_all_in_progress
+            || !self.split_supported(cx)
+            || !pane.read(cx).is_split_supported()
+        {
             return false;
         }
         let pane_id = RemoteDesktopPaneId::new(self.next_pane_id);
@@ -31,9 +34,14 @@ impl RemoteDesktopWorkspace {
         self.pane_tab_metadata.insert(pane_id, metadata);
         self.subscribe_to_pane(pane_id, pane.clone(), window, cx);
         self.active_pane_id = pane_id;
+        for (existing_id, existing) in &self.panes {
+            if *existing_id != pane_id {
+                existing.update(cx, |pane, _| pane.set_workspace_pane_inactive());
+            }
+        }
         let tab_active = self.tab_active;
-        pane.update(cx, |pane, cx| {
-            pane.set_workspace_tab_active(tab_active, window, cx)
+        pane.update(cx, |pane, _| {
+            pane.set_workspace_presentation_activity(tab_active, true)
         });
         pane.read(cx).focus_handle(cx).focus(window, cx);
         cx.emit(TabContentEvent::StateChanged);
@@ -57,6 +65,11 @@ impl RemoteDesktopWorkspace {
             return;
         }
         self.active_pane_id = pane_id;
+        for (other_id, other) in &self.panes {
+            if *other_id != pane_id {
+                other.update(cx, |pane, _| pane.set_workspace_pane_inactive());
+            }
+        }
         cx.emit(TabContentEvent::StateChanged);
         cx.notify();
     }
@@ -67,7 +80,10 @@ impl RemoteDesktopWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.panes.is_empty() || self.closing_panes.contains(&pane_id) {
+        if self.panes.is_empty()
+            || self.close_all_in_progress
+            || self.closing_panes.contains(&pane_id)
+        {
             return;
         }
         let Some(pane) = self.panes.get(&pane_id).cloned() else {
@@ -85,6 +101,7 @@ impl RemoteDesktopWorkspace {
                         workspace.finish_close_pane(pane_id, cx)
                     } else {
                         workspace.closing_panes.remove(&pane_id);
+                        workspace.closed_panes.remove(&pane_id);
                         cx.notify();
                         None
                     }
@@ -119,13 +136,33 @@ impl RemoteDesktopWorkspace {
         pane_id: RemoteDesktopPaneId,
         cx: &mut Context<Self>,
     ) -> Option<FocusHandle> {
+        self.remove_closed_pane(pane_id, true, cx)
+    }
+
+    pub(super) fn prune_closed_pane_after_failed_close_all(
+        &mut self,
+        pane_id: RemoteDesktopPaneId,
+        cx: &mut Context<Self>,
+    ) {
+        self.remove_closed_pane(pane_id, false, cx);
+    }
+
+    fn remove_closed_pane(
+        &mut self,
+        pane_id: RemoteDesktopPaneId,
+        close_tab_when_last: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<FocusHandle> {
         if self.panes.len() == 1 && self.panes.contains_key(&pane_id) {
-            // Keep the pane marked as closing. The container's subsequent whole-tab
-            // close observes that state and does not invoke try_close a second time.
-            cx.emit(TabContentEvent::CloseRequested);
+            if close_tab_when_last {
+                // Mark completion before the synchronous whole-tab close callback.
+                self.closed_panes.insert(pane_id);
+                cx.emit(TabContentEvent::CloseRequested);
+            }
             return None;
         }
         self.closing_panes.remove(&pane_id);
+        self.closed_panes.remove(&pane_id);
         let was_active = self.active_pane_id == pane_id;
         let fallback = self.split_tree.remove(pane_id)?;
         self.panes.remove(&pane_id);
@@ -135,6 +172,13 @@ impl RemoteDesktopWorkspace {
             self.active_pane_id = fallback;
         }
         self.prune_split_states();
+        if was_active {
+            let tab_active = self.tab_active;
+            let active = self.active_pane();
+            active.update(cx, |pane, _| {
+                pane.set_workspace_presentation_activity(tab_active, true)
+            });
+        }
         cx.emit(TabContentEvent::StateChanged);
         cx.notify();
         (was_active && self.tab_active).then(|| self.active_pane().read(cx).focus_handle(cx))

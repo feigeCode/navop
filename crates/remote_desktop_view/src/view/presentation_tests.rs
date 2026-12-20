@@ -10,7 +10,7 @@ use super::presentation::{
     RemoteDesktopPresentationInitialization, RemoteDesktopPresentationSelection,
     RemoteDesktopPresentationState, WindowsNativeRdpCapability, WindowsNativeRdpProbeFailure,
     WindowsNativeRdpUnavailableReason, create_remote_desktop_presentation_with,
-    select_remote_desktop_presentation,
+    native_pane_focus_active, select_remote_desktop_presentation,
 };
 use super::presentation_capability::{
     WindowsNativeRdpBuildVariant, WindowsNativeRdpCapabilityCacheEntry,
@@ -304,6 +304,14 @@ fn explicit_canvas_retry_is_only_available_after_a_safely_closed_failure() {
         .allows_explicit_canvas_retry()
     );
     assert!(!RemoteDesktopPresentationInitialization::Native.allows_explicit_canvas_retry());
+}
+
+#[test]
+fn native_focus_requires_the_visible_active_pane() {
+    assert!(native_pane_focus_active(true, true, false));
+    assert!(!native_pane_focus_active(true, false, false));
+    assert!(!native_pane_focus_active(false, true, false));
+    assert!(!native_pane_focus_active(true, true, true));
 }
 
 #[test]

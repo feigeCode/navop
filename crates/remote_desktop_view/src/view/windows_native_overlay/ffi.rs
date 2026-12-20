@@ -64,10 +64,12 @@ unsafe extern "system" {
     pub(super) fn GetClientRect(window: *mut c_void, rect: *mut Rect) -> i32;
     pub(super) fn GetDpiForWindow(window: *mut c_void) -> u32;
     pub(super) fn GetParent(window: *mut c_void) -> *mut c_void;
+    pub(super) fn GetFocus() -> *mut c_void;
     pub(super) fn GetWindow(window: *mut c_void, command: u32) -> *mut c_void;
     pub(super) fn GetWindowLongPtrW(window: *mut c_void, index: i32) -> isize;
     pub(super) fn GetWindowRect(window: *mut c_void, rect: *mut Rect) -> i32;
     pub(super) fn GetWindowThreadProcessId(window: *mut c_void, process_id: *mut u32) -> u32;
+    pub(super) fn IsChild(parent: *mut c_void, window: *mut c_void) -> i32;
     pub(super) fn IsIconic(window: *mut c_void) -> i32;
     pub(super) fn IsWindow(window: *mut c_void) -> i32;
     pub(super) fn IsWindowEnabled(window: *mut c_void) -> i32;
