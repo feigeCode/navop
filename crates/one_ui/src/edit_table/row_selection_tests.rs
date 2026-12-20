@@ -90,18 +90,12 @@ fn open_table(
     (cx, table)
 }
 
-#[gpui::test]
-fn selected_row_overlay_tracks_its_row(cx: &mut TestAppContext) {
-    let (mut cx, table) = open_table(cx);
-    table.update(&mut cx, |table, cx| table.set_selected_row(1, cx));
-    cx.update(|window, _| window.refresh());
-    cx.run_until_parked();
-
-    let row = cx
-        .debug_bounds("edit-table-row-1")
-        .expect("selected row lays out");
+fn assert_row_overlay_tracks_row(cx: &mut VisualTestContext, row_ix: usize) {
+    let row_selector = format!("{ROW_SELECTOR_PREFIX}{row_ix}").leak();
+    let overlay_selector = format!("edit-table-row-selection-{row_ix}").leak();
+    let row = cx.debug_bounds(row_selector).expect("row lays out");
     let overlay = cx
-        .debug_bounds("edit-table-row-selection-1")
+        .debug_bounds(overlay_selector)
         .expect("selected row overlay lays out");
 
     assert!(
@@ -120,6 +114,16 @@ fn selected_row_overlay_tracks_its_row(cx: &mut TestAppContext) {
         (overlay.size.height - row.size.height).abs() <= gpui::px(2.),
         "选中覆盖层高度应覆盖整行：row={row:?}, overlay={overlay:?}"
     );
+}
+
+#[gpui::test]
+fn selected_row_overlay_tracks_its_row(cx: &mut TestAppContext) {
+    let (mut cx, table) = open_table(cx);
+    table.update(&mut cx, |table, cx| table.set_selected_row(1, cx));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    assert_row_overlay_tracks_row(&mut cx, 1);
 }
 
 fn selected_row_is_painted(cx: &mut VisualTestContext, row_ix: usize) -> bool {
@@ -147,14 +151,13 @@ fn selected_row_is_painted(cx: &mut VisualTestContext, row_ix: usize) -> bool {
 }
 
 #[gpui::test]
-fn cell_selection_row_background_survives_mouse_exit_and_horizontal_scroll(
-    cx: &mut TestAppContext,
-) {
+fn cell_selection_row_highlight_survives_mouse_exit_and_horizontal_scroll(cx: &mut TestAppContext) {
     let (mut cx, table) = open_table(cx);
     table.update(&mut cx, |table, cx| table.select_cell(1, 1, cx));
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
     assert!(selected_row_is_painted(&mut cx, 1), "选中后整行必须有底色");
+    assert_row_overlay_tracks_row(&mut cx, 1);
 
     let row = cx.debug_bounds("edit-table-row-1").unwrap();
     let outside = point(row.origin.x + row.size.width + px(20.), row.origin.y);
@@ -171,6 +174,7 @@ fn cell_selection_row_background_survives_mouse_exit_and_horizontal_scroll(
         selected_row_is_painted(&mut cx, 1),
         "鼠标移开并横向滚动后，选中行底色必须保留"
     );
+    assert_row_overlay_tracks_row(&mut cx, 1);
 }
 
 #[gpui::test]
@@ -203,6 +207,7 @@ fn clicking_a_data_cell_creates_a_persistent_row_highlight(cx: &mut TestAppConte
         selected_row_is_painted(&mut cx, 1),
         "实际点击后，鼠标离开和滚动不能清除行高亮"
     );
+    assert_row_overlay_tracks_row(&mut cx, 1);
 }
 
 #[gpui::test]
