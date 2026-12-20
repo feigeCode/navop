@@ -340,9 +340,9 @@ ConnectionForm:
     zh-CN: HTTP
     zh-HK: HTTP
   http_tunnel_enabled:
-    en: Use Navicat 203 HTTP Tunnel
-    zh-CN: 使用 Navicat 203 HTTP 隧道
-    zh-HK: 使用 Navicat 203 HTTP 通道
+    en: Use HTTP Tunnel
+    zh-CN: 使用 HTTP 隧道
+    zh-HK: 使用 HTTP 通道
   http_tunnel_url:
     en: Tunnel URL
     zh-CN: 隧道 URL

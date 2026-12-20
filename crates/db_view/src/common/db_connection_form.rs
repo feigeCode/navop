@@ -4040,6 +4040,9 @@ mod tests {
                     && rule.condition == FormValueCondition::Equals("true".into())
             }));
         }
+        let enabled = field_by_name(http, "http_tunnel_enabled");
+        assert_eq!("Use HTTP Tunnel", enabled.label);
+        assert!(!enabled.label.contains("Navicat"));
         assert_eq!(
             FormFieldType::Password,
             field_by_name(http, "http_tunnel_password").field_type
