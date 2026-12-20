@@ -4083,17 +4083,21 @@ mod tests {
             !error.contains("ConnectionForm.http_tunnel_invalid"),
             "{error}"
         );
-        window.update(&mut cx, |form, window, cx| {
-            form.set_field_value("http_tunnel_allow_insecure", "true", window, cx);
-            form.set_field_value("http_tunnel_password", "secret", window, cx);
-        });
+        window
+            .update(&mut cx, |form, window, cx| {
+                form.set_field_value("http_tunnel_allow_insecure", "true", window, cx);
+                form.set_field_value("http_tunnel_password", "secret", window, cx);
+            })
+            .expect("SQLite HTTP security fields should update");
         let error = form
             .read_with(&cx, |form, cx| form.validate(cx))
             .unwrap_err();
         assert!(error.contains("requires a username"), "{error}");
-        window.update(&mut cx, |form, window, cx| {
-            form.set_field_value("http_tunnel_username", "alice", window, cx);
-        });
+        window
+            .update(&mut cx, |form, window, cx| {
+                form.set_field_value("http_tunnel_username", "alice", window, cx);
+            })
+            .expect("SQLite HTTP username should update");
         form.read_with(&cx, |form, cx| form.validate(cx)).unwrap();
     }
 
