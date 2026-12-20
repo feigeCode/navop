@@ -14,12 +14,51 @@ fn suggestions_prioritize_quick_commands_and_deduplicate_history() {
 
     let suggestions = build_command_suggestions("git", &quick_commands, &history);
 
-    assert_eq!(3, suggestions.len());
+    assert_eq!(COMMAND_SUGGESTION_LIMIT, suggestions.len());
     assert_eq!("git status", suggestions[0].command);
     assert_eq!(CommandSuggestionKind::QuickCommand, suggestions[0].kind);
     assert_eq!("git log --oneline", suggestions[1].command);
     assert_eq!("git switch main", suggestions[2].command);
     assert_eq!(CommandSuggestionKind::History, suggestions[2].kind);
+    let unique = suggestions
+        .iter()
+        .map(|suggestion| suggestion.command.to_lowercase())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(suggestions.len(), unique.len());
+}
+
+#[test]
+fn suggestions_include_shell_commands_without_quick_commands_or_history() {
+    let suggestions = build_command_suggestions("systemctl re", &[], &[]);
+
+    assert!(
+        suggestions.iter().any(|suggestion| {
+            suggestion.command == "systemctl restart"
+                && suggestion.detail.is_some()
+                && suggestion.kind == CommandSuggestionKind::ShellCommand
+        }),
+        "missing built-in systemctl restart suggestion: {suggestions:?}"
+    );
+}
+
+#[test]
+fn shell_suggestions_use_the_raw_case_sensitive_single_line_query() {
+    for query in ["GIT", "git status\n", " git status"] {
+        let suggestions = build_command_suggestions(query, &[], &[]);
+        assert!(
+            suggestions
+                .iter()
+                .all(|suggestion| suggestion.kind != CommandSuggestionKind::ShellCommand),
+            "unexpected shell suggestions for {query:?}: {suggestions:?}"
+        );
+    }
+
+    let suggestions = build_command_suggestions("git status", &[], &[]);
+    assert!(
+        suggestions
+            .iter()
+            .any(|suggestion| suggestion.kind == CommandSuggestionKind::ShellCommand)
+    );
 }
 
 #[test]
@@ -61,8 +100,11 @@ fn suggestions_label_unnamed_multiline_commands_with_the_first_line() {
 
     let suggestions = build_command_suggestions("tail", &[unnamed], &[]);
 
-    assert_eq!(1, suggestions.len());
     assert_eq!("cd /tmp", suggestions[0].label);
+    assert_eq!(CommandSuggestionKind::QuickCommand, suggestions[0].kind);
+    assert!(suggestions.iter().any(|suggestion| {
+        suggestion.command == "tail -f" && suggestion.kind == CommandSuggestionKind::ShellCommand
+    }));
 }
 
 #[test]
@@ -136,14 +178,17 @@ fn inline_suffix_uses_the_first_prefix_completion_only() {
 }
 
 #[test]
-fn inline_suffix_is_hidden_for_complete_or_multiline_input() {
+fn inline_suffix_can_continue_with_shell_options_but_is_hidden_for_multiline_input() {
     let suggestions = build_command_suggestions(
         "git status",
         &[command("git status", Some("Status"), Some("Git"), true, 0)],
         &[],
     );
 
-    assert_eq!(None, command_inline_suffix("git status", &suggestions));
+    assert_eq!(
+        Some(" --short".to_string()),
+        command_inline_suffix("git status", &suggestions)
+    );
     assert_eq!(None, command_inline_suffix("git\nstatus", &suggestions));
 }
 
