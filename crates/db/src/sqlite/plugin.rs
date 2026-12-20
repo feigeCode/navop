@@ -6,18 +6,25 @@ use rust_i18n::t;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use super::http_tunnel::{
+    HTTP_TUNNEL_ALLOW_INSECURE, HTTP_TUNNEL_ENABLED, HTTP_TUNNEL_PASSWORD,
+    HTTP_TUNNEL_TIMEOUT_SECS, HTTP_TUNNEL_URL, HTTP_TUNNEL_USERNAME, HttpSqliteConnection,
+    is_http_tunnel_enabled,
+};
 use crate::connection::{DbConnection, DbError};
 use crate::executor::SqlResult;
 use crate::import_export::{
     ExportConfig, ExportProgressSender, ExportResult, ImportAtomicity, ImportConfig,
     ImportProgressSender, ImportResult,
 };
-use crate::manifest_helpers::{DatabaseActionDescriptorExt, action, action_with_scope, field, tab};
+use crate::manifest_helpers::{
+    DatabaseActionDescriptorExt, action, action_with_scope, equals_rule, field, tab,
+};
 use crate::plugin::{DatabasePlugin, SqlCompletionInfo};
 use crate::plugin_manifest::{
     DatabaseActionId, DatabaseActionManifest, DatabaseActionPlacement, DatabaseActionToolbarScope,
     DatabaseCapabilities, DatabaseFormFieldType, DatabaseFormKind, DatabaseFormManifest,
-    DatabaseUiCapabilities, DatabaseUiManifest,
+    DatabaseFormTab, DatabaseUiCapabilities, DatabaseUiManifest, FormVisibilityRule,
 };
 use crate::sqlite::SqliteDbConnection;
 use crate::types::*;
@@ -381,6 +388,7 @@ fn sqlite_connection_form(default_db_path: &str) -> DatabaseFormManifest {
                     .with_default(default_db_path),
                 ],
             ),
+            sqlite_http_tab(),
             tab(
                 "notes",
                 "ConnectionForm.notes",
@@ -398,6 +406,64 @@ fn sqlite_connection_form(default_db_path: &str) -> DatabaseFormManifest {
             ),
         ],
     }
+}
+
+fn http_enabled_rules() -> Vec<FormVisibilityRule> {
+    vec![equals_rule(HTTP_TUNNEL_ENABLED, "true")]
+}
+
+fn sqlite_http_tab() -> DatabaseFormTab {
+    tab(
+        "http",
+        "ConnectionForm.http",
+        vec![
+            field(
+                HTTP_TUNNEL_ENABLED,
+                "ConnectionForm.http_tunnel_enabled",
+                DatabaseFormFieldType::Checkbox,
+            )
+            .optional()
+            .with_default("false"),
+            field(
+                HTTP_TUNNEL_URL,
+                "ConnectionForm.http_tunnel_url",
+                DatabaseFormFieldType::Text,
+            )
+            .optional()
+            .with_placeholder("https://example.com/ntunnel_sqlite.php")
+            .with_visibility(http_enabled_rules()),
+            field(
+                HTTP_TUNNEL_ALLOW_INSECURE,
+                "ConnectionForm.http_tunnel_allow_insecure",
+                DatabaseFormFieldType::Checkbox,
+            )
+            .optional()
+            .with_default("false")
+            .with_visibility(http_enabled_rules()),
+            field(
+                HTTP_TUNNEL_USERNAME,
+                "ConnectionForm.http_tunnel_username",
+                DatabaseFormFieldType::Text,
+            )
+            .optional()
+            .with_visibility(http_enabled_rules()),
+            field(
+                HTTP_TUNNEL_PASSWORD,
+                "ConnectionForm.http_tunnel_password",
+                DatabaseFormFieldType::Password,
+            )
+            .optional()
+            .with_visibility(http_enabled_rules()),
+            field(
+                HTTP_TUNNEL_TIMEOUT_SECS,
+                "ConnectionForm.http_tunnel_timeout_secs",
+                DatabaseFormFieldType::Number,
+            )
+            .optional()
+            .with_default("30")
+            .with_visibility(http_enabled_rules()),
+        ],
+    )
 }
 
 fn sqlite_database_form(is_edit_mode: bool) -> DatabaseFormManifest {
@@ -742,6 +808,11 @@ impl DatabasePlugin for SqlitePlugin {
         &self,
         config: DbConnectionConfig,
     ) -> Result<Box<dyn DbConnection + Send + Sync>, DbError> {
+        if is_http_tunnel_enabled(&config) {
+            let mut conn = HttpSqliteConnection::new(config)?;
+            conn.connect().await?;
+            return Ok(Box::new(conn));
+        }
         let mut conn = SqliteDbConnection::new(config);
         conn.connect().await?;
         Ok(Box::new(conn))

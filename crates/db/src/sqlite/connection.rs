@@ -49,7 +49,7 @@ impl SqliteDbConnection {
     /// 运行时类型是权威：`Blob` 永远是 [`DbValue::Binary`]（即使字节恰好是
     /// 合法 UTF-8），`Text` 非法 UTF-8 是显式 [`CellState::DecodeError`] 而不是
     /// NULL，`Null` 与解码失败严格分开。整数不再按声明的 DATE/TIME 亲和性改写。
-    fn extract_value(value: ValueRef<'_>) -> (CellState, Option<String>) {
+    pub(super) fn extract_value(value: ValueRef<'_>) -> (CellState, Option<String>) {
         match value {
             ValueRef::Null => (CellState::Decoded(DbValue::Null), None),
             ValueRef::Integer(i) => (
@@ -135,7 +135,7 @@ impl SqliteDbConnection {
         binary_cells
     }
 
-    fn build_query_result(
+    pub(super) fn build_query_result(
         columns: Vec<String>,
         column_types: Vec<Option<String>>,
         cells_rows: Vec<Vec<CellState>>,
@@ -184,7 +184,11 @@ impl SqliteDbConnection {
         })
     }
 
-    fn build_exec_result(sql: String, rows_affected: u64, elapsed_ms: u128) -> SqlResult {
+    pub(super) fn build_exec_result(
+        sql: String,
+        rows_affected: u64,
+        elapsed_ms: u128,
+    ) -> SqlResult {
         let message = format_message(&sql, rows_affected);
         SqlResult::Exec(ExecResult {
             sql,
