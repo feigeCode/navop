@@ -99,6 +99,9 @@ fn windows_env_path_prefix(path: &str) -> Option<&str> {
 }
 
 fn validate_net_permission(permission: &str) -> Result<ValidatedPermission, PermissionError> {
+    if permission.starts_with("net:http:") {
+        return validate_http_permission(permission);
+    }
     if let Some(path) = permission.strip_prefix("net:unix:") {
         if path == "/" || path == "*" || path_has_escape(path) {
             return invalid(permission, "Unix socket 路径不能是根目录、通配符或相对逃逸");
@@ -127,6 +130,35 @@ fn validate_net_permission(permission: &str) -> Result<ValidatedPermission, Perm
         return invalid(permission, "端口范围跨度不能超过 100");
     }
     let risk = if host == "*" {
+        PermissionRisk::High
+    } else {
+        PermissionRisk::Normal
+    };
+    Ok(valid(permission, PermissionKind::Network, risk))
+}
+
+fn validate_http_permission(permission: &str) -> Result<ValidatedPermission, PermissionError> {
+    let Some(endpoint) = permission.strip_prefix("net:http:") else {
+        return invalid(permission, "HTTP 权限必须是 net:http:<host>:<port-range|*>");
+    };
+    let Some((host, port_range)) = endpoint.rsplit_once(':') else {
+        return invalid(permission, "HTTP 权限必须同时声明 host 和端口");
+    };
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '\\' | '?' | '#' | '@'))
+    {
+        return invalid(permission, "HTTP host 不能为空或包含 URL 分隔符");
+    }
+    if port_range != "*" {
+        let span = parse_port_range(port_range)
+            .ok_or_else(|| permission_error(permission, "HTTP 端口范围不合法"))?;
+        if span > MAX_NET_PORT_RANGE_SPAN {
+            return invalid(permission, "HTTP 端口范围跨度不能超过 100");
+        }
+    }
+    let risk = if host == "*" || port_range == "*" {
         PermissionRisk::High
     } else {
         PermissionRisk::Normal
@@ -299,5 +331,18 @@ mod tests {
     fn fs_read_plugin_dir_is_allowed() {
         let permission = validate_permission("fs:read:${pluginDir}/assets").unwrap();
         assert_eq!(permission.risk, PermissionRisk::Normal);
+    }
+
+    #[test]
+    fn http_permission_supports_wildcard_host_and_port_as_high_risk() {
+        let permission = validate_permission("net:http:*:*").unwrap();
+        assert_eq!(permission.risk, PermissionRisk::High);
+    }
+
+    #[test]
+    fn http_permission_keeps_bounded_port_ranges() {
+        let permission = validate_permission("net:http:localhost:8000-8002").unwrap();
+        assert_eq!(permission.risk, PermissionRisk::Normal);
+        assert!(validate_permission("net:http:localhost:8000-8101").is_err());
     }
 }
