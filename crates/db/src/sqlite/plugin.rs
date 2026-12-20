@@ -419,7 +419,7 @@ fn sqlite_http_tab() -> DatabaseFormTab {
         vec![
             field(
                 HTTP_TUNNEL_ENABLED,
-                "ConnectionForm.http_tunnel_enabled",
+                "ConnectionForm.http_tunnel_use",
                 DatabaseFormFieldType::Checkbox,
             )
             .optional()

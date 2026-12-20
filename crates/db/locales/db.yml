@@ -339,7 +339,7 @@ ConnectionForm:
     en: HTTP
     zh-CN: HTTP
     zh-HK: HTTP
-  http_tunnel_enabled:
+  http_tunnel_use:
     en: Use HTTP Tunnel
     zh-CN: 使用 HTTP 隧道
     zh-HK: 使用 HTTP 通道
