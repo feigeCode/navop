@@ -100,7 +100,7 @@ impl TerminalView {
                         &default_theme.colors(),
                         cx.theme(),
                     );
-                    cx.new(move |_| WorkspaceEditor::with_backend(theme, backend))
+                    cx.new(move |_| WorkspaceEditor::with_backend_and_terminal_tab(theme, backend))
                 });
         let local_workspace = workspace_source
             .clone()

@@ -161,6 +161,10 @@ WorkspaceExplorer:
       zh-CN: 更改已放弃
       zh-HK: 變更已放棄
   editor:
+    terminal:
+      en: Terminal
+      zh-CN: 终端
+      zh-HK: 終端
     review_turn_tab:
       en: "Turn changes (%{turn})"
       zh-CN: "本轮改动（%{turn}）"

@@ -21,6 +21,7 @@ struct CenterRegionState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CenterPrimaryContent {
     WorkspaceEditor,
+    EmbeddedWorkspaceTerminal,
     RemoteFileEditor,
     EmbeddedTerminal,
     Terminal,
@@ -28,11 +29,16 @@ pub(super) enum CenterPrimaryContent {
 
 pub(super) fn center_primary_content(
     workspace_editor_open: bool,
+    workspace_terminal_active: bool,
     remote_editor_open: bool,
     remote_terminal_active: bool,
 ) -> CenterPrimaryContent {
     if workspace_editor_open {
-        CenterPrimaryContent::WorkspaceEditor
+        if workspace_terminal_active {
+            CenterPrimaryContent::EmbeddedWorkspaceTerminal
+        } else {
+            CenterPrimaryContent::WorkspaceEditor
+        }
     } else if remote_editor_open {
         if remote_terminal_active {
             CenterPrimaryContent::EmbeddedTerminal
@@ -288,19 +294,33 @@ impl TerminalView {
             .cloned();
         let primary_kind = center_primary_content(
             workspace_editor.is_some(),
+            workspace_editor
+                .as_ref()
+                .is_some_and(|editor| editor.read(cx).is_terminal_active()),
             remote_editor.is_some(),
             remote_editor
                 .as_ref()
                 .is_some_and(|editor| editor.read(cx).is_terminal_active()),
         );
         let primary_content = match primary_kind {
-            CenterPrimaryContent::WorkspaceEditor => v_flex()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .overflow_hidden()
-                .child(workspace_editor.expect("workspace editor is present"))
-                .into_any_element(),
+            CenterPrimaryContent::WorkspaceEditor
+            | CenterPrimaryContent::EmbeddedWorkspaceTerminal => {
+                let terminal_active =
+                    primary_kind == CenterPrimaryContent::EmbeddedWorkspaceTerminal;
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(workspace_editor.expect("workspace editor is present"))
+                    .when(terminal_active, |this| {
+                        this.child(self.render_terminal_viewport(state.font_family.clone(), cx))
+                            .when(show_command_bar, |this| {
+                                this.child(self.command_bar.clone())
+                            })
+                    })
+                    .into_any_element()
+            }
             CenterPrimaryContent::RemoteFileEditor | CenterPrimaryContent::EmbeddedTerminal => {
                 let terminal_active = primary_kind == CenterPrimaryContent::EmbeddedTerminal;
                 v_flex()

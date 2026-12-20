@@ -83,7 +83,7 @@ impl NotesView {
     ) -> Self {
         let title = markdown_title(&path);
         let mut view = Self::base(title.into(), NotesLoadState::Ready, true, None, window, cx);
-        view.open_standalone_markdown(path, window, cx);
+        view.open_standalone_markdown(path, true, window, cx);
         view
     }
 
@@ -102,18 +102,39 @@ impl NotesView {
             window,
             cx,
         );
-        view.open_standalone_markdown(path, window, cx);
+        view.open_standalone_markdown(path, true, window, cx);
+        view
+    }
+
+    /// 嵌入式文件编辑器统一在文档挂到活动页签后聚焦，构造阶段不抢焦点。
+    pub fn new_for_markdown_file_with_theme_without_focus(
+        path: PathBuf,
+        theme: MarkdownEditorTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let title = markdown_title(&path);
+        let mut view = Self::base(
+            title.into(),
+            NotesLoadState::Ready,
+            true,
+            Some(theme),
+            window,
+            cx,
+        );
+        view.open_standalone_markdown(path, false, window, cx);
         view
     }
 
     fn open_standalone_markdown(
         &mut self,
         path: PathBuf,
+        autofocus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match standalone_markdown_descriptor(&path)
-            .and_then(|descriptor| self.open_markdown_document(descriptor, window, cx))
+            .and_then(|descriptor| self.open_markdown_document(descriptor, autofocus, window, cx))
         {
             Ok(()) => {}
             Err(error) => notify_operation_error(window, cx, error),
@@ -256,7 +277,7 @@ impl NotesView {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         let descriptor = self.storage()?.descriptor(path)?;
-        self.open_markdown_document(descriptor, window, cx)
+        self.open_markdown_document(descriptor, true, window, cx)
     }
 
     pub(crate) fn select_row(

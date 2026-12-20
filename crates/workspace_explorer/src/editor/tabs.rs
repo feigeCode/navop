@@ -38,9 +38,12 @@ impl WorkspaceEditor {
         self.tabs.remove(index);
         if let Some(next_active) = next_active {
             self.active_tab = next_active;
-            self.focus_editor(window, cx);
+            if !self.is_terminal_active() {
+                self.focus_editor(window, cx);
+            }
         } else {
             self.active_tab = 0;
+            self.terminal_active = false;
             cx.emit(super::WorkspaceEditorEvent::VisibilityChanged(false));
         }
         cx.notify();
@@ -84,11 +87,28 @@ impl WorkspaceEditor {
     }
 
     pub(super) fn switch_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() || index == self.active_tab {
+        let tab_count = self.tabs.len() + usize::from(self.embedded_terminal);
+        if index >= tab_count || index == self.selected_tab_index() {
             return;
         }
-        self.active_tab = index;
+        if self.embedded_terminal && index == 0 {
+            self.terminal_active = true;
+            cx.emit(super::WorkspaceEditorEvent::VisibilityChanged(false));
+            cx.notify();
+            return;
+        }
+
+        let was_terminal_active = self.is_terminal_active();
+        self.active_tab = if self.embedded_terminal {
+            index - 1
+        } else {
+            index
+        };
+        self.terminal_active = false;
         self.focus_editor(window, cx);
+        if was_terminal_active {
+            cx.emit(super::WorkspaceEditorEvent::VisibilityChanged(true));
+        }
         cx.notify();
     }
 

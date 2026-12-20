@@ -135,6 +135,155 @@ fn local_file_opens_in_window_and_last_tab_can_close(cx: &mut TestAppContext) {
     let _ = std::fs::remove_file(path);
 }
 
+#[gpui::test]
+fn embedded_terminal_tab_preserves_files_while_switching(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        notes::init(cx);
+    });
+    let first = test_file_path_with_extension("rs");
+    let second = test_file_path_with_extension("txt");
+    std::fs::write(&first, "fn first() {}\n").unwrap();
+    std::fs::write(&second, "second\n").unwrap();
+    let (window, editor) = open_embedded_test_editor(cx);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.open_file(first.clone(), window, cx);
+            editor.open_file(second.clone(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        2,
+        editor.read_with(&cx, |editor, _| editor.selected_tab_index())
+    );
+    let second_state = editor.read_with(&cx, |editor, _| {
+        editor.tabs[1]
+            .editor
+            .clone()
+            .expect("second file should load")
+    });
+    cx.update(|window, cx| {
+        second_state.update(cx, |state, cx| {
+            state.set_value("draft text".to_string(), window, cx);
+            state.set_selected_range(2..5, cx);
+        });
+    });
+
+    let visibility_events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let events_sink = visibility_events.clone();
+    let _subscription = cx.update(|_, cx| {
+        cx.subscribe(&editor, move |_, event: &WorkspaceEditorEvent, _| {
+            if let WorkspaceEditorEvent::VisibilityChanged(visible) = event {
+                events_sink.borrow_mut().push(*visible);
+            }
+        })
+    });
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| editor.switch_tab(0, window, cx));
+    });
+    for _ in 0..2 {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+    }
+    assert!(cx.debug_bounds("workspace-editor-terminal-tabs").is_some());
+    assert!(editor.read_with(&cx, |editor, _| editor.is_terminal_active()));
+    assert_eq!(
+        0,
+        editor.read_with(&cx, |editor, _| editor.selected_tab_index())
+    );
+
+    let opened = cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.toggle_file(second.clone(), window, cx)
+        })
+    });
+    assert!(
+        opened,
+        "终端页签激活时点击当前文件应切回文件，而不是关闭文件"
+    );
+    for _ in 0..2 {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+    }
+    assert!(cx.debug_bounds("workspace-editor-terminal-tabs").is_none());
+    assert!(!editor.read_with(&cx, |editor, _| editor.is_terminal_active()));
+    assert_eq!(
+        2,
+        editor.read_with(&cx, |editor, _| editor.selected_tab_index())
+    );
+    assert_eq!(2, editor.read_with(&cx, |editor, _| editor.tabs.len()));
+    assert_eq!(
+        "draft text",
+        second_state.read_with(&cx, |state, _| state.text().to_string())
+    );
+    assert_eq!(
+        2..5,
+        second_state.read_with(&cx, |state, _| state.selected_range())
+    );
+
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.switch_tab(0, window, cx);
+            editor.close_clean_tab(0, window, cx);
+        });
+    });
+    assert!(editor.read_with(&cx, |editor, _| editor.is_terminal_active()));
+    assert_eq!(1, editor.read_with(&cx, |editor, _| editor.tabs.len()));
+
+    cx.update(|window, cx| {
+        second_state.update(cx, |state, cx| {
+            state.set_value("second\n".to_string(), window, cx)
+        });
+        editor.update(cx, |editor, cx| editor.close_clean_tab(0, window, cx));
+    });
+    assert!(!editor.read_with(&cx, |editor, _| editor.has_open_tabs()));
+    assert!(!editor.read_with(&cx, |editor, _| editor.is_terminal_active()));
+    assert_eq!(*visibility_events.borrow(), vec![false, true, false, false]);
+
+    let _ = std::fs::remove_file(first);
+    let _ = std::fs::remove_file(second);
+}
+
+#[gpui::test]
+fn markdown_loading_does_not_steal_focus_from_embedded_terminal(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        notes::init(cx);
+    });
+    let path = test_file_path_with_extension("md");
+    std::fs::write(&path, "# Background Markdown\n").unwrap();
+    let (window, editor) = open_embedded_test_editor(cx);
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+    let terminal_focus = cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            let terminal_focus = cx.focus_handle();
+            editor.open_file(path.clone(), window, cx);
+            editor.switch_tab(0, window, cx);
+            terminal_focus.focus(window, cx);
+            terminal_focus
+        })
+    });
+    cx.run_until_parked();
+    for _ in 0..2 {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+    }
+
+    cx.update(|window, cx| {
+        assert!(
+            terminal_focus.is_focused(window),
+            "后台 Markdown 加载完成后，终端仍应保留键盘焦点"
+        );
+        assert!(editor.read(cx).is_terminal_active());
+        assert!(editor.read(cx).tabs[0].markdown.is_some());
+    });
+    let _ = std::fs::remove_file(path);
+}
+
 fn test_file_path() -> PathBuf {
     test_file_path_with_extension("rs")
 }
@@ -153,11 +302,33 @@ fn test_file_path_with_extension(extension: &str) -> PathBuf {
 fn open_test_editor(
     cx: &mut TestAppContext,
 ) -> (gpui::AnyWindowHandle, gpui::Entity<WorkspaceEditor>) {
+    open_test_editor_with_terminal(cx, false)
+}
+
+fn open_embedded_test_editor(
+    cx: &mut TestAppContext,
+) -> (gpui::AnyWindowHandle, gpui::Entity<WorkspaceEditor>) {
+    open_test_editor_with_terminal(cx, true)
+}
+
+fn open_test_editor_with_terminal(
+    cx: &mut TestAppContext,
+    embedded_terminal: bool,
+) -> (gpui::AnyWindowHandle, gpui::Entity<WorkspaceEditor>) {
     cx.update(|cx| {
         let mut editor = None;
         let window = cx
             .open_window(WindowOptions::default(), |window, cx| {
-                let entity = cx.new(|_| WorkspaceEditor::new(test_theme()));
+                let entity = cx.new(|_| {
+                    if embedded_terminal {
+                        WorkspaceEditor::with_backend_and_terminal_tab(
+                            test_theme(),
+                            local_backend(),
+                        )
+                    } else {
+                        WorkspaceEditor::new(test_theme())
+                    }
+                });
                 editor = Some(entity.clone());
                 cx.new(|cx| Root::new(entity, window, cx))
             })

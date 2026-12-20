@@ -11,8 +11,9 @@ pub(super) fn create_markdown_editor(
     cx: &mut Context<WorkspaceEditor>,
 ) -> (Entity<NotesView>, Vec<Subscription>) {
     let theme = markdown_editor_theme(theme);
-    let markdown =
-        cx.new(|cx| NotesView::new_for_markdown_file_with_theme(path, theme, window, cx));
+    let markdown = cx.new(|cx| {
+        NotesView::new_for_markdown_file_with_theme_without_focus(path, theme, window, cx)
+    });
     let observe = cx.observe(&markdown, |_, _, cx| cx.notify());
     let saved = cx.subscribe(&markdown, |_, _, event: &NotesViewEvent, cx| match event {
         NotesViewEvent::FileSaved(path) => {

@@ -38,7 +38,7 @@ impl WorkspaceEditor {
         cx: &mut Context<Self>,
     ) -> bool {
         let target = DocumentKey::File(path.clone());
-        if self.active_tab().is_some_and(|tab| tab.key == target) {
+        if !self.is_terminal_active() && self.active_tab().is_some_and(|tab| tab.key == target) {
             self.request_close_tab(self.active_tab, window, cx);
             return false;
         }
@@ -109,7 +109,7 @@ impl WorkspaceEditor {
             repository: request.repository.root.clone(),
             path: request.change.path.clone(),
         };
-        if self.active_tab().is_some_and(|tab| tab.key == target) {
+        if !self.is_terminal_active() && self.active_tab().is_some_and(|tab| tab.key == target) {
             self.request_close_tab(self.active_tab, window, cx);
             return false;
         }
@@ -151,6 +151,8 @@ impl WorkspaceEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_terminal_active = self.is_terminal_active();
+        self.terminal_active = false;
         let identities = self
             .tabs
             .iter()
@@ -159,6 +161,9 @@ impl WorkspaceEditor {
         let active_index = active_index_after_open(&identities, &document.key.identity_path());
         if active_index < self.tabs.len() {
             self.active_tab = active_index;
+            if was_terminal_active {
+                cx.emit(WorkspaceEditorEvent::VisibilityChanged(true));
+            }
             // 差异页是只读快照：同一 key 再次打开意味着来了一份新 patch（每轮的
             // last-turn diff 刷新同一页），必须换掉内容——只聚焦会让面板一直停在
             // 旧的那一轮。文件页相反：重载会吞掉用户未保存的改动，只能聚焦。
@@ -178,7 +183,7 @@ impl WorkspaceEditor {
         self.next_tab_id += 1;
         self.tabs.push(EditorTab::new(tab_id, document));
         self.active_tab = active_index;
-        if was_empty {
+        if was_empty || was_terminal_active {
             cx.emit(WorkspaceEditorEvent::VisibilityChanged(true));
         }
         self.reload_tab(active_index, window, cx);
@@ -291,6 +296,7 @@ impl WorkspaceEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let terminal_active = self.is_terminal_active();
         let Some(index) = self.tab_index(completion.tab_id, &completion.key) else {
             return;
         };
@@ -353,7 +359,7 @@ impl WorkspaceEditor {
         tab.load_error = None;
         tab.status_message = loaded_status(tab.policy).to_string();
         tab.status_presentation = StatusPresentation::Neutral;
-        if index == self.active_tab && !tab.read_only {
+        if index == self.active_tab && !terminal_active && !tab.read_only {
             if let Some(editor) = editor {
                 editor.update(cx, |state, cx| state.focus(window, cx));
             } else if let Some(markdown) = tab.markdown.as_ref() {

@@ -272,6 +272,9 @@ pub struct WorkspaceEditor {
     theme: WorkspaceTheme,
     /// 文件读写后端(本机或容器);与 `WorkspaceExplorer` 共用同一个实例。
     backend: Arc<dyn WorkspaceBackend>,
+    /// 仅终端中心区域启用：文件页签前保留一个不可关闭的终端页签。
+    embedded_terminal: bool,
+    terminal_active: bool,
 }
 
 impl WorkspaceEditor {
@@ -281,6 +284,22 @@ impl WorkspaceEditor {
 
     /// 用指定后端构造(容器会话传入容器后端)。
     pub fn with_backend(theme: WorkspaceTheme, backend: Arc<dyn WorkspaceBackend>) -> Self {
+        Self::with_terminal_mode(theme, backend, false)
+    }
+
+    /// 本地终端中心区域使用的编辑器：终端固定为第一个页签。
+    pub fn with_backend_and_terminal_tab(
+        theme: WorkspaceTheme,
+        backend: Arc<dyn WorkspaceBackend>,
+    ) -> Self {
+        Self::with_terminal_mode(theme, backend, true)
+    }
+
+    fn with_terminal_mode(
+        theme: WorkspaceTheme,
+        backend: Arc<dyn WorkspaceBackend>,
+        embedded_terminal: bool,
+    ) -> Self {
         Self {
             tabs: Vec::new(),
             active_tab: 0,
@@ -289,6 +308,8 @@ impl WorkspaceEditor {
             pending_close_tab: None,
             theme,
             backend,
+            embedded_terminal,
+            terminal_active: false,
         }
     }
 
@@ -305,6 +326,21 @@ impl WorkspaceEditor {
 
     pub fn has_open_tabs(&self) -> bool {
         !self.tabs.is_empty()
+    }
+
+    pub fn is_terminal_active(&self) -> bool {
+        self.embedded_terminal && self.terminal_active
+    }
+
+    fn selected_tab_index(&self) -> usize {
+        if !self.embedded_terminal {
+            return self.active_tab;
+        }
+        if self.terminal_active {
+            0
+        } else {
+            self.active_tab + 1
+        }
     }
 
     pub fn has_dirty_tabs(&self, cx: &App) -> bool {
