@@ -18,11 +18,13 @@ use extension_runtime::extension::manifest::security::{PermissionKind, validate_
 use nsh_core::access::Capabilities;
 use serde_json::json;
 
+const MAX_HTTP_PORT_RANGE_SPAN: u16 = 100;
+
 /// 组装宿主授予上限。
 pub(crate) fn granted(
     contribution: &RegisteredShellAppContribution,
 ) -> (Capabilities, Vec<String>) {
-    let (read, write, hosts, sockets, commands, mut skipped) =
+    let (read, write, hosts, sockets, commands, http, mut skipped) =
         grants_from_permissions(&contribution.permissions, &contribution.extension_root);
     // 页面能调的宿主函数 = 它声明的模块对应的命名空间。裸名字和 `.*` 都要给：
     // `navop.log` 模块唯一的宿主函数就叫裸的 `navop.log`（host.post），而
@@ -45,7 +47,7 @@ pub(crate) fn granted(
     }
     let mut value = json!({
         "fs": { "read": read, "write": write },
-        "network": { "hosts": hosts, "sockets": sockets },
+        "network": { "hosts": hosts, "http": http, "sockets": sockets },
         "process": { "execute": commands },
         "host": host,
         // clipboard 上限恒放行：nsh 侧它对应真实可用的 `nsh/clipboard`（读写
@@ -69,6 +71,11 @@ pub(crate) fn granted(
         value["network"]
             .as_object_mut()
             .map(|network| network.remove("sockets"));
+    }
+    if value["network"]["http"].as_array().is_some_and(Vec::is_empty) {
+        value["network"]
+            .as_object_mut()
+            .map(|network| network.remove("http"));
     }
     match Capabilities::from_json_lenient(&value) {
         Ok((capabilities, dropped)) => {
@@ -100,6 +107,7 @@ type Grants = (
     Vec<String>,
     Vec<String>,
     Vec<String>,
+    Vec<serde_json::Value>,
     Vec<String>,
 );
 
@@ -109,10 +117,13 @@ fn grants_from_permissions(permissions: &[String], extension_root: &Path) -> Gra
     let mut hosts = Vec::new();
     let mut sockets = Vec::new();
     let mut commands = Vec::new();
+    let mut http = Vec::new();
     let mut skipped = Vec::new();
 
     let Ok(validated) = validate_permissions(permissions) else {
-        return (read, write, hosts, sockets, commands, skipped);
+        return (
+            read, write, hosts, sockets, commands, http, skipped,
+        );
     };
     for permission in &validated {
         match permission.kind {
@@ -158,6 +169,10 @@ fn grants_from_permissions(permissions: &[String], extension_root: &Path) -> Gra
                     skipped.push(permission.raw.clone());
                     continue;
                 }
+                if let Some(endpoint) = permission.raw.strip_prefix("net:http:") {
+                    append_http_grants(endpoint, &permission.raw, &mut http, &mut skipped);
+                    continue;
+                }
                 let Some(rest) = permission
                     .raw
                     .strip_prefix("net:tcp:")
@@ -191,7 +206,56 @@ fn grants_from_permissions(permissions: &[String], extension_root: &Path) -> Gra
             _ => {}
         }
     }
-    (read, write, hosts, sockets, commands, skipped)
+    (read, write, hosts, sockets, commands, http, skipped)
+}
+
+fn append_http_grants(
+    endpoint: &str,
+    permission: &str,
+    grants: &mut Vec<serde_json::Value>,
+    skipped: &mut Vec<String>,
+) {
+    let Some((host, port_range)) = split_http_endpoint(endpoint) else {
+        skipped.push(permission.to_string());
+        return;
+    };
+    if port_range == "*" {
+        grants.push(json!({ "host": host }));
+        return;
+    }
+    let Some((start, end)) = parse_port_range(&port_range) else {
+        skipped.push(permission.to_string());
+        return;
+    };
+    if end - start >= MAX_HTTP_PORT_RANGE_SPAN {
+        skipped.push(permission.to_string());
+        return;
+    }
+    for port in start..=end {
+        grants.push(json!({ "host": host, "port": port }));
+    }
+}
+
+fn split_http_endpoint(endpoint: &str) -> Option<(String, String)> {
+    if let Some(stripped) = endpoint.strip_prefix('[') {
+        let end = stripped.find(']')?;
+        let host = stripped[..end].to_ascii_lowercase();
+        let port = stripped[end + 1..].strip_prefix(':')?.to_string();
+        return Some((host, port));
+    }
+    let (host, port) = endpoint.rsplit_once(':')?;
+    Some((host.to_ascii_lowercase(), port.to_string()))
+}
+
+fn parse_port_range(value: &str) -> Option<(u16, u16)> {
+    let (start, end) = match value.split_once('-') {
+        Some((start, end)) => (start.parse().ok()?, end.parse().ok()?),
+        None => {
+            let port = value.parse().ok()?;
+            (port, port)
+        }
+    };
+    (start > 0 && end >= start).then_some((start, end))
 }
 
 /// `host:port` 拆两段；IPv6 走 `[::1]:port`。
@@ -410,6 +474,49 @@ mod tests {
                 .iter()
                 .any(|name| name == "docker-provider")
         );
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn http_permission_grants_http_without_raw_sockets() {
+        let (capabilities, skipped) = granted(&view(
+            &["shell:exec", "net:http:api.example.com:8080"],
+            &[],
+        ));
+        assert_eq!(capabilities.network.http.len(), 1);
+        assert_eq!(capabilities.network.http[0].host.as_str(), "api.example.com");
+        assert_eq!(capabilities.network.http[0].port, Some(8080));
+        assert!(capabilities.network.sockets.is_empty());
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn http_port_range_expands_to_bounded_http_grants() {
+        let (capabilities, skipped) = granted(&view(
+            &["shell:exec", "net:http:localhost:8000-8002"],
+            &[],
+        ));
+        assert_eq!(capabilities.network.http.len(), 3);
+        assert_eq!(
+            capabilities
+                .network
+                .http
+                .iter()
+                .map(|grant| grant.port)
+                .collect::<Vec<_>>(),
+            vec![Some(8000), Some(8001), Some(8002)]
+        );
+        assert!(capabilities.network.sockets.is_empty());
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn wildcard_http_permission_grants_any_host_and_port_without_sockets() {
+        let (capabilities, skipped) = granted(&view(&["shell:exec", "net:http:*:*"], &[]));
+        assert_eq!(capabilities.network.http.len(), 1);
+        assert_eq!(capabilities.network.http[0].host.as_str(), "*");
+        assert_eq!(capabilities.network.http[0].port, None);
+        assert!(capabilities.network.sockets.is_empty());
         assert!(skipped.is_empty(), "{skipped:?}");
     }
 
