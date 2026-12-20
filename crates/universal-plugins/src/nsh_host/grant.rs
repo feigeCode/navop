@@ -24,7 +24,7 @@ const MAX_HTTP_PORT_RANGE_SPAN: u16 = 100;
 pub(crate) fn granted(
     contribution: &RegisteredShellAppContribution,
 ) -> (Capabilities, Vec<String>) {
-    let (read, write, hosts, sockets, commands, http, mut skipped) =
+    let (read, write, hosts, sockets, commands, http, picker, mut skipped) =
         grants_from_permissions(&contribution.permissions, &contribution.extension_root);
     // 页面能调的宿主函数 = 它声明的模块对应的命名空间。裸名字和 `.*` 都要给：
     // `navop.log` 模块唯一的宿主函数就叫裸的 `navop.log`（host.post），而
@@ -55,6 +55,7 @@ pub(crate) fn granted(
         // nsh.json 里声明并与上限取交集。等 `navop.clipboard.*` 宿主能力落地后
         // 再决定是否按声明收紧。
         "clipboard": true,
+        "picker": picker,
     });
     if value["network"]["hosts"]
         .as_array()
@@ -108,6 +109,7 @@ type Grants = (
     Vec<String>,
     Vec<String>,
     Vec<serde_json::Value>,
+    bool,
     Vec<String>,
 );
 
@@ -118,16 +120,21 @@ fn grants_from_permissions(permissions: &[String], extension_root: &Path) -> Gra
     let mut sockets = Vec::new();
     let mut commands = Vec::new();
     let mut http = Vec::new();
+    let mut picker = false;
     let mut skipped = Vec::new();
 
     let Ok(validated) = validate_permissions(permissions) else {
-        return (
-            read, write, hosts, sockets, commands, http, skipped,
-        );
+        return (read, write, hosts, sockets, commands, http, false, skipped);
     };
     for permission in &validated {
         match permission.kind {
             PermissionKind::FileSystem => {
+                // 用户主动选文件只授予 Picker，不把任意路径展开成 fs.read 根。
+                // 旧宿主也认识 ${user_pick}，因此插件仍能加载并回退到剪贴板。
+                if permission.raw == "fs:read:${user_pick}" {
+                    picker = true;
+                    continue;
+                }
                 let (path, is_read) = if let Some(path) = permission.raw.strip_prefix("fs:read:") {
                     (path, true)
                 } else if let Some(path) = permission.raw.strip_prefix("fs:write:") {
@@ -206,7 +213,7 @@ fn grants_from_permissions(permissions: &[String], extension_root: &Path) -> Gra
             _ => {}
         }
     }
-    (read, write, hosts, sockets, commands, http, skipped)
+    (read, write, hosts, sockets, commands, http, picker, skipped)
 }
 
 fn append_http_grants(
@@ -516,6 +523,19 @@ mod tests {
         assert_eq!(capabilities.network.http.len(), 1);
         assert_eq!(capabilities.network.http[0].host.as_str(), "*");
         assert_eq!(capabilities.network.http[0].port, None);
+        assert!(capabilities.network.sockets.is_empty());
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn user_pick_permission_grants_picker_only() {
+        let (without_picker, _) = granted(&view(&["shell:exec"], &[]));
+        assert!(!without_picker.picker);
+        let (capabilities, skipped) = granted(&view(&["shell:exec", "fs:read:${user_pick}"], &[]));
+        assert!(capabilities.picker);
+        assert!(capabilities.fs.read.is_empty());
+        assert!(capabilities.fs.write.is_empty());
+        assert!(capabilities.process.execute.is_empty());
         assert!(capabilities.network.sockets.is_empty());
         assert!(skipped.is_empty(), "{skipped:?}");
     }
