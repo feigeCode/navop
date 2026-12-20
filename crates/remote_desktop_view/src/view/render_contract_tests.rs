@@ -844,7 +844,7 @@ fn windows_native_events_are_drained_on_the_gpui_owner_thread() {
     assert!(execute.contains("operation.native.activate(false)"));
     assert!(execute.contains("operation.native.focus()"));
     assert!(execute.contains("operation.event_state.take_focus_release_pending()"));
-    assert!(execute.contains("if !presentation_active {"));
+    assert!(execute.contains("if !focus_active {"));
 
     assert!(native.contains("pub(super) fn drain_events("));
     assert!(native.contains("state.close_confirmed()"));
@@ -1644,18 +1644,19 @@ fn windows_native_presentation_obscuring_records_intent_without_touching_the_nat
     }
 
     assert!(take.contains("presentation_obscured: self.presentation_obscured,"));
+    assert!(take.contains("pane_active: self.pane_active,"));
     assert!(take.contains("!self.presentation_obscured"));
     assert!(execute.contains(
         "let presentation_active = operation.tab_active && !operation.presentation_obscured;"
     ));
     assert!(execute.contains("allow_activation = presentation_active;"));
-    assert!(execute.contains("if presentation_active {"));
+    assert!(execute.contains("if focus_active"));
     assert!(execute.contains("operation.lifecycle_dirty && !presentation_active"));
     assert!(
         execute.contains("operation.lifecycle_dirty && presentation_active && allow_activation")
     );
     assert!(execute.contains("now_presentable\n        && presentation_active"));
-    assert!(execute.contains("if !presentation_active {\n        requested_focus = None;"));
+    assert!(execute.contains("if !focus_active {\n        requested_focus = None;"));
 }
 
 #[test]

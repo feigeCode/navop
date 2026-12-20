@@ -120,6 +120,8 @@ struct WindowsNativePresentation {
     focus_on_activate: bool,
     /// Actual overlay visibility verified against the HWND, not just requested.
     effective_visible: bool,
+    /// Whether Win32 focus is currently inside this overlay's HWND subtree.
+    native_focused: bool,
 }
 
 impl WindowsNativePresentation {
@@ -199,6 +201,10 @@ impl WindowsNativePresentation {
         Ok(())
     }
 
+    fn cancel_pending_focus(&mut self) {
+        self.focus_on_activate = false;
+    }
+
     fn deliver_pending_focus<S: NativePresentationSink>(
         &mut self,
         sink: &mut S,
@@ -226,6 +232,7 @@ impl WindowsNativePresentation {
         self.active = false;
         self.visible = false;
         self.effective_visible = false;
+        self.native_focused = false;
         self.applied_bounds = None;
         Ok(())
     }
@@ -250,6 +257,7 @@ impl WindowsNativePresentation {
         self.active = false;
         self.visible = false;
         self.effective_visible = false;
+        self.native_focused = false;
         self.login_complete = false;
         self.native_child_ready = false;
         // The reconnect replaces the ActiveX drawing subtree, so the next
@@ -274,6 +282,7 @@ impl WindowsNativePresentation {
         self.active = false;
         self.visible = false;
         self.effective_visible = false;
+        self.native_focused = false;
         self.applied_bounds = None;
         focus_result.and(hide_result)?;
         Ok(true)
@@ -299,6 +308,12 @@ impl WindowsNativePresentation {
     /// Updates the actual overlay visibility observed on the HWND.
     fn set_effective_visible(&mut self, visible: bool) {
         self.effective_visible = visible;
+    }
+
+    fn observe_native_focus(&mut self, focused: bool) -> bool {
+        let acquired = focused && !self.native_focused;
+        self.native_focused = focused;
+        acquired
     }
 
     /// Whether the presentation may attempt to show: login phase reached,
@@ -358,6 +373,9 @@ pub(crate) struct WindowsNativeAdapter {
     /// can rely on the composition visual having carried the session's frames
     /// throughout.
     overlay_cloak_painted: bool,
+    /// Set on the unfocused → focused transition until the next maintenance
+    /// operation forwards it to the workspace.
+    focus_acquired: bool,
 }
 
 #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
@@ -459,6 +477,7 @@ impl WindowsNativeAdapter {
             composition,
             overlay_cloaked: false,
             overlay_cloak_painted: false,
+            focus_acquired: false,
         })
     }
 
@@ -473,6 +492,10 @@ impl WindowsNativeAdapter {
 
     pub(crate) fn generation(&self) -> u64 {
         self.host.generation()
+    }
+
+    pub(crate) fn is_composed(&self) -> bool {
+        self.composition.is_some()
     }
 
     /// Whether the session is currently cloaked so that GPUI's overlay layer
@@ -616,6 +639,14 @@ impl WindowsNativeAdapter {
         Ok(())
     }
 
+    pub(crate) fn cancel_pending_focus(&mut self) {
+        self.presentation.cancel_pending_focus();
+    }
+
+    pub(crate) fn has_native_focus(&self) -> bool {
+        self.overlay.contains_focus()
+    }
+
     pub(crate) fn deactivate(&mut self, focus_parent: &mut dyn FnMut()) -> anyhow::Result<()> {
         let mut sink = Self::sink_with_focus_parent(
             &mut self.overlay,
@@ -654,7 +685,14 @@ impl WindowsNativeAdapter {
         self.presentation.set_native_child_ready(native_ready);
         self.presentation
             .set_effective_visible(self.overlay.is_actually_visible());
+        self.focus_acquired |= self
+            .presentation
+            .observe_native_focus(self.overlay.contains_focus());
         self.presentation.can_present()
+    }
+
+    pub(crate) fn take_focus_acquired(&mut self) -> bool {
+        std::mem::take(&mut self.focus_acquired)
     }
 
     /// Whether the presentation may attempt to show (login phase reached,
@@ -1372,6 +1410,24 @@ mod tests {
     }
 
     #[test]
+    fn inactive_pane_cancels_pending_native_focus() {
+        let mut presentation = WindowsNativePresentation::default();
+        let mut recorder = Recorder::default();
+        presentation.update_bounds(bounds(), &mut recorder).unwrap();
+        presentation.focus(&mut recorder).unwrap();
+        presentation.cancel_pending_focus();
+        presentation.mark_login_complete();
+        presentation.set_native_child_ready(true);
+
+        presentation.activate(false, &mut recorder).unwrap();
+
+        assert_eq!(
+            vec![Command::SetBounds(bounds()), Command::Show],
+            recorder.commands
+        );
+    }
+
+    #[test]
     fn focus_requested_before_reconnected_child_is_ready_is_delivered_on_deferred_activation() {
         let mut presentation = WindowsNativePresentation::default();
         let mut recorder = Recorder::default();
@@ -1484,6 +1540,17 @@ mod tests {
             vec![Command::FocusChild, Command::FocusChild],
             recorder.commands
         );
+    }
+
+    #[test]
+    fn native_focus_acquisition_is_edge_triggered() {
+        let mut presentation = WindowsNativePresentation::default();
+
+        assert!(!presentation.observe_native_focus(false));
+        assert!(presentation.observe_native_focus(true));
+        assert!(!presentation.observe_native_focus(true));
+        assert!(!presentation.observe_native_focus(false));
+        assert!(presentation.observe_native_focus(true));
     }
 
     #[test]

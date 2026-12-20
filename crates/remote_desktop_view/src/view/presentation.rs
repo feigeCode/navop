@@ -1389,6 +1389,14 @@ mod tests {
 
 use one_core::storage::RemoteDesktopBackendPreference;
 
+pub(crate) const fn native_pane_focus_active(
+    tab_active: bool,
+    pane_active: bool,
+    presentation_obscured: bool,
+) -> bool {
+    tab_active && pane_active && !presentation_obscured
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RemoteDesktopPresentation {
     Canvas,

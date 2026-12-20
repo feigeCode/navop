@@ -34,6 +34,8 @@ pub struct RemoteDesktopWorkspace {
     pub(super) pane_subscriptions: HashMap<RemoteDesktopPaneId, Vec<Subscription>>,
     pub(super) split_states: HashMap<RemoteDesktopSplitId, Entity<ResizableState>>,
     pub(super) closing_panes: HashSet<RemoteDesktopPaneId>,
+    pub(super) closed_panes: HashSet<RemoteDesktopPaneId>,
+    pub(super) close_all_in_progress: bool,
 }
 
 impl RemoteDesktopWorkspace {
@@ -72,6 +74,8 @@ impl RemoteDesktopWorkspace {
             pane_subscriptions: HashMap::new(),
             split_states: HashMap::new(),
             closing_panes: HashSet::new(),
+            closed_panes: HashSet::new(),
+            close_all_in_progress: false,
         };
         this.subscribe_to_pane(initial_pane_id, pane, window, cx);
         this
@@ -112,10 +116,16 @@ impl RemoteDesktopWorkspace {
             .expect("remote desktop workspace must contain one pane")
     }
 
-    pub(super) fn canvas_split_supported(&self, cx: &App) -> bool {
+    pub(super) fn split_supported(&self, cx: &App) -> bool {
         self.panes
             .values()
-            .all(|pane| pane.read(cx).is_canvas_presentation())
+            .all(|pane| pane.read(cx).is_split_supported())
+    }
+
+    pub(super) fn native_chrome_required(&self, cx: &App) -> bool {
+        self.panes
+            .values()
+            .any(|pane| pane.read(cx).is_native_presentation())
     }
 
     pub(super) fn focus_active_pane(&self, window: &mut Window, cx: &mut App) {

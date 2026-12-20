@@ -56,6 +56,18 @@ impl WindowsNativeOverlay {
         self.window != 0 && unsafe { IsWindowVisible(window_pointer(self.window)) } != 0
     }
 
+    pub(crate) fn contains_focus(&self) -> bool {
+        if self.window == 0 {
+            return false;
+        }
+        let focused = unsafe { GetFocus() };
+        if focused.is_null() {
+            return false;
+        }
+        let overlay = window_pointer(self.window);
+        focused == overlay || unsafe { IsChild(overlay, focused) } != 0
+    }
+
     pub(crate) fn set_bounds(
         &mut self,
         requested: WindowsNativeOverlayBounds,
