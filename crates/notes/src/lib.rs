@@ -13,6 +13,8 @@ mod markdown_source;
 mod markdown_view;
 mod markdown_watcher;
 mod model;
+mod note_crypto;
+mod note_rotation;
 mod notes_actions;
 mod notes_close;
 mod notes_export;
@@ -32,12 +34,17 @@ mod tree_state;
 #[cfg(test)]
 mod dialog_contract_tests;
 #[cfg(test)]
+mod encryption_tests;
+#[cfg(test)]
+mod rotation_tests;
+#[cfg(test)]
 mod storage_tests;
 
 pub use model::{
     DeleteSummary, DocumentDescriptor, DocumentFormat, FileNode, MarkdownSaveMode,
-    MarkdownViewMode, NodeKind, NotebookMetadata, NotebookUiState, NoteDocument,
+    MarkdownViewMode, NodeKind, NoteDocument, NotebookMetadata, NotebookUiState,
 };
+pub use note_rotation::NotesRotationResult;
 pub use notes_view::{NotesView, NotesViewEvent};
 pub use path_policy::validate_node_name;
 pub use shortcuts::NotesShortcutDescriptor;

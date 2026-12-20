@@ -109,7 +109,7 @@ fn change_dialog_body(
         .p_4()
         .child(
             div().text_sm().text_color(cx.theme().warning).child(
-                "修改主密钥会重新加密本地连接、钥匙串条目与团队密钥缓存，并用新密钥重写已同步的云端数据。请保持 Navop 打开直至完成。",
+                "修改主密钥会重新加密本地连接、钥匙串条目、团队密钥缓存与笔记，并用新密钥重写已同步的云端数据。请保持 Navop 打开直至完成。",
             ),
         )
         .child(key_field("旧主密钥：", old))
@@ -138,20 +138,27 @@ fn submit_change(state: &ChangeOk, window: &mut Window, cx: &mut App) -> bool {
     match master_key_flow::apply_change_master_key(&old_key, &new_key, notifier, cx) {
         Ok(outcome) => {
             tracing::info!(
-                "主密钥修改完成：连接 {}，钥匙串 {}，团队密钥缓存 {}，版本 {}，云端重加密已启动 {}",
+                "主密钥修改完成：连接 {}，钥匙串 {}，团队密钥缓存 {}，笔记 {}，版本 {}，云端重加密已启动 {}",
                 outcome.connections,
                 outcome.credentials,
                 outcome.team_key_caches,
+                outcome.notes,
                 outcome.key_version,
                 outcome.cloud_reencrypt_started
             );
             let mut message = format!(
-                "主密钥已更新。已重新加密 {} 个连接、{} 个钥匙串条目、{} 个团队密钥缓存（版本 {}）。",
+                "主密钥已更新。已重新加密 {} 个连接、{} 个钥匙串条目、{} 个团队密钥缓存、{} 篇笔记（版本 {}）。",
                 outcome.connections,
                 outcome.credentials,
                 outcome.team_key_caches,
+                outcome.notes,
                 outcome.key_version
             );
+            if let Some(pending) = outcome.notes_pending {
+                message.push_str(&format!(
+                    "\n笔记重加密暂未完成，将在下次解锁时重试：{pending}"
+                ));
+            }
             if outcome.cloud_reencrypt_started {
                 message.push_str("\n正在用新密钥同步云端数据…");
             }

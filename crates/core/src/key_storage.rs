@@ -542,7 +542,7 @@ fn load_master_key_from_path(path: &Path) -> Option<String> {
     Some(master_key)
 }
 
-pub(crate) fn atomic_write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub fn atomic_write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

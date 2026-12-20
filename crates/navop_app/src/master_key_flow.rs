@@ -4,9 +4,8 @@
 //! `navop-shell` / `navop-data` 两个独立产品共享。这里不再实现流程，只做两件事：
 //!
 //! 1. 原样 re-export 下沉后的公开符号，`crate::master_key_flow::*` 的调用点全部不变；
-//! 2. 把"只有 main 才能做"的四件事注册成 [`app_kit::vault::VaultHostHooks`]：
-//!    Navop Cloud / 个人同步的云端重加密、云端数据清空、云端密钥版本上报，以及
-//!    笔记目录定位。注册发生在原有入口被调用时（解锁后、修改后、重置时），
+//! 2. 把只有 main 才能执行的宿主能力注册成 [`app_kit::vault::VaultHostHooks`]：
+//!    包括云同步重加密、数据清空、版本上报，以及笔记定位、换钥、恢复和重置保留。
 //!    不新增初始化时序；独立产品不调用这里，钩子保持 no-op。
 
 use std::sync::{Arc, OnceLock, RwLock};
@@ -46,6 +45,20 @@ pub(crate) fn register_host_hooks() {
             wipe_cloud: Arc::new(|scope: CloudWipeScope, cx| wipe_cloud_data(scope, cx)),
             report_key_version: Arc::new(report_key_version_to_cloud_inner),
             notes_root: Arc::new(|| NotesStorage::configured_root().ok()),
+            reencrypt_notes: Arc::new(|old_key, new_key| {
+                NotesStorage::reencrypt_configured(old_key, new_key)
+                    .map_err(|error| format!("{error:#}"))
+            }),
+            rotate_notes: Arc::new(|old_key, new_key, switch| {
+                NotesStorage::rotate_configured(old_key, new_key, switch).map(|result| {
+                    app_kit::vault::master_key_flow::NotesRotationOutcome {
+                        notes: result.notes,
+                        pending: result.pending,
+                    }
+                })
+            }),
+            resume_notes_rotation: Arc::new(NotesStorage::resume_configured_rotation),
+            preserve_notes: Arc::new(|reset| NotesStorage::preserve_configured_for_reset(reset)),
         });
     });
 }

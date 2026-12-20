@@ -4,8 +4,7 @@ use crate::{DeleteSummary, DocumentFormat, FileNode, NodeKind};
 use anyhow::{Context, Result, bail};
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn scan_directory(root: &Path, directory: &Path) -> Result<Vec<FileNode>> {
@@ -152,17 +151,12 @@ pub(crate) fn count_nodes(path: &Path) -> Result<DeleteSummary> {
     Ok(summary)
 }
 
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    one_core::key_storage::atomic_write_file(path, bytes).map_err(Into::into)
+}
+
 pub(crate) fn write_text_atomic(path: &Path, text: &str) -> Result<()> {
-    let name = path
-        .file_name()
-        .context("file has no name")?
-        .to_string_lossy();
-    let temporary = path.with_file_name(format!(".{name}.tmp"));
-    let mut file = File::create(&temporary)?;
-    file.write_all(text.as_bytes())?;
-    file.flush()?;
-    fs::rename(temporary, path)?;
-    Ok(())
+    write_bytes_atomic(path, text.as_bytes())
 }
 
 pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<()> {

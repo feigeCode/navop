@@ -92,8 +92,24 @@ pub struct ResetOutcome {
     pub failed: Vec<String>,
 }
 
+pub type NotesReset<'a> = &'a mut dyn FnMut() -> Result<(), String>;
+
 /// 执行重置：清本地（按勾选）→ 清密钥文件 → 清笔记 / 云端。
 pub fn reset_master_key_data(scope: ResetScope, cx: &mut App) -> Result<ResetOutcome, String> {
+    let mut master_key_cleared = false;
+    if !scope.notes
+        && let Some(hooks) = host_hooks()
+    {
+        (hooks.preserve_notes)(&mut || {
+            if crypto::reset_repo_password() {
+                master_key_cleared = true;
+                Ok(())
+            } else {
+                Err("无法删除主密钥验证文件".to_owned())
+            }
+        })?;
+    }
+
     let storage = cx.global::<GlobalStorageState>().storage.clone();
     let connection = storage.connection();
     let mut deleted = Vec::new();
@@ -121,12 +137,15 @@ pub fn reset_master_key_data(scope: ResetScope, cx: &mut App) -> Result<ResetOut
     // 密钥相关文件：主密钥本体、验证数据与版本信息。
     // 顺序要紧：先清 pending 标记再删元信息文件，否则删完之后再写标记会凭空
     // 生成一个版本为 1 的元信息文件，重置就不算"等同全新安装"了。
-    let _ = crypto::reset_repo_password();
+    if !master_key_cleared {
+        let _ = crypto::reset_repo_password();
+    }
     master_key_meta::set_pending_cloud_reencrypt(false);
     master_key_meta::set_pending_cloud_wipe(false);
     master_key_meta::clear();
     AppSettings::update_and_save(cx, |settings| {
         settings.personal_sync.webdav.password = String::new();
+        settings.notes_local_encryption_enabled = false;
     });
 
     let mut outcome = ResetOutcome { deleted, failed };
@@ -169,6 +188,12 @@ mod tests {
     }
 
     #[test]
+    fn reset_restores_notes_encryption_opt_in_default() {
+        let source = include_str!("reset.rs");
+        assert!(source.contains("settings.notes_local_encryption_enabled = false"));
+    }
+
+    #[test]
     fn cloud_wipe_scope_follows_scope_fields() {
         let scope = ResetScope {
             team_data: false,
@@ -207,7 +232,7 @@ pub(super) const RESET_SCOPE_ROWS: &[(&str, &str, &str)] = &[
     (
         "reset-scope-notes",
         "笔记文件",
-        "笔记目录中的 Markdown 文件（从磁盘删除）",
+        "笔记目录中的 Markdown 文件；取消勾选会先解密并保留为明文",
     ),
     (
         "reset-scope-cloud-sync",

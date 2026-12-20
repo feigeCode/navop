@@ -558,6 +558,10 @@ ConnectionForm:
     en: Invalid SSH tunnel configuration
     zh-CN: SSH 隧道配置无效
     zh-HK: SSH 通道設定無效
+  http_tunnel_invalid:
+    en: Invalid SQLite HTTP tunnel settings
+    zh-CN: SQLite HTTP 隧道设置无效
+    zh-HK: SQLite HTTP 通道設定無效
   ssh_missing_required:
     en: "Missing required field: %{field}"
     zh-CN: "缺少必填字段：%{field}"

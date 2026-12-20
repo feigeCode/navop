@@ -19,6 +19,10 @@ use tracing::{error, info};
 /// 为 `true` 时禁止再写盘：坏文件已被隔离成 `.corrupt-*`，放任后续保存会用默认值
 /// 重写 `settings.json`，把「哪一份才是好配置」彻底搅乱（2026-11-01 事故的翻版）。
 static LOAD_DEGRADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// 0 = 尚未加载；1 = 关闭；2 = 开启。后台 Notes 保存没有 GPUI App 上下文，
+// 因此在设置加载/更新时同步这份轻量缓存，首次使用前再从磁盘补齐。
+static NOTES_LOCAL_ENCRYPTION_STATE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
 
 mod locale;
 mod remote_file_editor;
@@ -2071,6 +2075,9 @@ pub struct AppSettings {
     /// 笔记 Markdown 首次打开时的默认视图（#132）。
     #[serde(default)]
     pub notes_markdown_default_view_mode: MarkdownDefaultViewMode,
+    /// 是否加密 Notes 管理的本地 Markdown/Text 文件（#212）。默认关闭。
+    #[serde(default)]
+    pub notes_local_encryption_enabled: bool,
     #[serde(default = "default_monospace_font_family")]
     pub terminal_font_family: String,
     #[serde(
@@ -2727,6 +2734,7 @@ impl Default for AppSettings {
             table_preview_font_family: default_monospace_font_family(),
             markdown_code_font_family: default_monospace_font_family(),
             notes_markdown_default_view_mode: MarkdownDefaultViewMode::default(),
+            notes_local_encryption_enabled: false,
             terminal_font_family: default_monospace_font_family(),
             custom_fonts: Vec::new(),
             terminal_font_size: default_terminal_font_size(),
@@ -2868,6 +2876,25 @@ impl MainWindowState {
 }
 
 impl Global for AppSettings {}
+
+/// 后台 Notes 读写使用的主密钥加密开关。默认关闭，旧配置不受影响。
+pub fn notes_local_encryption_enabled() -> bool {
+    if NOTES_LOCAL_ENCRYPTION_STATE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        let _ = AppSettings::load();
+    }
+    NOTES_LOCAL_ENCRYPTION_STATE.load(std::sync::atomic::Ordering::Acquire) == 2
+}
+
+fn sync_notes_local_encryption_cache(settings: &AppSettings) {
+    NOTES_LOCAL_ENCRYPTION_STATE.store(
+        if settings.notes_local_encryption_enabled {
+            2
+        } else {
+            1
+        },
+        std::sync::atomic::Ordering::Release,
+    );
+}
 
 impl AppSettings {
     pub const MIN_WINDOW_OPACITY: f32 = 0.5;
@@ -3054,6 +3081,7 @@ impl AppSettings {
         settings.normalize_font_settings();
         settings.normalize_appearance_settings();
         settings.normalize_terminal_settings();
+        sync_notes_local_encryption_cache(&settings);
         cx.set_global(settings);
     }
 
@@ -3068,6 +3096,7 @@ impl AppSettings {
         settings.normalize_appearance_settings();
         settings.normalize_terminal_settings();
         settings.try_save()?;
+        sync_notes_local_encryption_cache(&settings);
         cx.set_global(settings);
         Ok(())
     }
@@ -3102,6 +3131,7 @@ impl AppSettings {
         settings.normalize_appearance_settings();
         settings.normalize_terminal_settings();
         settings.save();
+        sync_notes_local_encryption_cache(&settings);
         cx.set_global(settings);
     }
 
@@ -3140,6 +3170,7 @@ impl AppSettings {
         let settings = Self::config_path()
             .filter(|path| path.exists())
             .map_or_else(Self::default, |path| Self::load_from(&path));
+        sync_notes_local_encryption_cache(&settings);
         settings
     }
 
@@ -3147,7 +3178,9 @@ impl AppSettings {
     pub fn try_load() -> Result<Self, String> {
         let path = Self::config_path().ok_or_else(|| "无法确定设置路径".to_owned())?;
         if !path.exists() {
-            return Ok(Self::default());
+            let settings = Self::default();
+            sync_notes_local_encryption_cache(&settings);
+            return Ok(settings);
         }
         Self::try_load_from(&path)
     }
@@ -3163,6 +3196,7 @@ impl AppSettings {
         settings.normalize_font_settings();
         settings.normalize_appearance_settings();
         settings.normalize_terminal_settings();
+        sync_notes_local_encryption_cache(&settings);
         Ok(settings)
     }
 
@@ -4012,6 +4046,23 @@ mod tests {
             legacy.notes_markdown_default_view_mode,
             MarkdownDefaultViewMode::Wysiwyg
         );
+    }
+
+    #[test]
+    fn notes_local_encryption_defaults_off_and_round_trips() {
+        assert!(!AppSettings::default().notes_local_encryption_enabled);
+        let settings = AppSettings {
+            notes_local_encryption_enabled: true,
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string(&settings).expect("serialize app settings");
+        assert!(json.contains(r#""notes_local_encryption_enabled":true"#));
+        let restored: AppSettings = serde_json::from_str(&json).expect("roundtrip");
+        assert!(restored.notes_local_encryption_enabled);
+
+        let legacy: AppSettings =
+            serde_json::from_value(serde_json::json!({})).expect("empty deserialize");
+        assert!(!legacy.notes_local_encryption_enabled);
     }
 
     #[test]
