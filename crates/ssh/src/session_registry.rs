@@ -1736,7 +1736,7 @@ mod tests {
             host: host.to_owned(),
             port: 22,
             username: "tester".to_owned(),
-            auth: SshAuth::Agent,
+            auth: SshAuth::Agent { endpoint: None },
             timeout: None,
             keepalive_interval: None,
             keepalive_max: None,

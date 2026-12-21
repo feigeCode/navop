@@ -1,4 +1,5 @@
 use super::*;
+use crate::shell_command_hints::extend_with_shell_commands;
 
 impl TerminalView {
     fn sync_cd_completion_session(&mut self, session_manager: &Arc<SshSessionManager>) {
@@ -29,12 +30,13 @@ impl TerminalView {
         let Some(connection_kind) = terminal.live_connection_kind() else {
             return false;
         };
-        !self.sensitive_input() && history_prompt_available(
-            self.autocomplete_enabled,
-            connection_kind,
-            self.terminal_frame_snapshot.mode,
-            self.shell_prompt_input_active,
-        )
+        !self.sensitive_input()
+            && history_prompt_available(
+                self.autocomplete_enabled,
+                connection_kind,
+                self.terminal_frame_snapshot.mode,
+                self.shell_prompt_input_active,
+            )
     }
 
     pub(super) fn refresh_history_prompt_matches(&mut self, cx: &mut Context<Self>) {
@@ -55,8 +57,18 @@ impl TerminalView {
 
         let terminal = self.terminal.read(cx);
         let matches = match self.history_prompt.mode() {
-            HistoryPromptMode::InlineSuggest => terminal
-                .history_suggestions(self.history_prompt.query_input(), HISTORY_SUGGESTION_LIMIT),
+            HistoryPromptMode::InlineSuggest => {
+                let mut matches = terminal.history_suggestions(
+                    self.history_prompt.query_input(),
+                    HISTORY_SUGGESTION_LIMIT,
+                );
+                extend_with_shell_commands(
+                    &mut matches,
+                    self.history_prompt.query_input(),
+                    HISTORY_SUGGESTION_LIMIT,
+                );
+                matches
+            }
             HistoryPromptMode::Search => terminal.history_search_results(
                 self.history_prompt.query_input(),
                 HISTORY_SUGGESTION_LIMIT,

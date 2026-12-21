@@ -1874,6 +1874,10 @@ TerminalCommandBar:
     en: Command History
     zh-CN: 命令历史
     zh-HK: 命令歷史
+  shell_commands:
+    en: Shell Commands
+    zh-CN: Shell 命令
+    zh-HK: Shell 命令
   quick_source:
     en: Quick
     zh-CN: 快捷
@@ -1882,6 +1886,10 @@ TerminalCommandBar:
     en: History
     zh-CN: 历史
     zh-HK: 歷史
+  shell_source:
+    en: Built-in
+    zh-CN: 内置
+    zh-HK: 內置
   collapsed_hint:
     en: Click to expand · Command input runs multiple commands
     zh-CN: 点击展开 · 命令输入支持批量执行

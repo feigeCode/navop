@@ -30,6 +30,8 @@ mod workspace_context_menu;
 
 pub(crate) use connection_context_menu::build_connection_context_menu;
 pub(crate) use connection_share::connection_full_info_text;
+pub(crate) use drag::DragConnection;
+pub(crate) use workspace_context_menu::build_workspace_context_menu;
 
 #[derive(Clone, Copy)]
 pub(super) struct SidebarPalette {

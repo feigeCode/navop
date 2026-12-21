@@ -944,8 +944,107 @@ impl fmt::Debug for ProxyConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub enum SshAuthMethod {
+    Password {
+        password: String,
+    },
+    PrivateKey {
+        key_path: String,
+        passphrase: Option<String>,
+    },
+    PrivateKeyContent {
+        private_key: String,
+        passphrase: Option<String>,
+    },
+    Agent {
+        /// 本地 SSH agent 端点；`None` 沿用 `SSH_AUTH_SOCK` / 系统默认管道。
+        endpoint: Option<String>,
+    },
+    Pageant,
+    AutoPublicKey,
+    /// 服务端允许无认证登录（RFC 4252 `none`）。
+    None,
+    /// 多因素认证：服务器要求依次通过多个因素（例如 `AuthenticationMethods password,publickey`）。
+    ///
+    /// 列表只声明「客户端持有哪些因素」，实际提交顺序由服务器返回的
+    /// `remaining_methods` 决定。界面上的「密码 + 密钥」组合写入本变体。
+    Chain(Vec<SshAuthMethod>),
+}
+
+#[derive(Serialize)]
+enum SshAuthMethodOutputRef<'a> {
+    Password {
+        password: &'a str,
+    },
+    PrivateKey {
+        key_path: &'a str,
+        passphrase: &'a Option<String>,
+    },
+    PrivateKeyContent {
+        private_key: &'a str,
+        passphrase: &'a Option<String>,
+    },
+    Agent,
+    Pageant,
+    AutoPublicKey,
+    None,
+    Chain(&'a [SshAuthMethod]),
+    #[serde(rename = "Agent")]
+    ConfiguredAgent {
+        endpoint: &'a str,
+    },
+}
+
+impl<'a> From<&'a SshAuthMethod> for SshAuthMethodOutputRef<'a> {
+    fn from(auth: &'a SshAuthMethod) -> Self {
+        match auth {
+            SshAuthMethod::Password { password } => Self::Password { password },
+            SshAuthMethod::PrivateKey {
+                key_path,
+                passphrase,
+            } => Self::PrivateKey {
+                key_path,
+                passphrase,
+            },
+            SshAuthMethod::PrivateKeyContent {
+                private_key,
+                passphrase,
+            } => Self::PrivateKeyContent {
+                private_key,
+                passphrase,
+            },
+            SshAuthMethod::Agent { endpoint: None } => Self::Agent,
+            SshAuthMethod::Agent {
+                endpoint: Some(endpoint),
+            } => Self::ConfiguredAgent { endpoint },
+            SshAuthMethod::Pageant => Self::Pageant,
+            SshAuthMethod::AutoPublicKey => Self::AutoPublicKey,
+            SshAuthMethod::None => Self::None,
+            SshAuthMethod::Chain(steps) => Self::Chain(steps),
+        }
+    }
+}
+
+impl Serialize for SshAuthMethod {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        SshAuthMethodOutputRef::from(self).serialize(serializer)
+    }
+}
+
+#[derive(Deserialize)]
+enum ConfiguredSshAuthMethod {
+    Agent {
+        #[serde(default)]
+        endpoint: Option<String>,
+    },
+}
+
+#[derive(Deserialize)]
+enum LegacySshAuthMethod {
     Password {
         password: String,
     },
@@ -960,16 +1059,67 @@ pub enum SshAuthMethod {
     Agent,
     Pageant,
     AutoPublicKey,
-    /// 服务端允许无认证登录（RFC 4252 `none`）。
     None,
-    /// 多因素认证：服务器要求依次通过多个因素（例如 `AuthenticationMethods password,publickey`）。
-    ///
-    /// 列表只声明「客户端持有哪些因素」，实际提交顺序由服务器返回的
-    /// `remaining_methods` 决定。界面上的「密码 + 密钥」组合写入本变体。
     Chain(Vec<SshAuthMethod>),
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CompatibleSshAuthMethod {
+    Configured(ConfiguredSshAuthMethod),
+    Legacy(LegacySshAuthMethod),
+}
+
+impl From<LegacySshAuthMethod> for SshAuthMethod {
+    fn from(auth: LegacySshAuthMethod) -> Self {
+        match auth {
+            LegacySshAuthMethod::Password { password } => Self::Password { password },
+            LegacySshAuthMethod::PrivateKey {
+                key_path,
+                passphrase,
+            } => Self::PrivateKey {
+                key_path,
+                passphrase,
+            },
+            LegacySshAuthMethod::PrivateKeyContent {
+                private_key,
+                passphrase,
+            } => Self::PrivateKeyContent {
+                private_key,
+                passphrase,
+            },
+            LegacySshAuthMethod::Agent => Self::Agent { endpoint: None },
+            LegacySshAuthMethod::Pageant => Self::Pageant,
+            LegacySshAuthMethod::AutoPublicKey => Self::AutoPublicKey,
+            LegacySshAuthMethod::None => Self::None,
+            LegacySshAuthMethod::Chain(steps) => Self::Chain(steps),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SshAuthMethod {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match CompatibleSshAuthMethod::deserialize(deserializer)? {
+            CompatibleSshAuthMethod::Configured(ConfiguredSshAuthMethod::Agent { endpoint }) => {
+                Ok(Self::Agent { endpoint })
+            }
+            CompatibleSshAuthMethod::Legacy(auth) => Ok(auth.into()),
+        }
+    }
+}
+
 impl SshAuthMethod {
+    pub fn agent_endpoint(&self) -> Option<&str> {
+        match self {
+            SshAuthMethod::Agent { endpoint } => endpoint.as_deref(),
+            SshAuthMethod::Chain(steps) => steps.iter().find_map(SshAuthMethod::agent_endpoint),
+            _ => None,
+        }
+    }
+
     /// 该认证方式是否包含密码因素。
     pub fn contains_password(&self) -> bool {
         match self {
@@ -992,6 +1142,7 @@ impl SshAuthMethod {
 /// 认证方式在隧道配置里的扁平表示（`auth_type` + 各凭据字段）。
 struct TunnelAuthFields {
     auth_type: &'static str,
+    agent_endpoint: Option<String>,
     password: Option<String>,
     private_key_path: Option<String>,
     private_key_content: Option<String>,
@@ -1006,6 +1157,7 @@ fn tunnel_auth_fields(auth: &SshAuthMethod) -> TunnelAuthFields {
     fn empty(auth_type: &'static str) -> TunnelAuthFields {
         TunnelAuthFields {
             auth_type,
+            agent_endpoint: None,
             password: None,
             private_key_path: None,
             private_key_content: None,
@@ -1034,7 +1186,10 @@ fn tunnel_auth_fields(auth: &SshAuthMethod) -> TunnelAuthFields {
             passphrase: passphrase.clone(),
             ..empty("private_key_content")
         },
-        SshAuthMethod::Agent => empty("agent"),
+        SshAuthMethod::Agent { endpoint } => TunnelAuthFields {
+            agent_endpoint: endpoint.clone(),
+            ..empty("agent")
+        },
         SshAuthMethod::Pageant => empty("pageant"),
         SshAuthMethod::AutoPublicKey => empty("auto_publickey"),
         SshAuthMethod::None => empty("none"),
@@ -1042,6 +1197,7 @@ fn tunnel_auth_fields(auth: &SshAuthMethod) -> TunnelAuthFields {
             let mut fields = empty("password_and_private_key");
             for step in steps {
                 let step_fields = tunnel_auth_fields(step);
+                fields.agent_endpoint = fields.agent_endpoint.or(step_fields.agent_endpoint);
                 fields.password = fields.password.or(step_fields.password);
                 fields.private_key_path = fields.private_key_path.or(step_fields.private_key_path);
                 fields.private_key_content = fields
@@ -1069,12 +1225,12 @@ fn tunnel_auth_fields(auth: &SshAuthMethod) -> TunnelAuthFields {
 /// 历史 bug：`apply_referenced_ssh_tunnel` 只回填 host/port/username/auth/timeout，
 /// 引用带跳板机的 SSH 连接时跳板被静默丢弃，隧道直连内网地址导致连接失败。
 /// 统一在各 `apply_referenced_ssh_tunnel` 末尾调用本函数，隧道随引用连接走跳板。
-pub fn inherit_tunnel_jump_and_proxy(
-    tunnel: &mut SshTunnelConfig,
-    ssh_params: &SshParams,
-) {
+pub fn inherit_tunnel_jump_and_proxy(tunnel: &mut SshTunnelConfig, ssh_params: &SshParams) {
     if tunnel.jump.is_none() {
-        tunnel.jump = ssh_params.jump_server.as_ref().map(tunnel_jump_from_storage);
+        tunnel.jump = ssh_params
+            .jump_server
+            .as_ref()
+            .map(tunnel_jump_from_storage);
     }
     if tunnel.proxy.is_none() {
         tunnel.proxy = ssh_params.proxy.as_ref().map(tunnel_proxy_from_storage);
@@ -1089,6 +1245,7 @@ fn tunnel_jump_from_storage(jump: &JumpServerConfig) -> connection_tunnel::Tunne
         port: jump.port,
         username: jump.username.clone(),
         auth_type: fields.auth_type.to_string(),
+        agent_endpoint: fields.agent_endpoint,
         password: fields.password,
         private_key_path: fields.private_key_path,
         private_key_content: fields.private_key_content,
@@ -1236,11 +1393,11 @@ impl RedisParams {
 
         let auth_fields = tunnel_auth_fields(&ssh_params.auth_method);
         tunnel.auth_type = auth_fields.auth_type.to_string();
+        tunnel.agent_endpoint = auth_fields.agent_endpoint;
         tunnel.password = auth_fields.password;
         tunnel.private_key_path = auth_fields.private_key_path;
         tunnel.private_key_content = auth_fields.private_key_content;
         tunnel.private_key_passphrase = auth_fields.passphrase;
-
 
         Ok(())
     }
@@ -1337,11 +1494,11 @@ impl MongoDBParams {
 
         let auth_fields = tunnel_auth_fields(&ssh_params.auth_method);
         tunnel.auth_type = auth_fields.auth_type.to_string();
+        tunnel.agent_endpoint = auth_fields.agent_endpoint;
         tunnel.password = auth_fields.password;
         tunnel.private_key_path = auth_fields.private_key_path;
         tunnel.private_key_content = auth_fields.private_key_content;
         tunnel.private_key_passphrase = auth_fields.passphrase;
-
 
         Ok(())
     }
@@ -1464,11 +1621,11 @@ impl MqttParams {
 
         let auth_fields = tunnel_auth_fields(&ssh_params.auth_method);
         tunnel.auth_type = auth_fields.auth_type.to_string();
+        tunnel.agent_endpoint = auth_fields.agent_endpoint;
         tunnel.password = auth_fields.password;
         tunnel.private_key_path = auth_fields.private_key_path;
         tunnel.private_key_content = auth_fields.private_key_content;
         tunnel.private_key_passphrase = auth_fields.passphrase;
-
 
         Ok(())
     }
@@ -2256,6 +2413,12 @@ impl DbConnectionConfig {
             "ssh_auth_type".to_string(),
             auth_fields.auth_type.to_string(),
         );
+        if let Some(endpoint) = auth_fields.agent_endpoint {
+            self.extra_params
+                .insert("ssh_agent_endpoint".to_string(), endpoint);
+        } else {
+            self.extra_params.remove("ssh_agent_endpoint");
+        }
         if let Some(password) = auth_fields.password {
             self.extra_params
                 .insert("ssh_password".to_string(), password);
@@ -2278,7 +2441,8 @@ impl DbConnectionConfig {
         if self.extra_params.get("ssh_jump_config").is_none() {
             if let Some(jump) = &ssh_params.jump_server {
                 if let Ok(encoded) = serde_json::to_string(&tunnel_jump_from_storage(jump)) {
-                    self.extra_params.insert("ssh_jump_config".to_string(), encoded);
+                    self.extra_params
+                        .insert("ssh_jump_config".to_string(), encoded);
                 }
             }
         }
@@ -3332,7 +3496,7 @@ mod tests {
 
     #[test]
     fn stored_connection_credential_revision_is_local_only() {
-        let mut connection = ssh_connection_with_id(42, SshAuthMethod::Agent);
+        let mut connection = ssh_connection_with_id(42, SshAuthMethod::Agent { endpoint: None });
         connection.credential_revision = Some(7);
 
         let serialized = serde_json::to_string(&connection).expect("serialize connection");
@@ -3463,7 +3627,7 @@ mod tests {
 
     #[test]
     fn referenced_ssh_tunnel_inherits_proxy_when_database_has_none() {
-        let mut ssh = ssh_connection_with_id(42, SshAuthMethod::Agent);
+        let mut ssh = ssh_connection_with_id(42, SshAuthMethod::Agent { endpoint: None });
         let mut ssh_params = ssh.to_ssh_params().unwrap();
         ssh_params.proxy = Some(ProxyConfig {
             proxy_type: ProxyType::Socks5,
@@ -3535,7 +3699,7 @@ mod tests {
             host: "localhost".to_string(),
             port: 22,
             username: "root".to_string(),
-            auth_method: SshAuthMethod::Agent,
+            auth_method: SshAuthMethod::Agent { endpoint: None },
             credential_reference: None,
             prompt_username: None,
             prompt_password: None,
@@ -3866,6 +4030,69 @@ mod tests {
         assert_eq!(Some(15), tunnel.timeout);
         assert_eq!(Some("redis.internal".to_string()), tunnel.target_host);
         assert_eq!(Some(6379), tunnel.target_port);
+    }
+
+    #[test]
+    fn referenced_agent_endpoint_is_preserved_by_tunnels() {
+        let endpoint = "~/.1password/agent.sock".to_string();
+        let ssh = ssh_connection_with_id(
+            42,
+            SshAuthMethod::Agent {
+                endpoint: Some(endpoint.clone()),
+            },
+        );
+        let mut redis = RedisParams {
+            host: "redis.internal".to_string(),
+            port: 6379,
+            password: None,
+            username: None,
+            db_index: 0,
+            mode: RedisMode::Standalone,
+            use_tls: false,
+            connect_timeout: None,
+            sentinel: None,
+            cluster: None,
+            ssh_tunnel: Some(RedisSshTunnelConfig {
+                enabled: true,
+                connection_id: Some(42),
+                ..Default::default()
+            }),
+            credential_reference: None,
+        };
+        redis
+            .apply_referenced_ssh_tunnel(&ssh)
+            .expect("Agent 端点应回填到 Redis 隧道");
+        assert_eq!(
+            redis
+                .ssh_tunnel
+                .as_ref()
+                .and_then(|tunnel| tunnel.agent_endpoint.as_deref()),
+            Some(endpoint.as_str())
+        );
+
+        let mut db = database_config_with_ssh_ref(42);
+        db.apply_referenced_ssh_tunnel(&ssh)
+            .expect("Agent 端点应回填到数据库隧道");
+        assert_eq!(
+            db.extra_params.get("ssh_agent_endpoint").map(String::as_str),
+            Some(endpoint.as_str())
+        );
+
+        let jump = JumpServerConfig {
+            host: "jump.example.com".to_string(),
+            port: 22,
+            username: "jump".to_string(),
+            auth_method: SshAuthMethod::Agent {
+                endpoint: Some(endpoint.clone()),
+            },
+            credential_reference: None,
+            mode: JumpMode::ProxyJump,
+            bastion: None,
+        };
+        assert_eq!(
+            tunnel_jump_from_storage(&jump).agent_endpoint.as_deref(),
+            Some(endpoint.as_str())
+        );
     }
 
     #[test]
@@ -4628,11 +4855,42 @@ mod serial_tests {
 
     #[test]
     fn ssh_auth_method_agent_serialize_deserialize() {
-        let auth = SshAuthMethod::Agent;
+        let auth = SshAuthMethod::Agent { endpoint: None };
         let json = serde_json::to_string(&auth).expect("Agent 认证方式应可序列化");
+        assert_eq!(json, "\"Agent\"", "默认配置应保持旧序列化格式");
+
         let parsed: SshAuthMethod =
-            serde_json::from_str(&json).expect("Agent 认证方式应可反序列化");
-        assert!(matches!(parsed, SshAuthMethod::Agent));
+            serde_json::from_str(&json).expect("旧版 Agent 认证方式应可反序列化");
+        assert!(matches!(parsed, SshAuthMethod::Agent { endpoint: None }));
+    }
+
+    #[test]
+    fn ssh_auth_method_agent_endpoint_round_trips() {
+        let endpoint = "~/.1password/agent.sock".to_string();
+        let auth = SshAuthMethod::Agent {
+            endpoint: Some(endpoint.clone()),
+        };
+
+        let json = serde_json::to_string(&auth).expect("自定义 Agent 端点应可序列化");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!({ "Agent": { "endpoint": endpoint.clone() } })
+        );
+        let parsed: SshAuthMethod =
+            serde_json::from_str(&json).expect("自定义 Agent 端点应可反序列化");
+
+        assert!(matches!(
+            parsed,
+            SshAuthMethod::Agent {
+                endpoint: Some(ref saved)
+            } if saved == &endpoint
+        ));
+
+        let chain = SshAuthMethod::Chain(vec![auth]);
+        let chain_json = serde_json::to_string(&chain).expect("认证链应可序列化");
+        let parsed_chain: SshAuthMethod =
+            serde_json::from_str(&chain_json).expect("含自定义 Agent 的认证链应可反序列化");
+        assert_eq!(parsed_chain.agent_endpoint(), Some(endpoint.as_str()));
     }
 
     #[test]
@@ -4732,7 +4990,7 @@ mod serial_tests {
             host: "example.com".to_string(),
             port: 22,
             username: "root".to_string(),
-            auth_method: SshAuthMethod::Agent,
+            auth_method: SshAuthMethod::Agent { endpoint: None },
             credential_reference: None,
             prompt_username: None,
             prompt_password: None,
@@ -5065,7 +5323,7 @@ mod serial_tests {
                 host: "example.com".to_string(),
                 port: 22,
                 username: "stored-user".to_string(),
-                auth_method: SshAuthMethod::Agent,
+                auth_method: SshAuthMethod::Agent { endpoint: None },
                 credential_reference: None,
                 prompt_username: None,
                 prompt_password: None,
@@ -5924,7 +6182,10 @@ mod environment_tests {
             DbEnvironment::Production,
             DbEnvironment::from_param("production")
         );
-        assert_eq!(DbEnvironment::Production, DbEnvironment::from_param(" PROD "));
+        assert_eq!(
+            DbEnvironment::Production,
+            DbEnvironment::from_param(" PROD ")
+        );
         assert_eq!(DbEnvironment::Staging, DbEnvironment::from_param("test"));
         assert_eq!(DbEnvironment::Development, DbEnvironment::from_param("dev"));
         assert_eq!(DbEnvironment::Unspecified, DbEnvironment::from_param(""));

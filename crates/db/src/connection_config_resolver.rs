@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn resolve_with_loader_rejects_non_ssh_referenced_connection() {
         let config = database_config_with_ssh_ref("42");
-        let mut referenced = ssh_connection(42, SshAuthMethod::Agent);
+        let mut referenced = ssh_connection(42, SshAuthMethod::Agent { endpoint: None });
         referenced.connection_type = ConnectionType::Database;
 
         let error =

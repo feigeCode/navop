@@ -372,7 +372,7 @@ fn ssh_auth_key(auth: &SshAuthMethod) -> &'static str {
         SshAuthMethod::PrivateKey { .. } | SshAuthMethod::PrivateKeyContent { .. } => {
             "Connection.Share.auth_private_key"
         }
-        SshAuthMethod::Agent => "Connection.Share.auth_agent",
+        SshAuthMethod::Agent { .. } => "Connection.Share.auth_agent",
         SshAuthMethod::Pageant => "Connection.Share.auth_pageant",
         SshAuthMethod::AutoPublicKey => "Connection.Share.auth_auto_public_key",
         SshAuthMethod::None => "Connection.Share.auth_none",

@@ -24,6 +24,7 @@ pub struct SshTunnelFormValue {
     pub port: u16,
     pub username: String,
     pub auth_type: String,
+    pub agent_endpoint: Option<String>,
     pub password: Option<String>,
     pub private_key_path: Option<String>,
     pub private_key_content: Option<String>,
@@ -109,6 +110,7 @@ pub struct SshTunnelForm {
     port_input: Entity<InputState>,
     username_input: Entity<InputState>,
     auth_type: String,
+    agent_endpoint_input: Entity<InputState>,
     password_input: Entity<InputState>,
     private_key_path_input: Entity<InputState>,
     private_key_content_input: Entity<TextareaState>,
@@ -165,6 +167,12 @@ impl SshTunnelForm {
             "~/.ssh/id_rsa",
             initial.private_key_path.unwrap_or_default(),
         );
+        let agent_endpoint_input = input(
+            window,
+            cx,
+            t!("ConnectionForm.ssh_agent_endpoint_placeholder"),
+            initial.agent_endpoint.unwrap_or_default(),
+        );
         let private_key_content_input = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx)
                 .placeholder(t!("ConnectionForm.ssh_private_key_content_placeholder"))
@@ -214,6 +222,7 @@ impl SshTunnelForm {
             port_input,
             username_input,
             auth_type: normalize_ssh_auth_type(&initial.auth_type).to_string(),
+            agent_endpoint_input,
             password_input,
             private_key_path_input,
             private_key_content_input,
@@ -232,6 +241,7 @@ impl SshTunnelForm {
             port: optional_u16(&self.port_input, cx).unwrap_or(22),
             username: text(&self.username_input, cx),
             auth_type: self.auth_type.clone(),
+            agent_endpoint: optional_text(&self.agent_endpoint_input, cx),
             password: optional_text(&self.password_input, cx),
             private_key_path: optional_text(&self.private_key_path_input, cx),
             private_key_content: optional_textarea_text(&self.private_key_content_input, cx),
@@ -355,6 +365,12 @@ impl Render for SshTunnelForm {
                             }),
                         ),
                     ))
+                    .when(SshAuthOption::Agent.value() == auth_type, |form| {
+                        form.child(self.render_row(
+                            t!("ConnectionForm.ssh_agent_endpoint"),
+                            Input::new(&self.agent_endpoint_input),
+                        ))
+                    })
                     .when(SshAuthOption::Password.value() == auth_type, |form| {
                         form.child(self.render_row(
                             t!("ConnectionForm.ssh_password"),
@@ -453,4 +469,35 @@ fn optional_u16(input: &Entity<InputState>, cx: &App) -> Option<u16> {
 
 fn optional_u64(input: &Entity<InputState>, cx: &App) -> Option<u64> {
     text(input, cx).parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn agent_endpoint_round_trips_through_tunnel_form(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            SshTunnelForm::new(
+                SshTunnelFormConfig::new("test-ssh", "127.0.0.1", "22", "Timeout", "30"),
+                Vec::new(),
+                Some(SshTunnelFormValue {
+                    enabled: true,
+                    auth_type: "agent".to_string(),
+                    agent_endpoint: Some("~/.1password/agent.sock".to_string()),
+                    port: 22,
+                    ..Default::default()
+                }),
+                window,
+                cx,
+            )
+        });
+
+        let value = form.read_with(cx, |form, cx| form.value(cx));
+        assert_eq!(
+            value.agent_endpoint.as_deref(),
+            Some("~/.1password/agent.sock")
+        );
+    }
 }

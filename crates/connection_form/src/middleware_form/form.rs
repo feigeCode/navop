@@ -986,6 +986,9 @@ impl MiddlewareConnectionForm {
                                     }),
                                 )),
                         )
+                        .when(ssh_auth_type == SshAuthOption::Agent.value(), |form| {
+                            form.child(self.render_field_by_name("ssh_agent_endpoint", cx))
+                        })
                         .when(ssh_auth_type == SshAuthOption::Password.value(), |form| {
                             form.child(self.render_field_by_name("ssh_password", cx))
                         })
@@ -1302,7 +1305,7 @@ mod tests {
                 host: host.to_string(),
                 port: 22,
                 username: "root".to_string(),
-                auth_method: SshAuthMethod::Agent,
+                auth_method: SshAuthMethod::Agent { endpoint: None },
                 credential_reference: None,
                 prompt_username: None,
                 prompt_password: None,

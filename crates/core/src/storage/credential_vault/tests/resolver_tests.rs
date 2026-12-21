@@ -519,7 +519,7 @@ fn resolver_ignores_saved_username_auth_method_and_flags_for_ssh_keychain() {
             private_key: false,
             passphrase: false,
         }));
-        stored.auth_method = SshAuthMethod::Agent;
+        stored.auth_method = SshAuthMethod::Agent { endpoint: None };
         stored.prompt_username = Some(true);
         stored.prompt_password = Some(true);
         let before = serde_json::to_string(&stored).expect("serialize stored params");
@@ -656,7 +656,7 @@ fn resolver_applies_the_same_rules_to_the_jump_server() {
             host: "jump.example.com".to_string(),
             port: 22,
             username: "stale-user".to_string(),
-            auth_method: SshAuthMethod::Agent,
+            auth_method: SshAuthMethod::Agent { endpoint: None },
             credential_reference: Some(CredentialReference {
                 credential_id: key_id,
                 credential_cloud_id: None,
@@ -779,7 +779,7 @@ fn resolve_connection_returns_a_temporary_clone_and_supports_password_with_priva
             private_key: true,
             passphrase: false,
         }));
-        combined.auth_method = SshAuthMethod::Agent;
+        combined.auth_method = SshAuthMethod::Agent { endpoint: None };
         let resolved = repository
             .resolve_ssh(combined)
             .expect("password and private key references should resolve together");

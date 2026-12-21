@@ -364,7 +364,10 @@ enum AuthenticationKey {
         certificate_path: Option<String>,
         credential: CredentialRevision,
     },
-    Agent(CredentialRevision),
+    Agent {
+        credential: CredentialRevision,
+        endpoint: Option<String>,
+    },
     Pageant(CredentialRevision),
     AutoPublicKey(CredentialRevision),
     None(CredentialRevision),
@@ -391,7 +394,10 @@ impl AuthenticationKey {
                 certificate_path: certificate_path.clone(),
                 credential,
             },
-            SshAuth::Agent => Self::Agent(credential),
+            SshAuth::Agent { endpoint } => Self::Agent {
+                credential,
+                endpoint: endpoint.clone(),
+            },
             SshAuth::Pageant => Self::Pageant(credential),
             SshAuth::AutoPublicKey => Self::AutoPublicKey(credential),
             SshAuth::None => Self::None(credential),
@@ -409,7 +415,7 @@ impl AuthenticationKey {
             Self::Password(_) => "password",
             Self::PrivateKey { .. } => "private-key",
             Self::PrivateKeyContent { .. } => "private-key-content",
-            Self::Agent(_) => "agent",
+            Self::Agent { .. } => "agent",
             Self::Pageant(_) => "pageant",
             Self::AutoPublicKey(_) => "auto-public-key",
             Self::None(_) => "none",
@@ -558,7 +564,7 @@ mod tests {
         );
 
         let mut changed_auth_kind = base_config();
-        changed_auth_kind.auth = SshAuth::Agent;
+        changed_auth_kind.auth = SshAuth::Agent { endpoint: None };
         assert_ne!(baseline_key, key(&changed_auth_kind, target_credentials()));
 
         let changed_revision = ConnectionCredentialRevisions::new(CredentialRevision::new(10, 2));
@@ -586,6 +592,23 @@ mod tests {
         assert_ne!(
             baseline_key,
             key(&changed_forward_agent, target_credentials())
+        );
+    }
+
+    #[test]
+    fn agent_endpoint_changes_connection_identity() {
+        let mut one_password = base_config();
+        one_password.auth = SshAuth::Agent {
+            endpoint: Some("~/.1password/agent.sock".to_owned()),
+        };
+        let mut bitwarden = base_config();
+        bitwarden.auth = SshAuth::Agent {
+            endpoint: Some("~/.bitwarden-ssh-agent.sock".to_owned()),
+        };
+
+        assert_ne!(
+            key(&one_password, target_credentials()),
+            key(&bitwarden, target_credentials())
         );
     }
 
@@ -739,7 +762,7 @@ mod tests {
             host: "jump.example.com".to_owned(),
             port: 22,
             username: "jumper".to_owned(),
-            auth: SshAuth::Agent,
+            auth: SshAuth::Agent { endpoint: None },
             mode: JumpMode::default(),
             bastion_asset: String::new(),
             bastion_account: String::new(),

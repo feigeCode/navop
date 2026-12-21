@@ -454,6 +454,13 @@ impl DbFormConfig {
                     .collect(),
             ),
             FormField::new(
+                "ssh_agent_endpoint",
+                t!("ConnectionForm.ssh_agent_endpoint"),
+                FormFieldType::Text,
+            )
+            .optional()
+            .placeholder(t!("ConnectionForm.ssh_agent_endpoint_placeholder")),
+            FormField::new(
                 "ssh_password",
                 t!("ConnectionForm.ssh_password"),
                 FormFieldType::Password,
@@ -1960,6 +1967,7 @@ impl DbConnectionForm {
                     select.set_selected_value(&value.to_string(), window, cx);
                 });
             }
+            cx.notify();
         }
     }
 
@@ -2623,6 +2631,9 @@ impl DbConnectionForm {
                 h_flex()
                     .w_full()
                     .gap_2()
+                    .when(field_name == "ssh_agent_endpoint", |el| {
+                        el.debug_selector(|| "db-ssh-agent-endpoint".to_string())
+                    })
                     .when(is_textarea, |el| el.items_start())
                     .when(is_select, |el| {
                         if let Some(select_state) = self.field_selects.get(&field_name) {
@@ -3272,6 +3283,9 @@ impl DbConnectionForm {
                                 }),
                             )),
                     )
+                    .when(ssh_auth_type == SshAuthOption::Agent.value(), |form| {
+                        form.child(self.render_field_by_name("ssh_agent_endpoint", cx))
+                    })
                     .when(ssh_auth_type == SshAuthOption::Password.value(), |form| {
                         form.child(self.render_field_by_name("ssh_password", cx))
                     })
@@ -3474,7 +3488,7 @@ mod tests {
                 host: host.to_string(),
                 port: 22,
                 username: "root".to_string(),
-                auth_method: SshAuthMethod::Agent,
+                auth_method: SshAuthMethod::Agent { endpoint: None },
                 credential_reference: None,
                 prompt_username: None,
                 prompt_password: None,
@@ -3616,6 +3630,41 @@ mod tests {
         });
 
         assert_eq!(Some(42), selected);
+    }
+
+    #[gpui::test]
+    fn postgres_manual_agent_auth_renders_endpoint_input(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                cx.new(|cx| DbConnectionForm::new(DbFormConfig::postgres(), window, cx))
+            })
+            .expect("PostgreSQL form window should open")
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let form = window.root(&mut visual).expect("form should be mounted");
+        let ssh_tab = form.read_with(&visual, |form, _| {
+            form.config
+                .tab_groups
+                .iter()
+                .position(|tab| tab.name == "ssh")
+                .expect("PostgreSQL should have an SSH tab")
+        });
+
+        form.update_in(&mut visual, |form, window, cx| {
+            form.active_tab = ssh_tab;
+            form.set_field_value("ssh_tunnel_enabled", "true", window, cx);
+            form.set_field_value("ssh_auth_type", "agent", window, cx);
+        });
+        visual.run_until_parked();
+
+        assert!(
+            visual.debug_bounds("db-ssh-agent-endpoint").is_some(),
+            "PostgreSQL 手动 SSH Agent 认证应显示端点输入框"
+        );
     }
 
     #[gpui::test]
@@ -3828,6 +3877,7 @@ mod tests {
                 "ssh_port",
                 "ssh_username",
                 "ssh_auth_type",
+                "ssh_agent_endpoint",
                 "ssh_password",
                 "ssh_private_key_path",
                 "ssh_private_key_content",

@@ -156,7 +156,7 @@ impl HomePage {
             ConnectionLayout::Card => IconName::LayoutDashboard,
             ConnectionLayout::List => IconName::Menu,
             ConnectionLayout::Tree => IconName::Network,
-            ConnectionLayout::Column => IconName::Column,
+            ConnectionLayout::Column => IconName::MillerColumns,
             ConnectionLayout::Navigation => IconName::PanelLeft,
         };
         IconButton::new(

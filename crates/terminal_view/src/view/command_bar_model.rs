@@ -1,6 +1,5 @@
 use gpui::Keystroke;
 use one_core::{keybindings::keystroke_matches_shortcuts, storage::QuickCommand};
-use std::collections::HashSet;
 
 pub(super) const COMMAND_SUGGESTION_LIMIT: usize = 8;
 
@@ -8,6 +7,7 @@ pub(super) const COMMAND_SUGGESTION_LIMIT: usize = 8;
 pub(super) enum CommandSuggestionKind {
     QuickCommand,
     History,
+    ShellCommand,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +17,10 @@ pub(super) struct CommandSuggestion {
     pub detail: Option<String>,
     pub kind: CommandSuggestionKind,
 }
+
+#[path = "command_bar_completion.rs"]
+mod completion;
+pub(super) use completion::{build_command_suggestions, command_inline_suffix};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SelectionDirection {
@@ -65,69 +69,6 @@ pub(super) struct QuickCommandGroup {
     pub name: Option<String>,
     pub color: Option<String>,
     pub commands: Vec<QuickCommand>,
-}
-
-pub(super) fn build_command_suggestions(
-    query: &str,
-    quick_commands: &[QuickCommand],
-    history: &[String],
-) -> Vec<CommandSuggestion> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return Vec::new();
-    }
-
-    let mut seen = HashSet::new();
-    let mut suggestions = Vec::new();
-    for item in quick_commands {
-        if !quick_command_matches(item, &query) || !seen.insert(item.command.to_lowercase()) {
-            continue;
-        }
-        suggestions.push(CommandSuggestion {
-            command: item.command.clone(),
-            label: quick_command_display_name(item),
-            detail: item.description.clone().or_else(|| item.group_name.clone()),
-            kind: CommandSuggestionKind::QuickCommand,
-        });
-        if suggestions.len() == COMMAND_SUGGESTION_LIMIT {
-            return suggestions;
-        }
-    }
-
-    for command in history {
-        let Some(command) = normalize_history_suggestion(command) else {
-            continue;
-        };
-        if !command.to_lowercase().contains(&query) || !seen.insert(command.to_lowercase()) {
-            continue;
-        }
-        suggestions.push(CommandSuggestion {
-            command: command.clone(),
-            label: command,
-            detail: None,
-            kind: CommandSuggestionKind::History,
-        });
-        if suggestions.len() == COMMAND_SUGGESTION_LIMIT {
-            break;
-        }
-    }
-    suggestions
-}
-
-pub(super) fn command_inline_suffix(
-    query: &str,
-    suggestions: &[CommandSuggestion],
-) -> Option<String> {
-    if query.is_empty() || query.contains(['\r', '\n']) {
-        return None;
-    }
-    suggestions.iter().find_map(|suggestion| {
-        suggestion
-            .command
-            .strip_prefix(query)
-            .filter(|suffix| !suffix.is_empty() && !suffix.contains(['\r', '\n']))
-            .map(str::to_string)
-    })
 }
 
 pub(super) fn group_quick_commands(
@@ -283,17 +224,6 @@ pub(super) fn quick_command_row_tooltip(command: &QuickCommand) -> String {
 /// 把 `\r\n` 和孤立的 `\r` 统一成 `\n`，避免行尾残留回车。
 fn normalize_line_breaks(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
-}
-
-fn normalize_history_suggestion(command: &str) -> Option<String> {
-    let mut command = command.trim();
-    while let Some(stripped) = command
-        .strip_suffix("\\n")
-        .or_else(|| command.strip_suffix("\\r"))
-    {
-        command = stripped.trim_end();
-    }
-    (!command.is_empty() && !command.contains(['\r', '\n'])).then(|| command.to_string())
 }
 
 #[cfg(test)]

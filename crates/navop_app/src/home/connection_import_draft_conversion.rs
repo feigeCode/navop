@@ -354,7 +354,7 @@ fn edited_ssh_auth_method(
                 passphrase: passphrase.clone(),
             })
         }
-        SshImportAuthMethod::Agent => Ok(SshAuthMethod::Agent),
+        SshImportAuthMethod::Agent => Ok(SshAuthMethod::Agent { endpoint: None }),
         SshImportAuthMethod::AutoPublicKey => Ok(SshAuthMethod::AutoPublicKey),
     }
 }
@@ -386,7 +386,7 @@ fn imported_ssh_auth_method(auth_method: &SshImportAuthMethod) -> Result<SshAuth
                 passphrase: passphrase.clone(),
             })
         }
-        SshImportAuthMethod::Agent => Ok(SshAuthMethod::Agent),
+        SshImportAuthMethod::Agent => Ok(SshAuthMethod::Agent { endpoint: None }),
         SshImportAuthMethod::AutoPublicKey => Ok(SshAuthMethod::AutoPublicKey),
     }
 }

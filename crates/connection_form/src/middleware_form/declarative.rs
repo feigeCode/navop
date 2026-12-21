@@ -62,6 +62,13 @@ pub fn ssh_tab_group() -> DeclarativeFormTab {
                 .map(|option| (option.value().to_string(), option.label())),
         ),
         DeclarativeFormField::new(
+            "ssh_agent_endpoint",
+            t!("ConnectionForm.ssh_agent_endpoint"),
+            DeclarativeFieldType::Text,
+        )
+        .optional()
+        .placeholder(t!("ConnectionForm.ssh_agent_endpoint_placeholder")),
+        DeclarativeFormField::new(
             "ssh_password",
             t!("ConnectionForm.ssh_password"),
             DeclarativeFieldType::Password,
@@ -139,6 +146,7 @@ mod tests {
         assert_eq!(group.id, "ssh");
         assert!(names.contains(&"ssh_tunnel_enabled"));
         assert!(names.contains(&"ssh_connection_id"));
+        assert!(names.contains(&"ssh_agent_endpoint"));
         assert!(names.contains(&"ssh_target_port"));
         // 全部字段均为可选,由引擎按启用状态校验必填
         assert!(group.fields.iter().all(|field| !field.required));

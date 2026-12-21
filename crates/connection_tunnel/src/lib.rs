@@ -158,6 +158,9 @@ pub struct SshTunnelConfig {
     pub username: String,
     #[serde(default = "default_ssh_auth_type")]
     pub auth_type: String,
+    /// Agent 认证使用的 Unix socket / Windows 命名管道；缺省沿用系统默认。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_endpoint: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
     #[serde(default)]
@@ -193,6 +196,8 @@ pub struct TunnelJumpConfig {
     pub port: u16,
     pub username: String,
     pub auth_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,6 +261,7 @@ impl Default for SshTunnelConfig {
             port: DEFAULT_SSH_PORT,
             username: String::new(),
             auth_type: DEFAULT_SSH_AUTH_TYPE.to_string(),
+            agent_endpoint: None,
             password: None,
             private_key_path: None,
             private_key_content: None,
@@ -393,7 +399,9 @@ async fn resolve_ssh_target(
 fn tunnel_jump_connect_config(tunnel: &SshTunnelConfig) -> Option<JumpServerConnectConfig> {
     let jump = tunnel.jump.as_ref()?;
     let auth = match jump.auth_type.trim().to_ascii_lowercase().as_str() {
-        "agent" => SshAuth::Agent,
+        "agent" => SshAuth::Agent {
+            endpoint: optional_value(&jump.agent_endpoint),
+        },
         "private_key" => SshAuth::PrivateKey {
             key_path: jump.private_key_path.clone().unwrap_or_default(),
             passphrase: jump.private_key_passphrase.clone(),
@@ -442,7 +450,9 @@ fn optional_value(value: &Option<String>) -> Option<String> {
 
 fn build_auth(config: &SshTunnelConfig) -> Result<SshAuth, TunnelError> {
     match config.auth_type.trim().to_ascii_lowercase().as_str() {
-        "agent" => Ok(SshAuth::Agent),
+        "agent" => Ok(SshAuth::Agent {
+            endpoint: optional_value(&config.agent_endpoint),
+        }),
         "pageant" => Ok(SshAuth::Pageant),
         "auto_publickey" | "auto_public_key" => Ok(SshAuth::AutoPublicKey),
         "none" => Ok(SshAuth::None),

@@ -505,7 +505,7 @@ mod tests {
             host: "example.com".to_string(),
             port: 22,
             username: "tester".to_string(),
-            auth: ssh::SshAuth::Agent,
+            auth: ssh::SshAuth::Agent { endpoint: None },
             timeout: None,
             keepalive_interval: None,
             keepalive_max: None,

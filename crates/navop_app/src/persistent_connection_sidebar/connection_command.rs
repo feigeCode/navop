@@ -771,7 +771,7 @@ mod tests {
 
     #[test]
     fn forwarding_commands_cover_local_remote_and_dynamic_modes() {
-        let mut ssh = ssh_params(SshAuthMethod::Agent);
+        let mut ssh = ssh_params(SshAuthMethod::Agent { endpoint: None });
         ssh.host = "bastion".to_string();
         ssh.port = 22;
         ssh.username = "alice".to_string();
@@ -808,7 +808,7 @@ mod tests {
 
     #[test]
     fn forwarding_commands_reject_incomplete_hosts() {
-        let mut ssh = ssh_params(SshAuthMethod::Agent);
+        let mut ssh = ssh_params(SshAuthMethod::Agent { endpoint: None });
         ssh.host = "bastion".to_string();
         ssh.jump_server = None;
         let mut forwarding = PortForwardingParams {

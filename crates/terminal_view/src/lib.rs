@@ -18,6 +18,7 @@ pub mod selection_highlight_addon;
 pub mod serial_form_window;
 pub mod session_settings;
 pub mod settings;
+pub(crate) mod shell_command_hints;
 pub mod sidebar;
 
 pub mod telnet_form_window;

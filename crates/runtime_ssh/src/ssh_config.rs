@@ -131,7 +131,7 @@ pub fn ssh_auth(method: SshAuthMethod) -> SshAuth {
             passphrase,
             certificate_path: None,
         },
-        SshAuthMethod::Agent => SshAuth::Agent,
+        SshAuthMethod::Agent { endpoint } => SshAuth::Agent { endpoint },
         SshAuthMethod::Pageant => SshAuth::Pageant,
         SshAuthMethod::AutoPublicKey => SshAuth::AutoPublicKey,
         SshAuthMethod::None => SshAuth::None,
@@ -210,9 +210,34 @@ fn agent_identities_from_auth(auth: &SshAuthMethod) -> Vec<AgentIdentity> {
         }],
         SshAuthMethod::Chain(steps) => steps.iter().flat_map(agent_identities_from_auth).collect(),
         SshAuthMethod::Password { .. }
-        | SshAuthMethod::Agent
+        | SshAuthMethod::Agent { .. }
         | SshAuthMethod::Pageant
         | SshAuthMethod::AutoPublicKey
         | SshAuthMethod::None => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_endpoint_survives_storage_to_runtime_mapping_in_chain() {
+        let endpoint = "~/.1password/agent.sock".to_string();
+        let auth = ssh_auth(SshAuthMethod::Chain(vec![
+            SshAuthMethod::Password {
+                password: "secret".to_string(),
+            },
+            SshAuthMethod::Agent {
+                endpoint: Some(endpoint.clone()),
+            },
+        ]));
+
+        assert_eq!(auth.agent_endpoint(), Some(endpoint.as_str()));
+        assert!(matches!(
+            auth,
+            SshAuth::Chain(ref steps)
+                if matches!(steps.get(1), Some(SshAuth::Agent { endpoint: Some(saved) }) if saved == &endpoint)
+        ));
     }
 }

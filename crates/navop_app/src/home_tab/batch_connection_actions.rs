@@ -532,7 +532,7 @@ mod tests {
         };
         let connections = vec![
             ssh_connection(1, password_auth()),
-            ssh_connection(2, SshAuthMethod::Agent),
+            ssh_connection(2, SshAuthMethod::Agent { endpoint: None }),
             ssh_connection(3, password_auth()),
         ];
 
@@ -581,7 +581,7 @@ mod tests {
                 if steps.iter().any(|step| matches!(step, SshAuthMethod::Password { password } if password == "new"))
         ));
 
-        let mut agent = SshAuthMethod::Agent;
+        let mut agent = SshAuthMethod::Agent { endpoint: None };
         assert!(!set_ssh_password(&mut agent, "new"));
     }
 
@@ -605,7 +605,7 @@ mod tests {
             "host": "example.com",
             "port": 22,
             "username": "root",
-            "auth_method": SshAuthMethod::Agent,
+            "auth_method": SshAuthMethod::Agent { endpoint: None },
             "icon": "debian",
             "icon_file_path": "/tmp/icon.png",
         }))
