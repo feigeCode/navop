@@ -322,7 +322,7 @@ fn stored_connection() -> StoredConnection {
             host: "localhost".to_string(),
             port: 22,
             username: "user".to_string(),
-            auth_method: SshAuthMethod::Agent,
+            auth_method: SshAuthMethod::Agent { endpoint: None },
             sftp_default_directory: None,
             disabled_jump_server: None,
             sftp_account: None,

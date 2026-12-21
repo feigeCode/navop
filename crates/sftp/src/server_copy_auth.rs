@@ -396,7 +396,7 @@ mod tests {
             host: host.to_string(),
             port,
             username: username.to_string(),
-            auth: SshAuth::Agent,
+            auth: SshAuth::Agent { endpoint: None },
             timeout: None,
             keepalive_interval: None,
             keepalive_max: None,

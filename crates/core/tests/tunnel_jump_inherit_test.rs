@@ -106,6 +106,7 @@ fn explicit_tunnel_jump_is_not_overridden() {
         port: 2222,
         username: "ops".to_string(),
         auth_type: "password".to_string(),
+        agent_endpoint: None,
         password: Some("explicit-secret".to_string()),
         private_key_path: None,
         private_key_content: None,

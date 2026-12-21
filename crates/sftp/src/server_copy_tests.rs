@@ -102,7 +102,7 @@ fn direct_config(host: &str) -> SshConnectConfig {
         host: host.to_string(),
         port: 22,
         username: "root".to_string(),
-        auth: SshAuth::Agent,
+        auth: SshAuth::Agent { endpoint: None },
         timeout: None,
         keepalive_interval: None,
         keepalive_max: None,

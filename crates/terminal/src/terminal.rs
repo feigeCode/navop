@@ -422,7 +422,7 @@ fn agent_identities_from_auth(auth: &SshAuthMethod) -> Vec<AgentIdentity> {
         }],
         SshAuthMethod::Chain(steps) => steps.iter().flat_map(agent_identities_from_auth).collect(),
         SshAuthMethod::Password { .. }
-        | SshAuthMethod::Agent
+        | SshAuthMethod::Agent { .. }
         | SshAuthMethod::Pageant
         | SshAuthMethod::AutoPublicKey
         | SshAuthMethod::None => Vec::new(),

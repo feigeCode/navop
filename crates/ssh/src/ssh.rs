@@ -358,7 +358,9 @@ pub enum SshAuth {
         passphrase: Option<String>,
         certificate_path: Option<String>,
     },
-    Agent,
+    Agent {
+        endpoint: Option<String>,
+    },
     Pageant,
     AutoPublicKey,
     /// RFC 4252 `none` authentication for servers that explicitly allow it.
@@ -373,13 +375,22 @@ pub enum SshAuth {
 }
 
 impl SshAuth {
+    /// Agent 认证及 ForwardAgent 共用的本地端点；认证链取第一个 Agent 配置。
+    pub fn agent_endpoint(&self) -> Option<&str> {
+        match self {
+            SshAuth::Agent { endpoint } => endpoint.as_deref(),
+            SshAuth::Chain(steps) => steps.iter().find_map(SshAuth::agent_endpoint),
+            _ => None,
+        }
+    }
+
     /// 该认证方式对应的 SSH 方法名；`Chain` 不是单一方法。
     fn factor_method_kind(&self) -> Option<MethodKind> {
         match self {
             SshAuth::Password(_) => Some(MethodKind::Password),
             SshAuth::PrivateKey { .. }
             | SshAuth::PrivateKeyContent { .. }
-            | SshAuth::Agent
+            | SshAuth::Agent { .. }
             | SshAuth::Pageant
             | SshAuth::AutoPublicKey => Some(MethodKind::PublicKey),
             SshAuth::None => Some(MethodKind::None),
@@ -612,6 +623,21 @@ pub trait SshClient: Send + Sync {
     }
 }
 
+#[derive(Clone, Default)]
+struct AgentForwardingConfig {
+    enabled: bool,
+    endpoint: Option<String>,
+}
+
+impl AgentForwardingConfig {
+    fn new(enabled: bool, endpoint: Option<&str>) -> Self {
+        Self {
+            enabled,
+            endpoint: configured_agent_endpoint(endpoint).map(str::to_string),
+        }
+    }
+}
+
 struct RusshHandler {
     x11_handle: Option<X11ProxyHandle>,
     x11_channel_permits: Arc<Semaphore>,
@@ -619,7 +645,7 @@ struct RusshHandler {
     host_key_verifier: HostKeyVerifier,
     remote_forward_target: Arc<RwLock<Option<RemoteForwardTarget>>>,
     /// 是否把收到的 `auth-agent@openssh.com` 回连通道桥接到本地 ssh-agent。
-    forward_agent: bool,
+    agent_forwarding: AgentForwardingConfig,
     /// 最近一次 CHANNEL_OPEN_FAILURE 的服务器侧描述，供连接流程把被丢弃的
     /// 描述文本（russh 只回传原因码枚举）补回给用户。
     last_open_failure: Option<Arc<StdMutex<Option<(russh::ChannelOpenFailure, String)>>>>,
@@ -631,7 +657,7 @@ impl RusshHandler {
         host_key_verifier: HostKeyVerifier,
         x11_handle: Option<X11ProxyHandle>,
         remote_forward_target: Arc<RwLock<Option<RemoteForwardTarget>>>,
-        forward_agent: bool,
+        agent_forwarding: AgentForwardingConfig,
     ) -> Self {
         Self {
             x11_handle,
@@ -639,7 +665,7 @@ impl RusshHandler {
             identity,
             host_key_verifier,
             remote_forward_target,
-            forward_agent,
+            agent_forwarding,
             last_open_failure: None,
         }
     }
@@ -829,7 +855,7 @@ impl client::Handler for RusshHandler {
         reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        if !self.forward_agent {
+        if !self.agent_forwarding.enabled {
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
@@ -837,7 +863,7 @@ impl client::Handler for RusshHandler {
         }
 
         reply.accept().await;
-        bridge_to_local_agent(channel).await;
+        bridge_to_local_agent(channel, self.agent_forwarding.endpoint.as_deref()).await;
         Ok(())
     }
 
@@ -898,16 +924,42 @@ fn expand_tilde(path: &str) -> PathBuf {
     }
 }
 
+fn configured_agent_endpoint(endpoint: Option<&str>) -> Option<&str> {
+    endpoint
+        .map(str::trim)
+        .filter(|endpoint| !endpoint.is_empty())
+}
+
+fn identity_agent_endpoints<'a>(
+    target: &'a AgentForwardingConfig,
+    jump: &'a AgentForwardingConfig,
+) -> Vec<Option<&'a str>> {
+    let target_endpoint = target.endpoint.as_deref();
+    let jump_endpoint = jump.endpoint.as_deref();
+    if target_endpoint.is_some() && jump_endpoint.is_none() {
+        // 目标已显式指定 agent 时，不把其私钥隐式写入系统默认 agent。
+        return vec![target_endpoint];
+    }
+    let mut endpoints = vec![target_endpoint];
+    if jump_endpoint != target_endpoint {
+        endpoints.push(jump_endpoint);
+    }
+    endpoints
+}
+
 /// 把 `agent_identities` 中配置的私钥加入本地 ssh-agent。
 ///
 /// 这些密钥不参与本连接的认证，而是驻留在 agent 中，随后通过 ForwardAgent
 /// 供远端（如跳板机）使用。密钥保持 agent 中，不随连接释放。
-async fn add_identities_to_local_agent(identities: &[AgentIdentity]) -> Result<()> {
+async fn add_identities_to_local_agent(
+    identities: &[AgentIdentity],
+    agent_endpoint: Option<&str>,
+) -> Result<()> {
     if identities.is_empty() {
         return Ok(());
     }
 
-    let mut agent = connect_local_agent_client().await?;
+    let mut agent = connect_local_agent_client(agent_endpoint).await?;
     for identity in identities {
         let key = match identity {
             AgentIdentity::PrivateKeyPath {
@@ -929,17 +981,27 @@ async fn add_identities_to_local_agent(identities: &[AgentIdentity]) -> Result<(
 
 /// 建立到本地 ssh-agent 的 AgentClient。
 ///
-/// Unix 上通过 `SSH_AUTH_SOCK`，Windows 上连 OpenSSH 命名管道。Windows 上
-/// 只有 Pageant 时也尝试回退到 Pageant。
-async fn connect_local_agent_client()
--> Result<agent::client::AgentClient<Box<dyn agent::client::AgentStream + Send + Unpin + 'static>>>
+/// 显式端点优先；缺省时 Unix 读 `SSH_AUTH_SOCK`，Windows 连 OpenSSH 命名管道。
+/// Windows 缺省连接失败时仍保留既有 Pageant 回退。
+async fn connect_local_agent_client(
+    agent_endpoint: Option<&str>,
+) -> Result<agent::client::AgentClient<Box<dyn agent::client::AgentStream + Send + Unpin + 'static>>>
 {
     #[cfg(unix)]
     {
-        Ok(agent::client::AgentClient::connect_env().await?.dynamic())
+        let client = match configured_agent_endpoint(agent_endpoint) {
+            Some(endpoint) => agent::client::AgentClient::connect_uds(expand_tilde(endpoint)).await,
+            None => agent::client::AgentClient::connect_env().await,
+        }?;
+        Ok(client.dynamic())
     }
     #[cfg(windows)]
     {
+        if let Some(endpoint) = configured_agent_endpoint(agent_endpoint) {
+            return Ok(agent::client::AgentClient::connect_named_pipe(endpoint)
+                .await?
+                .dynamic());
+        }
         let openssh =
             agent::client::AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await;
         match openssh {
@@ -963,10 +1025,11 @@ async fn connect_local_agent_client()
 
 /// 把 sshd 打开的 `auth-agent@openssh.com` 回连通道桥接到本地 ssh-agent。
 ///
-/// 本地 agent 端点：Unix 上读 `SSH_AUTH_SOCK`，Windows 上连 OpenSSH 命名管道。
+/// 本地 agent 使用连接配置的显式端点；缺省时 Unix 读 `SSH_AUTH_SOCK`，
+/// Windows 连 OpenSSH 命名管道。
 /// 连接失败仅记录日志，不向上抛错（通道由调用方接受后随会话关闭）。
-async fn bridge_to_local_agent(channel: Channel<client::Msg>) {
-    let (mut agent_stream, socket_path) = match connect_to_local_agent().await {
+async fn bridge_to_local_agent(channel: Channel<client::Msg>, agent_endpoint: Option<&str>) {
+    let (mut agent_stream, socket_path) = match connect_to_local_agent(agent_endpoint).await {
         Ok(pair) => pair,
         Err(error) => {
             tracing::warn!(
@@ -991,19 +1054,26 @@ async fn bridge_to_local_agent(channel: Channel<client::Msg>) {
     });
 }
 
-async fn connect_to_local_agent() -> Result<(impl AsyncRead + AsyncWrite + Unpin, String)> {
+async fn connect_to_local_agent(
+    agent_endpoint: Option<&str>,
+) -> Result<(impl AsyncRead + AsyncWrite + Unpin + 'static, String)> {
     #[cfg(unix)]
     {
-        let path = std::env::var("SSH_AUTH_SOCK")
-            .map_err(|_| anyhow::anyhow!("SSH_AUTH_SOCK is not set"))?;
+        let path = match configured_agent_endpoint(agent_endpoint) {
+            Some(endpoint) => expand_tilde(endpoint),
+            None => std::env::var("SSH_AUTH_SOCK")
+                .map(PathBuf::from)
+                .map_err(|_| anyhow::anyhow!("SSH_AUTH_SOCK is not set"))?,
+        };
         let stream = tokio::net::UnixStream::connect(&path).await?;
-        Ok((stream, path))
+        Ok((stream, path.to_string_lossy().into_owned()))
     }
     #[cfg(windows)]
     {
         const NAMED_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
-        let stream = tokio::net::windows::named_pipe::ClientOptions::new().open(NAMED_PIPE)?;
-        Ok((stream, NAMED_PIPE.to_string()))
+        let path = configured_agent_endpoint(agent_endpoint).unwrap_or(NAMED_PIPE);
+        let stream = tokio::net::windows::named_pipe::ClientOptions::new().open(path)?;
+        Ok((stream, path.to_string()))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1176,7 +1246,10 @@ where
                 .await?;
             }
         }
-        SshAuth::Agent => authenticate_with_agent(session, username, hash_alg, &messages).await?,
+        SshAuth::Agent { endpoint } => {
+            authenticate_with_agent(session, username, hash_alg, endpoint.as_deref(), &messages)
+                .await?
+        }
         SshAuth::Pageant => {
             authenticate_with_pageant(session, username, hash_alg, &messages).await?
         }
@@ -1627,7 +1700,7 @@ pub fn expand_auto_publickey_auth() -> Vec<SshAuth> {
 fn expand_auto_publickey_auth_with_default_keys(
     default_keys: impl IntoIterator<Item = String>,
 ) -> Vec<SshAuth> {
-    let mut auth_candidates = vec![SshAuth::Agent];
+    let mut auth_candidates = vec![SshAuth::Agent { endpoint: None }];
     #[cfg(windows)]
     auth_candidates.push(SshAuth::Pageant);
     auth_candidates.extend(
@@ -2111,7 +2184,7 @@ enum WindowsAgentBackend {
 #[cfg(test)]
 const fn windows_agent_backend_for_auth(auth: &SshAuth) -> Option<WindowsAgentBackend> {
     match auth {
-        SshAuth::Agent => Some(WindowsAgentBackend::OpenSsh),
+        SshAuth::Agent { .. } => Some(WindowsAgentBackend::OpenSsh),
         SshAuth::Pageant => Some(WindowsAgentBackend::Pageant),
         _ => None,
     }
@@ -2122,12 +2195,13 @@ async fn authenticate_with_agent<H>(
     session: &mut client::Handle<H>,
     username: &str,
     hash_alg: Option<HashAlg>,
+    agent_endpoint: Option<&str>,
     messages: &AuthFailureMessages,
 ) -> Result<()>
 where
     H: client::Handler,
 {
-    let agent = connect_agent_client(messages).await?;
+    let agent = connect_agent_client(agent_endpoint, messages).await?;
     authenticate_with_agent_client(
         session,
         agent,
@@ -2142,22 +2216,28 @@ where
 
 #[cfg(unix)]
 async fn connect_agent_client(
+    agent_endpoint: Option<&str>,
     messages: &AuthFailureMessages,
 ) -> Result<agent::client::AgentClient<tokio::net::UnixStream>> {
-    agent::client::AgentClient::connect_env()
-        .await
-        .map_err(|e| anyhow::anyhow!("{}: {}", messages.agent_connect_failed, e))
+    let result = match configured_agent_endpoint(agent_endpoint) {
+        Some(endpoint) => agent::client::AgentClient::connect_uds(expand_tilde(endpoint)).await,
+        None => agent::client::AgentClient::connect_env().await,
+    };
+    result.map_err(|e| anyhow::anyhow!("{}: {}", messages.agent_connect_failed, e))
 }
 
 #[cfg(windows)]
 async fn connect_windows_agent_client(
     backend: WindowsAgentBackend,
+    agent_endpoint: Option<&str>,
     messages: &AuthFailureMessages,
 ) -> Result<agent::client::AgentClient<Box<dyn agent::client::AgentStream + Send + Unpin + 'static>>>
 {
     match backend {
         WindowsAgentBackend::OpenSsh => {
-            agent::client::AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent")
+            let endpoint =
+                configured_agent_endpoint(agent_endpoint).unwrap_or(r"\\.\pipe\openssh-ssh-agent");
+            agent::client::AgentClient::connect_named_pipe(endpoint)
                 .await
                 .map(|client| client.dynamic())
         }
@@ -2173,12 +2253,15 @@ async fn authenticate_with_agent<H>(
     session: &mut client::Handle<H>,
     username: &str,
     hash_alg: Option<HashAlg>,
+    agent_endpoint: Option<&str>,
     messages: &AuthFailureMessages,
 ) -> Result<()>
 where
     H: client::Handler,
 {
-    let agent = connect_windows_agent_client(WindowsAgentBackend::OpenSsh, messages).await?;
+    let agent =
+        connect_windows_agent_client(WindowsAgentBackend::OpenSsh, agent_endpoint, messages)
+            .await?;
     authenticate_with_agent_client(
         session,
         agent,
@@ -2201,7 +2284,7 @@ async fn authenticate_with_pageant<H>(
 where
     H: client::Handler,
 {
-    let agent = connect_windows_agent_client(WindowsAgentBackend::Pageant, messages).await?;
+    let agent = connect_windows_agent_client(WindowsAgentBackend::Pageant, None, messages).await?;
     authenticate_with_agent_client(
         session,
         agent,
@@ -2219,6 +2302,7 @@ async fn authenticate_with_agent<H>(
     _session: &mut client::Handle<H>,
     _username: &str,
     _hash_alg: Option<HashAlg>,
+    _agent_endpoint: Option<&str>,
     messages: &AuthFailureMessages,
 ) -> Result<()>
 where
@@ -2309,15 +2393,87 @@ mod tests {
     }
 
     #[test]
+    fn agent_endpoint_is_shared_by_direct_and_chain_auth() {
+        let endpoint = "~/.bitwarden-ssh-agent.sock".to_string();
+        let direct = SshAuth::Agent {
+            endpoint: Some(endpoint.clone()),
+        };
+        let chain = SshAuth::Chain(vec![
+            SshAuth::Password("secret".to_string()),
+            direct.clone(),
+        ]);
+
+        assert_eq!(direct.agent_endpoint(), Some(endpoint.as_str()));
+        assert_eq!(chain.agent_endpoint(), Some(endpoint.as_str()));
+        assert_eq!(SshAuth::Pageant.agent_endpoint(), None);
+    }
+
+    #[test]
+    fn identity_injection_covers_distinct_target_and_jump_agents_once() {
+        let target = AgentForwardingConfig::new(true, Some("~/.1password/agent.sock"));
+        let jump = AgentForwardingConfig::new(true, Some("~/.bitwarden-ssh-agent.sock"));
+        assert_eq!(
+            identity_agent_endpoints(&target, &jump),
+            vec![
+                Some("~/.1password/agent.sock"),
+                Some("~/.bitwarden-ssh-agent.sock")
+            ]
+        );
+        assert_eq!(
+            identity_agent_endpoints(&target, &target),
+            vec![Some("~/.1password/agent.sock")]
+        );
+        let default_jump = AgentForwardingConfig::new(true, None);
+        assert_eq!(
+            identity_agent_endpoints(&target, &default_jump),
+            vec![Some("~/.1password/agent.sock")],
+            "目标自定义 agent 的私钥不应额外写入系统默认 agent"
+        );
+    }
+
+    #[test]
     fn windows_agent_backend_is_explicit_for_each_auth_method() {
         assert_eq!(
-            windows_agent_backend_for_auth(&SshAuth::Agent),
+            windows_agent_backend_for_auth(&SshAuth::Agent { endpoint: None }),
             Some(WindowsAgentBackend::OpenSsh)
         );
         assert_eq!(
             windows_agent_backend_for_auth(&SshAuth::Pageant),
             Some(WindowsAgentBackend::Pageant)
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_connect_uses_configured_socket() {
+        let socket_path = std::env::temp_dir().join(format!(
+            "navop-agent-test-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("系统时间应晚于 unix epoch")
+                .as_nanos()
+        ));
+        let listener =
+            tokio::net::UnixListener::bind(&socket_path).expect("应可创建测试 SSH agent socket");
+        let endpoint = socket_path.to_string_lossy().into_owned();
+
+        let client = connect_agent_client(Some(&endpoint), &test_auth_failure_messages())
+            .await
+            .expect("应连接显式配置的 Unix socket");
+
+        drop(client);
+        let local_client = connect_local_agent_client(Some(&endpoint))
+            .await
+            .expect("私钥注入应复用显式配置的 Unix socket");
+        drop(local_client);
+        let (forward_stream, connected_path) = connect_to_local_agent(Some(&endpoint))
+            .await
+            .expect("ForwardAgent 桥接应复用显式配置的 Unix socket");
+        assert_eq!(connected_path, endpoint);
+        drop(forward_stream);
+        drop(listener);
+        std::fs::remove_file(socket_path).expect("应可清理测试 socket");
     }
 
     #[cfg(unix)]
@@ -2332,7 +2488,7 @@ mod tests {
             std::env::remove_var("SSH_AUTH_SOCK");
         }
 
-        let result = connect_agent_client(&test_auth_failure_messages()).await;
+        let result = connect_agent_client(None, &test_auth_failure_messages()).await;
 
         match previous {
             Some(value) => unsafe {
@@ -2400,7 +2556,7 @@ mod tests {
 
         std::fs::remove_dir_all(&temp_home).expect("应可清理临时目录");
 
-        assert!(matches!(expanded.first(), Some(SshAuth::Agent)));
+        assert!(matches!(expanded.first(), Some(SshAuth::Agent { .. })));
         assert!(expanded.iter().any(|auth| matches!(
             auth,
             SshAuth::PrivateKey { key_path: path, .. } if path == &key_path.to_string_lossy().to_string()
@@ -3069,13 +3225,27 @@ impl SshClient for RusshClient {
             .as_ref()
             .map(|identity| build_russh_client_config(&config, identity))
             .transpose()?;
+        let target_agent_forwarding =
+            AgentForwardingConfig::new(config.forward_agent, config.auth.agent_endpoint());
+        let jump_agent_forwarding = config
+            .jump_server
+            .as_ref()
+            .map(|jump| {
+                AgentForwardingConfig::new(config.forward_agent, jump.auth.agent_endpoint())
+            })
+            .unwrap_or_else(|| target_agent_forwarding.clone());
 
         // 需要 ForwardAgent 时，先把配置的私钥加入本地 ssh-agent，
         // 使它们可被远端（如跳板机）通过转发通道使用。
         if config.forward_agent {
-            add_identities_to_local_agent(&config.agent_identities)
-                .await
-                .context("add SSH agent identities")?;
+            for endpoint in identity_agent_endpoints(
+                &target_agent_forwarding,
+                &jump_agent_forwarding,
+            ) {
+                add_identities_to_local_agent(&config.agent_identities, endpoint)
+                    .await
+                    .context("add SSH agent identities")?;
+            }
         }
 
         // 仅替换本机 X server 的来源，x11-req 与 cookie 委托仍走既有链路。
@@ -3122,7 +3292,7 @@ impl SshClient for RusshClient {
                     host_key_verifier.clone(),
                     x11_handle.clone(),
                     Arc::clone(&remote_forward_target),
-                    config.forward_agent,
+                    target_agent_forwarding.clone(),
                 );
                 let mut session = client::connect_stream(target_russh_config, stream, handler)
                     .await
@@ -3177,7 +3347,7 @@ impl SshClient for RusshClient {
                         host_key_verifier.clone(),
                         x11_handle.clone(),
                         Arc::new(RwLock::new(None)),
-                        config.forward_agent,
+                        jump_agent_forwarding.clone(),
                     )
                     .with_open_failure_capture(Arc::clone(&open_failure_slot));
                     let mut session = if let Some(ref proxy) = config.proxy {
@@ -3226,7 +3396,7 @@ impl SshClient for RusshClient {
                         host_key_verifier.clone(),
                         None,
                         Arc::new(RwLock::new(None)),
-                        config.forward_agent,
+                        jump_agent_forwarding.clone(),
                     )
                     .with_open_failure_capture(Arc::clone(&open_failure_slot));
                     client::connect_stream(jump_russh_config, stream, handler)
@@ -3241,7 +3411,7 @@ impl SshClient for RusshClient {
                         host_key_verifier.clone(),
                         None,
                         Arc::new(RwLock::new(None)),
-                        config.forward_agent,
+                        jump_agent_forwarding.clone(),
                     )
                     .with_open_failure_capture(Arc::clone(&open_failure_slot));
                     client::connect(jump_russh_config, addrs, handler)
@@ -3284,7 +3454,7 @@ impl SshClient for RusshClient {
                     host_key_verifier.clone(),
                     x11_handle.clone(),
                     Arc::clone(&remote_forward_target),
-                    config.forward_agent,
+                    target_agent_forwarding.clone(),
                 );
                 let mut session = client::connect_stream(
                     target_russh_config,
@@ -3332,7 +3502,7 @@ impl SshClient for RusshClient {
                     host_key_verifier.clone(),
                     x11_handle.clone(),
                     Arc::clone(&remote_forward_target),
-                    config.forward_agent,
+                    target_agent_forwarding.clone(),
                 );
                 let mut session = client::connect_stream(target_russh_config, stream, handler)
                     .await
@@ -3368,7 +3538,7 @@ impl SshClient for RusshClient {
                     host_key_verifier.clone(),
                     x11_handle.clone(),
                     Arc::clone(&remote_forward_target),
-                    config.forward_agent,
+                    target_agent_forwarding.clone(),
                 );
                 let mut session = client::connect(target_russh_config, addrs, handler)
                     .await
@@ -3565,7 +3735,7 @@ mod port_forward_tests {
             host: " Target.Example. ".to_owned(),
             port: 2200,
             username: "tester".to_owned(),
-            auth: SshAuth::Agent,
+            auth: SshAuth::Agent { endpoint: None },
             timeout: None,
             keepalive_interval: None,
             keepalive_max: None,
@@ -3633,7 +3803,7 @@ mod port_forward_tests {
             host: " Jump.Example. ".to_owned(),
             port: 2222,
             username: "jumper".to_owned(),
-            auth: SshAuth::Agent,
+            auth: SshAuth::Agent { endpoint: None },
             mode: JumpMode::default(),
             bastion_asset: String::new(),
             bastion_account: String::new(),
@@ -3683,7 +3853,7 @@ mod port_forward_tests {
             host: "jump.example".to_owned(),
             port: 22,
             username: "jumper".to_owned(),
-            auth: SshAuth::Agent,
+            auth: SshAuth::Agent { endpoint: None },
             mode: super::JumpMode::default(),
             bastion_asset: String::new(),
             bastion_account: String::new(),
@@ -3871,7 +4041,7 @@ mod port_forward_tests {
             host: "jump.example".to_owned(),
             port: 22,
             username: "jumper".to_owned(),
-            auth: SshAuth::Agent,
+            auth: SshAuth::Agent { endpoint: None },
             mode: super::JumpMode::default(),
             bastion_asset: String::new(),
             bastion_account: String::new(),
@@ -4726,9 +4896,9 @@ mod x11_protocol_tests {
     use tokio::net::TcpListener;
 
     use super::{
-        Algorithm, ChannelEvent, ForwardRequest, HostKeyVerifier, PrivateKey, RusshChannel,
-        RusshClient, RusshHandler, SshAuth, SshChannel, SshClient, SshConnectConfig, X11Proxy,
-        X11RequestRejected, build_russh_client_config,
+        AgentForwardingConfig, Algorithm, ChannelEvent, ForwardRequest, HostKeyVerifier,
+        PrivateKey, RusshChannel, RusshClient, RusshHandler, SshAuth, SshChannel, SshClient,
+        SshConnectConfig, X11Proxy, X11RequestRejected, build_russh_client_config,
     };
     use crate::{MagicCookie, ServerEndpoint};
 
@@ -4994,7 +5164,7 @@ mod x11_protocol_tests {
             HostKeyVerifier::insecure(),
             Some(proxy.handle()),
             Arc::new(RwLock::new(None)),
-            false,
+            AgentForwardingConfig::default(),
         );
         let russh_config = build_russh_client_config(&config, &identity).unwrap();
         let mut session = russh::client::connect(russh_config, address, handler)

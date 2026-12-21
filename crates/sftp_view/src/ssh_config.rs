@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn password_prompt_policy_is_ignored_for_non_password_authentication() {
-        let mut connection = connection_with_auth(SshAuthMethod::Agent);
+        let mut connection = connection_with_auth(SshAuthMethod::Agent { endpoint: None });
         let mut params = connection.to_ssh_params().expect("valid SSH params");
         params.prompt_password = Some(true);
         connection.params = serde_json::to_string(&params).expect("serialize SSH params");
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn runtime_password_is_rejected_for_non_password_authentication() {
-        let connection = connection_with_auth(SshAuthMethod::Agent);
+        let connection = connection_with_auth(SshAuthMethod::Agent { endpoint: None });
         let base = ssh_config_for(&connection).expect("valid SSH connection");
 
         let error = match ssh_config_with_runtime_credentials(&base, None, Some("secret")) {
@@ -407,7 +407,7 @@ mod tests {
 
     #[test]
     fn sftp_initial_directory_trims_whitespace_and_ignores_blank_values() {
-        let mut params = connection_with_auth(SshAuthMethod::Agent)
+        let mut params = connection_with_auth(SshAuthMethod::Agent { endpoint: None })
             .to_ssh_params()
             .expect("valid SSH params");
 

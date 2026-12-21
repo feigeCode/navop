@@ -71,6 +71,24 @@ fn combined_auth_type_requires_a_key_factor() {
 }
 
 #[test]
+fn agent_auth_uses_custom_endpoint() {
+    let tunnel = SshTunnelConfig {
+        auth_type: "agent".to_string(),
+        agent_endpoint: Some("  ~/.1password/agent.sock  ".to_string()),
+        ..Default::default()
+    };
+
+    let auth = build_auth(&tunnel).expect("Agent 认证不需要额外凭据字段");
+
+    assert!(matches!(
+        auth,
+        SshAuth::Agent {
+            endpoint: Some(ref endpoint)
+        } if endpoint == "~/.1password/agent.sock"
+    ));
+}
+
+#[test]
 fn pageant_auth_type_builds_pageant_authentication() {
     let tunnel = SshTunnelConfig {
         auth_type: "pageant".to_string(),

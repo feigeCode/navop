@@ -9,8 +9,8 @@ use redis_client::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis_client::{AsyncCommands, Client, RedisResult};
 use rust_i18n::t;
 use ssh::{
-    BastionUserFormat, HostKeyVerifier, JumpMode, JumpServerConnectConfig,
-    LocalPortForwardTunnel, SshAuth, SshConnectConfig, start_local_port_forward,
+    BastionUserFormat, HostKeyVerifier, JumpMode, JumpServerConnectConfig, LocalPortForwardTunnel,
+    SshAuth, SshConnectConfig, start_local_port_forward,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -87,7 +87,9 @@ fn tunnel_jump_connect_config(
 ) -> Option<JumpServerConnectConfig> {
     let jump = tunnel_config.jump.as_ref()?;
     let auth = match jump.auth_type.trim().to_ascii_lowercase().as_str() {
-        "agent" => SshAuth::Agent,
+        "agent" => SshAuth::Agent {
+            endpoint: jump.agent_endpoint.clone(),
+        },
         "private_key" => SshAuth::PrivateKey {
             key_path: jump.private_key_path.clone().unwrap_or_default(),
             passphrase: jump.private_key_passphrase.clone(),
@@ -122,7 +124,9 @@ fn build_ssh_auth(
     tunnel_config: &one_core::storage::RedisSshTunnelConfig,
 ) -> Result<SshAuth, RedisError> {
     match tunnel_config.auth_type.trim().to_ascii_lowercase().as_str() {
-        "agent" => Ok(SshAuth::Agent),
+        "agent" => Ok(SshAuth::Agent {
+            endpoint: tunnel_config.agent_endpoint.clone(),
+        }),
         "pageant" => Ok(SshAuth::Pageant),
         "auto_publickey" | "auto_public_key" => Ok(SshAuth::AutoPublicKey),
         "none" => Ok(SshAuth::None),
@@ -2155,6 +2159,24 @@ pub(crate) mod tests {
             cluster_nodes: Vec::new(),
             ssh_tunnel: None,
         }
+    }
+
+    #[test]
+    fn ssh_agent_auth_uses_custom_endpoint() {
+        let tunnel = one_core::storage::RedisSshTunnelConfig {
+            auth_type: "agent".to_string(),
+            agent_endpoint: Some("~/.1password/agent.sock".to_string()),
+            ..Default::default()
+        };
+
+        let auth = build_ssh_auth(&tunnel).expect("Agent 认证不需要额外凭据");
+
+        assert!(matches!(
+            auth,
+            SshAuth::Agent {
+                endpoint: Some(ref endpoint)
+            } if endpoint == "~/.1password/agent.sock"
+        ));
     }
 
     #[test]
