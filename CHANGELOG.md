@@ -4,6 +4,46 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 
 <!-- NAVOP_RELEASES -->
 
+## [v0.29.0-beta.2] - 2026-12-21
+
+#### 更新内容
+
+- 远程桌面新增分栏工作区：可拖放形成上下左右嵌套分屏、调整窗格大小，并将窗格返回标签栏或单独关闭；支持画布及可组合的 Windows 原生 RDP 窗格（#751）。
+- SQLite 支持 Navicat 兼容 HTTP 隧道，可配置隧道 URL、HTTP Basic 认证、请求超时与明文 HTTP 开关，便于通过现有 HTTP 隧道脚本连接受限环境中的 SQLite（#747）。
+- 本地 Markdown 笔记新增可选加密：在设置中开启后使用主密钥加密笔记，关闭时迁移回明文；主密钥轮换与重置流程同步处理笔记加密状态（#748）。
+- SSH 连接与数据库等 SSH 隧道可配置自定义 Agent Socket / 管道端点，留空使用系统默认；同时保留跳板机链中的端点配置，可接入 1Password 等独立 Agent（#754）。
+- 终端命令栏新增内置 Shell 命令补全，覆盖文件、搜索、进程、网络、Git 等常用命令，并显示命令说明与来源，减少记忆和重复输入（#746）。
+- 扩展权限新增 HTTP 网络访问权限 `net:http` 的声明校验与宿主授权（#749），以及用户选择文件后的读取授权 `fs:read:${user_pick}`（#750）。
+- 主页分栏布局支持手动拖拽排序、拖入分组和分组右键菜单（#744）；文件页签支持在工作区内嵌终端与文件视图间切换，并完善多页签与子页签样式。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.29.0-beta.2) 下载桌面端安装包。
+
+#### 修复与优化
+
+- 修复重启后本地终端页签误用当前默认配置的问题，现在会恢复原 Shell 类型、WSL 发行版与自定义 profile ID（#756）。
+- 修复查看或复制视图（含物化视图）定义时因缺少应用 Tokio 运行时而报错的问题（#758）。
+- 保留表格单元格选区的整行描边，并阻止服务器监控进程列表滚动穿透到外层页面（#559）。
+
+---
+
+#### What's New
+
+- Remote Desktop now has a split workspace: drag tabs into nested top, bottom, left, or right splits, resize panes, return panes to the tab bar, or close them individually. Supports canvas and composable native Windows RDP panes (#751).
+- SQLite supports a Navicat-compatible HTTP tunnel, including tunnel URL, HTTP Basic authentication, request timeout, and an explicit plaintext-HTTP option for restricted environments using an existing HTTP tunnel script (#747).
+- Local Markdown notes gain opt-in encryption: enable it in Settings to encrypt notes with the master key, or disable it to migrate them back to plaintext. Master-key rotation and reset flows now handle the notes encryption state too (#748).
+- SSH connections and SSH tunnels for databases and other tools can use custom Agent socket / pipe endpoints, with the system default preserved when left empty. Endpoint settings are retained through jump-host chains, allowing agents such as 1Password (#754).
+- The terminal command bar now suggests built-in Shell commands for files, search, processes, networking, Git, and more, with descriptions and source labels to reduce memorization and repetitive typing (#746).
+- Extension permissions add manifest validation and host authorization for HTTP access through `net:http` (#749), plus user-picked file reads through `fs:read:${user_pick}` (#750).
+- The Home column layout now supports manual drag reordering, dropping connections into groups, and group context menus (#744). File tabs can switch between an embedded workspace terminal and file views, with refined file tab and subtab styling.
+
+#### Fixes and Improvements
+
+- Fixed restored local terminal tabs incorrectly using the current default profile after restart; they now restore the original shell type, WSL distribution, and custom profile ID (#756).
+- Fixed runtime errors when viewing or copying definitions for views, including materialized views, due to a missing application Tokio runtime (#758).
+- Preserved the full-row outline around selected table cells and prevented the server-monitor process list from scrolling the outer page (#559).
+
+**Full Changelog**: https://github.com/feigeCode/navop/compare/v0.29.0-beta.1...v0.29.0-beta.2
+
 ## [v0.29.0-beta.1] - 2026-12-19
 
 #### 更新内容
