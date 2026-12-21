@@ -224,7 +224,9 @@ impl SelectItem for TerminalTypeSelectItem {
 enum AgentEndpointSelection {
     #[default]
     SystemDefault,
+    #[cfg(not(windows))]
     OnePassword,
+    #[cfg(not(windows))]
     Bitwarden,
     Custom,
 }
@@ -238,6 +240,7 @@ const ONE_PASSWORD_AGENT_ENDPOINT: &str = "~/.1password/agent.sock";
 const BITWARDEN_AGENT_ENDPOINT: &str = "~/.bitwarden-ssh-agent.sock";
 
 impl AgentEndpointSelection {
+    #[cfg(not(windows))]
     fn preset_endpoint(self) -> Option<&'static str> {
         match self {
             Self::SystemDefault | Self::Custom => None,
@@ -245,32 +248,37 @@ impl AgentEndpointSelection {
             Self::OnePassword => Some(ONE_PASSWORD_AGENT_ENDPOINT),
             #[cfg(not(windows))]
             Self::Bitwarden => Some(BITWARDEN_AGENT_ENDPOINT),
-            #[cfg(windows)]
-            Self::OnePassword | Self::Bitwarden => None,
         }
     }
 
+    #[cfg(not(windows))]
     fn from_endpoint(endpoint: Option<&str>) -> Self {
         let Some(endpoint) = endpoint.map(str::trim).filter(|value| !value.is_empty()) else {
             return Self::SystemDefault;
         };
-        #[cfg(not(windows))]
-        {
-            if endpoint == ONE_PASSWORD_AGENT_ENDPOINT {
-                return Self::OnePassword;
-            }
-            if endpoint == BITWARDEN_AGENT_ENDPOINT {
-                return Self::Bitwarden;
-            }
+        if endpoint == ONE_PASSWORD_AGENT_ENDPOINT {
+            return Self::OnePassword;
+        }
+        if endpoint == BITWARDEN_AGENT_ENDPOINT {
+            return Self::Bitwarden;
         }
         Self::Custom
+    }
+
+    #[cfg(windows)]
+    fn from_endpoint(endpoint: Option<&str>) -> Self {
+        endpoint
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map_or(Self::SystemDefault, |_| Self::Custom)
     }
 
     fn endpoint(self, custom_path: &str) -> Option<String> {
         match self {
             Self::SystemDefault => None,
             Self::Custom => Some(custom_path.trim().to_string()).filter(|path| !path.is_empty()),
-            preset => preset.preset_endpoint().map(str::to_string),
+            #[cfg(not(windows))]
+            Self::OnePassword | Self::Bitwarden => self.preset_endpoint().map(str::to_string),
         }
     }
 }
@@ -286,7 +294,9 @@ impl SelectItem for AgentEndpointSelectItem {
     fn title(&self) -> SharedString {
         match self.endpoint {
             AgentEndpointSelection::SystemDefault => t!("SSH.agent_endpoint_default"),
+            #[cfg(not(windows))]
             AgentEndpointSelection::OnePassword => "1Password".into(),
+            #[cfg(not(windows))]
             AgentEndpointSelection::Bitwarden => "Bitwarden".into(),
             AgentEndpointSelection::Custom => t!("SSH.agent_endpoint_custom"),
         }
