@@ -9,6 +9,23 @@ fn tab_bar_accepts_external_tab_drag_sources() {
 }
 
 #[test]
+fn tab_bar_right_blank_space_accepts_external_panes() {
+    let source = include_str!("tab_container.rs");
+    let start = source
+        .find(".id(\"tab-bar-window-drag-right\")")
+        .expect("right tab-bar region");
+    let end = source[start..]
+        .find("h_flex()")
+        .map(|offset| start + offset)
+        .expect("tab-bar root");
+    let region = &source[start..end];
+
+    assert!(region.contains(".on_drop("));
+    assert!(region.contains("drag.take_external_tab(window, cx)"));
+    assert!(region.contains("this.accept_external_tab_drop(tab, window, cx)"));
+}
+
+#[test]
 fn tab_content_can_restore_a_split_pane_as_a_background_tab() {
     let source = include_str!("tab_container.rs");
 

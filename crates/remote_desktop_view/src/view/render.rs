@@ -234,6 +234,33 @@ impl Focusable for RemoteDesktopView {
 }
 
 impl EventEmitter<TabContentEvent> for RemoteDesktopView {}
+impl EventEmitter<RemoteDesktopPaneEvent> for RemoteDesktopView {}
+
+impl RemoteDesktopView {
+    pub(crate) fn set_workspace_presentation_activity(
+        &mut self,
+        tab_active: bool,
+        pane_active: bool,
+    ) {
+        self.tab_active = tab_active;
+        self.pane_active = pane_active;
+        self.activity_revision = self.activity_revision.wrapping_add(1);
+        #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+        {
+            self.windows_native_lifecycle_dirty = true;
+            self.windows_native_focus_requested = tab_active && pane_active;
+        }
+    }
+
+    pub(crate) fn set_workspace_pane_inactive(&mut self) {
+        self.pane_active = false;
+        self.activity_revision = self.activity_revision.wrapping_add(1);
+        #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
+        {
+            self.windows_native_focus_requested = false;
+        }
+    }
+}
 
 impl TabContent for RemoteDesktopView {
     fn content_key(&self) -> &'static str {
@@ -259,6 +286,8 @@ impl TabContent for RemoteDesktopView {
         // Pure Rust intent only: native activate/focus runs in the maintenance
         // operation outside any entity borrow (COM calls pump messages).
         self.tab_active = true;
+        self.pane_active = true;
+        self.activity_revision = self.activity_revision.wrapping_add(1);
         #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
         {
             self.windows_native_lifecycle_dirty = true;
@@ -270,6 +299,8 @@ impl TabContent for RemoteDesktopView {
         // Pure Rust intent only; native deactivate runs in the maintenance
         // operation outside any entity borrow.
         self.tab_active = false;
+        self.pane_active = false;
+        self.activity_revision = self.activity_revision.wrapping_add(1);
         #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
         {
             self.windows_native_lifecycle_dirty = true;
@@ -379,7 +410,10 @@ impl Render for RemoteDesktopView {
             }
         }
         #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
-        self.sync_native_overlay_cloak(window);
+        {
+            self.drain_native_surface_removals(window);
+            self.sync_native_overlay_cloak(window);
+        }
         self.drain_output(window, cx);
         self.sync_local_clipboard(window, cx);
         self.ensure_presentation(window, cx);
@@ -466,7 +500,7 @@ impl Render for RemoteDesktopView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                window.focus(&this.focus_handle, cx);
+                                this.focus_pane(window, cx);
                                 this.send_pointer_move(event.position, window, cx);
                                 this.send_mouse_button(event.button, true);
                                 cx.stop_propagation();
@@ -475,7 +509,7 @@ impl Render for RemoteDesktopView {
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                window.focus(&this.focus_handle, cx);
+                                this.focus_pane(window, cx);
                                 this.send_pointer_move(event.position, window, cx);
                                 this.send_mouse_button(event.button, true);
                                 cx.stop_propagation();
@@ -484,7 +518,7 @@ impl Render for RemoteDesktopView {
                         .on_mouse_down(
                             MouseButton::Middle,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                window.focus(&this.focus_handle, cx);
+                                this.focus_pane(window, cx);
                                 this.send_pointer_move(event.position, window, cx);
                                 this.send_mouse_button(event.button, true);
                                 cx.stop_propagation();

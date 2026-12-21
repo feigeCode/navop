@@ -11945,6 +11945,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "uuid",
  "windows 0.61.3",
  "windows_rdp_host",
 ]

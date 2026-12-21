@@ -18,6 +18,7 @@ remote_desktop = { workspace = true }
 windows_rdp_host = { workspace = true, optional = true }
 raw-window-handle = { workspace = true, optional = true }
 tokio = { workspace = true }
+uuid = { workspace = true }
 tracing = { workspace = true }
 image = { workspace = true }
 smallvec = { workspace = true }

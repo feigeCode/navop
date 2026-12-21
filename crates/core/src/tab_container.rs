@@ -794,6 +794,11 @@ pub trait TabContent: EventEmitter<TabContentEvent> + Render + Focusable {
         false
     }
 
+    /// 是否优先把同 Tab 栏内的直接拖放解释为分屏合并，而不是重排。
+    fn merge_on_tab_drop(&self, cx: &App) -> bool {
+        false
+    }
+
     /// 尝试把拖到本标签页上的另一个标签合并为当前窗口内的分屏。
     /// 返回 `Ok(())` 表示已合并（调用方不再归还源标签）；返回 `Err(tab)` 表示不支持合并，交由调用方继续常规排序。
     fn try_merge_tab_as_split(
@@ -879,6 +884,10 @@ pub trait TabContentView: 'static + Send + Sync {
     }
 
     fn unlock_session(&self, password_hash: &str, cx: &mut App) -> bool {
+        false
+    }
+
+    fn merge_on_tab_drop(&self, cx: &App) -> bool {
         false
     }
 
@@ -1037,6 +1046,10 @@ impl<T: TabContent> TabContentView for Entity<T> {
     fn unlock_session(&self, password_hash: &str, cx: &mut App) -> bool {
         let password_hash = password_hash.to_string();
         self.update(cx, |this, cx| this.unlock_session(&password_hash, cx))
+    }
+
+    fn merge_on_tab_drop(&self, cx: &App) -> bool {
+        self.read(cx).merge_on_tab_drop(cx)
     }
 
     fn try_merge_tab_as_split(
@@ -1336,6 +1349,15 @@ fn with_tab_bar_window_drag(
 /// Represents a tab being dragged, used for visual feedback
 pub trait ExternalTabDragSource {
     fn take_tab(&self, window: &mut Window, cx: &mut App) -> Option<TabItem>;
+
+    /// 内容类型用于目标在 detach 前拒绝不支持的 external pane，避免先搬出再回滚。
+    fn content_key(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn source_entity_id(&self) -> Option<EntityId> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -1373,6 +1395,14 @@ impl DragTab {
 
     pub fn is_external(&self) -> bool {
         self.external_source.is_some()
+    }
+
+    pub fn external_content_key(&self) -> Option<&'static str> {
+        self.external_source.as_ref()?.content_key()
+    }
+
+    pub fn external_source_entity_id(&self) -> Option<EntityId> {
+        self.external_source.as_ref()?.source_entity_id()
     }
 
     pub fn take_external_tab(&self, window: &mut Window, cx: &mut App) -> Option<TabItem> {
@@ -2409,6 +2439,24 @@ impl TabContainer {
         cx.notify();
     }
 
+    pub(crate) fn accept_external_tab_drop(
+        &mut self,
+        tab: TabItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = tab.id();
+        if let Some(index) = self.pinned_tabs.iter().position(|candidate| candidate.id() == id) {
+            self.activate_pinned_tab_at(index, window, cx);
+            return;
+        }
+        if let Some(index) = self.tabs.iter().position(|candidate| candidate.id() == id) {
+            self.set_active_index(index, window, cx);
+            return;
+        }
+        self.add_and_activate_tab_with_focus(tab, window, cx);
+    }
+
     /// Close a tab by index
     pub fn close_tab(
         &mut self,
@@ -2991,6 +3039,30 @@ impl TabContainer {
         self.do_remove_tab_by_id(id, window, cx);
     }
 
+    fn activate_tab_content(
+        &mut self,
+        index: usize,
+        activate_content: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new_tab = &self.tabs[index];
+        if activate_content {
+            new_tab.content().on_activate(window, cx);
+            new_tab
+                .content()
+                .set_presentation_obscured(self.presentation_obscured, cx);
+        }
+        new_tab.content().focus_handle(cx).focus(window, cx);
+        let tab_id = new_tab.id().to_string();
+        clear_tab_activity(&mut self.activity_tabs, &tab_id);
+        self.attention_tabs.remove(&tab_id);
+        if let Some(status) = self.command_tabs.get_mut(&tab_id) {
+            status.exit = None;
+        }
+        cx.emit(TabContainerEvent::TabActivated { index, id: tab_id });
+    }
+
     /// Set the active tab by index
     pub fn set_active_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index < self.tabs.len() {
@@ -3009,19 +3081,7 @@ impl TabContainer {
                     .content()
                     .set_external_primary_sidebar(self.external_primary_sidebar, cx);
             }
-            if switching_content {
-                new_tab.content().on_activate(window, cx);
-                new_tab
-                    .content()
-                    .set_presentation_obscured(self.presentation_obscured, cx);
-            }
-            new_tab.content().focus_handle(cx).focus(window, cx);
-            let tab_id = new_tab.id().to_string();
-            clear_tab_activity(&mut self.activity_tabs, &tab_id);
-            self.attention_tabs.remove(&tab_id);
-            if let Some(status) = self.command_tabs.get_mut(&tab_id) { status.exit = None; }
-
-            cx.emit(TabContainerEvent::TabActivated { index, id: tab_id });
+            self.activate_tab_content(index, switching_content, window, cx);
             if switching_content {
                 cx.emit(TabContainerEvent::LayoutChanged);
             }
@@ -3382,9 +3442,68 @@ impl TabContainer {
         cx.notify();
     }
 
+    fn try_merge_same_container_tab_drop(
+        &mut self,
+        from_index: usize,
+        to_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if from_index == to_index {
+            return false;
+        }
+        let Some(source_tab) = self.tabs.get(from_index).cloned() else {
+            return false;
+        };
+        let Some(target_content) = self.tabs.get(to_index).map(|tab| tab.content().clone()) else {
+            return false;
+        };
+        let source_was_active = self.regular_tab_is_active(from_index);
+        if source_was_active {
+            source_tab.content().on_deactivate(window, cx);
+        }
+        if target_content
+            .try_merge_tab_as_split(source_tab, window, cx)
+            .is_err()
+        {
+            if source_was_active {
+                self.tabs[from_index].content().on_activate(window, cx);
+            }
+            return false;
+        }
+
+        self.take_tab_inner(from_index, false, false, window, cx);
+        let target_index = if from_index < to_index {
+            to_index - 1
+        } else {
+            to_index
+        };
+        self.active_index = target_index;
+        self.active_pinned_index = None;
+        self.tab_bar_scroll_handle.scroll_to_item(target_index);
+        self.tabs[target_index]
+            .content()
+            .set_external_primary_sidebar(self.external_primary_sidebar, cx);
+        self.activate_tab_content(target_index, true, window, cx);
+        cx.emit(TabContainerEvent::LayoutChanged);
+        cx.notify();
+        true
+    }
+
     pub fn take_tab(
         &mut self,
         index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<TabItem> {
+        self.take_tab_inner(index, true, true, window, cx)
+    }
+
+    fn take_tab_inner(
+        &mut self,
+        index: usize,
+        activate_replacement: bool,
+        emit_changes: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<TabItem> {
@@ -3400,7 +3519,7 @@ impl TabContainer {
 
         if self.tabs.is_empty() {
             self.active_index = 0;
-            if was_active {
+            if activate_replacement && was_active {
                 self.active_pinned_index = (!self.pinned_tabs.is_empty()).then_some(0);
                 if let Some(pinned) = self.active_pinned_tab() {
                     pinned.content().on_activate(window, cx);
@@ -3416,7 +3535,7 @@ impl TabContainer {
             } else if self.active_index >= self.tabs.len() {
                 self.active_index = self.tabs.len() - 1;
             }
-            if was_active {
+            if activate_replacement && was_active {
                 self.tabs[self.active_index]
                     .content()
                     .on_activate(window, cx);
@@ -3426,8 +3545,10 @@ impl TabContainer {
             }
         }
 
-        cx.emit(TabContainerEvent::LayoutChanged);
-        cx.notify();
+        if emit_changes {
+            cx.emit(TabContainerEvent::LayoutChanged);
+            cx.notify();
+        }
         Some(tab)
     }
 
@@ -4708,6 +4829,18 @@ impl TabContainer {
             .flex_1()
             .min_w_0()
             .h_full()
+            .drag_over::<DragTab>(move |el, drag, _, _| {
+                if drag.is_external() {
+                    el.border_b_2().border_color(drag_border_color)
+                } else {
+                    el
+                }
+            })
+            .on_drop(cx.listener(|this, drag: &DragTab, window, cx| {
+                if let Some(tab) = drag.take_external_tab(window, cx) {
+                    this.accept_external_tab_drop(tab, window, cx);
+                }
+            }))
             .when(enable_titlebar_interactions, |this| {
                 with_tab_bar_window_drag(this, &drag_state, window)
             })
@@ -4932,7 +5065,7 @@ impl TabContainer {
                     })
                     .on_drop(cx.listener(|this, drag: &DragTab, window, cx| {
                         if let Some(tab) = drag.take_external_tab(window, cx) {
-                            this.add_and_activate_tab_with_focus(tab, window, cx);
+                            this.accept_external_tab_drop(tab, window, cx);
                         }
                     }))
                     // Linux 客户端装饰模式下，右键显示窗口菜单
@@ -5098,7 +5231,7 @@ impl TabContainer {
                                                 if let Some(tab) =
                                                     drag.take_external_tab(window, cx)
                                                 {
-                                                    this.add_and_activate_tab_with_focus(
+                                                    this.accept_external_tab_drop(
                                                         tab, window, cx,
                                                     );
                                                 }
@@ -5163,9 +5296,16 @@ impl TabContainer {
                                                     }
                                                 }
                                             } else if from_idx != to_idx {
-                                                // Dropping on a tab in the same bar always reorders.
-                                                // Terminal tabs split through their content drop zones or
-                                                // when transferred from another tab container.
+                                                let merge_preferred = this.tabs.get(to_idx).is_some_and(
+                                                    |tab| tab.content().merge_on_tab_drop(cx),
+                                                );
+                                                if merge_preferred
+                                                    && this.try_merge_same_container_tab_drop(
+                                                        from_idx, to_idx, window, cx,
+                                                    )
+                                                {
+                                                    return;
+                                                }
                                                 this.move_tab(from_idx, to_idx, cx);
                                                 this.set_active_index(to_idx, window, cx);
                                             } else {

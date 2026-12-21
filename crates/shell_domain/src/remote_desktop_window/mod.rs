@@ -94,6 +94,7 @@ pub(super) fn open_remote_desktop_fullscreen_window(
                         options: options.clone(),
                         title: title.clone(),
                         tab_index: None,
+                        standalone_window: true,
                     },
                     window.window_handle(),
                     cx,

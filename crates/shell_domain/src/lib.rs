@@ -43,7 +43,9 @@ use one_core::storage::{
 use one_core::tab_container::{TabItem, TabOpenMode};
 use port_forwarding_view::{PortForwardingTab, PortForwardingTabConfig};
 use remote_desktop::{RemoteDesktopConnectionOptions, RemoteDesktopProtocol};
-use remote_desktop_view::{RemoteDesktopView, RemoteDesktopViewConfig};
+use remote_desktop_view::{
+    RemoteDesktopViewConfig, RemoteDesktopWorkspace, RemoteDesktopWorkspaceConfig,
+};
 use std::sync::Arc;
 use terminal::{local_config_from_settings, local_config_from_settings_with_profile};
 use terminal_view::{TerminalWorkspace, TerminalWorkspaceEvent};
@@ -570,25 +572,32 @@ impl ConnectionOpener for RemoteDesktopConnectionOpener {
         let tab_index = home.next_tab_index(&connection.name, cx);
         let title = connection.name.clone();
         let tab_kind = remote_desktop_tab_kind(protocol);
-        let window_handle = window.window_handle();
         home.open_tab_lazy(
             tab_id.clone(),
             mode,
             window,
             cx,
-            Box::new(move |_window, cx| {
-                let view = cx.new(move |cx| {
-                    RemoteDesktopView::new(
-                        RemoteDesktopViewConfig {
-                            options,
-                            title,
-                            tab_index,
+            Box::new(move |window, cx| {
+                let pane_tab_id = tab_id.clone();
+                let pane_tab_from = tab_kind.to_string();
+                let workspace = cx.new(move |cx| {
+                    RemoteDesktopWorkspace::new(
+                        RemoteDesktopWorkspaceConfig {
+                            view: RemoteDesktopViewConfig {
+                                options,
+                                title,
+                                tab_index,
+                                standalone_window: false,
+                            },
+                            tab_id: pane_tab_id,
+                            tab_from: pane_tab_from,
+                            tab_metadata: Default::default(),
                         },
-                        window_handle,
+                        window,
                         cx,
                     )
                 });
-                TabItem::new(tab_id, tab_kind, view)
+                TabItem::new(tab_id, tab_kind, workspace)
             }),
         )
     }
