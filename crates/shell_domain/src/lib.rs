@@ -8,6 +8,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 mod connection_forms;
 mod connection_openers;
 mod lifecycle;
+mod local_profile;
 
 /// 应用级 SSH 会话共享服务获取口（见 [`lifecycle`]）。
 pub use lifecycle::ssh_session_service;
@@ -355,6 +356,7 @@ impl TabOpener for TerminalTabOpener {
         let tab_id = format!("terminal-{timestamp}");
         let base_title = profile_title.as_deref().unwrap_or("Terminal");
         let tab_index = home.next_tab_index(base_title, cx);
+        let restore_metadata = local_profile::snapshot_metadata(kind, profile.as_ref(), settings);
         let view = cx.new(|cx| {
             TerminalWorkspace::new_local_with_profile_title(
                 config,
@@ -364,11 +366,8 @@ impl TabOpener for TerminalTabOpener {
                 cx,
             )
         });
-        let mut item = TabItem::from_dyn(tab_id, "home", Arc::new(view));
-        if kind == one_core::settings::LocalTerminalProfileKind::Wsl {
-            let distro = profile.as_ref().and_then(|p| p.id.clone()).unwrap_or_default();
-            item = item.with_metadata([(tab_restore::WSL_DISTRO.into(), distro)].into());
-        }
+        let item =
+            TabItem::from_dyn(tab_id, "home", Arc::new(view)).with_metadata(restore_metadata);
         home.open_tab_with_focus(item, window, cx)
     }
 }
