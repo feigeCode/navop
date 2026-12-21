@@ -283,6 +283,35 @@ async fn grant_new_database(
     }
 }
 
+struct ViewDefinitionQuery {
+    connection_id: String,
+    database: String,
+    schema: Option<String>,
+    view: String,
+    materialized: bool,
+}
+
+async fn load_view_definition(
+    cx: &mut AsyncApp,
+    global_state: GlobalDbState,
+    query: ViewDefinitionQuery,
+) -> anyhow::Result<String> {
+    // GPUI 的 cx.spawn 不携带 Tokio 上下文；数据库直连元数据查询必须在应用 Tokio
+    // 运行时中执行，否则会在查找连接之前直接报缺少 runtime。
+    Tokio::spawn_result(cx, async move {
+        global_state
+            .view_definition_direct(
+                &query.connection_id,
+                &query.database,
+                query.schema,
+                &query.view,
+                query.materialized,
+            )
+            .await
+    })
+    .await
+}
+
 struct ViewDefinitionTabOpen {
     tab_container: Entity<TabContainer>,
     connection_id: String,
@@ -1626,17 +1655,16 @@ impl DatabaseEventHandler {
             tab_metadata,
         };
         let window_handle = window.window_handle();
+        let query = ViewDefinitionQuery {
+            connection_id: request.connection_id.clone(),
+            database: request.database.clone(),
+            schema: request.schema.clone(),
+            view: request.view.clone(),
+            materialized: request.materialized,
+        };
 
         cx.spawn(async move |cx: &mut AsyncApp| {
-            let result = global_state
-                .view_definition_direct(
-                    &request.connection_id,
-                    &request.database,
-                    request.schema.clone(),
-                    &request.view,
-                    request.materialized,
-                )
-                .await;
+            let result = load_view_definition(cx, global_state, query).await;
             let _ = cx.update_window(window_handle, |_entity, window, cx| match result {
                 Ok(sql) => open_view_definition_tab(request, sql, window, cx),
                 Err(error) => {
@@ -1673,17 +1701,16 @@ impl DatabaseEventHandler {
         };
         let connection_id = node.connection_id.clone();
         let window_handle = window.window_handle();
+        let query = ViewDefinitionQuery {
+            connection_id,
+            database,
+            schema,
+            view,
+            materialized,
+        };
 
         cx.spawn(async move |cx: &mut AsyncApp| {
-            let result = global_state
-                .view_definition_direct(
-                    &connection_id,
-                    &database,
-                    schema,
-                    &view,
-                    materialized,
-                )
-                .await;
+            let result = load_view_definition(cx, global_state, query).await;
             let _ = cx.update_window(window_handle, |_entity, window, cx| {
                 show_view_definition_copy_result(result, window, cx);
             });
@@ -5028,7 +5055,9 @@ impl DatabaseEventHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::{DatabaseEventHandler, run_sql_file_target};
+    use super::{
+        DatabaseEventHandler, ViewDefinitionQuery, load_view_definition, run_sql_file_target,
+    };
     use db::{DbNode, DbNodeType, GlobalDbState};
     use one_core::storage::DatabaseType;
     use std::collections::HashMap;
@@ -5108,6 +5137,31 @@ mod tests {
 
         let table = node_with_metadata(DbNodeType::Table, "users", &[]);
         assert_eq!(None, DatabaseEventHandler::view_definition_target(&table));
+    }
+
+    #[gpui::test]
+    async fn view_definition_load_uses_tokio_runtime(cx: &mut gpui::TestAppContext) {
+        cx.update(one_core::gpui_tokio::init);
+        cx.executor().allow_parking();
+        let mut cx = cx.to_async();
+        let error = load_view_definition(
+            &mut cx,
+            GlobalDbState::new(),
+            ViewDefinitionQuery {
+                connection_id: "missing-connection".into(),
+                database: "app".into(),
+                schema: Some("public".into()),
+                view: "active_users".into(),
+                materialized: false,
+            },
+        )
+        .await
+        .expect_err("missing connection should fail after entering Tokio");
+
+        assert_eq!(
+            "Connection not found: missing-connection",
+            error.to_string()
+        );
     }
 
     #[test]
