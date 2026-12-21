@@ -1967,6 +1967,7 @@ impl DbConnectionForm {
                     select.set_selected_value(&value.to_string(), window, cx);
                 });
             }
+            cx.notify();
         }
     }
 
@@ -2630,6 +2631,9 @@ impl DbConnectionForm {
                 h_flex()
                     .w_full()
                     .gap_2()
+                    .when(field_name == "ssh_agent_endpoint", |el| {
+                        el.debug_selector(|| "db-ssh-agent-endpoint".to_string())
+                    })
                     .when(is_textarea, |el| el.items_start())
                     .when(is_select, |el| {
                         if let Some(select_state) = self.field_selects.get(&field_name) {
@@ -3626,6 +3630,41 @@ mod tests {
         });
 
         assert_eq!(Some(42), selected);
+    }
+
+    #[gpui::test]
+    fn postgres_manual_agent_auth_renders_endpoint_input(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                cx.new(|cx| DbConnectionForm::new(DbFormConfig::postgres(), window, cx))
+            })
+            .expect("PostgreSQL form window should open")
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let form = window.root(&mut visual).expect("form should be mounted");
+        let ssh_tab = form.read_with(&visual, |form, _| {
+            form.config
+                .tab_groups
+                .iter()
+                .position(|tab| tab.name == "ssh")
+                .expect("PostgreSQL should have an SSH tab")
+        });
+
+        form.update_in(&mut visual, |form, window, cx| {
+            form.active_tab = ssh_tab;
+            form.set_field_value("ssh_tunnel_enabled", "true", window, cx);
+            form.set_field_value("ssh_auth_type", "agent", window, cx);
+        });
+        visual.run_until_parked();
+
+        assert!(
+            visual.debug_bounds("db-ssh-agent-endpoint").is_some(),
+            "PostgreSQL 手动 SSH Agent 认证应显示端点输入框"
+        );
     }
 
     #[gpui::test]
