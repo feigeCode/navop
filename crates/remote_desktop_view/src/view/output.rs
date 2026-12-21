@@ -4,6 +4,12 @@ use remote_desktop::RemoteDesktopCursor;
 use std::sync::atomic::Ordering;
 
 impl RemoteDesktopView {
+    fn replace_latest_frame(&mut self, surface: Arc<surface::RemoteDesktopSurface>) {
+        if let Some(previous) = self.latest_frame.replace(surface) {
+            self.retired_textures.retire(previous);
+        }
+    }
+
     pub(super) fn start_runtime(&mut self, size: (u16, u16), cx: &mut Context<Self>) {
         if !self.presentation_initialization.allows_canvas_runtime() {
             return;
@@ -42,11 +48,25 @@ impl RemoteDesktopView {
             })
             .unwrap_or_else(failed_runtime);
         let mut output_ready = runtime.output_rx.subscribe();
+        let window_handle = self.window_handle;
         let output_ready_task = cx.spawn(async move |this, cx| {
             while output_ready.wait().await.is_ok() {
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
+                let updated = window_handle.update(cx, |_, window, cx| {
+                    this.update(cx, |view, cx| {
+                        view.drain_output(window, cx);
+                        cx.notify();
+                    })
+                });
+                match updated {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        if this.update(cx, |_, _| ()).is_err() {
+                            break;
+                        }
+                    }
                 }
+                cx.background_executor().timer(Duration::ZERO).await;
             }
         });
         self.input_tx = Some(runtime.input_tx);
@@ -219,7 +239,7 @@ impl RemoteDesktopView {
                             self.frame_sync.accept_base((frame.width, frame.height));
                             if is_latest && !has_newer_frame {
                                 if let Some(surface) = frame.surface {
-                                    self.latest_frame = Some(surface);
+                                    self.replace_latest_frame(surface);
                                     should_notify = true;
                                     frame_presented = true;
                                 }
@@ -233,7 +253,7 @@ impl RemoteDesktopView {
                                 {
                                     if let Some(surface) = frame.surface {
                                         self.remote_size = Some((frame.width, frame.height));
-                                        self.latest_frame = Some(surface);
+                                        self.replace_latest_frame(surface);
                                         should_notify = true;
                                         frame_presented = true;
                                     }

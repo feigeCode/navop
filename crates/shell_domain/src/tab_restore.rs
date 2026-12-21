@@ -200,8 +200,9 @@ fn restore_remote_desktop(
                 view: RemoteDesktopViewConfig {
                     options,
                     title,
-                    // 恢复的标签在容器内，不能传 None（那是独立全屏窗口模式）。
-                    tab_index: Some(0),
+                    // 恢复标题不显示序号，但仍是容器内 Tab，不能启用独立窗口激活。
+                    tab_index: None,
+                    standalone_window: false,
                 },
                 tab_id: state.id.to_string(),
                 tab_from: state.from.to_string(),
@@ -288,6 +289,18 @@ mod tests {
         assert_eq!(connection_id_from("sftp-7-17000000", &["sftp-"]), Some(7));
         assert_eq!(connection_id_from("rdp-3", &["rdp-", "vnc-"]), Some(3));
         assert_eq!(connection_id_from("vnc-9", &["rdp-", "vnc-"]), Some(9));
+        assert_eq!(
+            connection_id_from("vnc-9-pane-abc", &["rdp-", "vnc-"]),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn restored_remote_desktop_title_does_not_use_a_zero_index() {
+        let source = include_str!("tab_restore.rs");
+        assert!(source.contains("fn restore_remote_desktop"));
+        assert!(source.contains("tab_index: None"));
+        assert!(source.contains("standalone_window: false"));
     }
 
     #[test]

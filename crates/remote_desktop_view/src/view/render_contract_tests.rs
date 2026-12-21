@@ -798,6 +798,24 @@ fn windows_native_shutdown_uses_locked_gpui_context_contracts() {
 }
 
 #[test]
+fn output_ready_pump_drains_even_when_the_view_is_not_rendered() {
+    let source = include_str!("output.rs");
+    let start = function_body(source, "fn start_runtime", "fn start_presentation_worker");
+
+    assert!(start.contains("window_handle.update"));
+    assert!(start.contains("view.drain_output(window, cx)"));
+    assert!(start.contains("timer(Duration::ZERO)"));
+}
+
+#[test]
+fn hidden_frame_replacement_retires_the_previous_texture() {
+    let output = include_str!("output.rs");
+    assert!(output.contains("fn replace_latest_frame"));
+    assert!(output.contains("self.retired_textures.retire(previous)"));
+    assert!(output.matches("self.replace_latest_frame(surface)").count() >= 2);
+}
+
+#[test]
 fn windows_native_events_are_drained_on_the_gpui_owner_thread() {
     let view = include_str!("../view.rs").replace("\r\n", "\n");
     let native = include_str!("windows_native.rs").replace("\r\n", "\n");
@@ -1665,7 +1683,7 @@ fn standalone_window_starts_active_with_native_focus_requested() {
     let new_body = function_body(&view, "pub fn new(", "fn cancel_presentation_pacing");
 
     let standalone = new_body
-        .find("let standalone_window = config.tab_index.is_none();")
+        .find("let standalone_window = config.standalone_window;")
         .expect("standalone window detection");
     let tab_active = new_body
         .find("tab_active: standalone_window,")
@@ -1909,8 +1927,8 @@ fn remote_output_wakes_render_without_fixed_interval_polling() {
         "the view must wait for mailbox output-ready events"
     );
     assert!(
-        output.contains("this.update(cx, |_, cx| cx.notify())"),
-        "mailbox output-ready events must request a GPUI render"
+        output.contains("view.drain_output(window, cx)") && output.contains("cx.notify()"),
+        "mailbox output-ready events must drain the mailbox and request a GPUI render"
     );
 }
 

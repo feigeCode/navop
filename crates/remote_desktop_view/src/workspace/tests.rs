@@ -40,6 +40,7 @@ fn config(protocol: RemoteDesktopProtocol, title: &str) -> RemoteDesktopViewConf
         options: options(protocol),
         title: title.to_string(),
         tab_index: Some(0),
+        standalone_window: false,
     }
 }
 

@@ -887,6 +887,7 @@ pub struct RemoteDesktopViewConfig {
     pub options: RemoteDesktopConnectionOptions,
     pub title: String,
     pub tab_index: Option<usize>,
+    pub standalone_window: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -905,6 +906,7 @@ pub struct RemoteDesktopView {
     presentation_pacer: presentation::PresentationPacer,
     latest_presentation_frame_ticket: Arc<AtomicU64>,
     focus_handle: FocusHandle,
+    window_handle: AnyWindowHandle,
     latest_frame: Option<Arc<surface::RemoteDesktopSurface>>,
     rendered_frames: RenderedFrameLifecycle<Arc<surface::RemoteDesktopSurface>>,
     retired_textures: surface::RetiredTextureQueue,
@@ -1008,12 +1010,12 @@ impl RemoteDesktopView {
         cx: &mut Context<Self>,
     ) -> Self {
         let manage_native_cursor = config.options.protocol == RemoteDesktopProtocol::Rdp;
-        // Standalone windows (tab_index: None, e.g. the fullscreen RDP popup)
+        // Standalone windows (`standalone_window`, e.g. the fullscreen RDP popup)
         // have no tab container to drive TabContent::on_activate, so they must
         // start as the active presentation and request native focus directly.
         // Otherwise the native overlay stays hidden and the window renders
         // only the GPUI background.
-        let standalone_window = config.tab_index.is_none();
+        let standalone_window = config.standalone_window;
         let presentation_initialization = if config.options.protocol == RemoteDesktopProtocol::Vnc {
             presentation::RemoteDesktopPresentationInitialization::Canvas {
                 fallback_reason: None,
@@ -1230,6 +1232,7 @@ impl RemoteDesktopView {
             presentation_pacer: presentation::PresentationPacer::default(),
             latest_presentation_frame_ticket: Arc::new(AtomicU64::new(0)),
             focus_handle,
+            window_handle,
             latest_frame: None,
             rendered_frames: RenderedFrameLifecycle::default(),
             retired_textures: surface::RetiredTextureQueue::default(),

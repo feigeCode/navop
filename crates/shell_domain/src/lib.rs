@@ -588,6 +588,7 @@ impl ConnectionOpener for RemoteDesktopConnectionOpener {
                                 options,
                                 title,
                                 tab_index,
+                                standalone_window: false,
                             },
                             tab_id: pane_tab_id,
                             tab_from: pane_tab_from,

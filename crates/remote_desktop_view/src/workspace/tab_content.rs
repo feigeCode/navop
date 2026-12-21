@@ -149,6 +149,10 @@ impl TabContent for RemoteDesktopWorkspace {
         self.close_all_panes(tab_id, window, cx)
     }
 
+    fn merge_on_tab_drop(&self, _cx: &App) -> bool {
+        true
+    }
+
     fn try_merge_tab_as_split(
         &mut self,
         tab: TabItem,
