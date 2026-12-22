@@ -1826,13 +1826,17 @@ impl SshBackend {
         client: &mut C,
         timeout: Duration,
     ) -> anyhow::Result<bool> {
-        let mut probe_channel = client.open_channel().await?;
+        // 受限设备可能对第二个 channel 的 open 请求既不接受也不拒绝。
+        // open / exec / close 都必须有界，不能只限制 exec 后的输出等待。
+        let mut probe_channel = tokio::time::timeout(timeout, client.open_channel())
+            .await
+            .context("timed out opening the SSH shell integration probe channel")??;
         let result = tokio::time::timeout(
             timeout,
             Self::run_shell_integration_probe(&mut probe_channel),
         )
         .await;
-        let _ = probe_channel.close().await;
+        let _ = tokio::time::timeout(timeout, probe_channel.close()).await;
         result.context("timed out waiting for the SSH shell integration probe")?
     }
 
@@ -2448,6 +2452,7 @@ mod tests {
         channels: VecDeque<MockChannel>,
         open_error: Option<&'static str>,
         disconnect_on_open_error: bool,
+        hang_on_empty_channels: bool,
         connected: bool,
         x11_proxy: Option<ssh::X11Proxy>,
         x11_status: Option<ssh::X11ForwardingStatus>,
@@ -2459,6 +2464,7 @@ mod tests {
                 channels: channels.into_iter().collect(),
                 open_error: None,
                 disconnect_on_open_error: false,
+                hang_on_empty_channels: false,
                 connected: true,
                 x11_proxy: None,
                 x11_status: None,
@@ -2473,6 +2479,7 @@ mod tests {
                 channels: channels.into_iter().collect(),
                 open_error: Some(open_error),
                 disconnect_on_open_error: false,
+                hang_on_empty_channels: false,
                 connected: true,
                 x11_proxy: None,
                 x11_status: None,
@@ -2489,6 +2496,7 @@ mod tests {
                 channels: channels.into_iter().collect(),
                 open_error: Some(open_error),
                 disconnect_on_open_error: true,
+                hang_on_empty_channels: false,
                 connected: true,
                 x11_proxy: None,
                 x11_status: None,
@@ -2510,6 +2518,9 @@ mod tests {
         async fn open_channel(&mut self) -> Result<Self::Channel> {
             if let Some(channel) = self.channels.pop_front() {
                 return Ok(channel);
+            }
+            if self.hang_on_empty_channels {
+                std::future::pending::<()>().await;
             }
             if let Some(error) = self.open_error.take() {
                 if self.disconnect_on_open_error {
@@ -2833,6 +2844,34 @@ mod tests {
             )
             .await
             .expect("MaxSessions=1 时应保留已建立的交互通道");
+
+        assert_eq!(probe_support, None);
+        assert_eq!(manager.invalidation_count(), 0);
+        assert_eq!(
+            recorded_ops(&interactive_state),
+            vec![ChannelOp::RequestPty, ChannelOp::RequestShell]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn establish_channel_keeps_shell_when_probe_open_never_answers() {
+        let (interactive_channel, interactive_state) = MockChannel::new([], false);
+        let mut client = MockClient::new([interactive_channel]);
+        client.hang_on_empty_channels = true;
+        let manager = MockSessionManager::new([client]);
+
+        let (_client, _channel, probe_support, _x11_status) = tokio::time::timeout(
+            Duration::from_secs(2),
+            SshBackend::establish_channel_with_manager(
+                &manager,
+                &PtyConfig::default(),
+                Some(42),
+                false,
+            ),
+        )
+        .await
+        .expect("探测通道 open 无响应时必须在有界时间内降级")
+        .expect("探测通道 open 超时后应保留已建立的交互通道");
 
         assert_eq!(probe_support, None);
         assert_eq!(manager.invalidation_count(), 0);
