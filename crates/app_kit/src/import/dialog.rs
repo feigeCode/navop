@@ -231,7 +231,6 @@ impl ImportDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target_window = window.window_handle();
         let dialog = cx.entity().downgrade();
         let future = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -250,12 +249,10 @@ impl ImportDialog {
                     } else {
                         format!("已选择文件：{value}")
                     };
-                    let _ = cx.update(|_view, cx: &mut App| {
-                        let _ = cx.update_window(target_window, |_, window, cx| {
-                            input.update(cx, |state, cx| {
-                                state.set_value(value.clone(), window, cx);
-                            });
-                            window.refresh();
+                    // AsyncWindowContext 已持有目标窗口；重入 update_window 会失败并丢掉回填。
+                    let _ = cx.update(|window, cx| {
+                        input.update(cx, |state, cx| {
+                            state.set_value(value.clone(), window, cx);
                         });
                         let _ = dialog.update(cx, |this, cx| {
                             if reveal_db_input {
@@ -265,6 +262,7 @@ impl ImportDialog {
                             this.status_ok = true;
                             cx.notify();
                         });
+                        window.refresh();
                     });
                 }
                 Ok::<(), anyhow::Error>(())
@@ -561,6 +559,7 @@ impl Render for ImportDialog {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::path::PathBuf;
     use std::rc::Rc;
 
     use gpui::{
@@ -569,7 +568,7 @@ mod tests {
     };
     use gpui_component::{Root, Theme};
 
-    use super::{DIALOG_HEIGHT, DIALOG_WIDTH, ImportDialog};
+    use super::{BUNDLE_PICKER_PROMPT, DIALOG_HEIGHT, DIALOG_WIDTH, ImportDialog};
 
     /// 迁移包页真实布局高度 = 弹窗高度 - 原生标题栏。
     const CONTENT_HEIGHT: f32 = DIALOG_HEIGHT - 34.0;
@@ -647,6 +646,36 @@ mod tests {
     /// v3 迁移包：可见参数已脱敏，连接凭据放在 encrypted_credentials 里。
     fn v3_bundle_json() -> String {
         r#"{"version":3,"exported_at":0,"workspaces":[],"connections":[{"name":"主库","connection_type":"Database","params":"{\"host\":\"db.internal\",\"password\":\"\",\"private_key\":\"\"}","sync_enabled":true}],"encrypted_credentials":{"format":"navop-credentials-v1","ciphertext":"bm90LWEtcmVhbC1jaXBoZXJ0ZXh0"}}"#.to_string()
+    }
+
+    #[gpui::test]
+    fn file_picker_writes_selected_path_back_to_input(cx: &mut TestAppContext) {
+        let mut harness = open_dialog(cx, DIALOG_WIDTH, CONTENT_HEIGHT);
+        let dialog = harness.dialog.clone();
+        let selected = PathBuf::from("/tmp/navop-import-picker-test.json");
+
+        harness.cx.update(|window, cx| {
+            let input = dialog.read(cx).path_input.clone();
+            dialog.update(cx, |_, cx| {
+                ImportDialog::choose_file(input, BUNDLE_PICKER_PROMPT, false, window, cx);
+            });
+        });
+        assert!(harness.cx.did_prompt_for_paths());
+        harness.cx.simulate_path_prompt_response({
+            let selected = selected.clone();
+            move |options| {
+                assert!(options.files);
+                assert!(!options.directories);
+                assert!(!options.multiple);
+                Some(vec![selected])
+            }
+        });
+        harness.cx.run_until_parked();
+
+        let value = harness
+            .cx
+            .update(|_, cx| dialog.read(cx).path_input.read(cx).value().to_string());
+        assert_eq!(value, selected.to_string_lossy().to_string());
     }
 
     #[gpui::test]
