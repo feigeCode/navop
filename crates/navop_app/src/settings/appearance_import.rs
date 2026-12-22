@@ -1,4 +1,4 @@
-use gpui::{App, AppContext, PathPromptOptions, Window};
+use gpui::{App, PathPromptOptions, Window};
 use gpui_component::WindowExt;
 use one_core::themes;
 use rust_i18n::t;
