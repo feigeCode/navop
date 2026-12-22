@@ -1,10 +1,9 @@
-use gpui::{App, AppContext, PathPromptOptions, Window};
+use gpui::{App, PathPromptOptions, Window};
 use gpui_component::WindowExt;
 use one_core::themes;
 use rust_i18n::t;
 
 pub fn prompt_import_theme(window: &mut Window, cx: &mut App) {
-    let target_window = window.window_handle();
     let future = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
@@ -18,11 +17,10 @@ pub fn prompt_import_theme(window: &mut Window, cx: &mut App) {
     window
         .spawn(cx, async move |cx| {
             if let Ok(Ok(Some(paths))) = future.await {
-                let _ = cx.update(|_view, cx: &mut App| {
+                let _ = cx.update(|window, cx| {
                     let message = import_message(&paths, cx);
-                    let _ = cx.update_window(target_window, |_, window, cx| {
-                        window.push_notification(message, cx);
-                    });
+                    window.push_notification(message, cx);
+                    window.refresh();
                 });
             }
             Ok::<(), anyhow::Error>(())
