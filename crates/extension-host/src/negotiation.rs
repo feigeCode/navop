@@ -16,15 +16,35 @@ use extension_protocol::lifecycle::{
     Capability, InitConfig, InitParams, InitResult, ShutdownParams,
 };
 use extension_protocol::method;
+use semver::Version;
 use serde_json::Value;
 
 use crate::client::{JsonRpcClientHandle, RequestOptions};
 use crate::error::{HostError, HostResult};
 
+/// `InitConfig.extra` 中保存完整宿主版本(含预发布标识)的键名。
+pub const HOST_VERSION_FULL_EXTRA_KEY: &str = "host_version_full";
+
+/// 将宿主完整版本规范为 `init` 握手的对外版本。
+///
+/// SemVer 规定带预发布标识的版本不满足不含预发布标识的范围
+/// (`0.29.0-beta.2` 不匹配 `>=0.10.0`),部分外部驱动据此在 `init` 阶段
+/// 误判宿主版本过低并返回 `SERVER_INCOMPATIBLE`。对外只传 release 三元组;
+/// 若原版本含预发布或构建元数据,则通过 `InitConfig.extra.host_version_full`
+/// 保留完整版本,供需要精确区分通道的扩展读取。
+pub fn host_version_for_init(full_version: &str) -> (String, Option<String>) {
+    let Ok(version) = Version::parse(full_version) else {
+        return (full_version.to_string(), None);
+    };
+    let release = Version::new(version.major, version.minor, version.patch).to_string();
+    let full = (release != full_version).then(|| full_version.to_string());
+    (release, full)
+}
+
 /// 握手配置。
 #[derive(Debug, Clone)]
 pub struct NegotiationConfig {
-    /// 宿主版本(语义版本)。
+    /// 宿主版本(语义版本 release 三元组;完整版本见 `config.extra.host_version_full`)。
     pub host_version: String,
     /// 宿主可提供的 API 版本(`name -> version`)。
     pub api_offered: Vec<(String, String)>,
@@ -40,11 +60,17 @@ pub struct NegotiationConfig {
 
 impl NegotiationConfig {
     pub fn new(host_version: impl Into<String>, instance_id: impl Into<String>) -> Self {
+        let full_host_version = host_version.into();
+        let (host_version, full_version_extra) = host_version_for_init(&full_host_version);
+        let mut config = InitConfig::default();
+        if let Some(full) = full_version_extra {
+            config.extra = serde_json::json!({ HOST_VERSION_FULL_EXTRA_KEY: full });
+        }
         Self {
-            host_version: host_version.into(),
+            host_version,
             api_offered: Vec::new(),
             instance_id: instance_id.into(),
-            config: InitConfig::default(),
+            config,
             required_capabilities: Vec::new(),
             handshake_timeout: Duration::from_millis(crate::DEFAULT_HANDSHAKE_TIMEOUT_MS),
         }
@@ -404,5 +430,76 @@ mod tests {
         assert!(s.has_method_declarations());
         assert!(s.declares_method(method::SQL_EXPLAIN));
         assert!(!s.declares_method(method::SQL_FORMAT));
+    }
+
+    #[test]
+    fn prerelease_host_version_is_normalized_for_init() {
+        let cfg = NegotiationConfig::new("0.29.0-beta.2", "i1");
+        assert_eq!(cfg.host_version, "0.29.0");
+        assert_eq!(
+            cfg.config.extra[HOST_VERSION_FULL_EXTRA_KEY],
+            "0.29.0-beta.2"
+        );
+
+        let cfg = NegotiationConfig::new("0.29.0+build.7", "i1");
+        assert_eq!(cfg.host_version, "0.29.0");
+        assert_eq!(
+            cfg.config.extra[HOST_VERSION_FULL_EXTRA_KEY],
+            "0.29.0+build.7"
+        );
+
+        let cfg = NegotiationConfig::new("0.29.0", "i1");
+        assert_eq!(cfg.host_version, "0.29.0");
+        assert!(cfg.config.extra.is_null());
+
+        let cfg = NegotiationConfig::new("dev-build", "i1");
+        assert_eq!(cfg.host_version, "dev-build");
+        assert!(cfg.config.extra.is_null());
+    }
+
+    #[tokio::test]
+    async fn negotiate_sends_release_host_version_and_full_version_in_extra() {
+        let (client_side, server_side) = duplex(8192);
+        let (cr, cw) = tokio::io::split(client_side);
+        let (sr, sw) = tokio::io::split(server_side);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<InitParams>();
+        let server = tokio::spawn(async move {
+            let mut reader = sr;
+            let mut writer = sw;
+            while let Ok(RpcMessage::Request(req)) = recv_async(&mut reader).await {
+                if req.method == "init" {
+                    let params: InitParams = serde_json::from_value(req.params).unwrap();
+                    tx.send(params).unwrap();
+                    let result = serde_json::json!({
+                        "extension_version": "1.0.0",
+                        "api_used": {},
+                        "features": [],
+                    });
+                    send_async(
+                        &mut writer,
+                        &RpcMessage::Response(Response::ok(req.id, result)),
+                    )
+                    .await
+                    .unwrap();
+                    break;
+                }
+            }
+        });
+        let client = JsonRpcClient::start(FramedTransport::new(cr, cw));
+        let session = negotiate(
+            &client.handle(),
+            NegotiationConfig::new("0.29.0-beta.2", "i1"),
+        )
+        .await
+        .unwrap();
+        let params = rx.recv().await.unwrap();
+
+        assert_eq!(session.extension_version, "1.0.0");
+        assert_eq!(params.host_version, "0.29.0");
+        assert_eq!(
+            params.config.extra[HOST_VERSION_FULL_EXTRA_KEY],
+            "0.29.0-beta.2"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
     }
 }
