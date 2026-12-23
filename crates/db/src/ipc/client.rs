@@ -452,6 +452,17 @@ mod tests {
     }
 
     #[test]
+    fn build_negotiation_strips_prerelease_host_version() {
+        let original = current_host_version();
+        crate::ipc::set_host_version("0.29.0-beta.2").expect("valid host version");
+        let cfg = build_negotiation(&dummy_manifest("/usr/bin/true", None));
+        crate::ipc::set_host_version(&original.to_string()).expect("valid host version");
+
+        assert_eq!(cfg.host_version, "0.29.0");
+        assert_eq!(cfg.config.extra["host_version_full"], "0.29.0-beta.2");
+    }
+
+    #[test]
     fn spawn_config_maps_manifest_env_from_connection_config() {
         let mut manifest = dummy_manifest("/usr/bin/true", None);
         manifest
