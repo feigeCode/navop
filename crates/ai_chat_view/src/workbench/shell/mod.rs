@@ -588,6 +588,18 @@ impl WorkbenchShell {
         }
     }
 
+    /// 在普通右侧栏里显示面板，不继承此前的「放大占满」状态。
+    ///
+    /// 用于子代理这类从对话里打开、需要与对话并排阅读的内容。显式的放大按钮
+    /// 仍然可以再次占满；这里只保证入口本身不会把对话区突然遮掉。
+    pub fn reveal_panel_in_sidebar(&mut self, kind: WorkbenchPanelKind, cx: &mut Context<Self>) {
+        if self.state.right_maximized() {
+            let changed = self.state.toggle_right_maximized();
+            self.commit(changed, cx);
+        }
+        self.reveal_panel(kind, cx);
+    }
+
     /// 把面板打开到指定落位（右侧即为加入标签组）。
     pub fn open_panel(
         &mut self,
@@ -1038,6 +1050,45 @@ mod tests {
                     "隐藏工作区分组后应退回外壳焦点"
                 );
 
+                shell
+            })
+            .expect("window opens");
+        });
+    }
+
+    #[gpui::test]
+    fn revealing_subagent_restores_the_normal_right_sidebar(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(gpui_component::Theme::default());
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let chat = cx.new(|_| DummyPanel);
+                let subagent = cx.new(|_| DummyPanel);
+                let shell = cx.new(|cx| {
+                    WorkbenchShell::new(
+                        config(vec![
+                            WorkbenchPanelEntry::new(WorkbenchPanelKind::Chat, chat),
+                            WorkbenchPanelEntry::new(WorkbenchPanelKind::Subagent, subagent),
+                        ]),
+                        window,
+                        cx,
+                    )
+                });
+                shell.update(cx, |shell, cx| {
+                    shell.open_panel(WorkbenchPanelKind::Subagent, WorkbenchPlacement::Right, cx);
+                    shell.toggle_right_maximized(cx);
+                    assert!(shell.state.right_maximized());
+
+                    shell.reveal_panel_in_sidebar(WorkbenchPanelKind::Subagent, cx);
+
+                    assert!(!shell.state.right_maximized());
+                    assert!(!shell.state.right_collapsed());
+                    assert_eq!(
+                        Some(WorkbenchPanelKind::Subagent),
+                        shell.state.right_active().map(|tab| tab.kind)
+                    );
+                    assert_eq!(1, shell.state.right_tabs().len());
+                });
                 shell
             })
             .expect("window opens");

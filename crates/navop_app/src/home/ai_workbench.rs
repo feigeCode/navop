@@ -339,9 +339,10 @@ pub(crate) fn build_ai_workbench_shell(
                 //
                 // 用户点了子代理卡片的「查看推理过程」：把详情面板切到前台。
                 // 面板内容由它自己按事件里的子会话 id 现取，这里不搬数据。
-                DefaultAgentChatPanelEvent::SubagentDetailRequested { .. } => {
+                DefaultAgentChatPanelEvent::SubagentPanelRequested { .. }
+                | DefaultAgentChatPanelEvent::SubagentDetailRequested { .. } => {
                     shell_for_open.update(cx, |shell, cx| {
-                        shell.reveal_panel(WorkbenchPanelKind::Subagent, cx);
+                        shell.reveal_panel_in_sidebar(WorkbenchPanelKind::Subagent, cx);
                     });
                 }
                 // 打开文档需要窗口，而这里只有 `App`：推迟到下一帧再取窗口，

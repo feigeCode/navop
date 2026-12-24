@@ -49,7 +49,8 @@ use crate::input::PromptHistory;
 use crate::input::attachment::ImageAttachment;
 use crate::input::completion::ComposerCompletionProvider;
 use crate::input::composer_chrome::{
-    CHIP_HEIGHT, CHIP_MAX_WIDTH, CHIP_MIN_WIDTH, CHIP_RADIUS, action_button_radius,
+    CHIP_HEIGHT, CHIP_MAX_WIDTH, CHIP_MIN_WIDTH, CHIP_RADIUS, SUBAGENT_POPOVER_HEIGHT,
+    SUBAGENT_POPOVER_LIST_MAX_HEIGHT, SUBAGENT_POPOVER_WIDTH, action_button_radius,
     action_button_size, capability_chip, composer_capability_row, composer_capability_slot,
     composer_card, composer_chip_label, composer_context_row, composer_editor_frame,
     composer_model_chip, composer_popover_surface, composer_root, composer_toolbar,
@@ -1088,12 +1089,13 @@ impl AcpAgentInput {
             .content(move |_state, _window, cx| render_acp_plan_content(items.clone(), cx))
     }
 
-    /// 子代理栏：当前会话的子代理卡片。
-    fn render_subagent_tab(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// 子代理栏：固定尺寸弹层展示并行任务，点击某一项打开右侧详情。
+    fn render_subagent_tab(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let view = cx.entity();
         let is_open = self.open_menu == Some(AcpComposerMenu::SubAgent);
         let subagents = self.context.subagent_items.clone();
         let label = acp_subagent_trigger_label(&subagents);
+        let panel_view = self.context.subagent_panel_enabled.then(|| view.clone());
 
         Popover::new("acp-subagents-popover")
             .p_0()
@@ -1114,7 +1116,10 @@ impl AcpAgentInput {
                 IconName::Bot,
                 cx,
             ))
-            .content(move |_state, _window, cx| render_acp_subagent_content(subagents.clone(), cx))
+            .content(move |_state, _window, cx| {
+                render_acp_subagent_content(subagents.clone(), panel_view.clone(), cx)
+            })
+            .into_any_element()
     }
 
     /// 参数行里的能力 chip（计划 / 子代理）：26 高的 ghost chip，宽度随内容。
@@ -2533,55 +2538,75 @@ fn acp_plan_item_row(
 /// 子代理面板：当前会话的子代理卡片。
 fn render_acp_subagent_content(
     subagents: Vec<ComposerSubAgentItem>,
+    panel_view: Option<Entity<AcpAgentInput>>,
     cx: &mut Context<gpui_component::popover::PopoverState>,
 ) -> gpui::AnyElement {
     let theme = active_agent_chat_theme(cx);
     let muted = theme.muted_foreground;
-    let mut col = composer_popover_surface(&theme).min_w(sp(300.0));
+    let mut col = composer_popover_surface(&theme)
+        .w(sp(SUBAGENT_POPOVER_WIDTH))
+        .max_w(sp(SUBAGENT_POPOVER_WIDTH))
+        .max_h(sp(SUBAGENT_POPOVER_HEIGHT))
+        .overflow_hidden();
 
     col = col.child(context_group_label(
         t!("AgentUi.subagents").to_string(),
         &theme,
     ));
     if subagents.is_empty() {
-        col = col.child(
-            div()
-                .px_2()
-                .py_2()
-                .text_sm()
-                .text_color(muted)
-                .child(t!("AgentUi.no_subagents").to_string()),
-        );
+        return col
+            .child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(t!("AgentUi.no_subagents").to_string()),
+            )
+            .into_any_element();
     }
+    let mut list = v_flex()
+        .id("acp-subagent-popover-list")
+        .w_full()
+        .min_w_0()
+        .max_h(sp(SUBAGENT_POPOVER_LIST_MAX_HEIGHT))
+        .overflow_y_scroll();
     for subagent in subagents {
-        col = col.child(acp_subagent_item_row(subagent, &theme, cx));
+        list = list.child(acp_subagent_item_row(subagent, panel_view.clone(), cx));
     }
-    col.into_any_element()
+    col.child(list).into_any_element()
 }
 
 fn acp_subagent_item_row(
     item: ComposerSubAgentItem,
-    theme: &AgentChatTheme,
+    panel_view: Option<Entity<AcpAgentInput>>,
     cx: &mut Context<gpui_component::popover::PopoverState>,
 ) -> gpui::AnyElement {
+    let theme = active_agent_chat_theme(cx);
     let muted = theme.muted_foreground;
+    let hover = theme.panel_hover;
     let (icon, icon_color) = match item.status.as_ref() {
         "completed" => (IconName::CircleCheck, cx.theme().success),
         "failed" => (IconName::CircleX, cx.theme().danger),
         "running" | "in_progress" => (IconName::LoaderCircle, cx.theme().warning),
         _ => (IconName::Bot, muted),
     };
-
-    h_flex()
+    let subagent_id = item.id.clone();
+    let title = item.name.clone();
+    let selector = format!("acp-running-subagent-{}", item.id);
+    let row = h_flex()
+        .debug_selector(move || selector.clone())
         .id(SharedString::from(format!(
             "acp-running-subagent-{}",
             item.id
         )))
         .w_full()
+        .min_w_0()
         .items_center()
         .gap_2()
         .px_2()
         .py_1p5()
+        .rounded_md()
         .child(Icon::new(icon).xsmall().text_color(icon_color))
         .child(
             v_flex()
@@ -2612,8 +2637,24 @@ fn acp_subagent_item_row(
                 .text_xs()
                 .text_color(muted)
                 .child(acp_plan_status_label(item.status.as_ref())),
-        )
-        .into_any_element()
+        );
+    if let Some(view) = panel_view {
+        row.cursor_pointer()
+            .hover(move |this| this.bg(hover))
+            .on_click(move |_, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.open_menu = None;
+                    cx.emit(AgentInputEvent::OpenSubagentPanel {
+                        subagent_id: subagent_id.to_string(),
+                        title: title.to_string(),
+                    });
+                    cx.notify();
+                });
+            })
+            .into_any_element()
+    } else {
+        row.into_any_element()
+    }
 }
 
 fn context_group_label(label: impl Into<SharedString>, theme: &AgentChatTheme) -> gpui::AnyElement {
@@ -2762,6 +2803,24 @@ fn usage_percent_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    struct AcpInputRoot {
+        input: Entity<AcpAgentInput>,
+    }
+
+    impl AcpInputRoot {
+        fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+            let input = cx.new(|cx| AcpAgentInput::new(window, cx));
+            Self { input }
+        }
+    }
+
+    impl Render for AcpInputRoot {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().child(self.input.clone())
+        }
+    }
 
     fn plan_item(status: &str) -> ComposerPlanItem {
         ComposerPlanItem::new("步骤", status)
@@ -2802,6 +2861,62 @@ mod tests {
         assert_eq!(
             acp_subagent_trigger_label(&items).as_ref(),
             t!("AgentUi.subagent_count", count = 1).as_ref()
+        );
+    }
+
+    #[gpui::test]
+    fn acp_subagent_popover_opens_the_selected_task(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::init(cx);
+        });
+        let (root, cx) = cx.add_window_view(AcpInputRoot::new);
+        let cx: &mut VisualTestContext = cx;
+        let input = root.read_with(cx, |root, _| root.input.clone());
+        input.update(cx, |input, cx| {
+            input.set_context(
+                AgentComposerContext {
+                    subagent_items: vec![ComposerSubAgentItem::new(
+                        "sub_1",
+                        "reviewer",
+                        "检查事件流",
+                        "running",
+                    )],
+                    subagent_panel_enabled: true,
+                    ..AgentComposerContext::default()
+                },
+                cx,
+            );
+        });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_for_subscribe = seen.clone();
+        cx.update(|_window: &mut Window, cx: &mut App| {
+            cx.subscribe(&input, move |_, event: &AgentInputEvent, _cx| {
+                if let AgentInputEvent::OpenSubagentPanel { subagent_id, title } = event {
+                    seen_for_subscribe
+                        .lock()
+                        .unwrap()
+                        .push((subagent_id.clone(), title.clone()));
+                }
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+
+        let trigger = cx
+            .debug_bounds("acp-subagents-trigger")
+            .expect("ACP 子代理入口应该渲染");
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("acp-running-subagent-sub_1")
+            .expect("ACP 子代理行应该渲染");
+        cx.simulate_click(row.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        assert_eq!(
+            vec![("sub_1".to_string(), "reviewer".to_string())],
+            *seen.lock().unwrap()
         );
     }
 

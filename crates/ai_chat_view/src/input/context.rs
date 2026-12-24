@@ -423,6 +423,8 @@ pub struct ComposerSubAgentItem {
     pub task: SharedString,
     pub summary: SharedString,
     pub status: SharedString,
+    /// ACP 子会话地址；本地子代理没有这条地址。
+    pub acp_session_id: Option<String>,
 }
 
 impl ComposerSubAgentItem {
@@ -438,11 +440,17 @@ impl ComposerSubAgentItem {
             task: task.into(),
             summary: SharedString::default(),
             status: status.into(),
+            acp_session_id: None,
         }
     }
 
     pub fn with_summary(mut self, summary: impl Into<SharedString>) -> Self {
         self.summary = summary.into();
+        self
+    }
+
+    pub fn with_acp_session_id(mut self, session_id: String) -> Self {
+        self.acp_session_id = Some(session_id);
         self
     }
 }
@@ -694,6 +702,8 @@ pub struct AgentComposerContext {
     pub plan_items: Vec<ComposerPlanItem>,
     /// 当前会话最近的子代理列表,显示在顶部「子代理」面板。
     pub subagent_items: Vec<ComposerSubAgentItem>,
+    /// 宿主是否支持从并行列表打开右侧子代理详情。
+    pub subagent_panel_enabled: bool,
     /// 内置 Agent 与 ACP Agent 切换项,显示在顶部「Agent」面板。
     pub agent_options: Vec<ComposerAgentOption>,
     /// 当前模型(底部高亮 chip);`None` 时显示「选择模型」。

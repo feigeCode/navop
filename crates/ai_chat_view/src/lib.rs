@@ -76,6 +76,7 @@ pub mod session_shortcut;
 mod session_sidebar;
 mod skeleton;
 mod subagent_detail_panel;
+mod subagent_progress;
 mod theme;
 mod transcript_scroll;
 mod transcript_search;

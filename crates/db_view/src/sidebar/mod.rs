@@ -127,6 +127,7 @@ impl DatabaseSidebar {
                 | DefaultAgentChatPanelEvent::RestoreTurn { .. }
                 | DefaultAgentChatPanelEvent::OpenFileInReview { .. }
                 | DefaultAgentChatPanelEvent::OpenTurnReview { .. }
+                | DefaultAgentChatPanelEvent::SubagentPanelRequested { .. }
                 | DefaultAgentChatPanelEvent::SubagentDetailRequested { .. }
                 | DefaultAgentChatPanelEvent::SubagentDetailUpdated { .. } => {}
             },

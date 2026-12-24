@@ -819,6 +819,26 @@ AgentUi:
     en: Subagent replay — full reasoning is available once the subagent finishes.
     zh-CN: 子代理回放 · 推理过程在子代理结束后完整可得
     zh-HK: 子代理回放 · 推理過程於子代理結束後完整可得
+  subagent_running_hint:
+    en: Task and progress update as the subagent reports them
+    zh-CN: 任务与进度随子代理上报实时更新
+    zh-HK: 任務與進度隨子代理回報即時更新
+  subagent_task_label:
+    en: Task
+    zh-CN: 任务
+    zh-HK: 任務
+  subagent_progress_label:
+    en: Progress
+    zh-CN: 运行过程
+    zh-HK: 執行過程
+  subagent_progress_waiting:
+    en: Waiting for the subagent to report progress…
+    zh-CN: 等待子代理上报进度…
+    zh-HK: 等待子代理回報進度…
+  subagent_not_in_current_session:
+    en: This subagent is not in the current conversation.
+    zh-CN: 当前会话中没有这只子代理
+    zh-HK: 目前工作階段沒有這個子代理
   subagent_detail_empty:
     en: Open a subagent card to review its reasoning.
     zh-CN: 点开一张子代理卡片即可查看它的推理过程
