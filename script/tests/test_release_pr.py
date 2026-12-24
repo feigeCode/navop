@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -72,12 +73,40 @@ def write(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
+def write_npm_versions(root: Path, version: str) -> None:
+    optional = {}
+    for package_path in release_pr.NPM_PACKAGE_PATHS:
+        name = f"@navop/mcp-server-{Path(package_path).parent.name}"
+        optional[name] = version
+        write(
+            root / package_path,
+            f'{json.dumps({"name": name, "version": version}, indent=2)}\n',
+        )
+    package = {
+        "name": "@navop/mcp-server",
+        "version": version,
+        "optionalDependencies": optional,
+    }
+    write(root / release_pr.NPM_ROOT_PACKAGE, f"{json.dumps(package, indent=2)}\n")
+
+
 class ClassifyTests(unittest.TestCase):
     def test_release_only_changes_qualify_for_the_fast_path(self) -> None:
         release_only, reason = release_pr.classify(
             ["CHANGELOG.md", "crates/navop_app/Cargo.toml", "Cargo.lock"],
             '--- a/crates/navop_app/Cargo.toml\n+++ b/crates/navop_app/Cargo.toml\n-version = "0.0.9"\n'
             '+version = "0.1.0"\n',
+        )
+
+        self.assertTrue(release_only, reason)
+
+    def test_npm_version_changes_qualify_for_the_fast_path(self) -> None:
+        release_only, reason = release_pr.classify(
+            [release_pr.NPM_ROOT_PACKAGE, release_pr.NPM_PACKAGE_PATHS[0]],
+            '--- a/package.json\n+++ b/package.json\n'
+            '-  "version": "0.0.9",\n+  "version": "0.1.0",\n'
+            '-  "@navop/mcp-server-linux-x64": "0.0.9"\n'
+            '+  "@navop/mcp-server-linux-x64": "0.1.0"\n',
         )
 
         self.assertTrue(release_only, reason)
@@ -156,6 +185,7 @@ class CheckCommandTests(unittest.TestCase):
         for manifest_path in release_pr.APP_MANIFEST_PATHS:
             write(self.root / manifest_path, MANIFEST)
         write(self.root / "Cargo.lock", LOCK)
+        write_npm_versions(self.root, "0.0.9")
         write(self.root / "CHANGELOG.md", CHANGELOG)
         git(self.root, "add", ".")
         git(self.root, "commit", "-m", "base")
@@ -170,6 +200,7 @@ class CheckCommandTests(unittest.TestCase):
             self.root / "Cargo.lock",
             LOCK.replace('version = "0.0.9"', 'version = "0.1.0"'),
         )
+        write_npm_versions(self.root, "0.1.0")
         write(self.root / "CHANGELOG.md", f"{CHANGELOG}\n{ENTRY}")
         git(self.root, "commit", "-am", "release")
 
@@ -229,6 +260,19 @@ class CheckCommandTests(unittest.TestCase):
             self._check()
 
         self.assertIn("Cargo.lock pins navop_app at", str(error.exception))
+
+    def test_npm_version_mismatch_fails_the_release_check(self) -> None:
+        self._release_commit()
+        package_path = release_pr.NPM_PACKAGE_PATHS[0]
+        package = json.loads((self.root / package_path).read_text(encoding="utf-8"))
+        package["version"] = "0.0.9"
+        write(self.root / package_path, f"{json.dumps(package, indent=2)}\n")
+        git(self.root, "commit", "-am", "release with a stale npm binary")
+
+        with self.assertRaises(release_pr.ReleasePrError) as error:
+            self._check()
+
+        self.assertIn("is not version 0.1.0", str(error.exception))
 
     def test_code_change_is_not_a_release_pull_request(self) -> None:
         self._release_commit()

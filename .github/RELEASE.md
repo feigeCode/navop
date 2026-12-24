@@ -24,23 +24,27 @@ Review the extracted Markdown and make sure it matches the source notes, includi
 The normal release sequence is:
 
 1. Generate, review, and commit the target version entry in `CHANGELOG.md`.
-2. Bump the application version **in all four manifests at once** (`crates/navop_app/Cargo.toml`, `apps/navop/Cargo.toml`, `apps/navop-shell/Cargo.toml`, `apps/navop-data/Cargo.toml`, plus `Cargo.lock`) to the target `X.Y.Z` **inside the same `dev` → `main` release pull request**. `main` is a protected branch (PR + `CI gate`, `enforce_admins=true`), so the version change cannot be pushed to `main` directly.
+2. Bump **every product manifest** (`crates/navop_app/Cargo.toml`, `apps/navop/Cargo.toml`, `apps/navop-shell/Cargo.toml`, `apps/navop-data/Cargo.toml`, `apps/navop-server/Cargo.toml`), the seven npm manifests under `apps/navop-server/npm/`, and `Cargo.lock` to the target `X.Y.Z` **inside the same `dev` → `main` release pull request**. `main` is a protected branch (PR + `CI gate`, `enforce_admins=true`), so the version change cannot be pushed to `main` directly.
 3. Merge the release pull request once CI passes; `main` now carries both the changelog entry and the bumped version.
-4. On `main`, run `script/release-tag.sh vX.Y.Z`. The script refuses to proceed unless all four manifests already equal the tag and the bilingual changelog entry is present; it then creates and pushes the `v*` tag (tag pushes are not branch-protected).
+4. On `main`, run `script/release-tag.sh vX.Y.Z`. The script refuses to proceed unless all product and npm manifests already equal the tag and the bilingual changelog entry is present; it then creates and pushes the `v*` tag (tag pushes are not branch-protected).
 5. `Release Trigger` dispatches the shared `Release` workflow on the `main` branch.
-6. The workflow checks the unified application version (all four manifests) and the tagged changelog entry before starting expensive builds.
+6. The workflow checks the unified application version and the tagged changelog entry before starting expensive builds.
 7. The full `navop` product builds its six platforms (macOS ARM64/x86_64, Linux x86_64/ARM64, Windows x86_64/x86); `navop-shell` and `navop-data` additionally build their four primary platforms (macOS ARM64/x86_64, Linux x86_64, Windows x64) — all in one matrix. The `products` input (`all` / `full` / `standalone`) trims the matrix when repairing a release.
 8. After all requested platforms finish, the workflow extracts the tagged entry, uses it as the GitHub Release body, and writes the same Markdown to every R2 manifest's `release_notes` field (up to six manifests per channel run: one per product).
 9. Once every uploaded object has been verified, the other `releases/<tag>/` prefixes are pruned. R2 keeps the tag that was just uploaded plus the tags that `updates/latest.json` and `updates/beta/latest.json` point at: a stable upload has already moved the stable manifest to itself, so in practice the bucket keeps the new stable tag and the current beta, while a beta upload keeps the new beta and the current stable. Nothing becomes unreachable — every `updates/**/latest.json` points at a retained tag, and older installers stay on their GitHub Release and on the CNB mirror.
 
 The build workflow checks out the requested tag, while the workflow itself runs from `main`. This keeps Cargo input caches and sccache data reusable across tags and repair runs.
 
+## Standalone MCP npm release
+
+`navop-server-npm.yml` is intentionally independent of desktop releases. The main `release.yml` does not build or upload `navop-server` artifacts. After setting the `NPM_TOKEN` secret, either push `navop-server-v<version>` or run **Navop Server npm** manually with `publish=true`. Both paths build and test all six platforms before publishing the platform packages and then `@navop/mcp-server`; a manual run with `publish=false` is a dry-run. Prereleases default to the `beta` npm dist-tag and stable versions to `latest`.
+
 ## Release-only pull requests
 
 A pull request that only carries the `CHANGELOG.md` entry and the version bump does not need the platform matrix. `.github/workflows/ci.yml` classifies every pull request in the `classify` job through `script/release_pr.py check`:
 
-- The pull request qualifies only when every changed file is `CHANGELOG.md`, `Cargo.lock`, or one of the four version manifests (`crates/navop_app/Cargo.toml`, `apps/navop/Cargo.toml`, `apps/navop-shell/Cargo.toml`, `apps/navop-data/Cargo.toml`), and the `Cargo.toml` / `Cargo.lock` diff contains nothing but `version = "..."` lines. Any other file, or a dependency change in any manifest, keeps the full matrix.
-- When it qualifies, the per-platform `build` jobs are skipped and the release metadata is validated instead: all four manifests must carry the same version as the `navop_app` package in `Cargo.lock`, and the bilingual entry for that version must exist, be complete (`更新内容` / `修复与优化` plus `What's New` / `Fixes and Improvements`) and carry the CNB mirror line.
+- The pull request qualifies only when every changed file is `CHANGELOG.md`, `Cargo.lock`, a product manifest, or one of the seven npm manifests, and the diff contains nothing but Cargo/npm version changes. Any other file, or a dependency change beyond the exact pinned npm versions, keeps the full matrix.
+- When it qualifies, the per-platform `build` jobs are skipped and the release metadata is validated instead: all product and npm manifests must carry the same version as the `navop_app` package in `Cargo.lock`, and the bilingual entry for that version must exist, be complete (`更新内容` / `修复与优化` plus `What's New` / `Fixes and Improvements`) and carry the CNB mirror line.
 - Each CI `build` job is one runner that normally runs that platform's tests, the three products' build-shape checks, the opt-in `embedded-webview` check (Linux) and the Windows RDP probe after `push` to `main` — the same "one runner per platform, products looped inside the runner" layout as `release.yml`.
 - `CI gate` stays the only required status check, and it still fails the pull request when the classification itself fails, so an invalid release entry cannot reach `main`.
 - If the diff cannot be computed (for example a fork pull request whose head commit was not fetched), the classifier falls back to the full matrix.
@@ -51,7 +55,7 @@ A release pull request keeps the fast path after `main` is merged back into `dev
 
 - `dev` is the beta development branch. Changes are pushed and validated here before a release.
 - `main` is the stable release branch and is protected: changes land via pull request, and CI must pass before merging.
-- Cut a release by merging the validated work from `dev` into `main` — including the four-manifest version bump (`crates/navop_app/Cargo.toml` + `apps/*/Cargo.toml`) and `Cargo.lock` — then creating the `v*` tag on `main` with `script/release-tag.sh`. The version bump must ride the pull request because direct pushes to `main` are rejected (GH006); only the tag is pushed directly.
+- Cut a release by merging the validated work from `dev` into `main` — including the product and npm manifest version bumps plus `Cargo.lock` — then creating the `v*` tag on `main` with `script/release-tag.sh`. The version bump must ride the pull request because direct pushes to `main` are rejected (GH006); only the tag is pushed directly.
 
 ## Unified product releases（统一 tag 三产品发布）
 
@@ -77,7 +81,7 @@ beta 通道把测试版与稳定版的更新清单彻底分开：稳定通道继
 
 ### 一条命令发 beta
 
-beta 版本线走 `dev` 分支，前置条件是工作区干净、`dev` 已同步、四个 manifest 版本已对齐。脚本会把 `crates/navop_app/Cargo.toml` 与三个 app crate 的版本统一改成 `X.Y.Z-beta.N`、同步 `Cargo.lock`、写入 `CHANGELOG.md` 双语条目、提交、打 tag，并推送 `dev` 与 tag：
+beta 版本线走 `dev` 分支，前置条件是工作区干净、`dev` 已同步、所有产品 manifest 与 npm manifests 版本已对齐。脚本会把 `crates/navop_app`、三个桌面 app crate 与 `apps/navop-server` 的版本统一改成 `X.Y.Z-beta.N`，同步 `Cargo.lock` 和 npm manifests，写入 `CHANGELOG.md` 双语条目、提交、打 tag，并推送 `dev` 与 tag：
 
 ```bash
 script/beta-release.sh --base 0.23.0 --notes-file /private/tmp/navop-v0.23.0-beta.1.md
@@ -99,7 +103,7 @@ script/beta-release.sh --next --notes-file /private/tmp/navop-v0.23.0-beta.2.md
 
 ### 转正（promotion）
 
-beta 验证稳定后，按正常发布流程把 `dev` 合进 `main`：在 release PR 里把四个 manifest 的版本从 `X.Y.Z-beta.N` 统一改成 `X.Y.Z`，整理 `CHANGELOG.md` 中该版本的条目，合并后在 `main` 上执行 `script/release-tag.sh vX.Y.Z`。这条稳定 tag 会把同一版本写回 `updates/latest.json` 与两个独立产品清单，beta 清单留在原地作为历史。
+beta 验证稳定后，按正常发布流程把 `dev` 合进 `main`：在 release PR 里把所有产品 manifest 与 npm manifests 的版本从 `X.Y.Z-beta.N` 统一改成 `X.Y.Z`，整理 `CHANGELOG.md` 中该版本的条目，合并后在 `main` 上执行 `script/release-tag.sh vX.Y.Z`。这条稳定 tag 会把同一版本写回 `updates/latest.json` 与两个独立产品清单，beta 清单留在原地作为历史。
 
 ### 回滚
 

@@ -4,6 +4,7 @@ mod drivers;
 mod host;
 mod http;
 mod profile;
+mod shutdown;
 mod transport;
 
 use anyhow::{Context, Result, bail, ensure};

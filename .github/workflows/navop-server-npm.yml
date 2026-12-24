@@ -1,0 +1,267 @@
+name: Navop Server npm
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the packages after all checks pass
+        type: boolean
+        default: false
+      npm_tag:
+        description: npm dist-tag used when publishing
+        type: choice
+        options: [auto, beta, latest]
+        default: auto
+  push:
+    tags:
+      - 'navop-server-v*'
+  pull_request:
+    paths:
+      - 'apps/navop-server/**'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - '.github/workflows/navop-server-npm.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: navop-server-npm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate npm sources
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      npm_tag: ${{ steps.version.outputs.npm_tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test launcher and packaging
+        run: npm test --prefix apps/navop-server/npm
+      - name: Check versions and select dist-tag
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(python -c 'import tomllib; print(tomllib.load(open("apps/navop-server/Cargo.toml", "rb"))["package"]["version"])')
+          npm_version=$(node --print 'require("./apps/navop-server/npm/package.json").version')
+          test "$version" = "$npm_version"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$GITHUB_REF_NAME" = "navop-server-v$version"
+          fi
+          npm_tag='${{ inputs.npm_tag }}'
+          if [[ -z "$npm_tag" || "$npm_tag" == auto ]]; then
+            if [[ "$version" == *-* ]]; then npm_tag=beta; else npm_tag=latest; fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "npm_tag=$npm_tag" >> "$GITHUB_OUTPUT"
+      - name: Stage and inspect root package
+        shell: bash
+        run: |
+          set -euo pipefail
+          node apps/navop-server/npm/prepare.mjs --platform root --output "$RUNNER_TEMP/navop-npm/root"
+          npm pack --dry-run --json "$RUNNER_TEMP/navop-npm/root"
+      - name: Upload root package
+        uses: actions/upload-artifact@v6
+        with:
+          name: navop-mcp-server-root
+          path: ${{ runner.temp }}/navop-npm/root
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: darwin-arm64, target: aarch64-apple-darwin, os: macos-latest, arch: '' }
+          - { platform: darwin-x64, target: x86_64-apple-darwin, os: macos-15-intel, arch: '' }
+          - { platform: linux-x64, target: x86_64-unknown-linux-gnu, os: ubuntu-latest, arch: '' }
+          - { platform: linux-arm64, target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, arch: '' }
+          - { platform: win32-x64, target: x86_64-pc-windows-msvc, os: windows-2022, arch: x64 }
+          - { platform: win32-x86, target: i686-pc-windows-msvc, os: windows-2022, arch: x86 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: 1.100.0
+          target: ${{ matrix.target }}
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Unix build dependencies
+        if: runner.os != 'Windows'
+        run: script/bootstrap
+      - name: Install Windows build dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nasm --no-progress --yes
+          Join-Path $env:ProgramFiles 'NASM' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Configure MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Install cargo-zigbuild
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/ziglang"
+          "$RUNNER_TEMP/ziglang/bin/python" -m pip install ziglang==0.14.1
+          cargo install --locked cargo-zigbuild --version 0.23.0
+          echo "CARGO_ZIGBUILD_PYTHON_PATH=$RUNNER_TEMP/ziglang/bin/python" >> "$GITHUB_ENV"
+      - name: Test Rust server
+        run: cargo test --locked -p navop-server --target ${{ matrix.target }}
+      - name: Build Linux server with glibc 2.28 baseline
+        if: runner.os == 'Linux'
+        run: cargo zigbuild --locked --release -p navop-server --target ${{ matrix.target }}.2.28
+      - name: Build macOS server
+        if: runner.os == 'macOS'
+        run: cargo build --locked --release -p navop-server --target ${{ matrix.target }}
+      - name: Build Windows server
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:VCToolsInstallDir)) {
+            throw 'VCToolsInstallDir is not configured'
+          }
+          $target = '${{ matrix.target }}'
+          $linkerArch = if ($target -eq 'i686-pc-windows-msvc') { 'x86' } else { 'x64' }
+          $linker = Join-Path $env:VCToolsInstallDir "bin\Hostx64\$linkerArch\link.exe"
+          if (-not (Test-Path -LiteralPath $linker -PathType Leaf)) {
+            throw "MSVC linker was not found at '$linker'"
+          }
+          $linkerEnv = "CARGO_TARGET_$($target.Replace('-', '_').ToUpperInvariant())_LINKER"
+          [Environment]::SetEnvironmentVariable($linkerEnv, $linker, 'Process')
+          cargo build --locked --release -p navop-server --target $target
+          if ($LASTEXITCODE -ne 0) { throw "Cargo build failed: $LASTEXITCODE" }
+      - name: Verify Linux binary
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/${{ matrix.target }}/release/navop-server"
+          script/check-linux-glibc-baseline.sh "$binary" 2.28
+          cargo tree --locked --color never -p navop-server -e normal --prefix none > "$RUNNER_TEMP/server.tree"
+          if grep -E '^(gpui|one-ui |terminal_view |db_view |navop_app )' "$RUNNER_TEMP/server.tree"; then
+            echo 'Desktop dependency detected in navop-server' >&2
+            exit 1
+          fi
+          python -B apps/navop-server/tests/drivers.py "$binary"
+      - name: Stage npm packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          suffix=''
+          if [[ '${{ runner.os }}' == Windows ]]; then suffix='.exe'; fi
+          binary="target/${{ matrix.target }}/release/navop-server${suffix}"
+          node apps/navop-server/npm/prepare.mjs --platform root --output "$RUNNER_TEMP/navop-npm/root"
+          node apps/navop-server/npm/prepare.mjs --platform '${{ matrix.platform }}' --binary "$binary" --output "$RUNNER_TEMP/navop-npm/${{ matrix.platform }}"
+          echo "NAVOP_TEST_BINARY=$binary" >> "$GITHUB_ENV"
+      - name: Test real npm launcher and Rust stdio
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B apps/navop-server/tests/smoke.py "$NAVOP_TEST_BINARY"
+          python -B apps/navop-server/tests/npm.py "$NAVOP_TEST_BINARY" "$RUNNER_TEMP/navop-npm/root/bin/navop-server.js"
+      - name: Install packed root and platform tarballs
+        if: matrix.platform != 'win32-x86'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version='${{ needs.validate.outputs.version }}'
+          platform='${{ matrix.platform }}'
+          tarballs="$RUNNER_TEMP/navop-tarballs"
+          installed="$RUNNER_TEMP/navop-installed"
+          mkdir -p "$tarballs"
+          npm pack "$RUNNER_TEMP/navop-npm/root" --pack-destination "$tarballs" > /dev/null
+          npm pack "$RUNNER_TEMP/navop-npm/$platform" --pack-destination "$tarballs" > /dev/null
+          npm install --prefix "$installed" --ignore-scripts --omit=optional --no-audit --no-fund \
+            "$tarballs/navop-mcp-server-$version.tgz" \
+            "$tarballs/navop-mcp-server-$platform-$version.tgz" > /dev/null
+          node "$installed/node_modules/@navop/mcp-server/bin/navop-server.js" --version
+      - name: Inspect platform package
+        shell: bash
+        run: npm pack --dry-run --json "$RUNNER_TEMP/navop-npm/${{ matrix.platform }}"
+      - name: Upload platform package
+        uses: actions/upload-artifact@v6
+        with:
+          name: navop-mcp-server-${{ matrix.platform }}
+          path: ${{ runner.temp }}/navop-npm/${{ matrix.platform }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish npm packages
+    if: >-
+      ${{
+        (github.event_name == 'push' && startsWith(github.ref_name, 'navop-server-v')) ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish)
+      }}
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: navop-mcp-server-*
+          path: ${{ runner.temp }}/navop-npm
+      - name: Verify npm credential and packages
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$NODE_AUTH_TOKEN" || { echo 'NPM_TOKEN secret is required' >&2; exit 1; }
+          find "$RUNNER_TEMP/navop-npm" -type f -path '*/bin/*' -exec chmod 0755 {} +
+          for package in root darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64 win32-x86; do
+            npm pack --dry-run --json "$RUNNER_TEMP/navop-npm/navop-mcp-server-$package" > /dev/null
+          done
+      - name: Publish platform packages then root
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TAG: ${{ needs.validate.outputs.npm_tag }}
+        run: |
+          set -euo pipefail
+          publish_package() {
+            local directory="$1"
+            local name version published
+            name=$(node --print 'require(process.argv[1]).name' "$directory/package.json")
+            version=$(node --print 'require(process.argv[1]).version' "$directory/package.json")
+            if published=$(npm view "$name@$version" version 2>/dev/null) && [[ "$published" == "$version" ]]; then
+              echo "$name@$version already exists; skipping immutable upload"
+              return
+            fi
+            npm publish "$directory" --access public --tag "$NPM_TAG" --provenance
+          }
+          for package in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64 win32-x86; do
+            publish_package "$RUNNER_TEMP/navop-npm/navop-mcp-server-$package"
+          done
+          publish_package "$RUNNER_TEMP/navop-npm/navop-mcp-server-root"

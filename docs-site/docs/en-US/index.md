@@ -45,6 +45,7 @@ See [Installation and updates](./guide/install-update) for the package matrix, p
 - Native resource workbench such as Docker: [Resource workbench](./guide/resource-workbench)
 - Notes Markdown preview and source editing: [Notes](./guide/notes)
 - AI Workbench, Navop Skill, and Public MCP: [AI and MCP](./guide/ai-workbench)
+- Headless MCP, Linux server, and container deployment: [Navop Server deployment](./guide/server-deployment)
 - Team sync and security: [Team sync](./guide/teams-sync-security)
 - Settings and troubleshooting: [Settings and troubleshooting](./guide/settings-shortcuts)
 

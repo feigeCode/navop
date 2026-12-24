@@ -2,6 +2,8 @@
 
 Public MCP lets Codex, Claude Desktop, Claude Code, and compatible clients call the currently running Navop. It is not a fixed cloud API: discovery uses a dynamic loopback port and a user-only token, while live tools and schemas come from the local app.
 
+If you do not need the desktop app, or want to deploy a standalone MCP service on a Linux server or container, see [Navop Server deployment and remote access](./server-deployment). The guide covers standalone initialization, shared connection profiles, stdio, Streamable HTTP, systemd, Docker, and HTTPS security boundaries.
+
 ## Choose a server mode
 
 Temporary mode is appropriate for short-lived use; clients should not expect it to remain available after the task or app ends. Persistent mode supports clients that need continuing local discovery. Both should remain loopback-only and use the protected per-user discovery information.

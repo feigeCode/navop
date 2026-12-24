@@ -1,0 +1,22 @@
+{
+  "name": "@navop/mcp-server-win32-x64",
+  "version": "0.29.0-beta.2",
+  "description": "navop-server binary for Windows x64",
+  "license": "Apache-2.0 AND LicenseRef-Navop",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/feigeCode/navop.git",
+    "directory": "apps/navop-server/npm/platforms/win32-x64"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/",
+    "LICENSE-APACHE",
+    "NAVOP_LICENSE"
+  ]
+}

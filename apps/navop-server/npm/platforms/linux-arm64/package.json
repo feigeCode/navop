@@ -1,0 +1,22 @@
+{
+  "name": "@navop/mcp-server-linux-arm64",
+  "version": "0.29.0-beta.2",
+  "description": "navop-server binary for Linux arm64",
+  "license": "Apache-2.0 AND LicenseRef-Navop",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/feigeCode/navop.git",
+    "directory": "apps/navop-server/npm/platforms/linux-arm64"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin/",
+    "LICENSE-APACHE",
+    "NAVOP_LICENSE"
+  ]
+}

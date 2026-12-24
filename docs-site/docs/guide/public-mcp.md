@@ -2,6 +2,8 @@
 
 Public MCP 让 Codex、Claude Desktop、Claude Code 和兼容客户端调用当前正在运行的 Navop。它不是云端固定 API：endpoint 使用动态 loopback 端口和仅当前用户可读的 discovery token，真实工具与 Schema 来自本机应用。
 
+如果不需要桌面端，或需要把独立 MCP 服务部署到 Linux 服务器/容器，请参阅 [Navop Server 部署与远程访问](./server-deployment)。该手册覆盖独立初始化、共享连接库、stdio、Streamable HTTP、systemd、Docker 和 HTTPS 安全边界。
+
 ## 服务模式与发现
 
 Temporary 模式适合临时会话，应用或任务结束后不应依赖它长期存在；Persistent 模式用于需要持续发现的本地客户端。两种模式都只应监听 loopback，并依赖用户级 discovery 信息连接。不要把 discovery token、配置文件或端口转发到公网。
