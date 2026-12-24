@@ -9226,7 +9226,11 @@ mod tests {
             assert!(input.read(cx).focus_handle(cx).is_focused(window));
         });
 
-        cx.simulate_keystrokes("cmd-a");
+        if cfg!(target_os = "macos") {
+            cx.simulate_keystrokes("cmd-a");
+        } else {
+            cx.simulate_keystrokes("ctrl-a");
+        }
         cx.simulate_input("生产环境");
         cx.simulate_keystrokes("enter");
         cx.update(|_, cx| {
