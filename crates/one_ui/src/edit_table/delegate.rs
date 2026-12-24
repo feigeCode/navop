@@ -14,13 +14,14 @@ use gpui::{
 use gpui_component::date_picker::{DatePicker, DatePickerState};
 use gpui_component::{
     ActiveTheme as _, Icon, Size, h_flex,
-    input::{Input, InputState},
+    input::{Input, InputState, Textarea, TextareaState},
     menu::PopupMenu,
 };
 use one_assets::IconName;
 
 pub enum CellEditor {
     Input(Entity<InputState>),
+    Textarea(Entity<TextareaState>),
     DatePicker(Entity<DatePickerState>),
     DateTimePicker(Entity<DateTimePickerState>),
     TimePicker(Entity<TimePickerState>),
@@ -64,6 +65,18 @@ impl CellEditor {
                         .child(cell_input(input)),
                 )
                 .into_any_element(),
+            CellEditor::Textarea(input) => h_flex()
+                .size_full()
+                .items_center()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .h(window.line_height())
+                        .overflow_hidden()
+                        .child(Textarea::new(input).w_full().h_full()),
+                )
+                .into_any_element(),
             CellEditor::DatePicker(picker) => DatePicker::new(picker)
                 .w_full()
                 .appearance(false)
@@ -90,7 +103,7 @@ impl CellEditor {
                     .child(cell_input(input).flex_1())
                     .child(
                         div()
-                            .id(SharedString::from("date-picker-popup"))
+                            .id(("date-picker-popup", picker.entity_id()))
                             .px_1()
                             .cursor_pointer()
                             .text_sm()
@@ -132,7 +145,7 @@ impl CellEditor {
                     .child(cell_input(input).flex_1())
                     .child(
                         div()
-                            .id(SharedString::from("date-time-picker-popup"))
+                            .id(("date-time-picker-popup", picker.entity_id()))
                             .px_1()
                             .cursor_pointer()
                             .text_sm()
@@ -173,7 +186,7 @@ impl CellEditor {
                     .child(cell_input(input).flex_1())
                     .child(
                         div()
-                            .id(SharedString::from("time-picker-popup"))
+                            .id(("time-picker-popup", picker.entity_id()))
                             .px_1()
                             .cursor_pointer()
                             .text_sm()
@@ -209,6 +222,7 @@ impl CellEditor {
     pub fn get_value(&self, cx: &App) -> String {
         match self {
             CellEditor::Input(input) => input.read(cx).text().to_string(),
+            CellEditor::Textarea(input) => input.read(cx).text().to_string(),
             CellEditor::DatePicker(picker) => picker
                 .read(cx)
                 .date()
