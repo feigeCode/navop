@@ -13,7 +13,7 @@ use gpui::{
 };
 use gpui_component::date_picker::{DatePicker, DatePickerState};
 use gpui_component::{
-    ActiveTheme as _, Icon, Size, h_flex,
+    ActiveTheme as _, Icon, Sizable as _, Size, h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     menu::PopupMenu,
 };
@@ -50,6 +50,25 @@ fn cell_input(input: &Entity<InputState>) -> Input {
         .py_0()
 }
 
+/// 内联 Textarea 同样不能带组件自己的边框、背景与内边距，且必须保持与
+/// 单元格显示文本一致的字号和起点，进入编辑态时文字才不会跳动。
+///
+/// 组件把内部编辑区留白绑定在 `Size` 上：`XSmall` 的上下留白为 0，但左右
+/// 仍有 4px、字号也会变小。这里用负左边距抵消左右留白，并显式恢复单元格
+/// 默认字号。
+fn cell_textarea(input: &Entity<TextareaState>) -> Textarea {
+    Textarea::new(input)
+        .w_full()
+        .h_full()
+        .with_size(Size::XSmall)
+        .text_sm()
+        .ml(px(-4.))
+        .appearance(false)
+        .bordered(false)
+        .px_0()
+        .py_0()
+}
+
 impl CellEditor {
     pub fn render(&self, window: &mut Window, cx: &mut App) -> AnyElement {
         match self {
@@ -74,7 +93,7 @@ impl CellEditor {
                         .w_full()
                         .h(window.line_height())
                         .overflow_hidden()
-                        .child(Textarea::new(input).w_full().h_full()),
+                        .child(cell_textarea(input)),
                 )
                 .into_any_element(),
             CellEditor::DatePicker(picker) => DatePicker::new(picker)
@@ -616,8 +635,36 @@ mod tests {
         let helper_start = implementation
             .find("fn cell_input(")
             .expect("cell_input 构造函数");
-        let helper = &implementation[helper_start..];
+        let helper_end = implementation
+            .find("fn cell_textarea(")
+            .expect("cell_textarea 构造函数");
+        let helper = &implementation[helper_start..helper_end];
         assert!(helper.contains(".px_0()"));
         assert!(helper.contains(".py_0()"));
+
+        // 单元格进入编辑态时外层已经有编辑边框；内联 Textarea 若保留组件默认
+        // 外观，会在单元格里再画一个圆角输入框，并叠加内部内边距导致文字错位。
+        assert!(
+            implementation
+                .contains("fn cell_textarea(input: &Entity<TextareaState>) -> Textarea")
+        );
+        assert_eq!(
+            1,
+            implementation.matches("Textarea::new(input)").count(),
+            "所有内联单元格多行输入框都应经过统一的无外观构造函数"
+        );
+        assert_eq!(
+            1,
+            implementation.matches("cell_textarea(input)").count(),
+            "Textarea 单元格编辑器必须复用统一构造函数"
+        );
+        let textarea_helper = &implementation[helper_end..];
+        assert!(textarea_helper.contains(".appearance(false)"));
+        assert!(textarea_helper.contains(".bordered(false)"));
+        assert!(textarea_helper.contains(".with_size(Size::XSmall)"));
+        assert!(textarea_helper.contains(".text_sm()"));
+        assert!(textarea_helper.contains(".ml(px(-4.))"));
+        assert!(textarea_helper.contains(".px_0()"));
+        assert!(textarea_helper.contains(".py_0()"));
     }
 }
