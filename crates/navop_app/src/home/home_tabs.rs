@@ -149,17 +149,6 @@ impl HomePage {
         }
     }
 
-    /// SFTP 双栏视图请求在指定目录打开本地终端。
-    #[cfg(feature = "shell")]
-    pub(crate) fn open_sftp_local_terminal(
-        &mut self,
-        working_dir: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_sftp_local_terminal_with_source(working_dir, TabSource::Manual, window, cx);
-    }
-
     #[cfg(feature = "shell")]
     pub(crate) fn open_sftp_local_terminal_with_source(
         &mut self,
@@ -181,24 +170,6 @@ impl HomePage {
         ) {
             window.push_notification(Notification::error("当前产品不支持本地终端"), cx);
         }
-    }
-
-    /// SFTP 双栏视图请求在指定目录打开该连接的 SSH 终端。
-    #[cfg(feature = "shell")]
-    pub(crate) fn open_sftp_ssh_terminal(
-        &mut self,
-        connection: StoredConnection,
-        working_dir: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_sftp_ssh_terminal_with_source(
-            connection,
-            working_dir,
-            TabSource::Manual,
-            window,
-            cx,
-        );
     }
 
     #[cfg(feature = "shell")]
