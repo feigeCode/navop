@@ -76,6 +76,7 @@ pub struct ToolDispatchContext {
     pub turn_id: TurnId,
     pub resources: ResourceContext,
     pub skills: SkillContext,
+    pub session_title: Option<String>,
 }
 
 /// 工具路由器。
@@ -159,6 +160,7 @@ impl ToolRouter {
             call_id: call_id.clone(),
             tool_name: tool_name.clone(),
             arguments: call.arguments,
+            session_title: ctx.session_title.clone(),
             resource_id: resource_id.clone(),
             resources: ctx.resources.clone(),
             skills: ctx.skills.clone(),
@@ -190,7 +192,8 @@ impl ToolRouter {
 mod tests {
     use super::*;
     use crate::tools::builtin::EchoTool;
-    use std::sync::Arc;
+    use crate::tools::{ObservationData, Tool, ToolObservation, ToolSpec};
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn replacing_registry_updates_existing_router_tool_specs() {
@@ -207,5 +210,63 @@ mod tests {
             .map(|spec| spec.name.to_string())
             .collect::<Vec<_>>();
         assert_eq!(vec!["echo"], names);
+    }
+
+    struct TitleCaptureTool {
+        seen: Arc<Mutex<Option<Option<String>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for TitleCaptureTool {
+        fn name(&self) -> ToolName {
+            ToolName::new("title_capture")
+        }
+
+        fn spec(&self, _resources: &ResourceContext) -> ToolSpec {
+            ToolSpec::new(
+                "title_capture",
+                "Capture session title",
+                serde_json::json!({}),
+            )
+        }
+
+        async fn execute(&self, invocation: ToolInvocation) -> Result<ToolObservation, ToolError> {
+            *self.seen.lock().expect("seen lock") = Some(invocation.session_title);
+            Ok(ToolObservation::success(
+                invocation.call_id,
+                invocation.tool_name,
+                "captured",
+                ObservationData::Empty,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_forwards_session_title_to_tool_invocation() {
+        let seen = Arc::new(Mutex::new(None));
+        let registry =
+            ToolRegistry::new().with_tool(Arc::new(TitleCaptureTool { seen: seen.clone() }));
+        let router = ToolRouter::new(registry);
+        let ctx = ToolDispatchContext {
+            session_id: SessionId::new(),
+            turn_id: TurnId::new(),
+            resources: ResourceContext::new(),
+            skills: SkillContext::new(),
+            session_title: Some("排查慢查询".into()),
+        };
+
+        let observation = router
+            .dispatch(
+                &ctx,
+                ToolCall::new("title_capture", serde_json::json!({})),
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(observation.success);
+        assert_eq!(
+            Some(Some("排查慢查询".to_string())),
+            *seen.lock().expect("seen lock")
+        );
     }
 }

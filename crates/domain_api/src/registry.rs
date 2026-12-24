@@ -1,4 +1,5 @@
 use crate::DomainId;
+use crate::TabOpenOptions;
 use crate::file_open::FileOpenHandler;
 use crate::form::{ConnectionFormProvider, ConnectionFormRequest};
 use crate::home::HomeContext;
@@ -23,6 +24,18 @@ pub trait ConnectionOpener: Send + Sync {
         cx: &mut App,
     ) -> bool;
 
+    /// 带来源打开连接；未覆盖的实现退回旧接口。
+    fn open_with_options(
+        &self,
+        connection: &StoredConnection,
+        options: TabOpenOptions,
+        home: &mut dyn HomeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.open(connection, options.mode, home, window, cx)
+    }
+
     /// 打开双栏文件视图；只有同时具备文件能力的领域实现。
     fn open_sftp(
         &self,
@@ -32,6 +45,18 @@ pub trait ConnectionOpener: Send + Sync {
         _cx: &mut App,
     ) -> bool {
         false
+    }
+
+    /// 带来源打开双栏文件视图；未覆盖的实现退回旧接口。
+    fn open_sftp_with_options(
+        &self,
+        connection: &StoredConnection,
+        _options: TabOpenOptions,
+        home: &mut dyn HomeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.open_sftp(connection, home, window, cx)
     }
 }
 
@@ -45,6 +70,18 @@ pub trait TabOpener: Send + Sync {
         window: &mut Window,
         cx: &mut App,
     ) -> bool;
+
+    /// 带来源打开 Tab；未覆盖的实现退回旧接口。
+    fn open_with_options(
+        &self,
+        intent: &TabIntent,
+        options: TabOpenOptions,
+        home: &mut dyn HomeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.open(intent, options.mode, home, window, cx)
+    }
 }
 
 /// 应用启动时由各领域填充的注册表。
@@ -214,6 +251,23 @@ impl DomainRegistry {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
+        self.open_connection_with_options(
+            connection,
+            TabOpenOptions::manual(mode),
+            home,
+            window,
+            cx,
+        )
+    }
+
+    pub fn open_connection_with_options(
+        &self,
+        connection: &StoredConnection,
+        options: TabOpenOptions,
+        home: &mut dyn HomeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         let opener = self
             .connection_openers
             .iter()
@@ -223,7 +277,9 @@ impl DomainRegistry {
                     .iter()
                     .find(|(connection_type, _)| *connection_type == ConnectionType::All)
             });
-        opener.is_some_and(|(_, opener)| opener.open(connection, mode, home, window, cx))
+        opener.is_some_and(|(_, opener)| {
+            opener.open_with_options(connection, options, home, window, cx)
+        })
     }
 
     pub fn open_sftp(
@@ -233,9 +289,26 @@ impl DomainRegistry {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        self.connection_openers
-            .iter()
-            .any(|(_, opener)| opener.open_sftp(connection, home, window, cx))
+        self.open_sftp_with_options(
+            connection,
+            TabOpenOptions::manual(TabOpenMode::Activate),
+            home,
+            window,
+            cx,
+        )
+    }
+
+    pub fn open_sftp_with_options(
+        &self,
+        connection: &StoredConnection,
+        options: TabOpenOptions,
+        home: &mut dyn HomeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.connection_openers.iter().any(|(_, opener)| {
+            opener.open_sftp_with_options(connection, options.clone(), home, window, cx)
+        })
     }
 
     pub fn open_tab(
@@ -246,9 +319,20 @@ impl DomainRegistry {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
+        self.open_tab_with_options(intent, TabOpenOptions::manual(mode), home, window, cx)
+    }
+
+    pub fn open_tab_with_options(
+        &self,
+        intent: &TabIntent,
+        options: TabOpenOptions,
+        home: &mut dyn HomeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         self.tab_openers
             .iter()
-            .any(|opener| opener.open(intent, mode, home, window, cx))
+            .any(|opener| opener.open_with_options(intent, options.clone(), home, window, cx))
     }
 }
 
@@ -290,6 +374,33 @@ mod tests {
                 .iter()
                 .filter(|(connection_type, _)| *connection_type == ConnectionType::Database)
                 .count()
+        );
+    }
+
+    #[test]
+    fn legacy_open_entrypoints_default_to_manual_source() {
+        let source = include_str!("registry.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("registry implementation");
+        for (signature, next) in [
+            (
+                "pub fn open_connection(",
+                "pub fn open_connection_with_options(",
+            ),
+            ("pub fn open_sftp(", "pub fn open_sftp_with_options("),
+            ("pub fn open_tab(", "pub fn open_tab_with_options("),
+        ] {
+            let method = source
+                .split(signature)
+                .nth(1)
+                .and_then(|code| code.split(next).next())
+                .expect("legacy registry entrypoint");
+            assert!(method.contains("TabOpenOptions::manual("), "{signature}");
+        }
+        assert_eq!(
+            TabOpenOptions::manual(TabOpenMode::Background).source,
+            one_core::tab_source::TabSource::Manual
         );
     }
 

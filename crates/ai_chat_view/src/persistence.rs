@@ -63,7 +63,7 @@ pub fn save_session_with_context(
             .and_then(|saved| saved.host)
             .or(host);
     }
-    let title = derive_title(&snapshot);
+    let title = session.title().unwrap_or_else(|| derive_title(&snapshot));
     let snapshot_json = serde_json::to_string(&snapshot).ok()?;
     let repo = agent_session_repository(cx)?;
     let uid = snapshot.id.to_string();
@@ -273,6 +273,12 @@ pub fn load_snapshot(cx: &App, uid: &str) -> Option<SessionSnapshot> {
         return Some(snapshot);
     }
     load_legacy_chat_snapshot(cx, uid)
+}
+
+/// 返回持久化会话的显示标题；没有存储或标题为空时返回 `None`。
+pub fn session_title(cx: &App, uid: &str) -> Option<String> {
+    let title = agent_session_repository(cx)?.get_by_uid(uid).ok()??.title;
+    (!title.trim().is_empty()).then_some(title)
 }
 
 /// 删除一条持久化会话(无存储后端时为 no-op)。

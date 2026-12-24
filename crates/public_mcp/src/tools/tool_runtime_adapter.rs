@@ -142,9 +142,10 @@ async fn call_runtime_tool(
     cancellation: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
     let policy = permission_policy_for_mode(context.permission_mode);
+    let call = context.call.clone();
     match policy.decide(&descriptor.tool_id(), None, &call_annotations) {
         tool_runtime::PermissionDecision::Allow => {
-            run_runtime_tool(registry, name, input, cancellation).await
+            run_runtime_tool(registry, name, input, call, cancellation).await
         }
         tool_runtime::PermissionDecision::Ask => {
             ask_then_run_runtime_tool(
@@ -186,9 +187,10 @@ async fn ask_then_run_runtime_tool(
         )
         .await;
 
+    let call = context.call.clone();
     match outcome {
         PublicMcpApprovalOutcome::Approved => {
-            run_runtime_tool(registry, name, input, cancellation).await
+            run_runtime_tool(registry, name, input, call, cancellation).await
         }
         PublicMcpApprovalOutcome::Denied { reason } => Ok(denied_approval_result(reason)),
     }
@@ -212,13 +214,16 @@ async fn run_runtime_tool(
     registry: ToolRegistry,
     name: String,
     input: Value,
+    call: tool_runtime::ToolCallContext,
     cancellation: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
     registry
         .call(
             &name,
             input,
-            ToolContext::for_adapter(ToolAdapter::Mcp).with_cancellation(cancellation),
+            ToolContext::for_adapter(ToolAdapter::Mcp)
+                .with_call(call)
+                .with_cancellation(cancellation),
         )
         .await
         .map(runtime_result_to_mcp_result)
@@ -339,8 +344,12 @@ fn resource_matches_session_kind(resource: &ResourceRef, kind: Option<&str>) -> 
     };
     match kind {
         "all" => true,
-        "database" | "db" => is_database_resource(&resource.kind)
-            || resource.capabilities.contains(&ResourceCapability::DatabaseQuery),
+        "database" | "db" => {
+            is_database_resource(&resource.kind)
+                || resource
+                    .capabilities
+                    .contains(&ResourceCapability::DatabaseQuery)
+        }
         "ssh" | "ssh_sftp" => {
             matches!(resource.kind, ResourceKind::Ssh | ResourceKind::Sftp)
                 || resource

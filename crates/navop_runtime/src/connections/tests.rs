@@ -1,16 +1,19 @@
 use super::{
-    ConnectionSaveEvent, ConnectionSaveNotifier, ConnectionToolHooks, connection_tool_registry,
-    connection_tool_registry_with_workspaces_and_hooks,
+    ConnectionSaveEvent, ConnectionSaveNotifier, ConnectionSessionOpener, ConnectionToolHooks,
+    connection_tool_registry, connection_tool_registry_with_workspaces_and_hooks,
 };
 use db::ipc::{IpcDriverEntry, IpcDriverManifest, IpcDriverRegistry, IpcDriverTransport};
 use one_core::storage::connection::SqliteConnection;
 use one_core::storage::migration::run_migrations;
 use one_core::storage::traits::Repository;
-use one_core::storage::{ConnectionRepository, DatabaseType, MongoDriverVariant};
+use one_core::storage::{ConnectionRepository, DatabaseType, MongoDriverVariant, StoredConnection};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tool_runtime::{ResourceCapability, RiskLevel, ToolAdapter, ToolContext};
+use tool_runtime::{
+    ResourceCapability, RiskLevel, ToolAdapter, ToolCallContext, ToolContext, ToolFuture,
+    ToolResult,
+};
 
 mod create_extended;
 mod management;
@@ -939,6 +942,147 @@ fn validate_accepts_lowercase_port_forwarding_kinds() {
         assert_eq!(json!([]), result.structured_content["missing_required"]);
         assert_eq!(json!([]), result.structured_content["invalid_fields"]);
     }
+}
+
+#[derive(Default)]
+struct RecordingSessionOpener {
+    calls: Mutex<Vec<ToolCallContext>>,
+}
+
+impl RecordingSessionOpener {
+    fn last_call(&self) -> ToolCallContext {
+        self.calls
+            .lock()
+            .expect("calls lock")
+            .last()
+            .cloned()
+            .expect("session opener should be called")
+    }
+}
+
+impl ConnectionSessionOpener for RecordingSessionOpener {
+    fn open_session(&self, connection: StoredConnection) -> ToolFuture {
+        self.open_session_with_context(connection, ToolCallContext::default())
+    }
+
+    fn open_session_with_context(
+        &self,
+        _connection: StoredConnection,
+        call: ToolCallContext,
+    ) -> ToolFuture {
+        self.calls.lock().expect("calls lock").push(call);
+        Box::pin(async {
+            Ok(ToolResult::structured(json!({
+                "activated": true
+            })))
+        })
+    }
+}
+
+fn open_session_and_record_call(call: ToolCallContext) -> ToolCallContext {
+    let repo = repo();
+    let opener = Arc::new(RecordingSessionOpener::default());
+    let registry = connection_tool_registry_with_workspaces_and_hooks(
+        repo,
+        None,
+        ConnectionToolHooks::default()
+            .with_session_opener(Some(opener.clone() as Arc<dyn ConnectionSessionOpener>)),
+    );
+    let id = create_connection(
+        &registry,
+        json!({
+            "kind": "ssh_sftp",
+            "values": {
+                "name": "source test ssh",
+                "host": "10.0.1.31",
+                "username": "deploy"
+            }
+        }),
+    );
+    let result = futures::executor::block_on(registry.call(
+        "connections.open_session",
+        json!({ "connection": id.to_string() }),
+        ToolContext::for_adapter(ToolAdapter::Mcp).with_call(call),
+    ))
+    .expect("open session should run");
+
+    assert_eq!(json!(true), result.structured_content["opened"]);
+    opener.last_call()
+}
+
+#[test]
+fn open_session_forwards_empty_call_context_for_manual_default() {
+    let call = open_session_and_record_call(ToolCallContext::default());
+
+    assert_eq!(ToolCallContext::default(), call);
+}
+
+#[test]
+fn open_session_forwards_agent_session_metadata() {
+    let call = open_session_and_record_call(ToolCallContext::agent("session-42"));
+
+    assert_eq!(Some(tool_runtime::ToolCaller::Agent), call.caller);
+    assert_eq!(Some("session-42".to_string()), call.session_id);
+}
+
+#[test]
+fn open_session_forwards_public_mcp_client_metadata() {
+    let call = open_session_and_record_call(ToolCallContext::public_mcp("Visual Studio Code"));
+
+    assert_eq!(Some(tool_runtime::ToolCaller::Mcp), call.caller);
+    assert_eq!(Some("Visual Studio Code".to_string()), call.client_name);
+}
+
+#[test]
+fn legacy_session_opener_still_opens_through_default_source_method() {
+    #[derive(Default)]
+    struct LegacyOpener {
+        opened: Mutex<bool>,
+    }
+
+    impl ConnectionSessionOpener for LegacyOpener {
+        fn open_session(&self, _connection: StoredConnection) -> ToolFuture {
+            *self.opened.lock().expect("opened lock") = true;
+            Box::pin(async {
+                Ok(ToolResult::structured(json!({
+                    "activated": false
+                })))
+            })
+        }
+    }
+
+    let repo = repo();
+    let opener = Arc::new(LegacyOpener::default());
+    let registry = connection_tool_registry_with_workspaces_and_hooks(
+        repo,
+        None,
+        ConnectionToolHooks::default()
+            .with_session_opener(Some(opener.clone() as Arc<dyn ConnectionSessionOpener>)),
+    );
+    let id = create_connection(
+        &registry,
+        json!({
+            "kind": "ssh_sftp",
+            "values": {
+                "name": "legacy source test ssh",
+                "host": "10.0.1.32",
+                "username": "deploy"
+            }
+        }),
+    );
+    let result = futures::executor::block_on(registry.call(
+        "connections.open_session",
+        json!({ "connection": id.to_string() }),
+        ToolContext::for_adapter(ToolAdapter::Mcp).with_call(ToolCallContext::agent("session-1")),
+    ))
+    .expect("legacy opener should still open");
+
+    assert!(*opener.opened.lock().expect("opened lock"));
+    assert_eq!(json!(true), result.structured_content["opened"]);
+    assert_eq!(
+        json!(false),
+        result.structured_content["session"]["activated"]
+    );
 }
 
 pub(super) fn create_connection(

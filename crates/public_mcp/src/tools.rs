@@ -54,6 +54,7 @@ pub type PublicMcpToolFuture =
 pub struct PublicMcpToolContext {
     pub permission_mode: PermissionMode,
     pub approver: PublicMcpApprovalManager,
+    pub call: tool_runtime::ToolCallContext,
 }
 
 impl PublicMcpToolContext {
@@ -68,6 +69,14 @@ impl PublicMcpToolContext {
             .request(operation, tool_name, summary, details)
             .await
     }
+}
+
+pub(crate) fn public_mcp_call_context(client_name: Option<&str>) -> tool_runtime::ToolCallContext {
+    let client_name = client_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("unknown");
+    tool_runtime::ToolCallContext::public_mcp(client_name)
 }
 
 pub trait PublicMcpToolProvider: Send + Sync + 'static {

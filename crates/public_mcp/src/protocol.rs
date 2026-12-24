@@ -1,7 +1,10 @@
 use crate::approval::PublicMcpApprovalManager;
 use crate::permissions::PermissionMode;
 use crate::registry::PublicMcpRegistry;
-use crate::tools::{PublicMcpToolContext, PublicMcpToolRegistry, PublicMcpToolRegistryError};
+use crate::tools::{
+    PublicMcpToolContext, PublicMcpToolRegistry, PublicMcpToolRegistryError,
+    public_mcp_call_context,
+};
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
     model::{
@@ -144,9 +147,15 @@ impl ServerHandler for PublicMcpServer {
         request_context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResult, McpError>> + MaybeSendFuture + '_ {
         let tool_registry = self.tool_registry.clone();
+        let client_info = request_context.peer.peer_info();
         let context = PublicMcpToolContext {
             permission_mode: self.permission_mode.get(),
             approver: self.approval_manager.clone(),
+            call: public_mcp_call_context(
+                client_info
+                    .as_deref()
+                    .map(|info| info.client_info.name.as_str()),
+            ),
         };
         // 客户端用的是净化后的名字，这里翻回内部 id 再分发；无法解析时保持原样，
         // 让注册表给出统一的 unknown tool 错误。
@@ -196,5 +205,28 @@ fn permission_mode_from_u8(value: u8) -> PermissionMode {
         1 => PermissionMode::Ask,
         2 => PermissionMode::Allow,
         _ => PermissionMode::Deny,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::public_mcp_call_context;
+    use tool_runtime::{ToolCallContext, ToolCaller};
+
+    #[test]
+    fn client_info_name_is_injected_as_public_mcp_call_source() {
+        let call = public_mcp_call_context(Some("Visual Studio Code"));
+
+        assert_eq!(ToolCallContext::public_mcp("Visual Studio Code"), call);
+        assert_eq!(Some(ToolCaller::Mcp), call.caller);
+        assert_eq!(Some("Visual Studio Code"), call.client_name.as_deref());
+    }
+
+    #[test]
+    fn missing_client_name_falls_back_to_unknown_mcp_client() {
+        let call = public_mcp_call_context(None);
+
+        assert_eq!(Some("unknown"), call.client_name.as_deref());
+        assert_eq!(Some(ToolCaller::Mcp), call.caller);
     }
 }

@@ -9,14 +9,17 @@ use crate::tab_actions::{
     TAB_TITLE_METADATA_KEY, clear_tab_activity, duplicate_tab_id, mark_tab_activity,
     next_duplicate_tab_title, normalize_title, resolve_tab_title,
 };
+use crate::tab_group::{
+    TAB_GROUP_METADATA_KEY, TAB_SOURCE_TITLE_METADATA_KEY, TabBarEntry, TabGroup, TabGroupColor,
+    TabGroupKind, TabGroupPersistence, TabLayoutInfo, project_tab_bar,
+};
 use crate::tab_navigation::{ActiveTabSlot, tab_number_target};
+use crate::tab_source::{TAB_SOURCE_METADATA_KEY, TabSource, TabSourceKind};
 use crate::tab_switcher::{TabSwitcherEntry, open_tab_switcher_dialog};
 #[path = "terminal_status.rs"]
 mod terminal_status;
-pub use terminal_status::CommandPhase;
-use terminal_status::TerminalStatus;
-use gpui::{Animation, AnimationExt, KeyBinding};
 use gpui::prelude::FluentBuilder;
+use gpui::{Animation, AnimationExt, KeyBinding};
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Bounds, Context, Decorations, Div, Element,
     ElementId, Entity, EntityId, EventEmitter, FocusHandle, Focusable, GlobalElementId,
@@ -40,6 +43,8 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+pub use terminal_status::CommandPhase;
+use terminal_status::TerminalStatus;
 
 const TAB_MIN_WIDTH: Pixels = px(60.0);
 const TAB_RENAME_MIN_WIDTH: Pixels = px(280.0);
@@ -160,6 +165,52 @@ fn tab_identity_palette(theme: &gpui_component::Theme) -> TabIdentityPalette {
 
 fn tab_identity_color(palette: &TabIdentityPalette, tab_id: &str) -> gpui::Hsla {
     palette[tab_identity_color_index(tab_id, palette.len())]
+}
+
+fn tab_group_color(color: TabGroupColor, theme: &gpui_component::Theme) -> gpui::Hsla {
+    match color {
+        TabGroupColor::Blue => theme.blue,
+        TabGroupColor::Green => theme.green,
+        TabGroupColor::Yellow => theme.yellow,
+        TabGroupColor::Purple => theme.magenta,
+        TabGroupColor::Red => theme.red,
+        TabGroupColor::Gray => theme.muted_foreground,
+    }
+}
+
+fn tab_source_label(source: &TabSource) -> Option<SharedString> {
+    match source {
+        TabSource::Manual => None,
+        TabSource::Agent { .. } => Some(t!("TabSource.agent").to_string().into()),
+        TabSource::PublicMcp { .. } => Some(t!("TabSource.public_mcp").to_string().into()),
+        TabSource::SftpOrphan => Some(t!("TabSource.sftp_orphan").to_string().into()),
+    }
+}
+
+fn tab_source_badge(source: &TabSource, tab_id: &str, cx: &App) -> Option<AnyElement> {
+    let (icon, accent) = match source {
+        TabSource::Manual => return None,
+        TabSource::Agent { .. } => (IconName::Bot, cx.theme().blue),
+        TabSource::PublicMcp { .. } => (IconName::Network, cx.theme().green),
+        TabSource::SftpOrphan => (IconName::FolderOpen, cx.theme().yellow),
+    };
+    let tooltip = tab_source_label(source)?.to_string();
+    Some(
+        h_flex()
+            .id(SharedString::from(format!("tab-source-{tab_id}")))
+            .debug_selector(|| format!("tab-source-{tab_id}"))
+            .flex_shrink_0()
+            .h(px(18.0))
+            .px_1()
+            .gap_1()
+            .items_center()
+            .rounded(px(4.0))
+            .bg(accent.opacity(0.12))
+            .text_color(accent)
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .child(Icon::new(icon).with_size(IconSize::Default))
+            .into_any_element(),
+    )
 }
 
 /// 给运行中的标签图标加一层稳定的主题色底片，当前标签再增强一档。
@@ -448,12 +499,17 @@ pub enum TabContentEvent {
     Attention(TabAttention),
     Command(EntityId, CommandPhase),
     /// Update the source identifier used to associate this content with its owner.
-    SourceChanged { from: SharedString },
+    SourceChanged {
+        from: SharedString,
+    },
     /// Ask the owning container to close this content through its normal
     /// close lifecycle.
     CloseRequested,
     /// Insert a tab created by the current content into this container.
-    OpenTab { tab: TabItem, mode: TabOpenMode },
+    OpenTab {
+        tab: TabItem,
+        mode: TabOpenMode,
+    },
 }
 
 impl std::fmt::Debug for TabContentEvent {
@@ -584,6 +640,9 @@ pub struct TabContainerState {
     pub version: Option<usize>,
     /// All tab states
     pub tabs: Vec<TabItemState>,
+    /// Persistent user groups and explicitly retained automatic groups.
+    #[serde(default)]
+    pub groups: Vec<TabGroup>,
     /// Currently active tab index
     pub active_index: usize,
     /// Container UI configuration
@@ -596,6 +655,7 @@ impl Default for TabContainerState {
         Self {
             version: Some(1),
             tabs: Vec::new(),
+            groups: Vec::new(),
             active_index: 0,
             config: TabContainerConfig::default(),
         }
@@ -617,6 +677,30 @@ pub struct TabItemState {
     /// Tab-specific data (customized by each content type)
     #[serde(default)]
     pub data: serde_json::Value,
+}
+
+impl TabItemState {
+    pub fn source(&self) -> TabSource {
+        self.metadata
+            .get(TAB_SOURCE_METADATA_KEY)
+            .map_or_else(TabSource::default, |value| TabSource::parse(value))
+    }
+
+    pub fn group_id(&self) -> Option<&str> {
+        self.metadata
+            .get(TAB_GROUP_METADATA_KEY)
+            .map(String::as_str)
+            .filter(|id| !id.is_empty())
+    }
+
+    pub fn should_restore(&self, groups: &[TabGroup]) -> bool {
+        !self.source().is_automated()
+            || self.group_id().is_some_and(|group_id| {
+                groups.iter().any(|group| {
+                    group.id == group_id && group.persistence == TabGroupPersistence::Persistent
+                })
+            })
+    }
 }
 
 /// UI configuration for TabContainer
@@ -1137,6 +1221,75 @@ impl TabItem {
         self
     }
 
+    pub fn with_source(mut self, source: TabSource) -> Self {
+        self.metadata
+            .insert(TAB_SOURCE_METADATA_KEY.to_string(), source.metadata_value());
+        if let Some(group_id) = source.default_group_id() {
+            self.metadata
+                .entry(TAB_GROUP_METADATA_KEY.to_string())
+                .or_insert(group_id);
+        }
+        self
+    }
+
+    pub fn source(&self) -> TabSource {
+        self.metadata
+            .get(TAB_SOURCE_METADATA_KEY)
+            .map_or_else(TabSource::default, |value| TabSource::parse(value))
+    }
+
+    pub fn with_source_title(mut self, title: impl Into<String>) -> Self {
+        let title = title.into();
+        if title.trim().is_empty() {
+            self.metadata.remove(TAB_SOURCE_TITLE_METADATA_KEY);
+        } else {
+            self.metadata
+                .insert(TAB_SOURCE_TITLE_METADATA_KEY.to_string(), title);
+        }
+        self
+    }
+
+    pub fn source_title(&self) -> Option<&str> {
+        self.metadata
+            .get(TAB_SOURCE_TITLE_METADATA_KEY)
+            .map(String::as_str)
+            .filter(|title| !title.trim().is_empty())
+    }
+
+    pub fn with_group_id(mut self, group_id: Option<String>) -> Self {
+        self.set_group_id(group_id);
+        self
+    }
+
+    pub fn group_id(&self) -> Option<&str> {
+        self.metadata
+            .get(TAB_GROUP_METADATA_KEY)
+            .map(String::as_str)
+            .filter(|id| !id.is_empty())
+    }
+
+    fn should_persist(&self, groups: &[TabGroup]) -> bool {
+        !self.source().is_automated()
+            || self.group_id().is_some_and(|group_id| {
+                groups.iter().any(|group| {
+                    group.id == group_id && group.persistence == TabGroupPersistence::Persistent
+                })
+            })
+    }
+
+    fn set_group_id(&mut self, group_id: Option<String>) {
+        let group_id = group_id.and_then(|id| {
+            let id = id.trim().to_string();
+            (!id.is_empty()).then_some(id)
+        });
+        if let Some(group_id) = group_id {
+            self.metadata
+                .insert(TAB_GROUP_METADATA_KEY.to_string(), group_id);
+        } else {
+            self.metadata.remove(TAB_GROUP_METADATA_KEY);
+        }
+    }
+
     pub fn id(&self) -> SharedString {
         self.id.clone()
     }
@@ -1440,6 +1593,8 @@ impl Render for DragTab {
 pub struct TabContainer {
     focus_handle: FocusHandle,
     tabs: Vec<TabItem>,
+    groups: Vec<TabGroup>,
+    source_filter: Option<String>,
     active_index: usize,
     size: Size,
     show_menu: bool,
@@ -1475,6 +1630,7 @@ pub struct TabContainer {
     attention_tabs: HashMap<String, TabAttention>,
     tab_content_subscriptions: Vec<Subscription>,
     renaming_tab_id: Option<SharedString>,
+    renaming_group_id: Option<String>,
     rename_input: Option<Entity<InputState>>,
     rename_input_subscription: Option<Subscription>,
     show_tab_bar_when_empty: bool,
@@ -1519,6 +1675,8 @@ impl TabContainer {
         Self {
             focus_handle: cx.focus_handle(),
             tabs: Vec::new(),
+            groups: Vec::new(),
+            source_filter: None,
             active_index: 0,
             size: Size::Large,
             show_menu: false,
@@ -1550,6 +1708,7 @@ impl TabContainer {
             attention_tabs: HashMap::new(),
             tab_content_subscriptions: Vec::new(),
             renaming_tab_id: None,
+            renaming_group_id: None,
             rename_input: None,
             rename_input_subscription: None,
             show_tab_bar_when_empty: false,
@@ -2094,9 +2253,176 @@ impl TabContainer {
 
     /// Add a new tab
     pub fn add_tab(&mut self, tab: TabItem, cx: &mut Context<Self>) {
+        self.insert_tab_item(tab);
+        cx.emit(TabContainerEvent::LayoutChanged);
+        cx.notify();
+    }
+
+    fn ensure_group_for_tab(&mut self, tab: &TabItem) {
+        let Some(group_id) = tab.group_id() else {
+            return;
+        };
+        let source = tab.source();
+        if let Some(existing) = self.groups.iter_mut().find(|group| group.id == group_id) {
+            let identity_name =
+                existing.name == group_id || existing.name == source.metadata_value();
+            let automatic_identity =
+                group_id.starts_with("agent:") || group_id.starts_with("public_mcp:");
+            if identity_name && !existing.name_customized {
+                if (existing.kind != TabGroupKind::Manual || automatic_identity)
+                    && source.is_automated()
+                {
+                    if let Some(automatic) =
+                        TabGroup::from_source_with_title(&source, tab.source_title())
+                    {
+                        existing.name = automatic.name;
+                        existing.kind = automatic.kind;
+                    }
+                } else {
+                    existing.name = t!("TabGroup.default_name").to_string();
+                }
+            } else if existing.kind != TabGroupKind::Manual && !existing.name_customized {
+                if let Some(title) = tab.source_title() {
+                    if let Some(automatic) = TabGroup::from_source_with_title(&source, Some(title))
+                    {
+                        existing.name = automatic.name;
+                    }
+                }
+            }
+            return;
+        }
+        let group = TabGroup::from_source_with_title(&source, tab.source_title())
+            .filter(|group| group.id == group_id)
+            .unwrap_or_else(|| {
+                TabGroup::new_manual(group_id, t!("TabGroup.default_name").to_string())
+            });
+        self.groups.push(group);
+    }
+
+    fn ensure_group_definition(&mut self, group: Option<TabGroup>) {
+        if let Some(group) = group
+            && !self.groups.iter().any(|candidate| candidate.id == group.id)
+        {
+            self.groups.push(group);
+        }
+    }
+
+    fn insert_tab_item(&mut self, tab: TabItem) -> usize {
+        let index = tab
+            .group_id()
+            .and_then(|group_id| {
+                self.tabs
+                    .iter()
+                    .rposition(|candidate| candidate.group_id() == Some(group_id))
+            })
+            .map_or(self.tabs.len(), |index| index + 1);
+        self.insert_tab_at(index, tab)
+    }
+
+    fn insert_tab_at(&mut self, index: usize, tab: TabItem) -> usize {
+        self.ensure_group_for_tab(&tab);
+        let had_tabs = !self.tabs.is_empty();
+        let index = index.min(self.tabs.len());
+        self.tabs.insert(index, tab);
+        if had_tabs && index <= self.active_index {
+            self.active_index += 1;
+        }
+        index
+    }
+
+    fn insert_moved_tab(
+        &mut self,
+        index: Option<usize>,
+        tab: TabItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.is_empty() {
+            self.add_and_activate_tab_with_focus(tab, window, cx);
+            return;
+        }
+        self.subscribe_tab_content(&tab, window, cx);
+        let index = match index {
+            Some(index) => self.insert_tab_at(index, tab),
+            None => self.insert_tab_item(tab),
+        };
+        self.set_active_index(index, window, cx);
+        cx.emit(TabContainerEvent::LayoutChanged);
+        cx.notify();
+    }
+
+    /// Append a restored tab without regrouping or changing its saved order.
+    pub fn restore_tab(&mut self, tab: TabItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_group_for_tab(&tab);
+        self.subscribe_tab_content(&tab, window, cx);
         self.tabs.push(tab);
         cx.emit(TabContainerEvent::LayoutChanged);
         cx.notify();
+    }
+
+    fn remove_empty_groups(&mut self) {
+        let used: HashSet<String> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.group_id().map(str::to_owned))
+            .collect();
+        self.groups.retain(|group| used.contains(&group.id));
+    }
+
+    fn tab_bar_entries(&self) -> Vec<TabBarEntry> {
+        let tabs: Vec<TabLayoutInfo> = self
+            .tabs
+            .iter()
+            .map(|tab| TabLayoutInfo {
+                source: tab.source().metadata_value(),
+                group_id: tab.group_id().map(str::to_owned),
+            })
+            .collect();
+        project_tab_bar(&tabs, &self.groups, self.source_filter.as_deref())
+    }
+
+    fn tab_is_visible(&self, index: usize) -> bool {
+        self.tab_bar_entries().contains(&TabBarEntry::Tab(index))
+    }
+
+    fn nearest_visible_tab_index(&self, current: usize) -> Option<usize> {
+        self.tab_bar_entries()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                TabBarEntry::Tab(index) => Some(index),
+                TabBarEntry::Group(_) => None,
+            })
+            .min_by_key(|index| index.abs_diff(current))
+    }
+
+    fn scroll_to_tab(&mut self, index: usize) {
+        if let Some(position) = self
+            .tab_bar_entries()
+            .iter()
+            .position(|entry| *entry == TabBarEntry::Tab(index))
+        {
+            self.tab_bar_scroll_handle.scroll_to_item(position);
+        }
+    }
+
+    fn ensure_tab_visible(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if let Some(group) = self
+            .groups
+            .iter_mut()
+            .find(|group| Some(group.id.as_str()) == tab.group_id())
+        {
+            group.collapsed = false;
+        }
+        if self
+            .source_filter
+            .as_deref()
+            .is_some_and(|source| source != tab.source().metadata_value())
+        {
+            self.source_filter = None;
+        }
     }
 
     /// 按 id 激活已有 Tab；不存在时返回 false，由调用方决定是否新建。
@@ -2123,6 +2449,13 @@ impl TabContainer {
         if mode == TabOpenMode::Activate {
             self.add_and_activate_tab_with_focus(tab, window, cx);
             return;
+        }
+        if self
+            .source_filter
+            .as_deref()
+            .is_some_and(|source| source != tab.source().metadata_value())
+        {
+            self.source_filter = None;
         }
         self.subscribe_tab_content(&tab, window, cx);
         self.add_tab(tab, cx);
@@ -2156,14 +2489,21 @@ impl TabContainer {
                 }
             }
             TabContentEvent::Command(pane, phase) => {
-                if let Some(index) = self.tabs.iter().position(|tab| tab.content().content_id(cx) == content_id) {
+                if let Some(index) = self
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.content().content_id(cx) == content_id)
+                {
                     let id = self.tabs[index].id().to_string();
                     let active = self.regular_tab_is_active(index) && window.is_window_active();
                     if matches!(phase, CommandPhase::Started) {
                         self.attention_tabs.remove(&id);
                         self.activity_tabs.remove(&id);
                     }
-                    self.command_tabs.entry(id).or_default().update(*pane, *phase, active);
+                    self.command_tabs
+                        .entry(id)
+                        .or_default()
+                        .update(*pane, *phase, active);
                     cx.notify();
                 }
             }
@@ -2238,7 +2578,10 @@ impl TabContainer {
 
         if !tab_is_active {
             if attention.kind == TabAttentionKind::Info
-                && self.attention_tabs.get(&tab_id).is_some_and(|old| old.kind == TabAttentionKind::Approval)
+                && self
+                    .attention_tabs
+                    .get(&tab_id)
+                    .is_some_and(|old| old.kind == TabAttentionKind::Approval)
             {
                 return;
             }
@@ -2346,11 +2689,11 @@ impl TabContainer {
         let id = tab.id().to_string();
         tab.content()
             .set_external_primary_sidebar(self.external_primary_sidebar, cx);
-        self.tabs.push(tab);
-        self.active_index = self.tabs.len() - 1;
+        let index = self.insert_tab_item(tab);
+        self.active_index = index;
         self.active_pinned_index = None;
-        self.tab_bar_scroll_handle
-            .scroll_to_item(self.tabs.len() - 1);
+        self.ensure_tab_visible(index);
+        self.scroll_to_tab(index);
         self.sync_active_presentation_obscured(cx);
         cx.emit(TabContainerEvent::TabActivated {
             index: self.active_index,
@@ -2414,11 +2757,11 @@ impl TabContainer {
             .set_external_primary_sidebar(self.external_primary_sidebar, cx);
         self.deactivate_active_content(window, cx);
         self.subscribe_tab_content(&tab, window, cx);
-        self.tabs.push(tab);
-        self.active_index = self.tabs.len() - 1;
+        let index = self.insert_tab_item(tab);
+        self.active_index = index;
         self.active_pinned_index = None;
-        self.tab_bar_scroll_handle
-            .scroll_to_item(self.tabs.len() - 1);
+        self.ensure_tab_visible(index);
+        self.scroll_to_tab(index);
 
         // 激活新 tab 的 content
         if let Some(new_tab) = self.tabs.get(self.active_index) {
@@ -2446,7 +2789,11 @@ impl TabContainer {
         cx: &mut Context<Self>,
     ) {
         let id = tab.id();
-        if let Some(index) = self.pinned_tabs.iter().position(|candidate| candidate.id() == id) {
+        if let Some(index) = self
+            .pinned_tabs
+            .iter()
+            .position(|candidate| candidate.id() == id)
+        {
             self.activate_pinned_tab_at(index, window, cx);
             return;
         }
@@ -2500,7 +2847,7 @@ impl TabContainer {
                     })
                 });
             } else {
-                let _ = entity.update(cx, |this, _cx| {
+                entity.update(cx, |this, _cx| {
                     this.closing_tabs.remove(&tab_id);
                 });
             }
@@ -2516,44 +2863,62 @@ impl TabContainer {
             }
             let removed_tab_id = self.tabs[index].id();
             self.tabs.remove(index);
+            self.remove_empty_groups();
+            self.normalize_source_filter();
             self.closing_tabs.remove(&removed_tab_id);
             clear_tab_activity(&mut self.activity_tabs, removed_tab_id.as_ref());
             self.command_tabs.remove(removed_tab_id.as_ref());
             self.attention_tabs.remove(removed_tab_id.as_ref());
 
-            let mut activated_regular = None;
             if self.tabs.is_empty() {
                 self.active_index = 0;
-                if was_active {
-                    self.active_pinned_index = (!self.pinned_tabs.is_empty()).then_some(0);
-                    if let Some(pinned) = self.active_pinned_tab() {
-                        pinned.content().on_activate(window, cx);
-                        pinned
-                            .content()
-                            .set_presentation_obscured(self.presentation_obscured, cx);
-                        pinned.content().focus_handle(cx).focus(window, cx);
-                    }
-                }
             } else if index < self.active_index {
                 self.active_index -= 1;
-            } else if index == self.active_index {
-                if self.active_index >= self.tabs.len() {
-                    self.active_index = self.tabs.len() - 1;
-                }
+            } else if index == self.active_index && self.active_index >= self.tabs.len() {
+                self.active_index = self.tabs.len() - 1;
             }
 
-            if was_active && !self.tabs.is_empty() {
-                let new_tab = &self.tabs[self.active_index];
-                new_tab.content().on_activate(window, cx);
-                new_tab
-                    .content()
-                    .set_presentation_obscured(self.presentation_obscured, cx);
-                new_tab.content().focus_handle(cx).focus(window, cx);
-                let new_tab_id = new_tab.id().to_string();
-                clear_tab_activity(&mut self.activity_tabs, &new_tab_id);
-                self.attention_tabs.remove(&new_tab_id);
-                if let Some(status) = self.command_tabs.get_mut(&new_tab_id) { status.exit = None; }
-                activated_regular = Some((self.active_index, new_tab_id));
+            let mut activated_regular = None;
+            if was_active {
+                let mut replacement = self.nearest_visible_tab_index(self.active_index);
+                if replacement.is_none() && self.source_filter.is_some() && !self.tabs.is_empty() {
+                    self.source_filter = None;
+                    replacement = self.nearest_visible_tab_index(self.active_index);
+                }
+                if replacement.is_none() && self.pinned_tabs.is_empty() && !self.tabs.is_empty() {
+                    let current = self.active_index;
+                    if let Some(new_index) =
+                        (0..self.tabs.len()).min_by_key(|index| index.abs_diff(current))
+                    {
+                        self.ensure_tab_visible(new_index);
+                        replacement = Some(new_index);
+                    }
+                }
+                if let Some(new_index) = replacement {
+                    self.active_index = new_index;
+                    self.active_pinned_index = None;
+                    let new_tab = &self.tabs[new_index];
+                    new_tab.content().on_activate(window, cx);
+                    new_tab
+                        .content()
+                        .set_presentation_obscured(self.presentation_obscured, cx);
+                    new_tab.content().focus_handle(cx).focus(window, cx);
+                    let new_tab_id = new_tab.id().to_string();
+                    clear_tab_activity(&mut self.activity_tabs, &new_tab_id);
+                    self.attention_tabs.remove(&new_tab_id);
+                    if let Some(status) = self.command_tabs.get_mut(&new_tab_id) {
+                        status.exit = None;
+                    }
+                    activated_regular = Some((new_index, new_tab_id));
+                } else if !self.pinned_tabs.is_empty() {
+                    self.active_pinned_index = Some(0);
+                    let pinned = self.active_pinned_tab().expect("pinned tab exists");
+                    pinned.content().on_activate(window, cx);
+                    pinned
+                        .content()
+                        .set_presentation_obscured(self.presentation_obscured, cx);
+                    pinned.content().focus_handle(cx).focus(window, cx);
+                }
             }
 
             cx.emit(TabContainerEvent::TabClosed {
@@ -3034,6 +3399,87 @@ impl TabContainer {
         })
     }
 
+    pub fn close_tabs_by_source(
+        &mut self,
+        source: &TabSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        let tab_ids = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.source() == *source && tab.content().closeable(cx))
+            .map(|tab| tab.id().to_string())
+            .collect();
+        self.close_tabs_by_ids(tab_ids, window, cx)
+    }
+
+    pub fn close_group(
+        &mut self,
+        group_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        let tab_ids = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.group_id() == Some(group_id) && tab.content().closeable(cx))
+            .map(|tab| tab.id().to_string())
+            .collect();
+        self.close_tabs_by_ids(tab_ids, window, cx)
+    }
+
+    pub fn close_other_groups(
+        &mut self,
+        keep_group_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        let tab_ids = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.group_id() != Some(keep_group_id) && tab.content().closeable(cx))
+            .map(|tab| tab.id().to_string())
+            .collect();
+        self.close_tabs_by_ids(tab_ids, window, cx)
+    }
+
+    fn close_tabs_by_ids(
+        &mut self,
+        tab_ids: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        if tab_ids.is_empty() {
+            return Task::ready(true);
+        }
+        let entity = cx.entity();
+        let window_handle = window.window_handle();
+        cx.spawn(async move |_handle, cx| {
+            let mut all_closed = true;
+            for tab_id in tab_ids {
+                let close_task = cx.update_window(window_handle, |_, window, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.tabs
+                            .iter()
+                            .position(|tab| tab.id() == tab_id)
+                            .map(|index| this.close_tab(index, window, cx))
+                    })
+                });
+                match close_task {
+                    Ok(Some(task)) => {
+                        if !task.await {
+                            all_closed = false;
+                        }
+                    }
+                    Ok(None) => continue,
+                    Err(_) => all_closed = false,
+                }
+            }
+            all_closed
+        })
+    }
+
     /// Force close a tab by ID, skipping try_close
     pub fn force_close_tab_by_id(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.do_remove_tab_by_id(id, window, cx);
@@ -3066,6 +3512,7 @@ impl TabContainer {
     /// Set the active tab by index
     pub fn set_active_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index < self.tabs.len() {
+            self.ensure_tab_visible(index);
             let switching_content =
                 index != self.active_index || self.active_pinned_index.is_some();
             if switching_content {
@@ -3074,7 +3521,7 @@ impl TabContainer {
                 self.active_pinned_index = None;
             }
 
-            self.tab_bar_scroll_handle.scroll_to_item(index);
+            self.scroll_to_tab(index);
             let new_tab = &self.tabs[index];
             if switching_content {
                 new_tab
@@ -3125,6 +3572,219 @@ impl TabContainer {
         &self.tabs
     }
 
+    pub fn groups(&self) -> &[TabGroup] {
+        &self.groups
+    }
+
+    pub fn restore_groups(&mut self, groups: Vec<TabGroup>, cx: &mut Context<Self>) {
+        self.groups = groups
+            .into_iter()
+            .filter(|group| group.persistence == TabGroupPersistence::Persistent)
+            .collect();
+        for tab in self.tabs.clone() {
+            self.ensure_group_for_tab(&tab);
+        }
+        self.remove_empty_groups();
+        cx.notify();
+    }
+
+    pub fn group_name_for_tab(&self, tab: &TabItem) -> Option<SharedString> {
+        let group_id = tab.group_id()?;
+        self.groups
+            .iter()
+            .find(|group| group.id == group_id)
+            .map(|group| SharedString::from(group.name.clone()))
+    }
+
+    pub fn group(&self, group_id: &str) -> Option<&TabGroup> {
+        self.groups.iter().find(|group| group.id == group_id)
+    }
+
+    pub fn source_filter(&self) -> Option<&str> {
+        self.source_filter.as_deref()
+    }
+
+    fn normalize_source_filter(&mut self) {
+        let Some(source) = self.source_filter.clone() else {
+            return;
+        };
+        if self
+            .tabs
+            .iter()
+            .all(|tab| tab.source().metadata_value() != source)
+        {
+            self.source_filter = None;
+        }
+    }
+
+    pub fn create_group_from_tab(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let tab = self.tabs.get_mut(index)?;
+        let group_id = format!("group-{}", uuid::Uuid::new_v4());
+        let group = TabGroup::new_manual(group_id.clone(), t!("TabGroup.default_name").to_string());
+        tab.set_group_id(Some(group_id.clone()));
+        self.groups.push(group);
+        self.remove_empty_groups();
+        cx.emit(TabContainerEvent::LayoutChanged);
+        cx.notify();
+        Some(group_id)
+    }
+
+    pub fn assign_tab_to_group(
+        &mut self,
+        index: usize,
+        group_id: Option<String>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if let Some(group_id) = group_id.as_deref()
+            && !self.groups.iter().any(|group| group.id == group_id)
+        {
+            self.groups.push(TabGroup::new_manual(
+                group_id,
+                t!("TabGroup.default_name").to_string(),
+            ));
+        }
+        self.tabs[index].set_group_id(group_id.clone());
+        self.remove_empty_groups();
+        let target = group_id.and_then(|group_id| {
+            self.tabs
+                .iter()
+                .enumerate()
+                .filter(|(candidate, tab)| {
+                    *candidate != index && tab.group_id() == Some(group_id.as_str())
+                })
+                .map(|(candidate, _)| candidate)
+                .next_back()
+                .map(|candidate| {
+                    if candidate > index {
+                        candidate
+                    } else {
+                        candidate + 1
+                    }
+                })
+        });
+        if let Some(target) = target {
+            self.move_tab(index, target, cx);
+        } else {
+            self.remove_empty_groups();
+            cx.emit(TabContainerEvent::LayoutChanged);
+            cx.notify();
+        }
+    }
+
+    pub fn set_group_collapsed(
+        &mut self,
+        group_id: &str,
+        collapsed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group) = self.groups.iter_mut().find(|group| group.id == group_id) else {
+            return;
+        };
+        if group.collapsed == collapsed {
+            return;
+        }
+        group.collapsed = collapsed;
+        if collapsed
+            && self.active_pinned_index.is_none()
+            && self.tabs.get(self.active_index).and_then(TabItem::group_id) == Some(group_id)
+        {
+            let current = self.active_index;
+            let replacement = self.nearest_visible_tab_index(current);
+            if let Some(index) = replacement {
+                self.set_active_index(index, window, cx);
+            } else if !self.pinned_tabs.is_empty() {
+                self.activate_pinned_tab_at(0, window, cx);
+            }
+        }
+        cx.emit(TabContainerEvent::LayoutChanged);
+        cx.notify();
+    }
+
+    pub fn set_source_filter(
+        &mut self,
+        source: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.source_filter = source.filter(|source| !source.is_empty());
+        self.normalize_source_filter();
+        if self.active_pinned_index.is_none()
+            && !self.tabs.is_empty()
+            && !self.tab_is_visible(self.active_index)
+        {
+            let current = self.active_index;
+            let mut replacement = self.nearest_visible_tab_index(current);
+            if replacement.is_none() && self.pinned_tabs.is_empty() {
+                let source_filter = self.source_filter.clone();
+                if let Some(index) = (0..self.tabs.len())
+                    .filter(|index| {
+                        source_filter.as_deref().is_none_or(|source| {
+                            self.tabs[*index].source().metadata_value() == source
+                        })
+                    })
+                    .min_by_key(|index| index.abs_diff(current))
+                {
+                    self.ensure_tab_visible(index);
+                    replacement = Some(index);
+                }
+            }
+            if let Some(index) = replacement {
+                self.set_active_index(index, window, cx);
+            } else if !self.pinned_tabs.is_empty() {
+                self.activate_pinned_tab_at(0, window, cx);
+            }
+        }
+        cx.emit(TabContainerEvent::LayoutChanged);
+        cx.notify();
+    }
+
+    pub fn rename_group(&mut self, group_id: &str, name: &str, cx: &mut Context<Self>) {
+        let Some(name) = normalize_title(name) else {
+            return;
+        };
+        if let Some(group) = self.groups.iter_mut().find(|group| group.id == group_id) {
+            group.name = name;
+            group.name_customized = true;
+            cx.emit(TabContainerEvent::LayoutChanged);
+            cx.notify();
+        }
+    }
+
+    pub fn set_group_color(
+        &mut self,
+        group_id: &str,
+        color: TabGroupColor,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(group) = self.groups.iter_mut().find(|group| group.id == group_id) {
+            group.color = color;
+            cx.emit(TabContainerEvent::LayoutChanged);
+            cx.notify();
+        }
+    }
+
+    pub fn set_group_persistence(
+        &mut self,
+        group_id: &str,
+        persistence: TabGroupPersistence,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(group) = self.groups.iter_mut().find(|group| group.id == group_id) {
+            group.persistence = persistence;
+            cx.emit(TabContainerEvent::LayoutChanged);
+            cx.notify();
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.tabs.is_empty()
     }
@@ -3161,6 +3821,7 @@ impl TabContainer {
         let rename_tab_id = tab_id.clone();
 
         self.renaming_tab_id = Some(tab_id);
+        self.renaming_group_id = None;
         self.rename_input = Some(input.clone());
         self.rename_input_subscription = Some(cx.subscribe_in(
             &input,
@@ -3207,6 +3868,51 @@ impl TabContainer {
         }
         self.tabs[index].content().apply_title(&title, window, cx);
         cx.notify();
+    }
+
+    fn start_rename_group(&mut self, group_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(group) = self.group(group_id) else {
+            return;
+        };
+        let group_id = group_id.to_string();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(group.name.clone())
+                .placeholder(t!("TabGroup.name_placeholder").to_string())
+        });
+        let input_for_focus = input.clone();
+        let rename_group_id = group_id.clone();
+        self.renaming_group_id = Some(group_id);
+        self.renaming_tab_id = None;
+        self.rename_input = Some(input.clone());
+        self.rename_input_subscription = Some(cx.subscribe_in(
+            &input,
+            window,
+            move |container, input, event: &InputEvent, _window, cx| match event {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    let name = input.read(cx).value().to_string();
+                    container.commit_rename_group(&rename_group_id, name, cx);
+                }
+                InputEvent::Change
+                | InputEvent::Focus
+                | InputEvent::GutterMarkerMouseDown { .. }
+                | InputEvent::GutterMarkerActivated { .. } => {}
+            },
+        ));
+        window.defer(cx, move |window, cx| {
+            input_for_focus.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.notify();
+    }
+
+    fn commit_rename_group(&mut self, group_id: &str, name: String, cx: &mut Context<Self>) {
+        if self.renaming_group_id.as_deref() != Some(group_id) {
+            return;
+        }
+        self.renaming_group_id = None;
+        self.rename_input = None;
+        self.rename_input_subscription = None;
+        self.rename_group(group_id, &name, cx);
     }
 
     /// Duplicates the active tab (what the tab menu does); pinned tabs are not duplicable.
@@ -3314,22 +4020,54 @@ impl TabContainer {
     }
 
     pub fn dump(&self, cx: &App) -> TabContainerState {
-        let tabs = self
+        let tabs: Vec<TabItemState> = self
             .tabs
             .iter()
-            .map(|tab| TabItemState {
-                id: tab.id(),
-                from: tab.from(),
-                key: SharedString::from(tab.content().content_key(cx)),
-                metadata: tab.metadata().clone(),
-                data: tab.content().dump(cx),
+            .filter(|tab| tab.should_persist(&self.groups))
+            .map(|tab| {
+                let mut metadata = tab.metadata().clone();
+                let session_group = tab.group_id().is_some_and(|group_id| {
+                    self.groups.iter().any(|group| {
+                        group.id == group_id && group.persistence == TabGroupPersistence::Session
+                    })
+                });
+                if session_group {
+                    metadata.remove(TAB_GROUP_METADATA_KEY);
+                }
+                TabItemState {
+                    id: tab.id(),
+                    from: tab.from(),
+                    key: SharedString::from(tab.content().content_key(cx)),
+                    metadata,
+                    data: tab.content().dump(cx),
+                }
             })
+            .collect();
+        let active_index = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.should_persist(&self.groups))
+            .min_by_key(|(index, _)| index.abs_diff(self.active_index))
+            .and_then(|(_, tab)| tabs.iter().position(|state| state.id == tab.id()))
+            .unwrap_or(0);
+        let groups = self
+            .groups
+            .iter()
+            .filter(|group| {
+                group.persistence == TabGroupPersistence::Persistent
+                    && tabs
+                        .iter()
+                        .any(|tab| tab.group_id() == Some(group.id.as_str()))
+            })
+            .cloned()
             .collect();
 
         TabContainerState {
             version: Some(1),
             tabs,
-            active_index: self.active_index,
+            groups,
+            active_index,
             config: self.dump_config(),
         }
     }
@@ -3375,11 +4113,26 @@ impl TabContainer {
         cx: &mut App,
     ) {
         self.tabs.clear();
+        self.groups = state
+            .groups
+            .iter()
+            .filter(|group| group.persistence == TabGroupPersistence::Persistent)
+            .cloned()
+            .collect();
+        self.source_filter = None;
         self.activity_tabs.clear();
         self.command_tabs.clear();
         self.attention_tabs.clear();
 
+        let active_id = state
+            .tabs
+            .get(state.active_index)
+            .filter(|tab| tab.should_restore(&state.groups))
+            .map(|tab| tab.id.clone());
         for tab_state in &state.tabs {
+            if !tab_state.should_restore(&state.groups) {
+                continue;
+            }
             if let Some(content) = registry.build(tab_state, window, cx) {
                 self.tabs.push(TabItem {
                     id: tab_state.id.clone(),
@@ -3390,11 +4143,14 @@ impl TabContainer {
             }
         }
 
-        self.active_index = if self.tabs.is_empty() {
-            0 // Empty list: active_index is 0 by convention (active_tab() will return None)
-        } else {
-            state.active_index.min(self.tabs.len() - 1)
-        };
+        for tab in self.tabs.clone() {
+            self.ensure_group_for_tab(&tab);
+        }
+        self.remove_empty_groups();
+
+        self.active_index = active_id
+            .and_then(|active_id| self.tabs.iter().position(|tab| tab.id() == active_id))
+            .unwrap_or(0);
 
         self.load_config(&state.config);
     }
@@ -3496,6 +4252,9 @@ impl TabContainer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<TabItem> {
+        if self.regular_tab_is_active(index) {
+            self.tabs[index].content().on_deactivate(window, cx);
+        }
         self.take_tab_inner(index, true, true, window, cx)
     }
 
@@ -3513,6 +4272,7 @@ impl TabContainer {
 
         let was_active = self.regular_tab_is_active(index);
         let tab = self.tabs.remove(index);
+        self.remove_empty_groups();
         clear_tab_activity(&mut self.activity_tabs, tab.id().as_ref());
         self.command_tabs.remove(tab.id().as_ref());
         self.attention_tabs.remove(tab.id().as_ref());
@@ -3630,6 +4390,9 @@ impl TabContainer {
             return tab.content().sidebar_contributions(cx);
         }
 
+        if !self.tab_is_visible(self.active_index) {
+            return Vec::new();
+        }
         self.active_tab()
             .map(|tab| tab.content().sidebar_contributions(cx))
             .unwrap_or_default()
@@ -4607,7 +5370,13 @@ impl TabContainer {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active_tab = self.active_pinned_tab().or_else(|| self.active_tab());
+        let active_tab = if let Some(pinned) = self.active_pinned_tab() {
+            Some(pinned)
+        } else {
+            let active_index = self.active_index;
+            self.active_tab()
+                .filter(|_| self.tab_is_visible(active_index))
+        };
         let sidebar_panels = self.resolved_sidebar_panels(cx);
         let has_sidebar_layout = sidebar_panels
             .iter()
@@ -4704,6 +5473,9 @@ impl TabContainer {
                     pinned: true,
                     title: tab.title(cx),
                     icon: tab.content().icon(cx),
+                    source: tab.source().metadata_value().into(),
+                    source_label: tab_source_label(&tab.source()),
+                    group_name: self.group_name_for_tab(tab),
                     active: self.active_pinned_index == Some(index),
                 }),
         );
@@ -4716,6 +5488,9 @@ impl TabContainer {
                     pinned: false,
                     title: tab.title(cx),
                     icon: tab.content().icon(cx),
+                    source: tab.source().metadata_value().into(),
+                    source_label: tab_source_label(&tab.source()),
+                    group_name: self.group_name_for_tab(tab),
                     active: self.active_pinned_index.is_none() && index == self.active_index,
                 }),
         );
@@ -4734,6 +5509,225 @@ impl TabContainer {
             window,
             cx,
         );
+    }
+
+    fn render_group_header(
+        &self,
+        group_id: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(group) = self.group(&group_id).cloned() else {
+            return div().into_any_element();
+        };
+        let view = cx.entity();
+        let theme = cx.theme();
+        let accent = tab_group_color(group.color, theme);
+        let member_count = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.group_id() == Some(group_id.as_str())
+                    && self
+                        .source_filter
+                        .as_deref()
+                        .is_none_or(|source| tab.source().metadata_value() == source)
+            })
+            .count();
+        let renaming = self.renaming_group_id.as_deref() == Some(group_id.as_str());
+        let rename_input = renaming.then(|| self.rename_input.clone()).flatten();
+        let group_name = group.name.clone();
+        let header_tooltip = group_name.clone();
+        let collapsed = group.collapsed;
+        let tab_item_height = one_ui::theme_geometry().layout.tab_item;
+        let drop_group_id = group_id.clone();
+        let toggle_group_id = group_id.clone();
+        let view_for_menu = view.clone();
+
+        h_flex()
+            .id(SharedString::from(format!("tab-group-{group_id}")))
+            .debug_selector(|| format!("tab-group-{group_id}"))
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .h(tab_item_height)
+            .max_w(px(220.0))
+            .when(renaming, |element| {
+                element.w(TAB_RENAME_MIN_WIDTH).max_w(TAB_RENAME_MIN_WIDTH)
+            })
+            .px_2()
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(accent.opacity(0.55))
+            .bg(accent.opacity(0.10))
+            .tooltip(move |window, cx| Tooltip::new(header_tooltip.clone()).build(window, cx))
+            .when(!renaming, |element| {
+                element.on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_group_collapsed(&toggle_group_id, !collapsed, window, cx);
+                }))
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .size(px(8.0))
+                    .rounded_full()
+                    .bg(accent),
+            )
+            .child(
+                Icon::new(if collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .with_size(IconSize::Default)
+                .text_color(accent),
+            )
+            .child(match rename_input {
+                Some(input) => div()
+                    .debug_selector(|| "tab-group-rename-input".to_owned())
+                    .flex_1()
+                    .min_w_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(Input::new(&input).small().w_full())
+                    .into_any_element(),
+                None => div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_xs()
+                    .text_color(theme.foreground)
+                    .child(group_name)
+                    .into_any_element(),
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(member_count.to_string()),
+            )
+            .drag_over::<DragTab>(move |element, _, _, _| {
+                element.border_color(accent).bg(accent.opacity(0.20))
+            })
+            .on_drop(cx.listener(move |this, drag: &DragTab, window, cx| {
+                let target_group = drop_group_id.clone();
+                if drag.is_external() {
+                    if let Some(mut tab) = drag.take_external_tab(window, cx) {
+                        tab.set_group_id(Some(target_group));
+                        this.accept_external_tab_drop(tab, window, cx);
+                    }
+                    return;
+                }
+                let source = drag.source_pane.clone().unwrap_or_else(|| cx.entity());
+                if source == cx.entity() {
+                    this.assign_tab_to_group(drag.tab_index, Some(target_group), window, cx);
+                    return;
+                }
+                let group_definition = this.group(&target_group).cloned();
+                let moved =
+                    source.update(cx, |source, cx| source.take_tab(drag.tab_index, window, cx));
+                if let Some(mut tab) = moved {
+                    this.ensure_group_definition(group_definition);
+                    tab.set_group_id(Some(target_group));
+                    this.insert_moved_tab(None, tab, window, cx);
+                }
+            }))
+            .context_menu(move |menu, window, _cx| {
+                let view = view_for_menu.clone();
+                let view_for_persistence = view.clone();
+                let group_id = group_id.clone();
+                let rename_id = group_id.clone();
+                let collapse_id = group_id.clone();
+                let persistence_id = group_id.clone();
+                let close_id = group_id.clone();
+                let close_others_id = group_id.clone();
+                let persistence = group.persistence;
+                let menu = menu
+                    .item(
+                        PopupMenuItem::new(t!("TabGroup.rename").to_string())
+                            .icon(IconName::Edit)
+                            .on_click(window.listener_for(&view, move |this, _, window, cx| {
+                                this.start_rename_group(&rename_id, window, cx);
+                            })),
+                    )
+                    .item(
+                        PopupMenuItem::new(if collapsed {
+                            t!("TabGroup.expand").to_string()
+                        } else {
+                            t!("TabGroup.collapse").to_string()
+                        })
+                        .on_click(window.listener_for(
+                            &view,
+                            move |this, _, window, cx| {
+                                this.set_group_collapsed(&collapse_id, !collapsed, window, cx);
+                            },
+                        )),
+                    )
+                    .separator();
+                let menu = [
+                    (TabGroupColor::Blue, t!("TabGroup.color_blue").to_string()),
+                    (TabGroupColor::Green, t!("TabGroup.color_green").to_string()),
+                    (
+                        TabGroupColor::Yellow,
+                        t!("TabGroup.color_yellow").to_string(),
+                    ),
+                    (
+                        TabGroupColor::Purple,
+                        t!("TabGroup.color_purple").to_string(),
+                    ),
+                    (TabGroupColor::Red, t!("TabGroup.color_red").to_string()),
+                    (TabGroupColor::Gray, t!("TabGroup.color_gray").to_string()),
+                ]
+                .into_iter()
+                .fold(menu, |menu, (color, label)| {
+                    let view = view.clone();
+                    let group_id = group_id.clone();
+                    menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.set_group_color(&group_id, color, cx);
+                        });
+                    }))
+                });
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new(if persistence == TabGroupPersistence::Persistent {
+                            t!("TabGroup.keep_for_session").to_string()
+                        } else {
+                            t!("TabGroup.keep_after_restart").to_string()
+                        })
+                        .on_click(move |_, _, cx| {
+                            view_for_persistence.update(cx, |this, cx| {
+                                this.set_group_persistence(
+                                    &persistence_id,
+                                    if persistence == TabGroupPersistence::Persistent {
+                                        TabGroupPersistence::Session
+                                    } else {
+                                        TabGroupPersistence::Persistent
+                                    },
+                                    cx,
+                                );
+                            });
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t!("TabGroup.close").to_string())
+                            .icon(IconName::Close)
+                            .on_click(window.listener_for(&view, move |this, _, window, cx| {
+                                this.close_group(&close_id, window, cx).detach();
+                            })),
+                    )
+                    .item(
+                        PopupMenuItem::new(t!("TabGroup.close_others").to_string()).on_click(
+                            window.listener_for(&view, move |this, _, window, cx| {
+                                this.close_other_groups(&close_others_id, window, cx)
+                                    .detach();
+                            }),
+                        ),
+                    )
+            })
+            .into_any_element()
     }
 
     pub fn render_tab_bar(
@@ -5085,7 +6079,14 @@ impl TabContainer {
                             )
                         },
                     )
-                    .children(self.tabs.iter().enumerate().map(|(idx, tab)| {
+                    .children(self.tab_bar_entries().into_iter().map(|entry| {
+                        let idx = match entry {
+                            TabBarEntry::Group(group_id) => {
+                                return self.render_group_header(group_id, window, cx);
+                            }
+                            TabBarEntry::Tab(index) => index,
+                        };
+                        let tab = &self.tabs[idx];
                         let title = tab.title(cx);
                         let icon = tab.content().icon(cx);
                         let connection_status = tab.content().connection_status(cx);
@@ -5097,6 +6098,7 @@ impl TabContainer {
                         let title_clone = title.clone();
                         let tab_max_width = self.get_tab_max_width(tab, cx);
                         let tab_id = tab.id();
+                        let source_badge = tab_source_badge(&tab.source(), tab_id.as_ref(), cx);
                         let tab_attention = if is_active {
                             None
                         } else {
@@ -5228,9 +6230,14 @@ impl TabContainer {
                                     .on_drop(cx.listener(
                                         move |this, drag: &DragTab, window, cx| {
                                             if drag.is_external() {
-                                                if let Some(tab) =
+                                                if let Some(mut tab) =
                                                     drag.take_external_tab(window, cx)
                                                 {
+                                                    let target_group = this
+                                                        .tabs
+                                                        .get(idx)
+                                                        .and_then(|tab| tab.group_id().map(str::to_owned));
+                                                    tab.set_group_id(target_group);
                                                     this.accept_external_tab_drop(
                                                         tab, window, cx,
                                                     );
@@ -5245,10 +6252,18 @@ impl TabContainer {
                                                 .unwrap_or_else(|| cx.entity());
 
                                             if source != cx.entity() {
+                                                let target_group = this
+                                                    .tabs
+                                                    .get(to_idx)
+                                                    .and_then(|tab| tab.group_id().map(str::to_owned));
+                                                let group_definition = target_group.as_ref().and_then(|id| {
+                                                    this.group(id).cloned()
+                                                });
                                                 let moved = source.update(cx, |source, cx| {
                                                     source.take_tab(from_idx, window, cx)
                                                 });
-                                                if let Some(tab) = moved {
+                                                if let Some(mut tab) = moved {
+                                                    tab.set_group_id(target_group);
                                                     if let Some(target_content) = this
                                                         .tabs
                                                         .get(to_idx)
@@ -5269,30 +6284,23 @@ impl TabContainer {
                                                                 return;
                                                             }
                                                             Err(returned_tab) => {
-                                                                this.subscribe_tab_content(
-                                                                    &returned_tab,
+                                                                this.ensure_group_definition(group_definition.clone());
+                                                                this.insert_moved_tab(
+                                                                    Some(to_idx),
+                                                                    returned_tab,
                                                                     window,
                                                                     cx,
                                                                 );
-                                                                this.tabs
-                                                                    .insert(to_idx, returned_tab);
-                                                                this.set_active_index(
-                                                                    to_idx, window, cx,
-                                                                );
-                                                                cx.emit(
-                                                                    TabContainerEvent::LayoutChanged,
-                                                                );
-                                                                cx.notify();
                                                             }
                                                         }
                                                     } else {
-                                                        this.subscribe_tab_content(
-                                                            &tab, window, cx,
+                                                        this.ensure_group_definition(group_definition);
+                                                        this.insert_moved_tab(
+                                                            Some(to_idx),
+                                                            tab,
+                                                            window,
+                                                            cx,
                                                         );
-                                                        this.tabs.insert(to_idx, tab);
-                                                        this.set_active_index(to_idx, window, cx);
-                                                        cx.emit(TabContainerEvent::LayoutChanged);
-                                                        cx.notify();
                                                     }
                                                 }
                                             } else if from_idx != to_idx {
@@ -5306,6 +6314,12 @@ impl TabContainer {
                                                 {
                                                     return;
                                                 }
+                                                let target_group = this
+                                                    .tabs
+                                                    .get(to_idx)
+                                                    .and_then(|tab| tab.group_id().map(str::to_owned));
+                                                this.tabs[from_idx].set_group_id(target_group);
+                                                this.remove_empty_groups();
                                                 this.move_tab(from_idx, to_idx, cx);
                                                 this.set_active_index(to_idx, window, cx);
                                             } else {
@@ -5339,6 +6353,7 @@ impl TabContainer {
                                     &tab_identity_palette,
                                 ))
                             })
+                            .when_some(source_badge, |element, badge| element.child(badge))
                             .child(render_connection_status_badges(
                                 connection_status,
                                 is_locked,
@@ -5440,6 +6455,27 @@ impl TabContainer {
                                     .tabs
                                     .get(idx)
                                     .and_then(|tab| tab.content().copy_label(cx));
+                                let source = view_for_menu
+                                    .read(cx)
+                                    .tabs
+                                    .get(idx)
+                                    .map(TabItem::source)
+                                    .unwrap_or_default();
+                                let source_for_close = source.clone();
+                                let has_source_actions = matches!(
+                                    source.kind(),
+                                    TabSourceKind::Agent | TabSourceKind::PublicMcp
+                                );
+                                let source_value = source.metadata_value();
+                                let source_is_filtered = view_for_menu
+                                    .read(cx)
+                                    .source_filter()
+                                    == Some(source_value.as_str());
+                                let source_group = view_for_menu
+                                    .read(cx)
+                                    .tabs
+                                    .get(idx)
+                                    .and_then(|tab| tab.group_id().map(str::to_owned));
 
                                 menu.item(
                                     PopupMenuItem::new(t!("TabContextMenu.rename_tab").to_string())
@@ -5465,6 +6501,79 @@ impl TabContainer {
                                         ),
                                     ),
                                 )
+                                .item(
+                                    PopupMenuItem::new(t!("TabContextMenu.new_group").to_string())
+                                        .icon(IconName::Plus)
+                                        .on_click(window.listener_for(
+                                            &view_for_menu,
+                                            move |this, _, window, cx| {
+                                                if let Some(group_id) =
+                                                    this.create_group_from_tab(idx, cx)
+                                                {
+                                                    this.start_rename_group(&group_id, window, cx);
+                                                }
+                                            },
+                                        )),
+                                )
+                                .map(|menu| {
+                                    if source_group.is_none() {
+                                        return menu;
+                                    }
+                                    menu.item(
+                                        PopupMenuItem::new(
+                                            t!("TabContextMenu.remove_from_group").to_string(),
+                                        )
+                                        .on_click(window.listener_for(
+                                            &view_for_menu,
+                                            move |this, _, window, cx| {
+                                                this.assign_tab_to_group(idx, None, window, cx);
+                                            },
+                                        )),
+                                    )
+                                })
+                                .map(|menu| {
+                                    if !has_source_actions {
+                                        return menu;
+                                    }
+                                    menu.item(
+                                        PopupMenuItem::new(if source_is_filtered {
+                                            t!("TabContextMenu.show_all_sources").to_string()
+                                        } else {
+                                            t!("TabContextMenu.filter_source").to_string()
+                                        })
+                                        .on_click(window.listener_for(
+                                            &view_for_menu,
+                                            move |this, _, window, cx| {
+                                                this.set_source_filter(
+                                                    if source_is_filtered {
+                                                        None
+                                                    } else {
+                                                        Some(source_value.clone())
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(
+                                            t!("TabContextMenu.close_same_source").to_string(),
+                                        )
+                                        .on_click(window.listener_for(
+                                            &view_for_menu,
+                                            move |this, _, window, cx| {
+                                                this.close_tabs_by_source(
+                                                    &source_for_close,
+                                                    window,
+                                                    cx,
+                                                )
+                                                .detach();
+                                            },
+                                        )),
+                                    )
+                                })
+                                .separator()
                                 .map(|menu| {
                                     if !can_open_sftp {
                                         return menu;
@@ -5626,6 +6735,7 @@ impl TabContainer {
                                     .append(menu, window, cx)
                                 })
                             })
+                            .into_any_element()
                     }))
                     .map(|tabs| {
                         h_flex()
@@ -6109,6 +7219,7 @@ mod tests {
         lifecycle: Option<Arc<Mutex<Vec<String>>>>,
         presentation_obscured: bool,
         closeable: bool,
+        close_result: bool,
     }
 
     impl TestTab {
@@ -6121,12 +7232,20 @@ mod tests {
                 lifecycle: None,
                 presentation_obscured: false,
                 closeable: true,
+                close_result: true,
             }
         }
 
         fn uncloseable(title: &'static str, cx: &mut Context<Self>) -> Self {
             Self {
                 closeable: false,
+                ..Self::new(title, cx)
+            }
+        }
+
+        fn refusing_close(title: &'static str, cx: &mut Context<Self>) -> Self {
+            Self {
+                close_result: false,
                 ..Self::new(title, cx)
             }
         }
@@ -6144,6 +7263,7 @@ mod tests {
                 lifecycle: None,
                 presentation_obscured: false,
                 closeable: true,
+                close_result: true,
             }
         }
 
@@ -6160,6 +7280,7 @@ mod tests {
                 lifecycle: Some(lifecycle),
                 presentation_obscured: false,
                 closeable: true,
+                close_result: true,
             }
         }
 
@@ -6241,6 +7362,15 @@ mod tests {
 
         fn closeable(&self, _cx: &App) -> bool {
             self.closeable
+        }
+
+        fn try_close(
+            &mut self,
+            _tab_id: &str,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Task<bool> {
+            Task::ready(self.close_result)
         }
 
         fn on_activate(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
@@ -6643,6 +7773,796 @@ mod tests {
             (TAB_RENAME_MIN_WIDTH, px(320.0)),
             tab_width_bounds(px(320.0), true)
         );
+    }
+
+    #[gpui::test]
+    fn tab_item_source_assigns_automatic_group_without_overwriting_custom_group(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let tab = cx.new(|cx| TestTab::new("dyn", cx));
+            let item = TabItem::new("dyn-tab", "test", tab)
+                .with_group_id(Some("custom-group".to_string()))
+                .with_source(crate::tab_source::TabSource::agent("session-1"));
+
+            assert_eq!(
+                item.source(),
+                crate::tab_source::TabSource::agent("session-1")
+            );
+            assert_eq!(item.group_id(), Some("custom-group"));
+        });
+    }
+
+    #[gpui::test]
+    fn automatic_group_insert_keeps_sessions_contiguous_and_preserves_active_tab(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let container = cx.new(|cx| TabContainer::new(window, cx));
+                let manual = cx.new(|cx| TestTab::new("manual", cx));
+                let first = cx.new(|cx| TestTab::new("first", cx));
+                let second = cx.new(|cx| TestTab::new("second", cx));
+                let third = cx.new(|cx| TestTab::new("third", cx));
+
+                container.update(cx, |container, cx| {
+                    container.add_and_activate_tab_with_focus(
+                        TabItem::new("manual", "test", manual),
+                        window,
+                        cx,
+                    );
+                    for (id, tab, session) in [
+                        ("first", first, "session-1"),
+                        ("second", second, "session-2"),
+                        ("third", third, "session-1"),
+                    ] {
+                        container.add_tab_with_mode(
+                            TabItem::new(id, "test", tab).with_source(TabSource::agent(session)),
+                            TabOpenMode::Background,
+                            window,
+                            cx,
+                        );
+                    }
+
+                    let ids: Vec<String> = container
+                        .tabs()
+                        .iter()
+                        .map(|tab| tab.id().to_string())
+                        .collect();
+                    assert_eq!(ids, ["manual", "first", "third", "second"]);
+                    assert_eq!(container.active_tab().unwrap().id().as_ref(), "manual");
+                    assert_eq!(container.groups().len(), 2);
+                });
+                container
+            })
+            .expect("window opens");
+        });
+    }
+
+    #[gpui::test]
+    fn collapsing_active_group_selects_visible_tab_and_activation_expands_group(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let container = cx.new(|cx| TabContainer::new(window, cx));
+                let manual = cx.new(|cx| TestTab::new("manual", cx));
+                let agent = cx.new(|cx| TestTab::new("agent", cx));
+                container.update(cx, |container, cx| {
+                    container.add_and_activate_tab_with_focus(
+                        TabItem::new("manual", "test", manual),
+                        window,
+                        cx,
+                    );
+                    container.add_tab_with_mode(
+                        TabItem::new("agent", "test", agent)
+                            .with_source(TabSource::agent("session-1")),
+                        TabOpenMode::Background,
+                        window,
+                        cx,
+                    );
+                    container.set_active_index(1, window, cx);
+                    container.set_group_collapsed("agent:session-1", true, window, cx);
+
+                    assert_eq!(container.active_tab().unwrap().id().as_ref(), "manual");
+                    assert!(container.groups()[0].collapsed);
+
+                    container.set_active_index(1, window, cx);
+                    assert_eq!(container.active_tab().unwrap().id().as_ref(), "agent");
+                    assert!(!container.groups()[0].collapsed);
+                });
+                container
+            })
+            .expect("window opens");
+        });
+    }
+
+    #[gpui::test]
+    fn dump_skips_ephemeral_agent_tabs_but_retains_explicitly_persistent_groups(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let container = cx.new(|cx| TabContainer::new(window, cx));
+                let manual = cx.new(|cx| TestTab::new("manual", cx));
+                let agent = cx.new(|cx| TestTab::new("agent", cx));
+                container.update(cx, |container, cx| {
+                    container.add_and_activate_tab_with_focus(
+                        TabItem::new("manual", "test", manual),
+                        window,
+                        cx,
+                    );
+                    container.add_tab_with_mode(
+                        TabItem::new("agent", "test", agent)
+                            .with_source(TabSource::agent("session-1")),
+                        TabOpenMode::Background,
+                        window,
+                        cx,
+                    );
+                    let group_id = container.create_group_from_tab(0, cx).expect("new group");
+                    container.set_active_index(1, window, cx);
+                    let state = container.dump(cx);
+
+                    assert_eq!(state.groups.len(), 1);
+                    assert_eq!(state.groups[0].id, group_id);
+                    assert_eq!(state.tabs.len(), 1);
+                    assert_eq!(state.active_index, 0);
+                    let manual_state = state.tabs.iter().find(|tab| tab.id == "manual").unwrap();
+                    assert_eq!(
+                        manual_state.metadata.get(TAB_GROUP_METADATA_KEY),
+                        Some(&group_id)
+                    );
+                    assert!(!state.tabs.iter().any(|tab| tab.id == "agent"));
+
+                    container.set_group_persistence(
+                        "agent:session-1",
+                        TabGroupPersistence::Persistent,
+                        cx,
+                    );
+                    let retained = container.dump(cx);
+                    assert_eq!(retained.active_index, 1);
+                    assert!(retained.groups.iter().any(|group| {
+                        group.id == "agent:session-1"
+                            && group.persistence == TabGroupPersistence::Persistent
+                    }));
+                    let retained_agent =
+                        retained.tabs.iter().find(|tab| tab.id == "agent").unwrap();
+                    assert_eq!(
+                        retained_agent.metadata.get(TAB_GROUP_METADATA_KEY),
+                        Some(&"agent:session-1".to_string())
+                    );
+                });
+                container
+            })
+            .expect("window opens");
+        });
+    }
+
+    #[gpui::test]
+    async fn close_group_closes_only_members_and_cleans_up_group(cx: &mut TestAppContext) {
+        let (container, close_task, _window) = cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            let mut container_slot = None;
+            let mut close_task_slot = None;
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let container = cx.new(|cx| TabContainer::new(window, cx));
+                    container.update(cx, |container, cx| {
+                        for (id, source) in [
+                            ("manual", TabSource::Manual),
+                            ("first", TabSource::agent("session-1")),
+                            ("second", TabSource::agent("session-2")),
+                        ] {
+                            let tab = cx.new(|cx| TestTab::new("tab", cx));
+                            container.add_tab_with_mode(
+                                TabItem::new(id, "test", tab).with_source(source),
+                                TabOpenMode::Background,
+                                window,
+                                cx,
+                            );
+                        }
+                        close_task_slot =
+                            Some(container.close_group("agent:session-1", window, cx));
+                    });
+                    container_slot = Some(container.clone());
+                    container
+                })
+                .expect("window opens");
+            (container_slot.unwrap(), close_task_slot.unwrap(), window)
+        });
+
+        assert!(close_task.await);
+        cx.update(|cx| {
+            let container = container.read(cx);
+            let ids: Vec<String> = container
+                .tabs()
+                .iter()
+                .map(|tab| tab.id().to_string())
+                .collect();
+            assert_eq!(ids, ["manual", "second"]);
+            assert!(container.group("agent:session-1").is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn close_group_keeps_vetoed_member_and_closes_remaining_members(cx: &mut TestAppContext) {
+        let (container, close_task, _window) = cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            let mut container_slot = None;
+            let mut close_task_slot = None;
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let container = cx.new(|cx| TabContainer::new(window, cx));
+                    container.update(cx, |container, cx| {
+                        let refusing = cx.new(|cx| TestTab::refusing_close("refusing", cx));
+                        let closable = cx.new(|cx| TestTab::new("closable", cx));
+                        let manual = cx.new(|cx| TestTab::new("manual", cx));
+                        container.add_tab_with_mode(
+                            TabItem::new("refusing", "test", refusing)
+                                .with_source(TabSource::agent("session-1")),
+                            TabOpenMode::Background,
+                            window,
+                            cx,
+                        );
+                        container.add_tab_with_mode(
+                            TabItem::new("closable", "test", closable)
+                                .with_source(TabSource::agent("session-1")),
+                            TabOpenMode::Background,
+                            window,
+                            cx,
+                        );
+                        container.add_tab_with_mode(
+                            TabItem::new("manual", "test", manual),
+                            TabOpenMode::Background,
+                            window,
+                            cx,
+                        );
+                        close_task_slot =
+                            Some(container.close_group("agent:session-1", window, cx));
+                    });
+                    container_slot = Some(container.clone());
+                    container
+                })
+                .expect("window opens");
+            (container_slot.unwrap(), close_task_slot.unwrap(), window)
+        });
+
+        assert!(!close_task.await);
+        cx.update(|cx| {
+            let container = container.read(cx);
+            let ids: Vec<String> = container
+                .tabs()
+                .iter()
+                .map(|tab| tab.id().to_string())
+                .collect();
+            assert_eq!(ids, ["refusing", "manual"]);
+            assert!(container.group("agent:session-1").is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn manual_group_membership_preserves_source_and_survives_dump(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let container = cx.new(|cx| TabContainer::new(window, cx));
+                let manual = cx.new(|cx| TestTab::new("manual", cx));
+                let agent = cx.new(|cx| TestTab::new("agent", cx));
+                container.update(cx, |container, cx| {
+                    container.add_tab_with_mode(
+                        TabItem::new("manual", "test", manual),
+                        TabOpenMode::Background,
+                        window,
+                        cx,
+                    );
+                    container.add_tab_with_mode(
+                        TabItem::new("agent", "test", agent)
+                            .with_source(TabSource::agent("session-1")),
+                        TabOpenMode::Background,
+                        window,
+                        cx,
+                    );
+                    let group_id = container.create_group_from_tab(0, cx).expect("new group");
+                    container.assign_tab_to_group(1, Some(group_id.clone()), window, cx);
+                    container.set_group_color(&group_id, TabGroupColor::Purple, cx);
+                    container.rename_group(&group_id, "  Production  ", cx);
+
+                    let agent_tab = container
+                        .tabs()
+                        .iter()
+                        .find(|tab| tab.id == "agent")
+                        .unwrap();
+                    assert_eq!(agent_tab.source(), TabSource::agent("session-1"));
+                    assert_eq!(agent_tab.group_id(), Some(group_id.as_str()));
+                    assert_eq!(container.active_tab().unwrap().id().as_ref(), "manual");
+                    assert_eq!(container.group("agent:session-1"), None);
+                    let state = container.dump(cx);
+                    assert_eq!(state.groups[0].name, "Production");
+                    assert_eq!(state.groups[0].color, TabGroupColor::Purple);
+                    assert_eq!(state.groups[0].persistence, TabGroupPersistence::Persistent);
+                    assert_eq!(state.groups[0].kind, crate::tab_group::TabGroupKind::Manual);
+                });
+                container
+            })
+            .expect("window opens");
+        });
+    }
+
+    #[gpui::test]
+    fn source_filter_selects_visible_tab_and_explicit_activation_clears_filter(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let container = cx.new(|cx| TabContainer::new(window, cx));
+                container.update(cx, |container, cx| {
+                    for (id, source) in [
+                        ("manual", TabSource::Manual),
+                        ("first", TabSource::agent("session-1")),
+                        ("second", TabSource::agent("session-2")),
+                    ] {
+                        let tab = cx.new(|cx| TestTab::new("tab", cx));
+                        container.add_tab_with_mode(
+                            TabItem::new(id, "test", tab).with_source(source),
+                            TabOpenMode::Background,
+                            window,
+                            cx,
+                        );
+                    }
+                    container.set_active_index(0, window, cx);
+                    container.set_source_filter(Some("agent:session-1".to_string()), window, cx);
+                    assert_eq!(container.active_tab().unwrap().id().as_ref(), "first");
+                    assert!(container.tab_is_visible(1));
+                    assert!(!container.tab_is_visible(0));
+                    assert!(!container.tab_is_visible(2));
+
+                    container.set_active_index(2, window, cx);
+                    assert_eq!(container.active_tab().unwrap().id().as_ref(), "second");
+                    assert_eq!(container.source_filter(), None);
+                });
+                container
+            })
+            .expect("window opens");
+        });
+    }
+
+    #[gpui::test]
+    fn source_filter_is_cleared_when_empty_or_background_tab_would_be_hidden(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let container = cx.new(|cx| TabContainer::new(window, cx));
+                container.update(cx, |container, cx| {
+                    let first = cx.new(|cx| TestTab::new("first", cx));
+                    container.add_tab_with_mode(
+                        TabItem::new("first", "test", first)
+                            .with_source(TabSource::agent("session-1")),
+                        TabOpenMode::Background,
+                        window,
+                        cx,
+                    );
+                    container.set_source_filter(Some("agent:session-1".to_string()), window, cx);
+                    assert!(container.tab_is_visible(0));
+
+                    container.do_remove_tab_by_id("first", window, cx);
+                    assert_eq!(container.source_filter(), None);
+
+                    let manual = cx.new(|cx| TestTab::new("manual", cx));
+                    container.add_tab_with_mode(
+                        TabItem::new("manual", "test", manual),
+                        TabOpenMode::Background,
+                        window,
+                        cx,
+                    );
+                    assert!(container.tab_is_visible(0));
+
+                    container.set_source_filter(Some("agent:missing".to_string()), window, cx);
+                    assert_eq!(container.source_filter(), None);
+                    container.set_source_filter(Some("manual".to_string()), window, cx);
+                    assert_eq!(container.source_filter(), Some("manual"));
+
+                    let second = cx.new(|cx| TestTab::new("second", cx));
+                    container.add_tab_with_mode(
+                        TabItem::new("second", "test", second)
+                            .with_source(TabSource::agent("session-2")),
+                        TabOpenMode::Background,
+                        window,
+                        cx,
+                    );
+                    assert_eq!(container.source_filter(), None);
+                    container.set_group_collapsed("agent:session-2", false, window, cx);
+                    assert!(container.tab_is_visible(1));
+                });
+                container
+            })
+            .expect("window opens");
+        });
+    }
+
+    #[gpui::test]
+    fn dump_uses_nearest_persistent_tab_when_active_tab_is_ephemeral(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let container = cx.new(|cx| TabContainer::new(window, cx));
+                container.update(cx, |container, cx| {
+                    for (id, source) in [
+                        ("manual-first", TabSource::Manual),
+                        ("manual-second", TabSource::Manual),
+                        ("agent", TabSource::agent("session-1")),
+                    ] {
+                        let tab = cx.new(|cx| TestTab::new(id, cx));
+                        container.add_tab_with_mode(
+                            TabItem::new(id, "test", tab).with_source(source),
+                            TabOpenMode::Background,
+                            window,
+                            cx,
+                        );
+                    }
+                    container.set_active_index(2, window, cx);
+                    let state = container.dump(cx);
+
+                    assert_eq!(state.active_index, 1);
+                    assert_eq!(state.tabs.len(), 2);
+                    assert_eq!(state.tabs[1].id, "manual-second");
+                });
+                container
+            })
+            .expect("window opens");
+        });
+    }
+
+    #[gpui::test]
+    fn automatic_group_uses_session_title_and_preserves_custom_rename(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let container = cx.new(|cx| TabContainer::new(window, cx));
+                container.update(cx, |container, cx| {
+                    container
+                        .groups
+                        .push(TabGroup::new_manual("agent:session-1", "agent:session-1"));
+                    for (id, title) in [("first", "第一次排查"), ("second", "第二次排查")]
+                    {
+                        let tab = cx.new(|cx| TestTab::new("tab", cx));
+                        container.add_tab_with_mode(
+                            TabItem::new(id, "test", tab)
+                                .with_source(TabSource::agent("session-1"))
+                                .with_source_title(title),
+                            TabOpenMode::Background,
+                            window,
+                            cx,
+                        );
+                    }
+                    assert_eq!(container.groups()[0].name, "第二次排查");
+
+                    let without_title = cx.new(|cx| TestTab::new("without-title", cx));
+                    container.add_tab_with_mode(
+                        TabItem::new("without-title", "test", without_title)
+                            .with_source(TabSource::agent("session-1")),
+                        TabOpenMode::Background,
+                        window,
+                        cx,
+                    );
+                    assert_eq!(container.groups()[0].name, "第二次排查");
+
+                    container.rename_group("agent:session-1", "手动名称", cx);
+                    let third = cx.new(|cx| TestTab::new("third", cx));
+                    container.add_tab_with_mode(
+                        TabItem::new("third", "test", third)
+                            .with_source(TabSource::agent("session-1"))
+                            .with_source_title("自动标题不应覆盖"),
+                        TabOpenMode::Background,
+                        window,
+                        cx,
+                    );
+                    assert_eq!(container.groups()[0].name, "手动名称");
+                });
+                container
+            })
+            .expect("window opens");
+        });
+    }
+
+    #[gpui::test]
+    fn manual_group_never_uses_id_or_agent_title_as_fallback_name(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let container = cx.new(|cx| TabContainer::new(window, cx));
+                container.update(cx, |container, cx| {
+                    container
+                        .groups
+                        .push(TabGroup::new_manual("group-custom", "group-custom"));
+                    let manual = cx.new(|cx| TestTab::new("manual", cx));
+                    container.add_tab_with_mode(
+                        TabItem::new("manual", "test", manual)
+                            .with_group_id(Some("group-custom".to_string())),
+                        TabOpenMode::Background,
+                        window,
+                        cx,
+                    );
+                    let agent = cx.new(|cx| TestTab::new("agent", cx));
+                    container.add_tab_with_mode(
+                        TabItem::new("agent", "test", agent)
+                            .with_source(TabSource::agent("session-1"))
+                            .with_source_title("AI 会话标题")
+                            .with_group_id(Some("group-custom".to_string())),
+                        TabOpenMode::Background,
+                        window,
+                        cx,
+                    );
+
+                    let group = &container.groups()[0];
+                    assert_eq!(group.kind, TabGroupKind::Manual);
+                    assert_eq!(group.name, t!("TabGroup.default_name"));
+                    assert_ne!(group.name, "group-custom");
+                    assert_ne!(group.name, "AI 会话标题");
+                });
+                container
+            })
+            .expect("window opens");
+        });
+    }
+
+    #[test]
+    fn source_labels_do_not_expose_session_or_client_ids() {
+        let agent = tab_source_label(&TabSource::agent("secret-session")).unwrap();
+        assert!(!agent.contains("secret-session"));
+        assert!(!agent.contains("agent:"));
+
+        let mcp = tab_source_label(&TabSource::public_mcp("secret-client")).unwrap();
+        assert!(!mcp.contains("secret-client"));
+        assert!(!mcp.contains("public_mcp:"));
+    }
+
+    #[gpui::test]
+    fn only_non_manual_sources_add_a_tab_badge(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            assert!(tab_source_badge(&TabSource::Manual, "tab", cx).is_none());
+            assert!(tab_source_badge(&TabSource::agent("session"), "tab", cx).is_some());
+            assert!(tab_source_badge(&TabSource::public_mcp("client"), "tab", cx).is_some());
+            assert!(tab_source_badge(&TabSource::SftpOrphan, "tab", cx).is_some());
+        });
+    }
+
+    #[gpui::test]
+    async fn closing_last_visible_tab_expands_and_activates_collapsed_replacement(
+        cx: &mut TestAppContext,
+    ) {
+        let lifecycle = Arc::new(Mutex::new(Vec::new()));
+        let (container, close_task, _window) = cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            let mut container_slot = None;
+            let mut close_task_slot = None;
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let container = cx.new(|cx| TabContainer::new(window, cx));
+                    let first =
+                        cx.new(|cx| TestTab::with_lifecycle("first", lifecycle.clone(), cx));
+                    let second =
+                        cx.new(|cx| TestTab::with_lifecycle("second", lifecycle.clone(), cx));
+                    container.update(cx, |container, cx| {
+                        container.add_and_activate_tab_with_focus(
+                            TabItem::new("first", "test", first)
+                                .with_source(TabSource::agent("session-1")),
+                            window,
+                            cx,
+                        );
+                        container.add_tab_with_mode(
+                            TabItem::new("second", "test", second)
+                                .with_source(TabSource::agent("session-2")),
+                            TabOpenMode::Background,
+                            window,
+                            cx,
+                        );
+                        container.set_group_collapsed("agent:session-2", true, window, cx);
+                        lifecycle.lock().unwrap().clear();
+                        close_task_slot = Some(container.close_tab(0, window, cx));
+                    });
+                    container_slot = Some(container.clone());
+                    container
+                })
+                .expect("window opens");
+            (container_slot.unwrap(), close_task_slot.unwrap(), window)
+        });
+
+        assert!(close_task.await);
+        cx.update(|cx| {
+            let container = container.read(cx);
+            assert_eq!(container.active_tab().unwrap().id().as_ref(), "second");
+            assert!(!container.group("agent:session-2").unwrap().collapsed);
+            assert!(container.tab_is_visible(container.active_index()));
+        });
+        assert!(
+            lifecycle
+                .lock()
+                .unwrap()
+                .contains(&"activate:second".to_string())
+        );
+    }
+
+    #[gpui::test]
+    fn cross_pane_insert_before_active_preserves_active_tab_lifecycle(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let lifecycle = Arc::new(Mutex::new(Vec::new()));
+                let source = cx.new(|cx| TabContainer::new(window, cx));
+                let target = cx.new(|cx| TabContainer::new(window, cx));
+                let moving = cx.new(|cx| TestTab::with_lifecycle("moving", lifecycle.clone(), cx));
+                let replacement =
+                    cx.new(|cx| TestTab::with_lifecycle("replacement", lifecycle.clone(), cx));
+                let first = cx.new(|cx| TestTab::with_lifecycle("first", lifecycle.clone(), cx));
+                let second = cx.new(|cx| TestTab::new("second", cx));
+                source.update(cx, |source, cx| {
+                    source.add_and_activate_tab_with_focus(
+                        TabItem::new("moving", "test", moving),
+                        window,
+                        cx,
+                    );
+                    source.add_tab_with_mode(
+                        TabItem::new("replacement", "test", replacement),
+                        TabOpenMode::Background,
+                        window,
+                        cx,
+                    );
+                });
+                target.update(cx, |target, cx| {
+                    target.add_and_activate_tab_with_focus(
+                        TabItem::new("first", "test", first),
+                        window,
+                        cx,
+                    );
+                    target.add_tab_with_mode(
+                        TabItem::new("second", "test", second),
+                        TabOpenMode::Background,
+                        window,
+                        cx,
+                    );
+                });
+                lifecycle.lock().unwrap().clear();
+
+                let moved = source.update(cx, |source, cx| {
+                    source.take_tab(0, window, cx).expect("moving tab")
+                });
+                target.update(cx, |target, cx| {
+                    target.insert_moved_tab(Some(0), moved, window, cx);
+                });
+
+                let ids: Vec<String> = target
+                    .read(cx)
+                    .tabs()
+                    .iter()
+                    .map(|tab| tab.id().to_string())
+                    .collect();
+                assert_eq!(ids, ["moving", "first", "second"]);
+                assert_eq!(
+                    target.read(cx).active_tab().unwrap().id().as_ref(),
+                    "moving"
+                );
+                assert_eq!(
+                    *lifecycle.lock().unwrap(),
+                    [
+                        "deactivate:moving".to_string(),
+                        "activate:replacement".to_string(),
+                        "deactivate:first".to_string(),
+                        "activate:moving".to_string()
+                    ]
+                );
+                target
+            })
+            .expect("window opens");
+        });
+    }
+
+    #[gpui::test]
+    fn restore_preserves_snapshot_order_and_drops_orphan_session_groups(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let container = cx.new(|cx| TabContainer::new(window, cx));
+                let persistent = TabGroup::new_manual("custom", "Production");
+                let session = TabGroup::from_source(&TabSource::agent("session-1")).unwrap();
+                container.update(cx, |container, cx| {
+                    container.restore_groups(vec![persistent.clone(), session], cx);
+                    assert!(container.groups().is_empty());
+
+                    for (id, group) in [
+                        ("first", Some("custom".to_string())),
+                        ("middle", None),
+                        ("last", Some("custom".to_string())),
+                    ] {
+                        let tab = cx.new(|cx| TestTab::new("tab", cx));
+                        container.restore_tab(
+                            TabItem::new(id, "test", tab).with_group_id(group),
+                            window,
+                            cx,
+                        );
+                    }
+                    container.restore_groups(vec![persistent], cx);
+                    let ids: Vec<String> = container
+                        .tabs()
+                        .iter()
+                        .map(|tab| tab.id().to_string())
+                        .collect();
+                    assert_eq!(ids, ["first", "middle", "last"]);
+                    assert_eq!(container.groups().len(), 1);
+                    assert_eq!(container.groups()[0].name, "Production");
+                });
+                container
+            })
+            .expect("window opens");
+        });
+    }
+
+    #[gpui::test]
+    async fn closing_last_filtered_tab_reveals_remaining_tab(cx: &mut TestAppContext) {
+        let (container, close_task, _window) = cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            let mut container_slot = None;
+            let mut close_task_slot = None;
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let container = cx.new(|cx| TabContainer::new(window, cx));
+                    container.update(cx, |container, cx| {
+                        for (id, source) in [
+                            ("first", TabSource::agent("session-1")),
+                            ("second", TabSource::agent("session-2")),
+                        ] {
+                            let tab = cx.new(|cx| TestTab::new("tab", cx));
+                            container.add_tab_with_mode(
+                                TabItem::new(id, "test", tab).with_source(source),
+                                TabOpenMode::Background,
+                                window,
+                                cx,
+                            );
+                        }
+                        container.set_active_index(0, window, cx);
+                        container.set_source_filter(
+                            Some("agent:session-1".to_string()),
+                            window,
+                            cx,
+                        );
+                        close_task_slot = Some(container.close_tab(0, window, cx));
+                    });
+                    container_slot = Some(container.clone());
+                    container
+                })
+                .expect("window opens");
+            (container_slot.unwrap(), close_task_slot.unwrap(), window)
+        });
+
+        assert!(close_task.await);
+        cx.update(|cx| {
+            let container = container.read(cx);
+            assert_eq!(container.active_tab().unwrap().id().as_ref(), "second");
+            assert_eq!(container.source_filter(), None);
+            assert!(container.tab_is_visible(container.active_index()));
+        });
     }
 
     #[gpui::test]
@@ -7192,6 +9112,170 @@ mod tests {
             cx.debug_bounds("background-task-entry").is_none(),
             "nested tab containers must not render the background task entry"
         );
+    }
+
+    #[gpui::test]
+    fn collapsed_agent_group_renders_header_without_rendering_hidden_tab(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+        });
+        let window = cx.update(|cx| {
+            let window_bounds = Bounds::centered(None, size(px(1000.0), px(600.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(window_bounds)),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let manual = cx.new(|cx| TestTab::new("manual", cx));
+                    let agent = cx.new(|cx| TestTab::new("agent", cx));
+                    let tabs = cx.new(|cx| TabContainer::new(window, cx).with_top_padding(px(4.0)));
+                    tabs.update(cx, |tabs, cx| {
+                        tabs.add_and_activate_tab_with_focus(
+                            TabItem::new("manual", "test", manual),
+                            window,
+                            cx,
+                        );
+                        tabs.add_tab_with_mode(
+                            TabItem::new("agent", "test", agent)
+                                .with_source(TabSource::agent("session-1")),
+                            TabOpenMode::Background,
+                            window,
+                            cx,
+                        );
+                    });
+                    let root = cx.new(|_| TestWindow {
+                        tab_container: tabs,
+                    });
+                    cx.new(|cx| Root::new(root, window, cx))
+                },
+            )
+            .expect("test window opens")
+        });
+
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let group = cx
+            .debug_bounds("tab-group-agent:session-1")
+            .expect("group header");
+        let manual = cx.debug_bounds("tab-container.tab-0").expect("manual tab");
+        assert_eq!(group.origin.y, manual.origin.y);
+        assert_eq!(group.size.height, manual.size.height);
+        assert!(cx.debug_bounds("tab-container.tab-1").is_none());
+    }
+
+    #[gpui::test]
+    fn group_rename_input_is_wide_focused_and_accepts_text(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+        });
+        let mut tabs_slot = None;
+        let mut input_slot = None;
+        let mut group_id_slot = None;
+        let window = cx.update(|cx| {
+            let window_bounds = Bounds::centered(None, size(px(1000.0), px(600.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(window_bounds)),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let manual = cx.new(|cx| TestTab::new("manual", cx));
+                    let tabs = cx.new(|cx| TabContainer::new(window, cx));
+                    tabs.update(cx, |tabs, cx| {
+                        tabs.add_and_activate_tab_with_focus(
+                            TabItem::new("manual", "test", manual),
+                            window,
+                            cx,
+                        );
+                        let group_id = tabs.create_group_from_tab(0, cx).expect("new group");
+                        tabs.start_rename_group(&group_id, window, cx);
+                        input_slot = tabs.rename_input.clone();
+                        group_id_slot = Some(group_id);
+                    });
+                    tabs_slot = Some(tabs.clone());
+                    let root = cx.new(|_| TestWindow {
+                        tab_container: tabs,
+                    });
+                    cx.new(|cx| Root::new(root, window, cx))
+                },
+            )
+            .expect("test window opens")
+        });
+        let tabs = tabs_slot.unwrap();
+        let input = input_slot.expect("rename input");
+        let group_id = group_id_slot.unwrap();
+
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let group_selector: &'static str =
+            Box::leak(format!("tab-group-{group_id}").into_boxed_str());
+        let header = cx.debug_bounds(group_selector).expect("group header");
+        assert!(header.size.width >= px(280.0), "header={header:?}");
+        let input_bounds = cx
+            .debug_bounds("tab-group-rename-input")
+            .expect("rename input bounds");
+        assert!(input_bounds.size.width >= px(200.0));
+        cx.update(|window, cx| {
+            assert!(input.read(cx).focus_handle(cx).is_focused(window));
+        });
+
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("生产环境");
+        cx.simulate_keystrokes("enter");
+        cx.update(|_, cx| {
+            assert_eq!(tabs.read(cx).group(&group_id).unwrap().name, "生产环境");
+        });
+    }
+
+    #[gpui::test]
+    fn agent_source_badge_renders_compact_icon_without_group_id(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+        });
+        let window = cx.update(|cx| {
+            let window_bounds = Bounds::centered(None, size(px(1000.0), px(600.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(window_bounds)),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let agent = cx.new(|cx| TestTab::new("agent", cx));
+                    let tabs = cx.new(|cx| TabContainer::new(window, cx));
+                    tabs.update(cx, |tabs, cx| {
+                        tabs.add_and_activate_tab_with_focus(
+                            TabItem::new("agent", "test", agent)
+                                .with_source(TabSource::agent("session-1")),
+                            window,
+                            cx,
+                        );
+                    });
+                    let root = cx.new(|_| TestWindow {
+                        tab_container: tabs,
+                    });
+                    cx.new(|cx| Root::new(root, window, cx))
+                },
+            )
+            .expect("test window opens")
+        });
+
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let badge = cx
+            .debug_bounds("tab-source-agent")
+            .expect("visible source badge");
+        assert!(badge.size.width >= px(16.0), "badge={badge:?}");
+        assert!(badge.size.width <= px(24.0), "badge={badge:?}");
     }
 
     #[gpui::test]

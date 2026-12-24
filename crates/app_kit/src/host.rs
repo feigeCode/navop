@@ -7,12 +7,24 @@
 use domain_api::{ConnectionFormRequest, ConnectionKindDescriptor};
 use gpui::{AnyView, AnyWindowHandle, App, Window};
 use one_core::storage::StoredConnection;
+use one_core::tab_source::TabSource;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 /// 应用壳为 shell 领域提供的事件出口。
 pub trait ShellHost: Send + Sync {
     fn open_sftp(&self, connection: StoredConnection, window: &mut Window, cx: &mut App);
+
+    /// 带来源打开 SFTP；衍生标签需要继承父标签来源。
+    fn open_sftp_with_source(
+        &self,
+        connection: StoredConnection,
+        _source: TabSource,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.open_sftp(connection, window, cx);
+    }
 
     fn save_temporary_connection(
         &self,
@@ -24,6 +36,17 @@ pub trait ShellHost: Send + Sync {
     /// SFTP 双栏视图请求在指定目录打开本地终端。
     fn open_local_terminal(&self, working_dir: String, window: &mut Window, cx: &mut App);
 
+    /// 带来源打开本地终端。
+    fn open_local_terminal_with_source(
+        &self,
+        working_dir: String,
+        _source: TabSource,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.open_local_terminal(working_dir, window, cx);
+    }
+
     /// SFTP 双栏视图请求在指定目录打开该连接的 SSH 终端。
     fn open_ssh_terminal(
         &self,
@@ -32,6 +55,18 @@ pub trait ShellHost: Send + Sync {
         window: &mut Window,
         cx: &mut App,
     );
+
+    /// 带来源打开 SSH 终端。
+    fn open_ssh_terminal_with_source(
+        &self,
+        connection: StoredConnection,
+        working_dir: String,
+        _source: TabSource,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.open_ssh_terminal(connection, working_dir, window, cx);
+    }
 
     /// 会话日志列表请求打开一条 `.cast` 记录。
     fn open_session_log_file(&self, path: PathBuf, window: &mut Window, cx: &mut App);

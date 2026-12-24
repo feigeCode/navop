@@ -10,8 +10,10 @@ use domain_api::TabRestorer;
 use gpui::{App, Entity, SharedString, Subscription, Window};
 use one_core::storage::get_config_dir;
 use one_core::tab_container::{
-    TabContainer, TabContainerState, TabContentRegistry, TabItem, TabItemState, TabOpenMode,
+    TabContainer, TabContainerState, TabContentRegistry, TabItem, TabItemState,
 };
+use one_core::tab_source::{TAB_SOURCE_METADATA_KEY, TabSource};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -55,13 +57,22 @@ pub fn observe(tab_container: Entity<TabContainer>, cx: &mut App) -> Subscriptio
     })
 }
 
+fn normalized_restore_metadata(state: &TabItemState) -> HashMap<String, String> {
+    let mut metadata = state.metadata.clone();
+    if state.key == "SFTP" || state.from == "sftp" {
+        metadata
+            .entry(TAB_SOURCE_METADATA_KEY.to_string())
+            .or_insert_with(|| TabSource::SftpOrphan.metadata_value());
+    }
+    metadata
+}
+
 /// 读快照并重建标签，返回恢复出来的标签数量。
 ///
 /// 快照缺失、损坏或版本更高时视作「没有上次会话」，容器保持原样。
 ///
-/// 逐条用 `add_tab_with_mode(_, Background, ..)` 加回去而不是
-/// `TabContainer::load`：公开的加法会顺手订阅内容事件，load 走的是不订阅的
-/// 私有路径。全部加完后再激活快照里的当前标签。
+/// 逐条用 `restore_tab` 加回去而不是 `TabContainer::load`：公开的恢复入口会
+/// 订阅内容事件并保留快照顺序，load 走的是不订阅的私有路径。全部加完后再激活快照里的当前标签。
 pub fn restore_pending(
     tab_container: &Entity<TabContainer>,
     window: &mut Window,
@@ -74,6 +85,9 @@ pub fn restore_pending(
     let mut restored: Vec<SharedString> = Vec::new();
     let mut active_id = None;
     for (index, tab_state) in state.tabs.iter().enumerate() {
+        if !tab_state.should_restore(&state.groups) {
+            continue;
+        }
         let Some(content) = registry.build(tab_state, window, cx) else {
             continue;
         };
@@ -81,15 +95,18 @@ pub fn restore_pending(
             active_id = Some(tab_state.id.clone());
         }
         let item = TabItem::from_dyn(tab_state.id.clone(), tab_state.from.clone(), content)
-            .with_metadata(tab_state.metadata.clone());
+            .with_metadata(normalized_restore_metadata(tab_state));
         restored.push(tab_state.id.clone());
         tab_container.update(cx, |container, cx| {
-            container.add_tab_with_mode(item, TabOpenMode::Background, window, cx);
+            container.restore_tab(item, window, cx);
         });
     }
     if restored.is_empty() {
         return 0;
     }
+    tab_container.update(cx, |container, cx| {
+        container.restore_groups(state.groups.clone(), cx);
+    });
     let target = active_id.unwrap_or_else(|| restored[0].clone());
     activate_restored(tab_container, &target, window, cx);
     restored.len()

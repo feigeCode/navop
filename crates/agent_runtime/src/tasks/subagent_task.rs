@@ -23,11 +23,13 @@ pub(super) async fn run_subagent_model(
 ) -> Result<String, String> {
     let resources = session.resources();
     let specs = subagent_tool_specs(services, &resources);
+    let session_title = session.title().or_else(|| session.title_hint());
     let dispatch_ctx = ToolDispatchContext {
         session_id: session.id().clone(),
         turn_id: turn_id.clone(),
         skills: session.skills(),
         resources,
+        session_title,
     };
     let mut messages = vec![
         Message::system(subagent_system_prompt(name)),

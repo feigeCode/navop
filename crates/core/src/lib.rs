@@ -46,6 +46,8 @@ pub mod popup_window;
 #[cfg(feature = "desktop")]
 pub mod session_lock;
 #[cfg(feature = "desktop")]
+pub mod settings;
+#[cfg(feature = "desktop")]
 pub mod sidebar_contribution;
 pub mod sql_preferences;
 pub mod storage;
@@ -54,7 +56,11 @@ pub mod tab_actions;
 #[cfg(feature = "desktop")]
 pub mod tab_container;
 #[cfg(feature = "desktop")]
+pub mod tab_group;
+#[cfg(feature = "desktop")]
 pub mod tab_navigation;
+#[cfg(feature = "desktop")]
+pub mod tab_source;
 #[cfg(feature = "desktop")]
 mod tab_split_help;
 #[cfg(feature = "desktop")]
@@ -63,8 +69,6 @@ pub mod tab_switcher;
 mod theme_import;
 #[cfg(feature = "desktop")]
 mod theme_sources;
-#[cfg(feature = "desktop")]
-pub mod settings;
 #[cfg(feature = "desktop")]
 pub mod themes;
 #[cfg(feature = "desktop")]

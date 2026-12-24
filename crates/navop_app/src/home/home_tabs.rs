@@ -6,7 +6,7 @@ use crate::monitor_tab::MonitorTab;
 
 use crate::setting_tab::SettingsPanel;
 #[cfg(feature = "shell")]
-use domain_api::{TabIntent, TerminalProfileDescriptor};
+use domain_api::{TabIntent, TabOpenOptions, TerminalProfileDescriptor};
 use gpui::{App, AppContext, Context, Entity, Window};
 #[cfg(feature = "shell")]
 use gpui_component::{WindowExt, notification::Notification};
@@ -20,6 +20,8 @@ use one_core::tab_container::GlobalTabContainer;
 #[cfg(feature = "shell")]
 use one_core::tab_container::TabOpenMode;
 use one_core::tab_container::{TabContainer, TabItem};
+#[cfg(feature = "shell")]
+use one_core::tab_source::TabSource;
 
 #[cfg(test)]
 mod tests {
@@ -39,8 +41,10 @@ mod tests {
 
         let lifecycle = include_str!("../home_tab/lifecycle.rs");
         assert!(lifecycle.contains("TabContainerEvent::TabDuplicated { id }"));
+        let compact_lifecycle: String = lifecycle.split_whitespace().collect();
         assert!(
-            lifecycle.contains("this.subscribe_terminal_workspace_events(&terminal, window, cx)")
+            compact_lifecycle
+                .contains("this.subscribe_terminal_workspace_events(&terminal,source,window,cx)")
         );
     }
 
@@ -123,7 +127,24 @@ impl HomePage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !app_kit::registry().open_sftp(&conn, self, window, cx) {
+        self.open_sftp_view_with_source(conn, TabSource::Manual, window, cx);
+    }
+
+    #[cfg(feature = "shell")]
+    pub(crate) fn open_sftp_view_with_source(
+        &mut self,
+        conn: StoredConnection,
+        source: TabSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !app_kit::registry().open_sftp_with_options(
+            &conn,
+            TabOpenOptions::new(TabOpenMode::Activate, source),
+            self,
+            window,
+            cx,
+        ) {
             notify_unsupported(&conn, window, cx);
         }
     }
@@ -136,10 +157,28 @@ impl HomePage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_sftp_local_terminal_with_source(working_dir, TabSource::Manual, window, cx);
+    }
+
+    #[cfg(feature = "shell")]
+    pub(crate) fn open_sftp_local_terminal_with_source(
+        &mut self,
+        working_dir: String,
+        source: TabSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(extras) = app_kit::registry().shell_extras() else {
             return;
         };
-        if !extras.open_terminal_in_dir(self, Some(working_dir), None, window, cx) {
+        if !extras.open_terminal_in_dir_with_source(
+            self,
+            Some(working_dir),
+            None,
+            source,
+            window,
+            cx,
+        ) {
             window.push_notification(Notification::error("当前产品不支持本地终端"), cx);
         }
     }
@@ -153,10 +192,35 @@ impl HomePage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_sftp_ssh_terminal_with_source(
+            connection,
+            working_dir,
+            TabSource::Manual,
+            window,
+            cx,
+        );
+    }
+
+    #[cfg(feature = "shell")]
+    pub(crate) fn open_sftp_ssh_terminal_with_source(
+        &mut self,
+        connection: StoredConnection,
+        working_dir: String,
+        source: TabSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(extras) = app_kit::registry().shell_extras() else {
             return;
         };
-        if !extras.open_terminal_in_dir(self, Some(working_dir), Some(connection), window, cx) {
+        if !extras.open_terminal_in_dir_with_source(
+            self,
+            Some(working_dir),
+            Some(connection),
+            source,
+            window,
+            cx,
+        ) {
             window.push_notification(Notification::error("当前产品不支持 SSH 终端"), cx);
         }
     }

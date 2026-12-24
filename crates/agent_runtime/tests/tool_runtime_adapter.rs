@@ -138,6 +138,10 @@ async fn runtime_registry_agent_tool_executes_canonical_runtime_tool() {
     assert_eq!("db_query", observation.tool_name.as_str());
     assert_eq!(json!({ "message": "hello" }), handler.last_input());
     assert_eq!(
+        tool_runtime::ToolCallContext::agent("session-1"),
+        handler.last_call()
+    );
+    assert_eq!(
         json!({ "message": "hello" }),
         observation_data_json(&observation)
     );
@@ -162,6 +166,29 @@ async fn runtime_registry_agent_tool_forwards_invocation_cancellation() {
         .expect("runtime tool call should execute");
 
     assert!(handler.last_cancellation_state());
+}
+
+#[tokio::test]
+async fn runtime_registry_agent_tool_forwards_session_title_to_runtime_context() {
+    let handler = Arc::new(RuntimeEchoTool::new("db.query"));
+    let registry = ToolRegistry::new(vec![handler.clone()]);
+    let agent_registry = agent_runtime::tools::tool_runtime_agent_tool_registry(
+        registry,
+        tool_runtime::ToolAdapter::FunctionCalling,
+    );
+    let tool = agent_registry
+        .get(&ToolName::new("db.query"))
+        .expect("runtime tool should be exposed to agent");
+    let mut invocation = agent_invocation("db.query", json!({ "message": "hello" }));
+    invocation.session_title = Some("排查慢查询".into());
+
+    tool.execute(invocation)
+        .await
+        .expect("runtime tool call should execute");
+
+    let call = handler.last_call();
+    assert_eq!(Some("session-1".to_string()), call.session_id);
+    assert_eq!(Some("排查慢查询".to_string()), call.session_title);
 }
 
 #[tokio::test]
@@ -236,6 +263,7 @@ struct RuntimeEchoTool {
     descriptor: ToolDescriptor,
     last_input: Arc<Mutex<Option<serde_json::Value>>>,
     last_cancellation_state: Arc<AtomicBool>,
+    last_call: Arc<Mutex<Option<tool_runtime::ToolCallContext>>>,
 }
 
 impl RuntimeEchoTool {
@@ -254,6 +282,7 @@ impl RuntimeEchoTool {
             },
             last_input: Arc::new(Mutex::new(None)),
             last_cancellation_state: Arc::new(AtomicBool::new(false)),
+            last_call: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -268,6 +297,14 @@ impl RuntimeEchoTool {
     fn last_cancellation_state(&self) -> bool {
         self.last_cancellation_state.load(Ordering::Acquire)
     }
+
+    fn last_call(&self) -> tool_runtime::ToolCallContext {
+        self.last_call
+            .lock()
+            .expect("last call lock")
+            .clone()
+            .expect("runtime tool should receive call context")
+    }
 }
 
 impl ToolHandler for RuntimeEchoTool {
@@ -277,6 +314,7 @@ impl ToolHandler for RuntimeEchoTool {
 
     fn call(&self, input: serde_json::Value, context: ToolContext) -> tool_runtime::ToolFuture {
         *self.last_input.lock().expect("last input lock") = Some(input.clone());
+        *self.last_call.lock().expect("last call lock") = Some(context.call.clone());
         self.last_cancellation_state
             .store(context.cancellation.is_cancelled(), Ordering::Release);
         Box::pin(async move { Ok(ToolResult::structured(input)) })
@@ -293,6 +331,7 @@ fn agent_invocation(
         call_id: ToolCallId::from_string("call-1"),
         tool_name: ToolName::new(tool_name),
         arguments,
+        session_title: None,
         resource_id: None,
         resources: ResourceContext::new(),
         skills: SkillContext::new(),

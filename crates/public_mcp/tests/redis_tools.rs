@@ -36,6 +36,7 @@ async fn redis_provider_lists_runtime_connections() {
             PublicMcpToolContext {
                 permission_mode: PermissionMode::Deny,
                 approver: Default::default(),
+                call: Default::default(),
             },
         )
         .await
@@ -68,6 +69,7 @@ async fn redis_provider_executes_runtime_command() {
             PublicMcpToolContext {
                 permission_mode: PermissionMode::Allow,
                 approver: PublicMcpApprovalManager::new(approver.clone()),
+                call: Default::default(),
             },
         )
         .await
@@ -112,6 +114,7 @@ async fn redis_provider_resolves_target_with_redis_resource_kind() {
             PublicMcpToolContext {
                 permission_mode: PermissionMode::Allow,
                 approver: PublicMcpApprovalManager::new(Arc::new(RecordingApprover::approved())),
+                call: Default::default(),
             },
         )
         .await
@@ -154,6 +157,7 @@ async fn redis_execute_command_alias_is_rejected() {
             PublicMcpToolContext {
                 permission_mode: PermissionMode::Allow,
                 approver: PublicMcpApprovalManager::new(approver.clone()),
+                call: Default::default(),
             },
         )
         .await

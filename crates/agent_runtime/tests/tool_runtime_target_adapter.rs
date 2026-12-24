@@ -299,6 +299,7 @@ fn agent_invocation(
         call_id: ToolCallId::from_string("call-1"),
         tool_name: ToolName::new(tool_name),
         arguments,
+        session_title: None,
         resource_id: None,
         resources,
         skills: SkillContext::new(),

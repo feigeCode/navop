@@ -4,6 +4,7 @@ use gpui::{App, SharedString, Window};
 
 use crate::{HomeContext, PortForwardingRuntime, RemoteProtocol};
 use one_core::storage::StoredConnection;
+use one_core::tab_source::TabSource;
 
 /// WSL 发行版信息（Windows 专用；其它平台为空列表）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +74,19 @@ pub trait ShellExtras: Send + Sync {
         _cx: &mut App,
     ) -> bool {
         false
+    }
+
+    /// 带来源在指定目录打开终端；SFTP 等衍生终端继承来源。
+    fn open_terminal_in_dir_with_source(
+        &self,
+        home: &mut dyn HomeContext,
+        working_dir: Option<String>,
+        connection: Option<StoredConnection>,
+        _source: TabSource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.open_terminal_in_dir(home, working_dir, connection, window, cx)
     }
 
     /// 以内置视图全屏打开远程桌面；返回 `false` 表示不支持。

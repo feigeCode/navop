@@ -2288,6 +2288,89 @@ async fn truncated_tool_call_is_reported_back_without_execution() {
 }
 
 #[tokio::test]
+async fn agent_dispatch_uses_runtime_title_cache_first() {
+    let seen = Arc::new(Mutex::new(None));
+    let runtime = title_capture_runtime(seen.clone());
+    let session = runtime.create_session(ResourceContext::new());
+    session.set_title(Some("自定义标题".into()));
+
+    let outcome = runtime
+        .run_turn_blocking(session.id(), "  原始首行  \n第二行".into(), TaskKind::Agent)
+        .await
+        .expect("run agent turn");
+
+    assert!(matches!(outcome, TaskOutcome::Completed { .. }));
+    assert_eq!(
+        Some(Some("自定义标题".to_string())),
+        *seen.lock().expect("seen lock")
+    );
+}
+
+#[tokio::test]
+async fn agent_dispatch_falls_back_to_title_hint_from_first_user_message() {
+    let seen = Arc::new(Mutex::new(None));
+    let runtime = title_capture_runtime(seen.clone());
+    let session = runtime.create_session(ResourceContext::new());
+
+    let outcome = runtime
+        .run_turn_blocking(
+            session.id(),
+            "  排查慢查询  \n第二行不该出现在标题里".into(),
+            TaskKind::Agent,
+        )
+        .await
+        .expect("run agent turn");
+
+    assert!(matches!(outcome, TaskOutcome::Completed { .. }));
+    assert_eq!(
+        Some(Some("排查慢查询".to_string())),
+        *seen.lock().expect("seen lock")
+    );
+}
+
+fn title_capture_runtime(seen: Arc<Mutex<Option<Option<String>>>>) -> Runtime {
+    let model: Arc<dyn ModelClient> = Arc::new(MockModelClient::new(vec![
+        ModelResponse::tool_call(function_tool_call("call_title", "title_capture", "{}")),
+        ModelResponse::text("完成。"),
+    ]));
+    let registry = ToolRegistry::new().with_tool(Arc::new(TitleCaptureTool { seen }));
+    Runtime::new(RuntimeServices::new(
+        model,
+        Arc::new(ToolRouter::new(registry)),
+    ))
+}
+
+struct TitleCaptureTool {
+    seen: Arc<Mutex<Option<Option<String>>>>,
+}
+
+#[async_trait]
+impl Tool for TitleCaptureTool {
+    fn name(&self) -> ToolName {
+        ToolName::new("title_capture")
+    }
+
+    fn spec(&self, _resources: &ResourceContext) -> ToolSpec {
+        ToolSpec::new(
+            "title_capture",
+            "记录会话标题。",
+            json!({ "type": "object" }),
+        )
+        .with_risk(RiskLevel::Read)
+    }
+
+    async fn execute(&self, invocation: ToolInvocation) -> Result<ToolObservation, ToolError> {
+        *self.seen.lock().expect("seen lock") = Some(invocation.session_title);
+        Ok(ToolObservation::success(
+            invocation.call_id,
+            invocation.tool_name,
+            "captured",
+            ObservationData::Empty,
+        ))
+    }
+}
+
+#[tokio::test]
 async fn repeated_truncated_tool_calls_eventually_fail() {
     let executed = Arc::new(AtomicUsize::new(0));
     let model = Arc::new(MockModelClient::new(vec![

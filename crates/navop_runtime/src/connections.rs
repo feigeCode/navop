@@ -16,8 +16,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use tool_runtime::{
-    ResourceCapability, RiskLevel, ToolAdapter, ToolAnnotations, ToolContext, ToolDescriptor,
-    ToolError, ToolFuture, ToolHandler, ToolMode, ToolRegistry, ToolResult, ToolTargetSpec,
+    ResourceCapability, RiskLevel, ToolAdapter, ToolAnnotations, ToolCallContext, ToolContext,
+    ToolDescriptor, ToolError, ToolFuture, ToolHandler, ToolMode, ToolRegistry, ToolResult,
+    ToolTargetSpec,
 };
 
 #[derive(Clone, Copy)]
@@ -38,6 +39,16 @@ enum ConnectionTool {
 
 pub trait ConnectionSessionOpener: Send + Sync + 'static {
     fn open_session(&self, connection: StoredConnection) -> ToolFuture;
+
+    /// 打开会话并传递调用元数据；旧实现可继续只覆盖 `open_session`。
+    fn open_session_with_context(
+        &self,
+        connection: StoredConnection,
+        call: ToolCallContext,
+    ) -> ToolFuture {
+        let _ = call;
+        self.open_session(connection)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -88,10 +99,20 @@ struct ConnectionToolHandler {
 /// Saved connections only: no desktop hooks, editing or session creation.
 #[cfg(feature = "database")]
 pub fn saved_connection_registry(repo: Arc<ConnectionRepository>) -> ToolRegistry {
-    let tools = [ConnectionTool::List, ConnectionTool::Show, ConnectionTool::TestSaved];
-    ToolRegistry::new(tools.into_iter().map(|tool| {
-        Arc::new(ConnectionToolHandler::new(repo.clone(), None, tool)) as Arc<dyn ToolHandler>
-    }).collect())
+    let tools = [
+        ConnectionTool::List,
+        ConnectionTool::Show,
+        ConnectionTool::TestSaved,
+    ];
+    ToolRegistry::new(
+        tools
+            .into_iter()
+            .map(|tool| {
+                Arc::new(ConnectionToolHandler::new(repo.clone(), None, tool))
+                    as Arc<dyn ToolHandler>
+            })
+            .collect(),
+    )
 }
 
 pub fn connection_tool_registry(repo: Arc<ConnectionRepository>) -> ToolRegistry {
@@ -212,7 +233,12 @@ impl ConnectionToolHandler {
                 #[cfg(feature = "database")]
                 {
                     let repos = (&*self.repo, self.workspaces.as_ref());
-                    management::test_connection(repos, input, matches!(self.tool, ConnectionTool::TestSaved)).await
+                    management::test_connection(
+                        repos,
+                        input,
+                        matches!(self.tool, ConnectionTool::TestSaved),
+                    )
+                    .await
                 }
                 #[cfg(not(feature = "database"))]
                 {
@@ -281,7 +307,9 @@ impl ConnectionToolHandler {
             })));
         };
 
-        let opened = opener.open_session(connection).await?;
+        let opened = opener
+            .open_session_with_context(connection, context.call)
+            .await?;
         Ok(ToolResult::structured(json!({
             "ok": true,
             "opened": true,

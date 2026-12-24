@@ -3917,11 +3917,9 @@ impl AgentChatView {
             }
         }
         self.push_user_to_session(session_uid, prompt.as_str(), &submission.images, &resources);
-        self.upsert_live_summary(
-            session_uid.to_string(),
-            persistence_title_from_input(&submission.text),
-            now_secs(),
-        );
+        let session_title = persistence_title_from_input(&submission.text);
+        session.set_title(Some(session_title.clone()));
+        self.upsert_live_summary(session_uid.to_string(), session_title, now_secs());
         self.reload_sessions(cx);
         if session_uid == self.current_session.as_str() {
             self.request_scroll_to_bottom();
@@ -6261,6 +6259,14 @@ impl AgentChatView {
             &self.running_sessions,
             self.show_archived,
         );
+        for summary in &self.sessions {
+            if let Some(session) = self
+                .runtime
+                .session(&SessionId::from_string(summary.id.to_string()))
+            {
+                session.set_title(Some(summary.name.to_string()));
+            }
+        }
     }
 
     pub(crate) fn showing_archived_sessions(&self) -> bool {
@@ -6349,6 +6355,7 @@ impl AgentChatView {
             host.clone(),
             mark_active,
         ) {
+            session.set_title(Some(title.clone()));
             if self.session_hosts.contains_key(uid) {
                 self.session_hosts.insert(uid.to_string(), host);
                 self.finalized_session_hosts.insert(uid.to_string());
@@ -7074,6 +7081,12 @@ impl AgentChatView {
     /// 提交重命名:更新存储与侧边栏摘要。
     fn apply_rename(&mut self, uid: &str, new_name: String, cx: &mut Context<Self>) {
         if persistence::rename_session(cx, uid, &new_name) {
+            if let Some(session) = self
+                .runtime
+                .session(&SessionId::from_string(uid.to_string()))
+            {
+                session.set_title(Some(new_name.clone()));
+            }
             if let Some(summary) = self.sessions.iter_mut().find(|s| s.id == uid) {
                 summary.name = new_name.clone().into();
                 summary.updated_at = now_secs();
