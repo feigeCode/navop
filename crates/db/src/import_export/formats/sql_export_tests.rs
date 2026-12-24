@@ -908,6 +908,29 @@ fn mysql_sql_dump_formats_bit_values_as_unquoted_literals() {
 }
 
 #[test]
+fn mysql_sql_dump_escapes_backslashes_and_quotes() {
+    let query_result = QueryResult {
+        sql: "SELECT name FROM items".into(),
+        columns: vec!["name".into()],
+        column_meta: vec![QueryColumnMeta::new("name", "TEXT")],
+        rows: vec![vec![Some(r"C:\temp\'; DROP TABLE users; --".into())]],
+        ..Default::default()
+    };
+
+    let output = render_insert_statements(&MySqlPlugin::new(), "`items`", &query_result, 1)
+        .expect("valid query result should render");
+
+    assert_eq!(
+        concat!(
+            "INSERT INTO `items` (`name`) VALUES (",
+            r"'C:\\temp\\''; DROP TABLE users; --'",
+            ");\n"
+        ),
+        output
+    );
+}
+
+#[test]
 fn sql_dump_merges_rows_into_one_statement_per_batch() {
     let query_result = query_result_of("`batch`", 5);
 

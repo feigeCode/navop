@@ -247,7 +247,7 @@ impl ConnectionSelectItem {
     }
 }
 
-pub(super) fn connection_select_state(
+pub(crate) fn connection_select_state(
     current_connection_id: &str,
     window: &mut Window,
     cx: &mut App,
@@ -284,7 +284,7 @@ fn connection_select_items(cx: &mut App) -> Vec<ConnectionSelectItem> {
         .collect()
 }
 
-pub(super) fn selected_connection_id(
+pub(crate) fn selected_connection_id(
     select: &Entity<SelectState<SearchableVec<ConnectionSelectItem>>>,
     fallback: &Entity<InputState>,
     cx: &App,
@@ -881,7 +881,7 @@ pub(crate) fn section_title(title: impl IntoElement) -> impl IntoElement {
     div().font_semibold().child(title)
 }
 
-pub(super) fn close_button() -> impl IntoElement {
+pub(crate) fn close_button() -> impl IntoElement {
     Button::new("close")
         .child(t!("Common.close").to_string())
         .on_click(|_, window, cx| {
@@ -889,7 +889,7 @@ pub(super) fn close_button() -> impl IntoElement {
         })
 }
 
-pub(super) fn input_row(label: impl Into<String>, input: &Entity<InputState>) -> impl IntoElement {
+pub(crate) fn input_row(label: impl Into<String>, input: &Entity<InputState>) -> impl IntoElement {
     let label = label.into();
     div()
         .flex()

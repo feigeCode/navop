@@ -53,6 +53,7 @@ mod table_data;
 pub mod table_data_tab;
 mod table_ddl;
 pub mod table_designer_tab;
+mod table_transfer;
 
 pub use ai_chat_view::{AskAiButton, emit_ask_ai_event, init_ask_ai_notifier};
 pub use common::DatabaseFormEvent;

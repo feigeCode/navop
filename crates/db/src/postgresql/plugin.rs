@@ -309,23 +309,6 @@ impl PostgresPlugin {
         )
     }
 
-    fn design_comment_sql(&self, design: &TableDesign) -> Vec<String> {
-        let mut statements = Vec::new();
-        if !design.options.comment.is_empty() {
-            statements.push(self.table_comment_sql(&design.table_name, &design.options.comment));
-        }
-        statements.extend(
-            design
-                .columns
-                .iter()
-                .filter(|column| !column.comment.is_empty())
-                .map(|column| {
-                    self.column_comment_sql(&design.table_name, &column.name, &column.comment)
-                }),
-        );
-        statements
-    }
-
     fn primary_key_columns(design: &TableDesign) -> Vec<&str> {
         let columns = design.primary_key_columns();
         if !columns.is_empty() {
@@ -4351,6 +4334,13 @@ impl DatabasePlugin for PostgresPlugin {
         Ok(None)
     }
 
+    async fn transfer_table_sequence_sync_sql(
+        &self,
+        request: crate::plugin::TransferSequenceRequest<'_>,
+    ) -> Result<Vec<String>> {
+        super::transfer::advance_sequences_after_transfer(self, request).await
+    }
+
     async fn export_table_sequence_sync_sql(
         &self,
         connection: &dyn DbConnection,
@@ -4727,63 +4717,18 @@ ORDER BY rolname;"#
     }
 
     fn build_create_table_sql(&self, design: &TableDesign) -> String {
-        let mut sql = String::new();
-        sql.push_str("CREATE TABLE ");
-        sql.push_str(&self.quote_identifier(&design.table_name));
-        sql.push_str(" (\n");
+        super::create_table::build_create_table_sql(self, design, None)
+    }
 
-        let mut definitions: Vec<String> = Vec::new();
-
-        for col in &design.columns {
-            definitions.push(format!("  {}", self.build_column_def(col)));
-        }
-
-        let pk_columns: Vec<&str> = design
-            .columns
-            .iter()
-            .filter(|c| c.is_primary_key)
-            .map(|c| c.name.as_str())
-            .collect();
-        if !pk_columns.is_empty() {
-            let pk_cols: Vec<String> = pk_columns
-                .iter()
-                .map(|c| self.quote_identifier(c))
-                .collect();
-            definitions.push(format!("  PRIMARY KEY ({})", pk_cols.join(", ")));
-        }
-
-        for foreign_key in &design.foreign_keys {
-            definitions.push(format!("  {}", self.build_foreign_key_def(foreign_key)));
-        }
-
-        sql.push_str(&definitions.join(",\n"));
-        sql.push_str("\n);");
-
-        for comment_sql in self.design_comment_sql(design) {
-            sql.push('\n');
-            sql.push_str(&comment_sql);
-        }
-
-        for idx in &design.indexes {
-            if idx.is_primary {
-                continue;
-            }
-            let idx_cols: Vec<String> = idx
-                .columns
-                .iter()
-                .map(|c| self.quote_identifier(c))
-                .collect();
-            let unique_str = if idx.is_unique { "UNIQUE " } else { "" };
-            sql.push_str(&format!(
-                "\nCREATE {}INDEX {} ON {} ({});",
-                unique_str,
-                self.quote_identifier(&idx.name),
-                self.quote_identifier(&design.table_name),
-                idx_cols.join(", ")
-            ));
-        }
-
-        sql
+    async fn build_create_table_sql_with_schema_async(
+        &self,
+        _connection: &dyn DbConnection,
+        schema: Option<&str>,
+        design: &TableDesign,
+    ) -> Result<String> {
+        Ok(super::create_table::build_create_table_sql(
+            self, design, schema,
+        ))
     }
 
     fn build_alter_table_sql(&self, original: &TableDesign, new: &TableDesign) -> String {

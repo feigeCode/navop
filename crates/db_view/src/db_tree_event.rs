@@ -48,6 +48,7 @@ const EXPORT_TABLE_WINDOW_KEY: &str = "db.export-table";
 const RUN_SQL_FILE_WINDOW_KEY: &str = "db.run-sql-file";
 const DUMP_SQL_FILE_WINDOW_KEY: &str = "db.dump-sql-file";
 const COMPARE_DATA_WINDOW_KEY: &str = "db.compare-data";
+const TABLE_TRANSFER_WINDOW_KEY: &str = "db.table-transfer";
 const COMPARE_SCHEMA_WINDOW_KEY: &str = "db.compare-schema";
 
 const TAB_META_NODE_ID: &str = "node_id";
@@ -786,6 +787,11 @@ impl DatabaseEventHandler {
                     DbTreeViewEvent::CompareSchema { node_id } => {
                         if let Some(node) = get_node(&node_id, cx) {
                             Self::handle_compare_schema(node, window, cx);
+                        }
+                    }
+                    DbTreeViewEvent::TableTransfer { node_id } => {
+                        if let Some(node) = get_node(&node_id, cx) {
+                            Self::handle_table_transfer(node, window, cx);
                         }
                     }
                     DbTreeViewEvent::LocateActiveTab => {
@@ -5047,6 +5053,21 @@ impl DatabaseEventHandler {
             PopupWindowOptions::new(title).size(1100.0, 780.0),
             COMPARE_SCHEMA_WINDOW_KEY,
             move |_window, _cx| compare_view.clone(),
+            Some(window),
+            cx,
+        );
+    }
+
+    /// 处理表数据直接传输事件
+    fn handle_table_transfer(node: DbNode, window: &mut Window, cx: &mut App) {
+        use crate::table_transfer::TableTransferWindow;
+
+        let title = TableTransferWindow::popup_title_for(&node);
+        let transfer_view = TableTransferWindow::new(node, window, cx);
+        open_reusable_popup_window(
+            PopupWindowOptions::new(title).size(1100.0, 780.0),
+            TABLE_TRANSFER_WINDOW_KEY,
+            move |_window, _cx| transfer_view.clone(),
             Some(window),
             cx,
         );

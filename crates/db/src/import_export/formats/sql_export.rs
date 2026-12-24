@@ -247,6 +247,7 @@ where
         quoted_columns: "",
         column_meta: &query_result.column_meta,
         cells: &cells,
+        overriding_system_value: false,
     };
     let mut literals = Vec::with_capacity(primary_keys.len());
     for (name, _) in primary_keys {
@@ -374,7 +375,7 @@ fn export_select_columns(
         .join(", ")
 }
 
-async fn query_export_page(
+pub(crate) async fn query_export_page(
     connection: &dyn DbConnection,
     paginated_query: &PaginatedQuery,
 ) -> Result<QueryResult> {
@@ -414,6 +415,29 @@ fn sql_dump_page(
         query_result,
         wrote_header,
         rows_per_statement,
+        false,
+    )
+}
+
+/// 把结果集渲染成 INSERT 语句，`rows_per_statement` 行合并成一条。
+pub(crate) fn render_transfer_insert_statements<P>(
+    plugin: &P,
+    table_ident: &str,
+    query_result: &QueryResult,
+    rows_per_statement: usize,
+) -> Result<String>
+where
+    P: DatabasePlugin + ?Sized,
+{
+    let mut wrote_header = true;
+    render_insert_statements_with_table_comment(
+        plugin,
+        table_ident,
+        None,
+        query_result,
+        &mut wrote_header,
+        rows_per_statement,
+        plugin.name() == DatabaseType::PostgreSQL,
     )
 }
 
@@ -435,6 +459,7 @@ where
         query_result,
         &mut wrote_header,
         rows_per_statement,
+        false,
     )
 }
 
@@ -445,6 +470,7 @@ fn render_insert_statements_with_table_comment<P>(
     query_result: &QueryResult,
     wrote_header: &mut bool,
     rows_per_statement: usize,
+    overriding_system_value: bool,
 ) -> Result<String>
 where
     P: DatabasePlugin + ?Sized,
@@ -463,6 +489,7 @@ where
         quoted_columns: &quoted_columns,
         column_meta: &query_result.column_meta,
         cells: &cells,
+        overriding_system_value,
     };
     let rows_per_statement = effective_rows_per_statement(plugin, rows_per_statement);
     let row_count = cells.row_count();
@@ -501,6 +528,7 @@ struct InsertRenderContext<'a, 'b, P: DatabasePlugin + ?Sized> {
     quoted_columns: &'a str,
     column_meta: &'a [crate::executor::QueryColumnMeta],
     cells: &'b ResultCells<'a>,
+    overriding_system_value: bool,
 }
 
 fn push_insert_statement<P>(
@@ -527,7 +555,11 @@ fn push_insert_statement<P>(
     output.push_str(context.table_ident);
     output.push_str(" (");
     output.push_str(context.quoted_columns);
-    output.push_str(") VALUES ");
+    output.push_str(") ");
+    if context.overriding_system_value {
+        output.push_str("OVERRIDING SYSTEM VALUE ");
+    }
+    output.push_str("VALUES ");
     output.push_str(values);
     output.push_str(";\n");
 }
@@ -567,6 +599,8 @@ where
             // PostgreSQL 导出统一用 E'...' 兜住 standard_conforming_strings=off。
             if context.plugin.name() == DatabaseType::PostgreSQL {
                 crate::sql_literal::escape_postgres_export_literal(&formatted)
+            } else if context.plugin.name() == DatabaseType::MySQL {
+                crate::sql_literal::escape_mysql_export_literal(&formatted)
             } else {
                 formatted
             }
