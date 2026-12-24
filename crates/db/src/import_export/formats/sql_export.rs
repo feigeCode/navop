@@ -420,6 +420,7 @@ fn sql_dump_page(
 }
 
 /// 把结果集渲染成 INSERT 语句，`rows_per_statement` 行合并成一条。
+#[cfg(feature = "desktop")]
 pub(crate) fn render_transfer_insert_statements<P>(
     plugin: &P,
     table_ident: &str,
