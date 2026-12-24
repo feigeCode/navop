@@ -1,4 +1,5 @@
 """Black-box MCP regression test. Uses only temporary profiles and SQLite."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -48,9 +49,10 @@ def test(binary, root, tcp=True):
     key = root / 'key'
     key.write_text('temporary-test-password\n')
     db = root / 'sample.db'
-    with sqlite3.connect(db) as conn:
-        conn.execute('create table sample (id integer)')
-        conn.execute('insert into sample values (729)')
+    with closing(sqlite3.connect(db)) as conn:
+        with conn:
+            conn.execute('create table sample (id integer)')
+            conn.execute('insert into sample values (729)')
     env = dict(os.environ, NAVOP_DATA_DIR=str(root), NAVOP_MASTER_KEY_FILE=str(key))
     subprocess.run(command(binary, 'init'), env=env, check=True)
     source = root / 'input.json'
@@ -90,6 +92,12 @@ def test(binary, root, tcp=True):
     assert stored_key.read_bytes() == b'keep-desktop-key'
 
 
+def set_ai_access(profile, level):
+    with closing(sqlite3.connect(profile)) as conn:
+        with conn:
+            conn.execute('update connections set ai_access_level=?', (level,))
+
+
 def check_permissions(binary, env, root):
     (root / 'config/server.toml').write_text(
         '[tools]\nssh=true\n[permissions]\nmode="allowlist"\nallow=["db.exec", "connections.test"]\n')
@@ -99,13 +107,11 @@ def check_permissions(binary, env, root):
     allowed = client.tool('db_exec', target='demo', sql='insert into sample values (42)')
     assert not allowed['result'].get('isError'), allowed
     profile = root / 'config/one-hub.db'
-    with sqlite3.connect(profile) as conn:
-        conn.execute("update connections set ai_access_level='read_only'")
+    set_ai_access(profile, 'read_only')
     denied = client.tool('db_exec', target='demo', sql='delete from sample')
     assert 'error' in denied or denied['result']['isError'], denied
     assert '42' in str(client.tool('db_query', target='demo', sql='select id from sample'))
-    with sqlite3.connect(profile) as conn:
-        conn.execute("update connections set ai_access_level='denied'")
+    set_ai_access(profile, 'denied')
     assert 'demo' not in str(client.tool('connections_list'))
     assert 'demo' not in str(client.tool('connections_list_sessions'))
     assert 'error' in client.tool('db_query', target='1', sql='select id from sample')
