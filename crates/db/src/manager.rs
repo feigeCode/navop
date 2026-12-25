@@ -23,8 +23,7 @@ use one_core::connection_notifier::{
 };
 use one_core::gpui_tokio::Tokio;
 use one_core::storage::{
-    ConnectionRepository, DbConnectionConfig, DbCredentialPrompt,
-    DbSessionCredentials,
+    ConnectionRepository, DbConnectionConfig, DbCredentialPrompt, DbSessionCredentials,
 };
 use std::collections::HashSet;
 use std::future::Future;
@@ -2395,6 +2394,20 @@ impl GlobalDbState {
             .create_session(config, &self.db_manager)
             .await
             .map_err(|e| anyhow::anyhow!("{}", e))
+    }
+
+    /// Keep a session out of the idle pool between calls until explicitly closed.
+    pub async fn create_leased_session_on_runtime(
+        &self,
+        cx: &mut AsyncApp,
+        connection_id: String,
+        database: Option<String>,
+    ) -> anyhow::Result<String> {
+        let state = self.clone();
+        Tokio::spawn_result(cx, async move {
+            state.create_leased_session(connection_id, database).await
+        })
+        .await
     }
 
     /// Keep a session out of the idle pool between calls until explicitly closed.
@@ -8139,6 +8152,37 @@ mod tests {
             results.iter().any(SqlResult::looks_like_connection_lost),
             "结果仍应暴露连接级错误，让持有方下次执行前重建会话"
         );
+    }
+
+    #[tokio::test]
+    async fn leased_sessions_are_not_released_or_idle_evicted_between_statements() {
+        let mut state = GlobalDbState::new();
+        let config = test_config("leased-snapshot");
+        state.register_connection(config.clone());
+        state.db_manager.postgresql = Arc::new(SlowOpenPlugin::recording_postgres(Arc::new(
+            StdMutex::new(Vec::new()),
+        )));
+        state.connection_manager.idle_timeout = Duration::ZERO;
+        state.connection_manager.max_lifetime = Duration::ZERO;
+
+        let session_id = state
+            .create_leased_session(config.id.clone(), None)
+            .await
+            .expect("create leased session");
+        state
+            .execute_session(session_id.clone(), "select 1".to_string(), None)
+            .await
+            .expect("execute on leased session");
+        state.connection_manager.cleanup_expired_sessions().await;
+
+        let session = state
+            .connection_manager
+            .find_session(&session_id)
+            .await
+            .expect("leased session must survive statement release and cleanup");
+        assert!(session.in_use());
+        assert!(session.state().leased);
+        state.close_session_direct(&session_id).await.unwrap();
     }
 
     /// lifetime 到期但被页签钉住（in_use）的会话不得被 cleanup 强拆；

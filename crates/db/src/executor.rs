@@ -350,18 +350,13 @@ fn format_ipc_datetime(value: &str) -> String {
 }
 
 fn format_naive_datetime(datetime: chrono::NaiveDateTime) -> String {
-    let micros = datetime.and_utc().timestamp_subsec_micros();
-    if micros == 0 {
-        datetime.format("%Y-%m-%d %H:%M:%S").to_string()
-    } else if micros % 1_000 == 0 {
-        format!(
-            "{}.{:03}",
-            datetime.format("%Y-%m-%d %H:%M:%S"),
-            micros / 1_000
-        )
-    } else {
-        format!("{}.{:06}", datetime.format("%Y-%m-%d %H:%M:%S"), micros)
+    let nanos = datetime.and_utc().timestamp_subsec_nanos();
+    if nanos == 0 {
+        return datetime.format("%Y-%m-%d %H:%M:%S").to_string();
     }
+    let fraction = format!("{nanos:09}");
+    let fraction = fraction.trim_end_matches('0');
+    format!("{}.{fraction}", datetime.format("%Y-%m-%d %H:%M:%S"))
 }
 
 impl QueryResult {
@@ -776,6 +771,20 @@ mod elapsed_ms_serde {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn datetime_projection_preserves_seven_fractional_digits() {
+        let date = chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        let first = format_naive_datetime(date.and_hms_nano_opt(12, 0, 0, 123_456_700).unwrap());
+        let different =
+            format_naive_datetime(date.and_hms_nano_opt(12, 0, 0, 123_456_100).unwrap());
+        let millisecond =
+            format_naive_datetime(date.and_hms_nano_opt(12, 0, 0, 123_000_000).unwrap());
+
+        assert_eq!(first, "2024-01-01 12:00:00.1234567");
+        assert_ne!(first, different);
+        assert_eq!(millisecond, "2024-01-01 12:00:00.123");
+    }
 
     #[test]
     fn query_result_deserializes_legacy_payload_without_binary_cells() {

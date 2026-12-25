@@ -180,10 +180,9 @@ impl MySqlPlugin {
         }
 
         design
-            .columns
-            .iter()
-            .filter(|column| column.is_primary_key)
-            .map(|column| column.name.clone())
+            .primary_key_columns()
+            .into_iter()
+            .map(str::to_string)
             .collect()
     }
 
@@ -2678,6 +2677,21 @@ ORDER BY User, Host;"#
         ))
     }
 
+    fn format_table_reference(&self, database: &str, schema: Option<&str>, table: &str) -> String {
+        let database = schema
+            .map(str::trim)
+            .filter(|schema| !schema.is_empty())
+            .unwrap_or(database);
+        if database.trim().is_empty() {
+            return self.quote_identifier(table);
+        }
+        format!(
+            "{}.{}",
+            self.quote_identifier(database),
+            self.quote_identifier(table)
+        )
+    }
+
     fn build_limit_clause(&self) -> String {
         " LIMIT 1".to_string()
     }
@@ -3242,12 +3256,7 @@ ORDER BY User, Host;"#
             definitions.push(format!("  {}", self.build_column_def(col)));
         }
 
-        let pk_columns: Vec<&str> = design
-            .columns
-            .iter()
-            .filter(|c| c.is_primary_key)
-            .map(|c| c.name.as_str())
-            .collect();
+        let pk_columns = design.primary_key_columns();
         if !pk_columns.is_empty() {
             let pk_cols: Vec<String> = pk_columns
                 .iter()

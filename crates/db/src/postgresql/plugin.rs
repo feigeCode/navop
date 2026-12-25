@@ -4702,8 +4702,10 @@ ORDER BY rolname;"#
                 def.push_str("BIGSERIAL");
             } else if upper_type == "SMALLINT" || upper_type == "INT2" {
                 def.push_str("SMALLSERIAL");
-            } else {
+            } else if matches!(upper_type.as_str(), "INT" | "INTEGER" | "INT4" | "SERIAL") {
                 def.push_str("SERIAL");
+            } else {
+                def.push_str(&self.build_type_string(col));
             }
         } else {
             let type_str = self.build_type_string(col);
@@ -4738,12 +4740,7 @@ ORDER BY rolname;"#
             definitions.push(format!("  {}", self.build_column_def(col)));
         }
 
-        let pk_columns: Vec<&str> = design
-            .columns
-            .iter()
-            .filter(|c| c.is_primary_key)
-            .map(|c| c.name.as_str())
-            .collect();
+        let pk_columns = design.primary_key_columns();
         if !pk_columns.is_empty() {
             let pk_cols: Vec<String> = pk_columns
                 .iter()
