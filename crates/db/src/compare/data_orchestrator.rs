@@ -877,7 +877,7 @@ async fn load_table_data(
         db_state,
         cx,
         connection_id,
-        Some(&snapshot_guard.session_id()),
+        Some(snapshot_guard.session_id()),
         database,
         schema,
         table,
