@@ -2,6 +2,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 
 // 测试需要逐条标记迁移版本以构造「未跑过目标迁移」的旧库，因此对 crate 内可见。
+const FOREIGN_KEYS_OFF_MIGRATIONS: &[&str] = &["20260810000002"];
 pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     (
         "20260225000001",
@@ -112,6 +113,10 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../../migrations/20260827000001_redis_empty_username.sql"),
     ),
     (
+        "20260828000001",
+        include_str!("../../migrations/20260828000001_middleware_extension_connections.sql"),
+    ),
+    (
         "20260915000001",
         include_str!("../../migrations/20260915000001_connection_preferred_open_mode.sql"),
     ),
@@ -174,6 +179,10 @@ pub fn check_schema(conn: &Connection) -> Result<()> {
 }
 
 pub fn run_migrations(conn: &Connection) -> Result<()> {
+    anyhow::ensure!(
+        conn.is_autocommit(),
+        "run_migrations must not run inside a caller-managed transaction"
+    );
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS _migrations (
             version TEXT PRIMARY KEY,
@@ -182,51 +191,191 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     )?;
 
     for (version, sql) in MIGRATIONS {
-        let applied: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM _migrations WHERE version = ?1",
-            [version],
-            |row| row.get(0),
-        )?;
-
-        if applied == 0 {
-            if let Err(e) = conn.execute_batch(sql) {
-                let err_msg = e.to_string();
-                if err_msg.contains("duplicate column name") {
-                    tracing::warn!(
-                        "Migration {} column already exists; completing its idempotent remainder",
-                        version
-                    );
-                    // 该迁移历史上把 ALTER 和 backfill 放在同一批；ALTER 后崩溃或
-                    // 旧库已有列时，仍必须执行后续 backfill 才能登记版本。
-                    if *version == "20261014000001" {
-                        let (_, remainder) = sql.split_once(';').ok_or_else(|| {
-                            anyhow::anyhow!("migration {version} has no post-ALTER remainder")
-                        })?;
-                        conn.execute_batch(remainder)?;
-                    }
-                } else {
-                    return Err(e.into());
-                }
-            }
-
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("Time went backwards")
-                .as_secs() as i64;
-
-            conn.execute(
-                "INSERT INTO _migrations (version, applied_at) VALUES (?1, ?2)",
-                rusqlite::params![version, now],
-            )?;
+        if !migration_applied(conn, version)? {
+            run_migration(conn, version, sql)?;
         }
     }
 
     Ok(())
 }
 
+fn migration_applied(conn: &Connection, version: &str) -> Result<bool> {
+    let applied: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM _migrations WHERE version = ?1",
+        [version],
+        |row| row.get(0),
+    )?;
+    Ok(applied > 0)
+}
+
+fn run_migration(conn: &Connection, version: &str, sql: &str) -> Result<()> {
+    let restore_foreign_keys = if FOREIGN_KEYS_OFF_MIGRATIONS.contains(&version) {
+        let initial = foreign_keys_enabled(conn)?;
+        set_foreign_keys(conn, false)?;
+        Some(initial)
+    } else {
+        None
+    };
+    let result = run_migration_transaction(conn, version, sql);
+    if let Some(initial) = restore_foreign_keys {
+        if let Err(restore_error) = set_foreign_keys(conn, initial) {
+            return match result {
+                Ok(()) => Err(restore_error),
+                Err(error) => Err(error.context(format!(
+                    "also failed to restore PRAGMA foreign_keys: {restore_error}"
+                ))),
+            };
+        }
+    }
+    result
+}
+
+fn foreign_keys_enabled(conn: &Connection) -> Result<bool> {
+    let enabled: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+    Ok(enabled != 0)
+}
+
+fn set_foreign_keys(conn: &Connection, enabled: bool) -> Result<()> {
+    conn.execute_batch(if enabled {
+        "PRAGMA foreign_keys = ON"
+    } else {
+        "PRAGMA foreign_keys = OFF"
+    })?;
+    Ok(())
+}
+
+fn run_migration_transaction(conn: &Connection, version: &str, sql: &str) -> Result<()> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| {
+        if migration_applied(conn, version)? {
+            return Ok(());
+        }
+        execute_migration_statements(conn, version, sql)?;
+        conn.execute(
+            "INSERT INTO _migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![version, migration_timestamp()],
+        )?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => conn.execute_batch("COMMIT").map_err(|error| {
+            rollback_migration(conn);
+            error.into()
+        }),
+        Err(error) => {
+            rollback_migration(conn);
+            Err(error)
+        }
+    }
+}
+
+fn execute_migration_statements(conn: &Connection, version: &str, sql: &str) -> Result<()> {
+    for statement in sqlite_statements(sql)? {
+        if let Err(error) = conn.execute_batch(&statement) {
+            if !error.to_string().contains("duplicate column name") {
+                return Err(error.into());
+            }
+            recover_duplicate_column(conn, version, &statement, error)?;
+        }
+    }
+    Ok(())
+}
+
+fn recover_duplicate_column(
+    conn: &Connection,
+    version: &str,
+    statement: &str,
+    error: rusqlite::Error,
+) -> Result<()> {
+    let Some((table, column)) = migration_add_column(statement) else {
+        return Err(error.into());
+    };
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        rusqlite::params![table, column],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        exists == 1,
+        "migration {version} target column {table}.{column} is missing after duplicate-column recovery"
+    );
+    tracing::warn!(
+        "Migration {version} column {table}.{column} already exists; continuing its remaining statements"
+    );
+    Ok(())
+}
+
+fn migration_add_column(statement: &str) -> Option<(String, String)> {
+    let tokens: Vec<&str> = statement
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .flat_map(str::split_whitespace)
+        .collect();
+    if !tokens.first().is_some_and(|token| token.eq_ignore_ascii_case("ALTER"))
+        || !tokens.get(1).is_some_and(|token| token.eq_ignore_ascii_case("TABLE"))
+    {
+        return None;
+    }
+    let add = tokens[2..].windows(2).position(|pair| {
+        pair[0].eq_ignore_ascii_case("ADD") && pair[1].eq_ignore_ascii_case("COLUMN")
+    })? + 2;
+    Some((
+        clean_identifier(tokens.get(2)?),
+        clean_identifier(tokens.get(add + 2)?),
+    ))
+}
+
+fn clean_identifier(identifier: &str) -> String {
+    identifier
+        .trim_matches(|character| matches!(character, '"' | '`' | '[' | ']' | ','))
+        .to_string()
+}
+
+fn sqlite_statements(sql: &str) -> Result<Vec<String>> {
+    let mut statements = Vec::new();
+    let mut start = 0usize;
+    for (index, character) in sql.char_indices() {
+        if character != ';' {
+            continue;
+        }
+        let end = index + character.len_utf8();
+        if sqlite_statement_complete(&sql[start..end])? {
+            statements.push(sql[start..end].trim().to_string());
+            start = end;
+        }
+    }
+    let tail = sql[start..].trim();
+    if !tail.is_empty() {
+        statements.push(tail.to_string());
+    }
+    Ok(statements)
+}
+
+fn sqlite_statement_complete(sql: &str) -> Result<bool> {
+    let sql = std::ffi::CString::new(sql)?;
+    // SAFETY: CString supplies a live NUL-terminated string for the duration of the call.
+    Ok(unsafe { rusqlite::ffi::sqlite3_complete(sql.as_ptr()) } != 0)
+}
+
+fn rollback_migration(conn: &Connection) {
+    if conn.is_autocommit() {
+        return;
+    }
+    if let Err(error) = conn.execute_batch("ROLLBACK") {
+        tracing::warn!("failed to rollback migration: {error}");
+    }
+}
+
+fn migration_timestamp() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("Time went backwards")
+        .as_secs() as i64
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MIGRATIONS, run_migrations};
+    use super::{MIGRATIONS, run_migration, run_migrations};
     use rusqlite::{Connection, params};
 
     fn mark_all_migrations_except(conn: &Connection, target_version: &str) {
@@ -767,5 +916,266 @@ mod tests {
             )
             .expect("version recorded")
         );
+    }
+
+    #[test]
+    fn migration_files_have_unique_registration() {
+        let mut registered = std::collections::HashSet::new();
+        for pair in MIGRATIONS.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "migrations must be ordered");
+        }
+        for (version, sql) in MIGRATIONS {
+            assert!(registered.insert(*version), "duplicate migration {version}");
+            for line in sql.lines() {
+                let statement = line.trim().trim_end_matches(';');
+                assert!(
+                    !statement.eq_ignore_ascii_case("BEGIN")
+                        && !statement.eq_ignore_ascii_case("COMMIT")
+                        && !statement.to_ascii_uppercase().starts_with("PRAGMA FOREIGN_KEYS"),
+                    "migration {version} must leave transaction and foreign-key control to the runner"
+                );
+            }
+        }
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let mut files = std::collections::HashSet::new();
+        for entry in std::fs::read_dir(directory).expect("read migrations directory") {
+            let path = entry.expect("read migration entry").path();
+            if path.extension().and_then(|value| value.to_str()) != Some("sql") {
+                continue;
+            }
+            let name = path.file_name().and_then(|value| value.to_str()).expect("migration name");
+            let version = name.split('_').next().expect("migration version");
+            assert!(files.insert(version.to_string()), "duplicate SQL file version {version}");
+            assert!(registered.contains(version), "unregistered migration {name}");
+        }
+        assert_eq!(files.len(), MIGRATIONS.len(), "registered migration count must match SQL files");
+    }
+
+    #[test]
+    fn middleware_migration_converts_legacy_connections() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE _migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL);
+            CREATE TABLE connections (
+                id INTEGER PRIMARY KEY,
+                connection_type TEXT NOT NULL,
+                params TEXT NOT NULL
+            );
+            INSERT INTO connections VALUES
+                (1, 'Mqtt', '{\"host\":\"mqtt.local\",\"port\":1884,\"password\":\"secret\"}'),
+                (2, 'Rocketmq', '{\"namesrv_addrs\":[\"mq-a:9876\",\"mq-b:9876\"],\"secret_key\":\"key\"}');",
+        )
+        .expect("create legacy middleware rows");
+        mark_all_migrations_except(&conn, "20260828000001");
+
+        run_migrations(&conn).expect("run middleware migration");
+
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT connection_type, json_extract(params, '$.extension_id') FROM connections ORDER BY id")
+            .expect("prepare converted rows")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query converted rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("read converted rows");
+        assert_eq!(
+            vec![
+                ("Extension".to_string(), "com.navop.middleware.mqtt".to_string()),
+                ("Extension".to_string(), "com.navop.middleware.rocketmq".to_string()),
+            ],
+            rows
+        );
+    }
+
+    #[test]
+    fn failed_transactional_migration_rolls_back_schema_and_version() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch("CREATE TABLE _migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)")
+            .expect("create migration table");
+        mark_all_migrations_except(&conn, "20260814000001");
+
+        assert!(run_migrations(&conn).is_err(), "missing source table must fail");
+
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'personal_sync_conflicts_v2'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check rolled back table");
+        assert_eq!(0, tables, "failed migration must not leave its new table");
+        let versions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM _migrations WHERE version = '20260814000001'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check migration version");
+        assert_eq!(0, versions, "failed migration must not record its version");
+    }
+
+    #[test]
+    fn failed_implicit_migration_rolls_back_schema_and_version() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE _migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)",
+        )
+        .expect("create migration table");
+        let sql = "CREATE TABLE rollback_probe (id INTEGER PRIMARY KEY);
+                   INSERT INTO missing_table VALUES (1);";
+
+        assert!(run_migration(&conn, "rollback_probe", sql).is_err());
+
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'rollback_probe'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check rolled back table");
+        assert_eq!(0, tables);
+        let versions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM _migrations WHERE version = 'rollback_probe'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check migration version");
+        assert_eq!(0, versions);
+    }
+
+    #[test]
+    fn duplicate_column_recovery_continues_remaining_statements() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE _migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE connections (id INTEGER PRIMARY KEY, sort_order INTEGER NOT NULL DEFAULT 0);",
+        )
+        .expect("create schema with one existing column");
+        let sql = "ALTER TABLE connections ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+                   ALTER TABLE connections ADD COLUMN later_column TEXT;
+                   CREATE INDEX idx_connections_later ON connections(later_column);";
+
+        run_migration(&conn, "20260623000001", sql)
+            .expect("complete the remaining statements after a duplicate ALTER");
+
+        let later_columns: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('connections') WHERE name = 'later_column'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check completed schema");
+        assert_eq!(1, later_columns);
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_connections_later'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check completed index");
+        assert_eq!(1, indexes);
+        let versions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM _migrations WHERE version = '20260623000001'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check migration version");
+        assert_eq!(1, versions);
+    }
+
+    #[test]
+    fn duplicate_column_in_non_alter_statement_is_not_recovered() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE _migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)",
+        )
+        .expect("create migration table");
+
+        let error = run_migration(
+            &conn,
+            "duplicate_probe",
+            "CREATE TABLE invalid_duplicate (id INTEGER, id TEXT);",
+        )
+        .expect_err("CREATE TABLE duplicate columns must remain an error");
+        assert!(!error.to_string().is_empty());
+        let versions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM _migrations WHERE version = 'duplicate_probe'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check migration version");
+        assert_eq!(0, versions);
+    }
+
+    #[test]
+    fn already_applied_migration_is_not_reexecuted() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE _migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL);
+             INSERT INTO _migrations VALUES ('applied_probe', 1);",
+        )
+        .expect("create applied migration");
+
+        run_migration(
+            &conn,
+            "applied_probe",
+            "CREATE TABLE must_not_be_created (id INTEGER);",
+        )
+        .expect("skip an already applied migration");
+
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'must_not_be_created'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check skipped schema");
+        assert_eq!(0, tables);
+    }
+
+    #[test]
+    fn failed_workspace_migration_restores_foreign_key_enforcement() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE _migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE workspaces (
+                 id INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 color TEXT,
+                 icon TEXT,
+                 cloud_id TEXT,
+                 last_synced_at INTEGER,
+                 sort_order INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 parent_id INTEGER,
+                 sidebar_collapsed INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO workspaces
+                 (id, name, sort_order, created_at, updated_at, parent_id)
+             VALUES
+                 (1, 'duplicate', 0, 1, 1, NULL),
+                 (2, 'duplicate', 1, 1, 1, NULL);",
+        )
+        .expect("create conflicting workspace rows");
+        mark_all_migrations_except(&conn, "20260810000002");
+
+        assert!(run_migrations(&conn).is_err(), "duplicate sibling names must fail");
+
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("read restored foreign key mode");
+        assert_eq!(1, foreign_keys);
+        let versions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM _migrations WHERE version = '20260810000002'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check migration version");
+        assert_eq!(0, versions);
     }
 }

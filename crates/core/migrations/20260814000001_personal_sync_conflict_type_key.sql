@@ -1,5 +1,3 @@
-BEGIN;
-
 CREATE TABLE personal_sync_conflicts_v2 (
     backend_profile_id TEXT NOT NULL,
     record_id TEXT NOT NULL,
@@ -20,5 +18,3 @@ FROM personal_sync_conflicts;
 DROP TABLE personal_sync_conflicts;
 
 ALTER TABLE personal_sync_conflicts_v2 RENAME TO personal_sync_conflicts;
-
-COMMIT;
