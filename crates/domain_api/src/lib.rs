@@ -15,6 +15,7 @@ mod registry;
 mod resources;
 mod settings;
 mod shell_extras;
+mod tab_open;
 mod tab_restore;
 
 pub use domain::{Domain, DomainId};
@@ -33,6 +34,7 @@ pub use registry::{ConnectionOpener, DomainRegistry, TabOpener};
 pub use resources::{ActiveResourceIds, ActiveResourceProvider};
 pub use settings::SettingsSectionProvider;
 pub use shell_extras::{ShellExtras, SidebarColors, WslDistributionInfo};
+pub use tab_open::TabOpenOptions;
 pub use tab_restore::TabRestorer;
 
 /// 端口转发运行时句柄：契约层统一暴露，避免各产品直接依赖 `port_forwarding`。

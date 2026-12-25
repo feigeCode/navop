@@ -3,12 +3,14 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::Arc;
 
 use domain_api::{
-    HomeContext, PortForwardingRuntime, RemoteProtocol, ShellExtras, WslDistributionInfo,
+    HomeContext, PortForwardingRuntime, RemoteProtocol, ShellExtras, TabOpenOptions,
+    WslDistributionInfo,
 };
 use gpui::{App, AppContext as _, Window};
 use gpui_component::ActiveTheme as _;
 use one_core::storage::StoredConnection;
 use one_core::tab_container::TabOpenMode;
+use one_core::tab_source::TabSource;
 
 static PORT_FORWARDING: OnceLock<Arc<tokio::sync::Mutex<PortForwardingRuntime>>> = OnceLock::new();
 
@@ -108,16 +110,41 @@ impl ShellExtras for ShellExtrasImpl {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
+        self.open_terminal_in_dir_with_source(
+            home,
+            working_dir,
+            connection,
+            TabSource::Manual,
+            window,
+            cx,
+        )
+    }
+
+    fn open_terminal_in_dir_with_source(
+        &self,
+        home: &mut dyn HomeContext,
+        working_dir: Option<String>,
+        connection: Option<StoredConnection>,
+        source: TabSource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         match connection {
             Some(connection) => crate::SshConnectionOpener.open_ssh_terminal(
                 &connection,
                 working_dir,
-                TabOpenMode::Activate,
+                TabOpenOptions::new(TabOpenMode::Activate, source),
                 home,
                 window,
                 cx,
             ),
-            None => crate::terminals::open_local_terminal_with_dir(working_dir, home, window, cx),
+            None => crate::terminals::open_local_terminal_with_dir(
+                working_dir,
+                source,
+                home,
+                window,
+                cx,
+            ),
         }
     }
 

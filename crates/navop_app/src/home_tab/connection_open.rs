@@ -79,13 +79,33 @@ impl HomePage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_connection_from_quick_with_mode(connection, TabOpenMode::Activate, window, cx);
+        self.open_connection_from_quick_with_options(
+            connection,
+            domain_api::TabOpenOptions::manual(TabOpenMode::Activate),
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn open_connection_from_quick_with_mode(
         &mut self,
         connection: &StoredConnection,
         open_mode: TabOpenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_connection_from_quick_with_options(
+            connection,
+            domain_api::TabOpenOptions::manual(open_mode),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_connection_from_quick_with_options(
+        &mut self,
+        connection: &StoredConnection,
+        options: domain_api::TabOpenOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -101,12 +121,18 @@ impl HomePage {
         let workspace = connection
             .workspace_id
             .and_then(|id| self.workspaces.iter().find(|w| w.id == Some(id)).cloned());
-        if app_kit::registry().open_connection(&connection, open_mode, self, window, cx) {
+        if app_kit::registry().open_connection_with_options(
+            &connection,
+            options.clone(),
+            self,
+            window,
+            cx,
+        ) {
             cx.notify();
             return;
         }
         let strategy = build_connection_open_strategy(connection, workspace);
-        strategy.open(self, open_mode, window, cx);
+        strategy.open(self, options, window, cx);
         cx.notify();
     }
 

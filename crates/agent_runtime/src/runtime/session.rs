@@ -115,6 +115,8 @@ pub struct Session {
     turns: Mutex<TurnState>,
     draft: Mutex<Option<String>>,
     context_tokens: Mutex<Option<u64>>,
+    /// 运行时会话标题缓存（不进入快照）。
+    title: Mutex<Option<String>>,
     /// 会话的外部 agent 地址（纯载体：运行时不用它，只负责让它随快照往返，
     /// 否则一次本地落盘就会把「这条会话属于哪个 agent」抹掉）。
     acp: Mutex<Option<AcpSessionRef>>,
@@ -132,6 +134,7 @@ impl Session {
             turns: Mutex::new(TurnState::default()),
             draft: Mutex::new(None),
             context_tokens: Mutex::new(None),
+            title: Mutex::new(None),
             acp: Mutex::new(None),
             events,
         })
@@ -155,6 +158,7 @@ impl Session {
             turns: Mutex::new(TurnState::default()),
             draft: Mutex::new(snapshot.draft),
             context_tokens: Mutex::new(snapshot.context_tokens),
+            title: Mutex::new(None),
             acp: Mutex::new(snapshot.acp),
             events,
         })
@@ -294,6 +298,29 @@ impl Session {
     /// 会话当前指向的外部 agent 会话地址（没有就是本地会话）。
     pub fn acp_ref(&self) -> Option<AcpSessionRef> {
         self.acp.lock().expect("session 锁中毒").clone()
+    }
+
+    // ===== 运行时标题 =====
+
+    /// 当前运行时标题缓存；`None` 表示调用方尚未设置标题。
+    pub fn title(&self) -> Option<String> {
+        self.title.lock().expect("session 锁中毒").clone()
+    }
+
+    /// 覆盖运行时标题缓存；`None` 或纯空白即清除。
+    pub fn set_title(&self, title: Option<String>) {
+        *self.title.lock().expect("session 锁中毒") = title.and_then(|text| {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+    }
+
+    /// 从首条非空用户消息的首行推导标题提示。
+    ///
+    /// 标题缓存为空时供工具分发回退使用；超过 40 字符截断并追加省略号。
+    pub fn title_hint(&self) -> Option<String> {
+        let state = self.state.lock().expect("session 锁中毒");
+        title_hint_from_history(&state.history)
     }
 
     /// 记下 / 清掉外部 agent 会话地址。
@@ -596,6 +623,22 @@ impl Session {
     }
 }
 
+const TITLE_HINT_MAX_CHARS: usize = 40;
+
+fn title_hint_from_history(history: &RuntimeHistory) -> Option<String> {
+    let text = history.items().iter().find_map(|item| match item {
+        HistoryItem::User { text, .. } if !text.trim().is_empty() => Some(text),
+        _ => None,
+    })?;
+    let first_line = text.lines().find(|line| !line.trim().is_empty())?.trim();
+    if first_line.chars().count() <= TITLE_HINT_MAX_CHARS {
+        Some(first_line.to_string())
+    } else {
+        let truncated: String = first_line.chars().take(TITLE_HINT_MAX_CHARS).collect();
+        Some(format!("{truncated}…"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,6 +906,53 @@ mod tests {
         let json = r#"{"id":"sess_x","history":[]}"#;
         let parsed: SessionSnapshot = serde_json::from_str(json).expect("旧快照应可反序列化");
         assert_eq!(parsed.context_tokens, None);
+    }
+
+    #[test]
+    fn runtime_title_cache_round_trips_without_entering_snapshot() {
+        let (session, _rx) = test_session();
+        assert_eq!(session.title(), None);
+
+        session.set_title(Some("排查慢查询".into()));
+        assert_eq!(session.title().as_deref(), Some("排查慢查询"));
+        let snapshot_json = serde_json::to_value(session.snapshot()).expect("快照应可序列化");
+        assert!(snapshot_json.get("title").is_none());
+
+        session.set_title(Some("   ".into()));
+        assert_eq!(session.title(), None);
+        session.set_title(Some("  排查慢查询  ".into()));
+        assert_eq!(session.title().as_deref(), Some("排查慢查询"));
+        session.set_title(None);
+        assert_eq!(session.title(), None);
+    }
+
+    #[test]
+    fn title_hint_uses_first_non_empty_user_message_first_line() {
+        let (session, _rx) = test_session();
+        assert_eq!(session.title_hint(), None);
+
+        session.record_system_message("内部说明");
+        session.record_user_input("   \n  ");
+        assert_eq!(session.title_hint(), None);
+
+        session.record_user_input("  排查慢查询\n第二行  ");
+        session.record_user_input("第二条用户消息");
+        assert_eq!(session.title_hint().as_deref(), Some("排查慢查询"));
+    }
+
+    #[test]
+    fn title_hint_truncates_to_forty_chars_with_ellipsis() {
+        let (session, _rx) = test_session();
+        let long = "查".repeat(41);
+        session.record_user_input(long.clone());
+
+        let hint = session.title_hint().expect("should derive title hint");
+        assert_eq!(format!("{}…", "查".repeat(40)), hint);
+
+        let exact = "查".repeat(40);
+        let (session, _rx) = test_session();
+        session.record_user_input(exact.clone());
+        assert_eq!(session.title_hint().as_deref(), Some(exact.as_str()));
     }
 }
 

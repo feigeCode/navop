@@ -20,6 +20,8 @@ pub struct ToolInvocation {
     pub tool_name: ToolName,
     /// 已解析为 JSON 的调用参数。
     pub arguments: serde_json::Value,
+    /// 会话当前标题（运行时缓存或从首条用户消息推导的提示）。
+    pub session_title: Option<String>,
     /// 本次调用显式指定的目标资源(可能为空,表示用当前聚焦资源)。
     pub resource_id: Option<ResourceId>,
     /// 会话级资源上下文。

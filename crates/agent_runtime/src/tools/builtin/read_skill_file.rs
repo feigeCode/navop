@@ -221,6 +221,7 @@ mod tests {
             call_id: ToolCallId::new(),
             tool_name: ToolName::new("read_skill_file"),
             arguments,
+            session_title: None,
             resource_id: None,
             resources: ResourceContext::new(),
             skills,

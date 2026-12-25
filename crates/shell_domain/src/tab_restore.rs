@@ -11,6 +11,7 @@ use one_core::settings::AppSettings;
 use one_core::storage::traits::Repository as _;
 use one_core::storage::{ConnectionRepository, GlobalStorageState, StoredConnection};
 use one_core::tab_container::{TabContentView, TabItemState};
+use one_core::tab_source::{TAB_SOURCE_METADATA_KEY, TabSource};
 use remote_desktop::RemoteDesktopProtocol;
 use remote_desktop_view::{
     RemoteDesktopViewConfig, RemoteDesktopWorkspace, RemoteDesktopWorkspaceConfig,
@@ -84,7 +85,8 @@ fn restore_terminal(
             if let Some(snapshot) = snapshot.as_deref() {
                 terminal.update(cx, |ws, cx| ws.restore_plain_text_snapshot(snapshot, cx));
             }
-            subscribe_terminal_events(&terminal, window, cx);
+            let source = restored_source(&state.metadata, TabSource::Manual);
+            subscribe_terminal_events(&terminal, source, window, cx);
             Some(Arc::new(terminal))
         }
         "serial" => {
@@ -110,6 +112,16 @@ fn restore_terminal(
     }
 }
 
+fn restored_source(
+    metadata: &std::collections::HashMap<String, String>,
+    fallback: TabSource,
+) -> TabSource {
+    match metadata.get(TAB_SOURCE_METADATA_KEY) {
+        Some(value) => TabSource::parse(value),
+        None => fallback,
+    }
+}
+
 fn restore_sftp(
     state: &TabItemState,
     window: &mut Window,
@@ -119,6 +131,7 @@ fn restore_sftp(
     let connection = resolve_credentials(&connection, cx).unwrap_or(connection);
     let sftp = cx.new(|cx| SftpView::new_with_index(connection, None, window, cx));
     let window_handle = window.window_handle();
+    let subscription_source = restored_source(&state.metadata, TabSource::SftpOrphan);
     cx.subscribe(&sftp, move |_, event: &SftpViewEvent, cx| {
         let Some(host) = app_kit::shell_host() else {
             return;
@@ -126,8 +139,9 @@ fn restore_sftp(
         match event {
             SftpViewEvent::OpenLocalTerminal { working_dir } => {
                 let working_dir = working_dir.clone();
+                let source = subscription_source.clone();
                 let _ = window_handle.update(cx, move |_, window, cx| {
-                    host.open_local_terminal(working_dir, window, cx);
+                    host.open_local_terminal_with_source(working_dir, source, window, cx);
                 });
             }
             SftpViewEvent::OpenSshTerminal {
@@ -136,8 +150,9 @@ fn restore_sftp(
             } => {
                 let connection = connection.clone();
                 let working_dir = working_dir.clone();
+                let source = subscription_source.clone();
                 let _ = window_handle.update(cx, move |_, window, cx| {
-                    host.open_ssh_terminal(connection, working_dir, window, cx);
+                    host.open_ssh_terminal_with_source(connection, working_dir, source, window, cx);
                 });
             }
         }
@@ -184,8 +199,14 @@ fn restore_remote_desktop(
 }
 
 /// SSH 终端要在返回后仍能把「打开 SFTP / 另存连接」事件转给宿主。
-fn subscribe_terminal_events(terminal: &Entity<TerminalWorkspace>, window: &Window, cx: &mut App) {
+fn subscribe_terminal_events(
+    terminal: &Entity<TerminalWorkspace>,
+    source: TabSource,
+    window: &Window,
+    cx: &mut App,
+) {
     let window_handle = window.window_handle();
+    let subscription_source = source;
     cx.subscribe(terminal, move |_, event: &TerminalWorkspaceEvent, cx| {
         let Some(host) = app_kit::shell_host() else {
             return;
@@ -193,8 +214,9 @@ fn subscribe_terminal_events(terminal: &Entity<TerminalWorkspace>, window: &Wind
         match event {
             TerminalWorkspaceEvent::OpenSftp(connection) => {
                 let connection = connection.clone();
+                let source = subscription_source.clone();
                 let _ = window_handle.update(cx, move |_, window, cx| {
-                    host.open_sftp(connection, window, cx);
+                    host.open_sftp_with_source(connection, source, window, cx);
                 });
             }
             TerminalWorkspaceEvent::SaveAsConnection(connection) => {
@@ -282,5 +304,46 @@ mod tests {
             connection_id_from("ssh-terminal-abc-170", &["ssh-terminal-"]),
             None
         );
+    }
+
+    #[test]
+    fn restored_source_reads_metadata_and_legacy_sftp_falls_back_to_orphan() {
+        let mut metadata = std::collections::HashMap::new();
+        assert_eq!(
+            TabSource::SftpOrphan,
+            restored_source(&metadata, TabSource::SftpOrphan)
+        );
+        assert_eq!(
+            TabSource::Manual,
+            restored_source(&metadata, TabSource::Manual)
+        );
+
+        metadata.insert(
+            TAB_SOURCE_METADATA_KEY.to_string(),
+            "agent:session-1".to_string(),
+        );
+        assert_eq!(
+            TabSource::agent("session-1"),
+            restored_source(&metadata, TabSource::SftpOrphan)
+        );
+    }
+
+    #[test]
+    fn sftp_restore_and_subscriptions_capture_parent_source() {
+        let source = include_str!("tab_restore.rs").replace("\r\n", "\n");
+        let sftp = source
+            .split("fn restore_sftp(")
+            .nth(1)
+            .and_then(|source| source.split("\nfn restore_remote_desktop(").next())
+            .expect("restore_sftp source");
+        assert!(sftp.contains("restored_source(&state.metadata, TabSource::SftpOrphan)"));
+        assert!(sftp.contains("open_local_terminal_with_source"));
+        assert!(sftp.contains("open_ssh_terminal_with_source"));
+
+        let terminal_subscription = source
+            .split("fn subscribe_terminal_events(")
+            .nth(1)
+            .expect("subscribe_terminal_events source");
+        assert!(terminal_subscription.contains("open_sftp_with_source"));
     }
 }

@@ -94,12 +94,15 @@ impl AgentTool for PublicMcpAgentTool {
             &invocation.resources,
             declares_target_field(&self.parameters),
         )?;
+        let mut context = self.context.clone();
+        context.call = tool_runtime::ToolCallContext::agent(invocation.session_id.to_string())
+            .with_session_title(invocation.session_title.clone());
         let result = self
             .registry
             .call_tool_with_cancellation(
                 &self.original_name,
                 Some(arguments),
-                self.context.clone(),
+                context,
                 invocation.cancellation.clone(),
             )
             .await
@@ -114,6 +117,7 @@ fn agent_approved_public_mcp_context() -> PublicMcpToolContext {
     PublicMcpToolContext {
         permission_mode: PermissionMode::Allow,
         approver: PublicMcpApprovalManager::new(Arc::new(AgentApprovedApprover)),
+        call: Default::default(),
     }
 }
 
@@ -340,6 +344,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adapter_injects_agent_session_id_into_public_mcp_context() {
+        let provider = Arc::new(RecordingProvider::default());
+        let registry = crate::tools::PublicMcpToolRegistry::new(vec![provider.clone()]);
+        let agent_registry = agent_runtime_tool_registry(
+            registry,
+            PermissionMode::Deny,
+            PublicMcpApprovalManager::default(),
+        );
+        let tool = agent_registry
+            .get(&ToolName::new("sample.echo"))
+            .expect("tool should be registered");
+
+        tool.execute(invocation(json!({ "message": "hello" })))
+            .await
+            .unwrap();
+
+        let call = provider
+            .last_call()
+            .expect("provider should receive context");
+        assert_eq!(Some(tool_runtime::ToolCaller::Agent), call.caller);
+        assert_eq!(Some("session_1".to_string()), call.session_id);
+    }
+
+    #[tokio::test]
+    async fn adapter_forwards_agent_session_title_into_public_mcp_context() {
+        let provider = Arc::new(RecordingProvider::default());
+        let registry = crate::tools::PublicMcpToolRegistry::new(vec![provider.clone()]);
+        let agent_registry = agent_runtime_tool_registry(
+            registry,
+            PermissionMode::Deny,
+            PublicMcpApprovalManager::default(),
+        );
+        let tool = agent_registry
+            .get(&ToolName::new("sample.echo"))
+            .expect("tool should be registered");
+        let mut invocation = invocation(json!({ "message": "hello" }));
+        invocation.session_title = Some("排查慢查询".into());
+
+        tool.execute(invocation).await.unwrap();
+
+        let call = provider
+            .last_call()
+            .expect("provider should receive context");
+        assert_eq!(
+            Some("排查慢查询".to_string()),
+            call.session_title,
+            "标题应透传到 Public MCP 工具上下文"
+        );
+        assert_eq!(Some("session_1".to_string()), call.session_id);
+    }
+
+    #[tokio::test]
     async fn adapter_allocates_stable_unique_names_for_sanitized_collisions() {
         let reverse_provider = Arc::new(CollisionProvider::new(true));
         let forward_provider = Arc::new(CollisionProvider::new(false));
@@ -396,6 +452,7 @@ mod tests {
     struct RecordingProvider {
         last_name: Mutex<Option<String>>,
         last_arguments: Mutex<Option<serde_json::Value>>,
+        last_call: Mutex<Option<tool_runtime::ToolCallContext>>,
     }
 
     impl RecordingProvider {
@@ -412,6 +469,13 @@ mod tests {
                 .expect("arguments lock should not be poisoned")
                 .clone()
         }
+
+        fn last_call(&self) -> Option<tool_runtime::ToolCallContext> {
+            self.last_call
+                .lock()
+                .expect("call lock should not be poisoned")
+                .clone()
+        }
     }
 
     impl PublicMcpToolProvider for RecordingProvider {
@@ -423,7 +487,7 @@ mod tests {
             &self,
             name: &str,
             arguments: Option<JsonObject>,
-            _context: PublicMcpToolContext,
+            context: PublicMcpToolContext,
         ) -> Option<PublicMcpToolFuture> {
             if name != "sample.echo" {
                 return None;
@@ -437,6 +501,10 @@ mod tests {
                 .last_arguments
                 .lock()
                 .expect("arguments lock should not be poisoned") = Some(value.clone());
+            *self
+                .last_call
+                .lock()
+                .expect("call lock should not be poisoned") = Some(context.call);
             Some(Box::pin(async move {
                 Ok(CallToolResult::success(vec![Content::text(
                     value["message"].as_str().unwrap_or_default().to_string(),
@@ -874,6 +942,7 @@ mod tests {
             call_id: ToolCallId::from_string("call_1"),
             tool_name: ToolName::new(tool_name),
             arguments,
+            session_title: None,
             resource_id: None,
             resources: ResourceContext::new(),
             skills: SkillContext::new(),

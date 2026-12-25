@@ -40,6 +40,82 @@ TabSwitcher:
     zh-CN: 输入标题搜索标签页，或输入 ssh -p 2222 user@host 快速连接服务器
     zh-HK: 輸入標題搜尋標籤頁，或輸入 ssh -p 2222 user@host 快速連線至伺服器
 
+TabSource:
+  agent:
+    en: "AI session"
+    zh-CN: "AI 会话"
+    zh-HK: "AI 工作階段"
+  public_mcp:
+    en: "Public MCP"
+    zh-CN: "Public MCP"
+    zh-HK: "Public MCP"
+  sftp_orphan:
+    en: "SFTP tab with unknown origin"
+    zh-CN: "来源不明的 SFTP 标签页"
+    zh-HK: "來源不明的 SFTP 分頁"
+
+TabGroup:
+  default_name:
+    en: "New group"
+    zh-CN: "新建分组"
+    zh-HK: "新增群組"
+  name_placeholder:
+    en: "Group name"
+    zh-CN: "分组名称"
+    zh-HK: "群組名稱"
+  rename:
+    en: "Rename group…"
+    zh-CN: "重命名分组…"
+    zh-HK: "重新命名群組…"
+  expand:
+    en: "Expand group"
+    zh-CN: "展开分组"
+    zh-HK: "展開群組"
+  collapse:
+    en: "Collapse group"
+    zh-CN: "折叠分组"
+    zh-HK: "摺疊群組"
+  color_blue:
+    en: "Blue"
+    zh-CN: "蓝色"
+    zh-HK: "藍色"
+  color_green:
+    en: "Green"
+    zh-CN: "绿色"
+    zh-HK: "綠色"
+  color_yellow:
+    en: "Yellow"
+    zh-CN: "黄色"
+    zh-HK: "黃色"
+  color_purple:
+    en: "Purple"
+    zh-CN: "紫色"
+    zh-HK: "紫色"
+  color_red:
+    en: "Red"
+    zh-CN: "红色"
+    zh-HK: "紅色"
+  color_gray:
+    en: "Gray"
+    zh-CN: "灰色"
+    zh-HK: "灰色"
+  keep_for_session:
+    en: "Keep group for this session only"
+    zh-CN: "分组仅在本次会话保留"
+    zh-HK: "群組僅在本次工作階段保留"
+  keep_after_restart:
+    en: "Restore group after restart"
+    zh-CN: "重启后保留分组"
+    zh-HK: "重新啟動後保留群組"
+  close:
+    en: "Close tabs in group"
+    zh-CN: "关闭组内标签页"
+    zh-HK: "關閉群組內分頁"
+  close_others:
+    en: "Close tabs outside this group"
+    zh-CN: "关闭此分组以外的标签页"
+    zh-HK: "關閉此群組以外的分頁"
+
 BackgroundTasks:
   title:
     en: "Background Tasks"
@@ -215,6 +291,26 @@ TabContextMenu:
     en: "Duplicate Tab"
     zh-CN: "复制标签页"
     zh-HK: "複製標籤頁"
+  new_group:
+    en: "New group with this tab…"
+    zh-CN: "以此标签页新建分组…"
+    zh-HK: "以此標籤頁新增群組…"
+  remove_from_group:
+    en: "Remove from group"
+    zh-CN: "移出分组"
+    zh-HK: "移出群組"
+  filter_source:
+    en: "Show only this source"
+    zh-CN: "仅显示此来源"
+    zh-HK: "僅顯示此來源"
+  show_all_sources:
+    en: "Show all sources"
+    zh-CN: "显示全部来源"
+    zh-HK: "顯示全部來源"
+  close_same_source:
+    en: "Close tabs from this source"
+    zh-CN: "关闭此来源的标签页"
+    zh-HK: "關閉此來源的標籤頁"
   open_sftp:
     en: "Open SFTP File View"
     zh-CN: "打开 SFTP 文件视图"

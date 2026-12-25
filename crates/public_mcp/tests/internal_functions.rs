@@ -141,6 +141,7 @@ fn context(
     PublicMcpToolContext {
         permission_mode,
         approver,
+        call: Default::default(),
     }
 }
 

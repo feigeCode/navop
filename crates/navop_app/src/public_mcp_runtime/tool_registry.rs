@@ -462,6 +462,7 @@ mod tests {
             PublicMcpToolContext {
                 permission_mode: PermissionMode::Allow,
                 approver: PublicMcpApprovalManager::new(Arc::new(AlwaysApprove)),
+                call: Default::default(),
             },
         ))
         .expect("connections.save should create a connection");
@@ -556,6 +557,7 @@ mod tests {
             PublicMcpToolContext {
                 permission_mode: PermissionMode::Deny,
                 approver: Default::default(),
+                call: Default::default(),
             },
         ))
         .expect_err("resolved target should reach db.query validation");
@@ -744,6 +746,7 @@ mod tests {
             PublicMcpToolContext {
                 permission_mode: PermissionMode::Allow,
                 approver: PublicMcpApprovalManager::new(Arc::new(AlwaysApprove)),
+                call: Default::default(),
             },
         ));
         let error = denied.expect_err("被禁止的连接不允许 AI 执行命令");
@@ -815,6 +818,7 @@ mod tests {
             PublicMcpToolContext {
                 permission_mode: PermissionMode::Deny,
                 approver: Default::default(),
+                call: Default::default(),
             },
         ))
         .expect("list tool should run");
@@ -850,6 +854,7 @@ mod tests {
             PublicMcpToolContext {
                 permission_mode: PermissionMode::Deny,
                 approver: Default::default(),
+                call: Default::default(),
             },
         ))
         .expect("app info tool should run");
@@ -1024,6 +1029,7 @@ mod tests {
             PublicMcpToolContext {
                 permission_mode: PermissionMode::Allow,
                 approver: PublicMcpApprovalManager::new(Arc::new(AlwaysApprove)),
+                call: Default::default(),
             },
         ))
         .expect("terminal target alias should resolve to active terminal session")
@@ -1044,6 +1050,7 @@ mod tests {
             PublicMcpToolContext {
                 permission_mode: PermissionMode::Allow,
                 approver: PublicMcpApprovalManager::new(Arc::new(AlwaysApprove)),
+                call: Default::default(),
             },
         ))
         .expect("terminal control target alias should resolve to active terminal session")

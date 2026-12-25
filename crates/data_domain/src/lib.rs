@@ -6,6 +6,7 @@
 use db_view::database_tab::DatabaseTabView;
 use domain_api::{
     ConnectionOpener, DatabaseTabMode, Domain, DomainId, DomainRegistry, HomeContext,
+    TabOpenOptions,
 };
 use extension_runtime::database_driver_install::{
     DriverRequirement, database_driver_meets_requirement, prompt_install_database_driver_app,
@@ -175,6 +176,17 @@ impl ConnectionOpener for RedisConnectionOpener {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
+        self.open_with_options(connection, TabOpenOptions::manual(mode), home, window, cx)
+    }
+
+    fn open_with_options(
+        &self,
+        connection: &StoredConnection,
+        options: TabOpenOptions,
+        home: &mut dyn HomeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         if !Self::supports_type(connection.connection_type) {
             return false;
         }
@@ -208,9 +220,10 @@ impl ConnectionOpener for RedisConnectionOpener {
             ),
         };
         let item_id = tab_id.clone();
-        home.open_tab_lazy(
+        let source = options.source.clone();
+        home.open_tab_lazy_with_options(
             tab_id,
-            mode,
+            options,
             window,
             cx,
             Box::new(move |window, cx| {
@@ -224,7 +237,7 @@ impl ConnectionOpener for RedisConnectionOpener {
                     )
                     .with_external_sidebar()
                 });
-                TabItem::from_dyn(item_id, "redis", Arc::new(view))
+                TabItem::from_dyn(item_id, "redis", Arc::new(view)).with_source(source)
             }),
         )
     }
@@ -243,6 +256,17 @@ impl ConnectionOpener for DatabaseConnectionOpener {
         &self,
         connection: &StoredConnection,
         mode: TabOpenMode,
+        home: &mut dyn HomeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.open_with_options(connection, TabOpenOptions::manual(mode), home, window, cx)
+    }
+
+    fn open_with_options(
+        &self,
+        connection: &StoredConnection,
+        options: TabOpenOptions,
         home: &mut dyn HomeContext,
         window: &mut Window,
         cx: &mut App,
@@ -306,9 +330,10 @@ impl ConnectionOpener for DatabaseConnectionOpener {
         };
 
         let item_id = tab_id.clone();
-        home.open_tab_lazy(
+        let source = options.source.clone();
+        home.open_tab_lazy_with_options(
             tab_id,
-            mode,
+            options,
             window,
             cx,
             Box::new(move |window, cx| {
@@ -322,7 +347,7 @@ impl ConnectionOpener for DatabaseConnectionOpener {
                     )
                     .with_external_sidebar()
                 });
-                TabItem::from_dyn(item_id, "home", Arc::new(view))
+                TabItem::from_dyn(item_id, "home", Arc::new(view)).with_source(source)
             }),
         )
     }
@@ -341,6 +366,17 @@ impl ConnectionOpener for MongoConnectionOpener {
         &self,
         connection: &StoredConnection,
         mode: TabOpenMode,
+        home: &mut dyn HomeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.open_with_options(connection, TabOpenOptions::manual(mode), home, window, cx)
+    }
+
+    fn open_with_options(
+        &self,
+        connection: &StoredConnection,
+        options: TabOpenOptions,
         home: &mut dyn HomeContext,
         window: &mut Window,
         cx: &mut App,
@@ -380,9 +416,10 @@ impl ConnectionOpener for MongoConnectionOpener {
             };
 
         let item_id = tab_id.clone();
-        home.open_tab_lazy(
+        let source = options.source.clone();
+        home.open_tab_lazy_with_options(
             tab_id,
-            mode,
+            options,
             window,
             cx,
             Box::new(move |window, cx| {
@@ -396,7 +433,7 @@ impl ConnectionOpener for MongoConnectionOpener {
                     )
                     .with_external_sidebar()
                 });
-                TabItem::from_dyn(item_id, "mongodb", Arc::new(view))
+                TabItem::from_dyn(item_id, "mongodb", Arc::new(view)).with_source(source)
             }),
         )
     }

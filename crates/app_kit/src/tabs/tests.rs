@@ -49,6 +49,7 @@ fn snapshot() -> TabContainerState {
             },
         ],
         active_index: 1,
+        groups: Vec::new(),
         config: Default::default(),
     }
 }
@@ -60,6 +61,112 @@ fn snapshot_round_trip_keeps_tabs_active_index_and_metadata() {
     write_state_to(&path, &state).expect("写快照");
     assert_eq!(read_state_from(&path), Some(state));
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn legacy_snapshot_without_groups_restores_with_empty_groups() {
+    let legacy = r#"{
+        "version": 1,
+        "tabs": [{
+            "id": "tab-1",
+            "from": "home",
+            "key": "KnownHosts",
+            "metadata": {"k": "v"},
+            "data": null
+        }],
+        "active_index": 0,
+        "config": {}
+    }"#;
+
+    let state = parse_state(legacy).expect("旧快照应可恢复");
+
+    assert_eq!(state.version, Some(1));
+    assert_eq!(state.tabs.len(), 1);
+    assert_eq!(state.tabs[0].id.as_ref(), "tab-1");
+    assert_eq!(
+        state.tabs[0].metadata.get("k").map(String::as_str),
+        Some("v")
+    );
+    assert!(state.groups.is_empty());
+}
+
+#[test]
+fn persistent_group_and_tab_membership_metadata_round_trip() {
+    use one_core::tab_group::TAB_GROUP_METADATA_KEY;
+    use one_core::tab_group::{TabGroup, TabGroupPersistence};
+
+    let path = temp_file("persistent-group");
+    let mut state = snapshot();
+    state.groups = vec![TabGroup::new_manual("group-1", "Production")];
+    state.tabs[0]
+        .metadata
+        .insert(TAB_GROUP_METADATA_KEY.to_string(), "group-1".to_string());
+    write_state_to(&path, &state).expect("写快照");
+
+    let restored = read_state_from(&path).expect("读快照");
+
+    assert_eq!(restored.groups.len(), 1);
+    assert_eq!(restored.groups[0].id, "group-1");
+    assert_eq!(restored.groups[0].name, "Production");
+    assert_eq!(
+        restored.groups[0].persistence,
+        TabGroupPersistence::Persistent
+    );
+    assert_eq!(
+        restored.tabs[0]
+            .metadata
+            .get(TAB_GROUP_METADATA_KEY)
+            .map(String::as_str),
+        Some("group-1")
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn legacy_sftp_restore_marks_orphan_source_without_overwriting_existing_source() {
+    let mut state = snapshot();
+    state.tabs[0].key = "SFTP".into();
+
+    let metadata = normalized_restore_metadata(&state.tabs[0]);
+    assert_eq!(
+        metadata.get(TAB_SOURCE_METADATA_KEY).map(String::as_str),
+        Some("sftp_orphan")
+    );
+
+    state.tabs[0].metadata.insert(
+        TAB_SOURCE_METADATA_KEY.to_string(),
+        TabSource::Manual.metadata_value(),
+    );
+    let metadata = normalized_restore_metadata(&state.tabs[0]);
+    assert_eq!(
+        metadata.get(TAB_SOURCE_METADATA_KEY).map(String::as_str),
+        Some("manual")
+    );
+}
+
+#[test]
+fn automated_tabs_restore_only_when_their_group_is_explicitly_persistent() {
+    use one_core::tab_group::{TAB_GROUP_METADATA_KEY, TabGroup, TabGroupPersistence};
+    use one_core::tab_source::TAB_SOURCE_METADATA_KEY;
+
+    let mut state = snapshot();
+    state.tabs.truncate(1);
+    let source = one_core::tab_source::TabSource::agent("session-1");
+    let group = TabGroup::from_source(&source).expect("automatic group");
+    state.tabs[0]
+        .metadata
+        .insert(TAB_SOURCE_METADATA_KEY.to_string(), source.metadata_value());
+
+    assert!(!state.tabs[0].should_restore(&state.groups));
+
+    state.tabs[0]
+        .metadata
+        .insert(TAB_GROUP_METADATA_KEY.to_string(), group.id.clone());
+    state.groups = vec![group.clone()];
+    assert!(!state.tabs[0].should_restore(&state.groups));
+
+    state.groups[0].persistence = TabGroupPersistence::Persistent;
+    assert!(state.tabs[0].should_restore(&state.groups));
 }
 
 #[test]

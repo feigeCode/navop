@@ -24,6 +24,9 @@ pub struct TabSwitcherEntry {
     pub index: usize,
     pub pinned: bool,
     pub title: SharedString,
+    pub source: SharedString,
+    pub source_label: Option<SharedString>,
+    pub group_name: Option<SharedString>,
     pub icon: Option<Icon>,
     pub active: bool,
 }
@@ -38,7 +41,14 @@ pub fn filter_tab_switcher_entries(
     }
     entries
         .iter()
-        .filter(|entry| entry.title.to_lowercase().contains(&query))
+        .filter(|entry| {
+            entry.title.to_lowercase().contains(&query)
+                || entry.source.to_lowercase().contains(&query)
+                || entry
+                    .group_name
+                    .as_deref()
+                    .is_some_and(|name| name.to_lowercase().contains(&query))
+        })
         .cloned()
         .collect()
 }
@@ -146,6 +156,9 @@ impl ListDelegate for TabSwitcherDelegate {
                         index: 0,
                         pinned: false,
                         title: title.clone(),
+                        source: SharedString::default(),
+                        source_label: None,
+                        group_name: None,
                         icon: None,
                         active: false,
                     },
@@ -233,12 +246,41 @@ impl RenderOnce for TabSwitcherItem {
         let container = self.container.clone();
         let entry = self.entry.clone();
         let selected = self.selected || self.entry.active;
+        let secondary = secondary_label(&self.entry);
+        let mut details = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_sm()
+                    .child(self.entry.title),
+            );
+        if let Some(secondary) = secondary {
+            details = details.child(
+                div()
+                    .w_full()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_xs()
+                    .opacity(0.72)
+                    .child(secondary),
+            );
+        }
         h_flex()
             .id(SharedString::from(format!(
                 "tab-switcher-item-{}-{}",
                 entry.pinned, entry.index
             )))
-            .h(px(44.0))
+            .min_h(px(44.0))
+            .py_1()
             .mx_2()
             .px_3()
             .rounded(px(6.0))
@@ -260,17 +302,28 @@ impl RenderOnce for TabSwitcherItem {
                 }
             })
             .child(render_entry_icon(self.entry.icon, selected, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_sm()
-                    .child(self.entry.title),
-            )
+            .child(details)
     }
+}
+
+fn secondary_label(entry: &TabSwitcherEntry) -> Option<SharedString> {
+    let group = entry
+        .group_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let source = entry
+        .source_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|label| !label.is_empty());
+    let text = match (group, source) {
+        (Some(group), Some(source)) => format!("{group} · {source}"),
+        (Some(group), None) => group.to_string(),
+        (None, Some(source)) => source.to_string(),
+        (None, None) => return None,
+    };
+    Some(SharedString::from(text))
 }
 
 fn render_entry_icon(icon: Option<Icon>, selected: bool, cx: &App) -> impl IntoElement {
@@ -309,7 +362,7 @@ fn activate_entry(
 
 #[cfg(test)]
 mod tests {
-    use super::{TabSwitcherEntry, filter_tab_switcher_entries};
+    use super::{TabSwitcherEntry, filter_tab_switcher_entries, secondary_label};
     use gpui::SharedString;
 
     fn entry(index: usize, title: &str) -> TabSwitcherEntry {
@@ -317,8 +370,24 @@ mod tests {
             index,
             pinned: false,
             title: SharedString::from(title.to_string()),
+            source: SharedString::default(),
+            source_label: None,
+            group_name: None,
             icon: None,
             active: false,
+        }
+    }
+
+    fn sourced_entry(
+        index: usize,
+        title: &str,
+        source: &str,
+        group_name: Option<&str>,
+    ) -> TabSwitcherEntry {
+        TabSwitcherEntry {
+            source: SharedString::from(source.to_string()),
+            group_name: group_name.map(|name| SharedString::from(name.to_string())),
+            ..entry(index, title)
         }
     }
 
@@ -342,6 +411,52 @@ mod tests {
         assert_eq!(
             vec![0, 1, 2, 3],
             filtered.iter().map(|entry| entry.index).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn secondary_label_uses_localized_source_and_hides_raw_manual_value() {
+        let manual = sourced_entry(0, "Terminal", "manual", Some("Production"));
+        assert_eq!(secondary_label(&manual).unwrap().as_ref(), "Production");
+
+        let mut agent = sourced_entry(1, "Terminal", "agent:session-1", None);
+        agent.source_label = Some("AI session".into());
+        assert_eq!(secondary_label(&agent).unwrap().as_ref(), "AI session");
+    }
+
+    #[test]
+    fn tab_switcher_filter_matches_source_and_group_name_case_insensitively() {
+        let entries = vec![
+            sourced_entry(0, "Terminal", "agent:Session-ABC", Some("AI · 生产")),
+            sourced_entry(1, "Same Title", "public_mcp:Visual Studio Code", None),
+            sourced_entry(2, "Same Title", "manual", Some("Production")),
+        ];
+
+        let by_source = filter_tab_switcher_entries(&entries, "session-abc");
+        assert_eq!(
+            vec![0],
+            by_source
+                .iter()
+                .map(|entry| entry.index)
+                .collect::<Vec<_>>()
+        );
+
+        let by_mcp = filter_tab_switcher_entries(&entries, "VISUAL studio");
+        assert_eq!(
+            vec![1],
+            by_mcp.iter().map(|entry| entry.index).collect::<Vec<_>>()
+        );
+
+        let by_group = filter_tab_switcher_entries(&entries, "production");
+        assert_eq!(
+            vec![2],
+            by_group.iter().map(|entry| entry.index).collect::<Vec<_>>()
+        );
+
+        let blank = filter_tab_switcher_entries(&entries, " \t ");
+        assert_eq!(
+            vec![0, 1, 2],
+            blank.iter().map(|entry| entry.index).collect::<Vec<_>>()
         );
     }
 }

@@ -95,6 +95,7 @@ async fn agent_adapter_forwards_turn_cancellation_to_public_mcp_runtime_tool() {
         call_id: ToolCallId::from_string("call-1"),
         tool_name: ToolName::new("terminal.exec"),
         arguments: json!({ "command": "pwd" }),
+        session_title: None,
         resource_id: None,
         resources: ResourceContext::new(),
         skills: SkillContext::new(),

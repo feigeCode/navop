@@ -59,6 +59,7 @@ pub struct ConnectionPageOpen {
     pub connection: one_core::storage::StoredConnection,
     pub contribution: extension_runtime::RegisteredResourceConnectionContribution,
     pub mode: one_core::tab_container::TabOpenMode,
+    pub source: one_core::tab_source::TabSource,
 }
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
@@ -330,6 +331,7 @@ impl NshHost {
             connection,
             contribution,
             mode,
+            source,
         } = request;
         let connection_id = connection
             .id
@@ -375,6 +377,7 @@ impl NshHost {
                         );
                         registry_host.track(&extension_id, tab.downgrade());
                         one_core::tab_container::TabItem::new(tab_id, "extension-connection", tab)
+                            .with_source(source)
                     },
                     window,
                     cx,
