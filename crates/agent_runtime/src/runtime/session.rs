@@ -500,10 +500,10 @@ impl Session {
         subagent_id: SubAgentId,
         name: impl Into<String>,
         task: impl Into<String>,
-    ) {
+    ) -> bool {
         let name = name.into();
         let task = task.into();
-        let _ = self.with_writable_turn(turn_id, || {
+        self.with_writable_turn(turn_id, || {
             self.emit(RuntimeEvent::SubAgentStarted {
                 session_id: self.id.clone(),
                 turn_id: turn_id.clone(),
@@ -511,7 +511,8 @@ impl Session {
                 name,
                 task,
             });
-        });
+        })
+        .is_some()
     }
 
     pub fn update_subagent(
@@ -539,14 +540,17 @@ impl Session {
         summary: impl Into<String>,
     ) {
         let summary = summary.into();
-        let _ = self.with_writable_turn(turn_id, || {
-            self.emit(RuntimeEvent::SubAgentFinished {
-                session_id: self.id.clone(),
-                turn_id: turn_id.clone(),
-                subagent_id,
-                success,
-                summary,
-            });
+        if !self.should_emit_subagent_finish(turn_id) {
+            return;
+        }
+        // 子代理结束是对取消的确认，不是迟到的正文写入。即使父轮次已取消，
+        // 也必须发这个终态，否则 UI 会永远把它留在“运行中”。
+        self.emit(RuntimeEvent::SubAgentFinished {
+            session_id: self.id.clone(),
+            turn_id: turn_id.clone(),
+            subagent_id,
+            success,
+            summary,
         });
     }
 

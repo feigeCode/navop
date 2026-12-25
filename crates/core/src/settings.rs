@@ -761,9 +761,9 @@ pub struct AiChatSettings {
 /// `ai_chat_view::workbench::WorkbenchState::from_settings`。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkbenchLayoutSettings {
-    /// 会话导航栏是否折叠。默认展开，所以 `false` 是正确缺省。
+    /// 会话导航栏是否折叠；`None` 表示尚未保存过偏好，首次打开默认收起。
     #[serde(default)]
-    pub nav_collapsed: bool,
+    pub nav_collapsed: Option<bool>,
     /// 中心区显示的面板 id。
     #[serde(default)]
     pub center: Option<String>,

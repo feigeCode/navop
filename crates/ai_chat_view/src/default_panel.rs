@@ -62,8 +62,16 @@ pub enum DefaultAgentChatPanelEvent {
         session_id: String,
         turn_id: String,
     },
+    /// 用户点了并行子代理列表中的某一项。宿主据此打开或定位右侧详情。
+    SubagentPanelRequested {
+        session_id: String,
+        subagent_id: String,
+        title: String,
+    },
     /// 用户点了子代理卡片上的「查看推理过程」。宿主据此把子代理详情面板切到前台。
     SubagentDetailRequested {
+        session_id: String,
+        subagent_id: String,
         acp_session_id: String,
         title: String,
     },
@@ -414,6 +422,14 @@ impl DefaultAgentChatPanel {
                 view.set_reviewed_turns(session_id, turn_ids, cx);
             });
         }
+    }
+
+    /// 当前会话的子代理运行列表。内层视图尚未建好时是空列表。
+    pub fn subagent_items(&self, cx: &App) -> Vec<crate::input::ComposerSubAgentItem> {
+        self.view
+            .as_ref()
+            .map(|view| view.read(cx).subagent_items())
+            .unwrap_or_default()
     }
 
     /// 取一份子代理详情转录的快照：`(修订号, 是否有失败文案, 消息, 失败文案)`。
@@ -1023,9 +1039,18 @@ impl DefaultAgentChatPanel {
                                                 turn_id: turn_id.clone(),
                                             });
                                         }
-                                        AgentChatViewEvent::SubagentDetailRequested { acp_session_id, title } => {
+                                        AgentChatViewEvent::SubagentPanelRequested { session_id, subagent_id, title } => {
+                                            cx.emit(DefaultAgentChatPanelEvent::SubagentPanelRequested {
+                                                session_id: session_id.clone(),
+                                                subagent_id: subagent_id.clone(),
+                                                title: title.clone(),
+                                            });
+                                        }
+                                        AgentChatViewEvent::SubagentDetailRequested { session_id, subagent_id, acp_session_id, title } => {
                                             cx.emit(
                                                 DefaultAgentChatPanelEvent::SubagentDetailRequested {
+                                                    session_id: session_id.clone(),
+                                                    subagent_id: subagent_id.clone(),
                                                     acp_session_id: acp_session_id.clone(),
                                                     title: title.clone(),
                                                 },

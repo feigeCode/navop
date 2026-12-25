@@ -6,7 +6,8 @@
 
 use ai_chat_view::{
     DefaultAgentChatPanel, DefaultAgentChatPanelEvent, MentionItem, SubagentDetailPanel,
-    WorkbenchPanelEntry, WorkbenchPanelKind, WorkbenchShell, WorkbenchShellConfig, WorkbenchState,
+    SubagentPanelTarget, WorkbenchPanelEntry, WorkbenchPanelKind, WorkbenchShell,
+    WorkbenchShellConfig, WorkbenchState,
 };
 use gpui::{App, AppContext as _, Entity, Subscription, Window};
 use gpui_component::ActiveTheme as _;
@@ -168,13 +169,6 @@ pub(crate) fn build_ai_workbench_shell(
         None => ai_chat_view::workbench_terminal_provider()
             .and_then(|provider| provider.terminal_panel(&workspace_root, window, cx)),
     };
-    // 子代理详情面板：内容由「点开某张子代理卡片」决定。
-    //
-    // 面板自己订阅聊天面板的事件、自己认领要看哪条子代理；宿主只负责在请求到来时
-    // 把它切到前台（见下面的 `SubagentDetailRequested` 分支）。这样面板的目标状态
-    // 只有一个副本，不会出现「宿主认为是 A、面板显示 B」。
-    let subagent_detail = cx.new(|cx| SubagentDetailPanel::new(chat.clone(), cx));
-
     let shell = cx.new(|cx| {
         WorkbenchShell::new(
             WorkbenchShellConfig {
@@ -192,10 +186,6 @@ pub(crate) fn build_ai_workbench_shell(
                     } else if let Some(view) = terminal_view.clone() {
                         panels.push(WorkbenchPanelEntry::new(WorkbenchPanelKind::Terminal, view));
                     }
-                    panels.push(WorkbenchPanelEntry::new(
-                        WorkbenchPanelKind::Subagent,
-                        subagent_detail.clone(),
-                    ));
                     panels
                 },
                 session_nav: None,
@@ -306,6 +296,7 @@ pub(crate) fn build_ai_workbench_shell(
     let explorer_for_turns = explorer.clone();
     let shell_for_open = shell.clone();
     let explorer_for_files = explorer.clone();
+    let chat_for_subagents = chat.clone();
     let turn_subscription: Subscription =
         cx.subscribe(&chat, move |_, event: &DefaultAgentChatPanelEvent, cx| {
             match event {
@@ -337,12 +328,41 @@ pub(crate) fn build_ai_workbench_shell(
                 // 取哪一份 diff 是 Explorer 的事——它手里才有逐轮 checkpoint 与
                 // Git 变更；宿主只负责把面板摆好，并把「哪一轮」原样转交。
                 //
-                // 用户点了子代理卡片的「查看推理过程」：把详情面板切到前台。
-                // 面板内容由它自己按事件里的子会话 id 现取，这里不搬数据。
-                DefaultAgentChatPanelEvent::SubagentDetailRequested { .. } => {
-                    shell_for_open.update(cx, |shell, cx| {
-                        shell.reveal_panel(WorkbenchPanelKind::Subagent, cx);
-                    });
+                // 用户点了子代理列表或「查看推理过程」：按子代理创建/定位独立页签。
+                // 面板只订阅自己这只子代理，多个页签不会互相抢目标。
+                DefaultAgentChatPanelEvent::SubagentPanelRequested {
+                    session_id,
+                    subagent_id,
+                    title,
+                } => {
+                    reveal_subagent_panel(
+                        &shell_for_open,
+                        &chat_for_subagents,
+                        SubagentPanelTarget::Running {
+                            session_id: session_id.clone(),
+                            subagent_id: subagent_id.clone(),
+                            title: title.clone(),
+                        },
+                        cx,
+                    );
+                }
+                DefaultAgentChatPanelEvent::SubagentDetailRequested {
+                    session_id,
+                    subagent_id,
+                    acp_session_id,
+                    title,
+                } => {
+                    reveal_subagent_panel(
+                        &shell_for_open,
+                        &chat_for_subagents,
+                        SubagentPanelTarget::Detail(ai_chat_view::SubagentDetailTarget {
+                            session_id: session_id.clone(),
+                            subagent_id: subagent_id.clone(),
+                            acp_session_id: acp_session_id.clone(),
+                            title: title.clone(),
+                        }),
+                        cx,
+                    );
                 }
                 // 打开文档需要窗口，而这里只有 `App`：推迟到下一帧再取窗口，
                 // 避免在当前窗口的更新过程中重入。
@@ -491,6 +511,21 @@ pub(crate) fn build_ai_workbench_shell(
         shell.add_subscription(commit_message_subscription, cx)
     });
     shell
+}
+
+/// 打开或定位一个子代理的独立右侧页签。
+fn reveal_subagent_panel(
+    shell: &Entity<WorkbenchShell>,
+    chat: &Entity<DefaultAgentChatPanel>,
+    target: SubagentPanelTarget,
+    cx: &mut App,
+) {
+    let instance_id = target.instance_key();
+    let title: gpui::SharedString = target.title().to_string().into();
+    let panel = cx.new(|cx| SubagentDetailPanel::new(chat.clone(), target, cx));
+    shell.update(cx, |shell, cx| {
+        shell.reveal_panel_instance_in_sidebar(instance_id, title, panel.into(), cx)
+    });
 }
 
 /// 用已配置的默认 provider 生成提交信息并回填输入框。

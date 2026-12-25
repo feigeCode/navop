@@ -72,7 +72,7 @@ use crate::acp::{
 use crate::acp_agent_config::{AcpAgentConfigEvent, acp_agent_config_notifier};
 use crate::agent_cards::{
     ApproveToolCall, OpenFileInReview, OpenSubagentDetail, PlanCardData, RejectToolCall,
-    SelectAcpPermissionOption, SubAgentCardData,
+    SelectAcpPermissionOption, SubAgentCardData, TOOL_CARD, ToolCardData, subagent_session_of_card,
 };
 use crate::agent_skills::AgentSkillState;
 use crate::agent_transcript::AgentTranscript;
@@ -97,7 +97,7 @@ use crate::input::{
     ComposerWorkspaceOption, ComposerWorktreeState, MentionItem, QueuedPromptPreview,
     SlashCommandItem,
 };
-use crate::message::ChatMessageUI;
+use crate::message::{ChatMessageUI, MessageVariant};
 use crate::message_turn_view::{
     MessageListAction, MessageListActionHandler, MessageListContext, render_message_list,
 };
@@ -177,12 +177,23 @@ pub enum AgentChatViewEvent {
         session_id: String,
         turn_id: String,
     },
+    /// 用户点了并行子代理列表中的某一项：请求宿主打开或定位右侧详情。
+    SubagentPanelRequested {
+        /// 发起选择的会话；右侧目标不能跨会话复用工具调用 id。
+        session_id: String,
+        subagent_id: String,
+        title: String,
+    },
     /// 用户点了子代理卡片上的「查看推理过程」：请求宿主把子代理详情面板切到前台。
     ///
     /// 视图只转发请求，面板建在哪、怎么开由宿主决定（与 [`Self::OpenFileInReview`] 同理）。
     /// 数据本身不走这里——面板从面板层按 `detail_session_id` 现取，见
     /// [`AgentChatView::subagent_detail_messages`]。
     SubagentDetailRequested {
+        /// 发起选择的会话；切换会话后右侧详情随之重置。
+        session_id: String,
+        /// 子代理工具调用 id，保证运行中/详情复用同一个页签。
+        subagent_id: String,
         /// 子会话的**协议** id（`session/load` 的地址，也是面板的稳定标识）。
         acp_session_id: String,
         /// 卡片标题（工具调用标题），面板头部用它标明「看的是哪只子代理」。
@@ -2335,10 +2346,11 @@ impl AgentChatView {
         let view = cx.weak_entity();
         let app: &mut App = cx;
         app.on_action(move |action: &OpenSubagentDetail, cx: &mut App| {
+            let subagent_id = action.subagent_id.clone();
             let acp_session_id = action.acp_session_id.clone();
             let title = action.title.clone();
             let _ = view.update(cx, |this, cx| {
-                this.open_subagent_detail(acp_session_id, title, cx);
+                this.open_subagent_detail(subagent_id, acp_session_id, title, cx);
             });
         });
     }
@@ -3296,6 +3308,9 @@ impl AgentChatView {
             }
             AgentInputEvent::DraftChanged => {
                 self.schedule_draft_save(cx);
+            }
+            AgentInputEvent::OpenSubagentPanel { subagent_id, title } => {
+                self.open_subagent_panel(subagent_id, title, cx);
             }
             AgentInputEvent::OpenUsageHistory => {
                 self.usage_history = Some(crate::usage_history::collect_usage_history(cx));
@@ -4620,6 +4635,30 @@ impl AgentChatView {
         cx.notify();
     }
 
+    /// 从并行列表打开一只子代理：运行中展示实时进度；已有子会话地址则直接回放详情。
+    fn open_subagent_panel(&mut self, subagent_id: String, title: String, cx: &mut Context<Self>) {
+        let acp_session_id = self.transcript.messages.iter().rev().find_map(|message| {
+            if !matches!(&message.variant, MessageVariant::Card { kind } if kind == TOOL_CARD) {
+                return None;
+            }
+            let data = ToolCardData::from_json(&message.content)?;
+            if data.call_id != subagent_id {
+                return None;
+            }
+            subagent_session_of_card(&data)
+        });
+        if let Some(acp_session_id) = acp_session_id {
+            self.open_subagent_detail(subagent_id, acp_session_id, title, cx);
+            return;
+        }
+        cx.emit(AgentChatViewEvent::SubagentPanelRequested {
+            session_id: self.current_session.clone(),
+            subagent_id,
+            title,
+        });
+        cx.notify();
+    }
+
     /// 用户点了子代理卡片上的「查看推理过程」。
     ///
     /// 交互是**懒加载**的：每 `session/load` 一次，agent 就把整段子代理历史重放一遍。
@@ -4627,11 +4666,14 @@ impl AgentChatView {
     /// 用户点了才拉，才符合「我想看看这只子代理干了什么」的意图。
     pub(crate) fn open_subagent_detail(
         &mut self,
+        subagent_id: String,
         acp_session_id: String,
         title: String,
         cx: &mut Context<Self>,
     ) {
         cx.emit(AgentChatViewEvent::SubagentDetailRequested {
+            session_id: self.current_session.clone(),
+            subagent_id,
             acp_session_id: acp_session_id.clone(),
             title,
         });
@@ -4701,6 +4743,13 @@ impl AgentChatView {
             detail_session_id: detail_uid.to_string(),
         });
         cx.notify();
+    }
+
+    /// 当前会话的子代理运行列表；右侧页签与输入框使用同一份投影。
+    pub(crate) fn subagent_items(&self) -> Vec<ComposerSubAgentItem> {
+        let mut items = acp_subagent_items(&self.transcript.messages);
+        items.extend(composer_subagent_items(self.transcript.active_subagents()));
+        items
     }
 
     /// 详情会话的转录消息；面板渲染用。
@@ -5347,6 +5396,8 @@ impl AgentChatView {
             self.skills.items(),
             self.local_context_tokens(),
         );
+        // ACP 的 Task 工具没有本地 SubAgent 事件，列表必须同时包含两条来源。
+        ctx.subagent_items = self.subagent_items();
         ctx.reasoning_effort_label = match (self.backend, self.selected_model.as_ref()) {
             // 思考级别是内置 agent 的请求参数；ACP agent 自报推理能力，不摆这颗 chip。
             (Backend::Local, Some(model)) if self.runtime_factory.is_some() => {
@@ -5356,6 +5407,7 @@ impl AgentChatView {
         };
         apply_composer_snapshot(&mut ctx, self.composer_snapshot(cx));
         ctx.model_guide = self.empty_model_guide.clone();
+        ctx.subagent_panel_enabled = self.workbench_toggles.is_some();
         // `/` 命令只有 ACP agent 声明得出来：与提问面板一样，只喂 ACP 那份。
         let commands = self.composer_slash_commands();
         self.acp_input
@@ -7905,6 +7957,8 @@ impl AgentChatView {
         cx: &mut Context<Self>,
     ) {
         self.workbench_toggles = Some(toggles);
+        // 并行子代理列表里的详情跳转由工作台接管，同步给当前输入框。
+        self.sync_composer(cx);
         cx.notify();
     }
 
@@ -8847,6 +8901,7 @@ fn build_context(
         capabilities,
         plan_items: Vec::new(),
         subagent_items: Vec::new(),
+        subagent_panel_enabled: false,
         agent_options: Vec::new(),
         model: model.map(ComposerModelOption::to_composer_model),
         model_guide: None,
@@ -8889,6 +8944,54 @@ fn composer_subagent_items(subagents: &[SubAgentCardData]) -> Vec<ComposerSubAge
             .with_summary(subagent.summary.clone())
         })
         .collect()
+}
+
+/// ACP 把子代理声明成 `Task:` / `Subagent:` 工具，不产生本地 `SubAgentStarted`
+/// 事件。直接从工具卡投影，运行中的调用也会进入并行列表；终态输出里的子会话
+/// 地址则保留下来，供右侧详情按需加载完整推理。
+fn acp_subagent_items(messages: &[ChatMessageUI]) -> Vec<ComposerSubAgentItem> {
+    messages
+        .iter()
+        .filter(|message| matches!(&message.variant, MessageVariant::Card { kind } if kind == TOOL_CARD))
+        .filter_map(|message| {
+            let data = ToolCardData::from_json(&message.content)?;
+            acp_subagent_item(&data)
+        })
+        .collect()
+}
+
+fn acp_subagent_item(data: &ToolCardData) -> Option<ComposerSubAgentItem> {
+    let tool_name = data.tool_name.to_ascii_lowercase();
+    if !(tool_name.starts_with("task_")
+        || tool_name.starts_with("task:")
+        || tool_name.starts_with("subagent_")
+        || tool_name.starts_with("subagent:"))
+    {
+        return None;
+    }
+    let input = serde_json::from_str::<serde_json::Value>(&data.input_json).unwrap_or_default();
+    let name = input
+        .get("subagent_type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&data.tool_name);
+    let task = input
+        .get("description")
+        .or_else(|| input.get("task"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&data.input_summary);
+    let status = if data.running {
+        "running"
+    } else if data.success == Some(false) {
+        "failed"
+    } else {
+        "completed"
+    };
+    let mut item = ComposerSubAgentItem::new(&data.call_id, name, task, status)
+        .with_summary(data.summary.clone());
+    if let Some(session_id) = subagent_session_of_card(data) {
+        item = item.with_acp_session_id(session_id);
+    }
+    Some(item)
 }
 
 fn subagent_status_for_composer(subagent: &SubAgentCardData) -> &'static str {
@@ -14875,6 +14978,111 @@ mod tests {
         });
     }
 
+    fn acp_task_card_for_list(call_id: &str, running: bool) -> ToolCardData {
+        ToolCardData {
+            call_id: call_id.to_string(),
+            tool_name: "Task_review_runtime".to_string(),
+            action: agent_runtime::ToolAction::Other,
+            target_id: None,
+            target_label: None,
+            input_summary: "检查 agent runtime 的事件流".to_string(),
+            input_json: serde_json::json!({
+                "subagent_type": "reviewer",
+                "description": "检查 agent runtime 的事件流"
+            })
+            .to_string(),
+            running,
+            success: (!running).then_some(true),
+            summary: "正在检查".to_string(),
+            data_text: String::new(),
+            file_changes: Vec::new(),
+            duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn acp_task_tool_calls_feed_the_parallel_subagent_list() {
+        let running = acp_task_card_for_list("sub_1", true);
+        let mut completed = acp_task_card_for_list("sub_2", false);
+        completed.data_text = serde_json::json!({
+            "output": "<task id=\"ses_child\" state=\"completed\">done</task>",
+            "metadata": { "parentSessionId": "ses_parent", "sessionId": "ses_child" }
+        })
+        .to_string();
+        let mut ordinary = acp_task_card_for_list("call_1", true);
+        ordinary.tool_name = "read_file".to_string();
+        let messages = [running, completed, ordinary]
+            .map(|data| ChatMessageUI::card(TOOL_CARD, data.to_json()));
+
+        let items = acp_subagent_items(&messages);
+
+        assert_eq!(2, items.len());
+        assert_eq!(items[0].id, "sub_1");
+        assert_eq!(items[0].name, "reviewer");
+        assert_eq!(items[0].status, "running");
+        assert_eq!(None, items[0].acp_session_id);
+        assert_eq!(items[1].id, "sub_2");
+        assert_eq!(items[1].status, "completed");
+        assert_eq!(Some("ses_child"), items[1].acp_session_id.as_deref());
+    }
+
+    #[gpui::test]
+    fn subagent_open_events_carry_their_origin_session(cx: &mut TestAppContext) {
+        init_test_ui(cx);
+        let config =
+            AgentChatViewConfig::new(test_runtime("m"), ResourceContext::new(), Vec::new());
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AgentChatView::new(config, window, cx));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_for_subscribe = seen.clone();
+        cx.update(|_window: &mut Window, cx: &mut App| {
+            cx.subscribe(&view, move |_, event: &AgentChatViewEvent, _cx| {
+                let event = match event {
+                    AgentChatViewEvent::SubagentPanelRequested {
+                        session_id,
+                        subagent_id,
+                        ..
+                    } => format!("running:{session_id}:{subagent_id}"),
+                    AgentChatViewEvent::SubagentDetailRequested {
+                        session_id,
+                        acp_session_id,
+                        ..
+                    } => format!("detail:{session_id}:{acp_session_id}"),
+                    _ => return,
+                };
+                seen_for_subscribe.lock().unwrap().push(event);
+            })
+            .detach();
+        });
+
+        view.update(cx, |view, cx| {
+            let running = acp_task_card_for_list("sub_1", true);
+            let mut completed = acp_task_card_for_list("sub_2", false);
+            completed.data_text = serde_json::json!({
+                "output": "<task id=\"ses_child\" state=\"completed\">done</task>",
+                "metadata": { "parentSessionId": "ses_parent", "sessionId": "ses_child" }
+            })
+            .to_string();
+            view.transcript
+                .messages
+                .push(ChatMessageUI::card(TOOL_CARD, running.to_json()));
+            view.transcript
+                .messages
+                .push(ChatMessageUI::card(TOOL_CARD, completed.to_json()));
+            view.open_subagent_panel("sub_1".to_string(), "reviewer".to_string(), cx);
+            view.open_subagent_panel("sub_2".to_string(), "reviewer".to_string(), cx);
+        });
+
+        let session_id = view.read_with(cx, |view, _| view.current_session.clone());
+        assert_eq!(
+            vec![
+                format!("running:{session_id}:sub_1"),
+                format!("detail:{session_id}:ses_child")
+            ],
+            *seen.lock().unwrap()
+        );
+    }
+
     /// 事件泵必须放行**子代理详情会话**的事件。
     ///
     /// 这条判据挡错一次，表现是「点了卡片、右侧面板一片空白」，而且日志里什么都不
@@ -18211,6 +18419,10 @@ mod tests {
                 });
             }
         });
+        let mut initial_state =
+            crate::workbench::WorkbenchState::new(crate::workbench::WorkbenchPanelKind::Chat);
+        // 这个用例专门验证会话栏内容；默认收起时先显式展开，不改变产品默认值。
+        initial_state.set_nav_collapsed(false);
         let (shell, cx) = cx.add_window_view(move |window, cx| {
             let panel = cx.new(|cx| crate::DefaultAgentChatPanel::new_workbench(window, cx));
             crate::workbench::WorkbenchShell::new(
@@ -18221,9 +18433,7 @@ mod tests {
                     )],
                     session_nav: None,
                     session_source: Some(panel),
-                    initial_state: crate::workbench::WorkbenchState::new(
-                        crate::workbench::WorkbenchPanelKind::Chat,
-                    ),
+                    initial_state,
                     theme: None,
                     subscriptions: Vec::new(),
                     workspace_root: None,
