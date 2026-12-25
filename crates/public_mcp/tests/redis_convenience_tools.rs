@@ -60,6 +60,7 @@ async fn redis_get_calls_runtime_without_approval_in_safe_mode() {
             PublicMcpToolContext {
                 permission_mode: PermissionMode::Deny,
                 approver: Default::default(),
+                call: Default::default(),
             },
         )
         .await
@@ -90,6 +91,7 @@ async fn redis_get_resolves_target_with_redis_resource_kind() {
             PublicMcpToolContext {
                 permission_mode: PermissionMode::Deny,
                 approver: Default::default(),
+                call: Default::default(),
             },
         )
         .await
@@ -119,6 +121,7 @@ async fn redis_set_runs_without_approval_in_allow_mode() {
             PublicMcpToolContext {
                 permission_mode: PermissionMode::Allow,
                 approver: PublicMcpApprovalManager::new(approver.clone()),
+                call: Default::default(),
             },
         )
         .await

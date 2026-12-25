@@ -34,6 +34,7 @@ fn tool_runtime_provider_exposes_mcp_tools_and_dispatches_calls() {
         PublicMcpToolContext {
             permission_mode: PermissionMode::Deny,
             approver: Default::default(),
+            call: Default::default(),
         },
     ))
     .expect("tool runtime MCP provider should dispatch call");
@@ -58,6 +59,7 @@ fn tool_runtime_provider_denies_mutating_tools_in_deny_mode() {
         PublicMcpToolContext {
             permission_mode: PermissionMode::Deny,
             approver: Default::default(),
+            call: Default::default(),
         },
     ))
     .expect("denied mutating tool should return structured error");
@@ -86,6 +88,7 @@ fn tool_runtime_provider_requests_approval_for_mutating_tools_and_redacts_secret
         PublicMcpToolContext {
             permission_mode: PermissionMode::Ask,
             approver: PublicMcpApprovalManager::new(approver.clone()),
+            call: Default::default(),
         },
     ))
     .expect("approved mutating tool should run");
@@ -128,6 +131,7 @@ fn tool_runtime_provider_runs_high_risk_tools_without_approval_in_allow_mode() {
         PublicMcpToolContext {
             permission_mode: PermissionMode::Allow,
             approver: PublicMcpApprovalManager::new(approver.clone()),
+            call: Default::default(),
         },
     ))
     .expect("auto mode high-risk runtime tool should run");

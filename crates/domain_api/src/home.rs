@@ -1,3 +1,4 @@
+use crate::TabOpenOptions;
 use gpui::{App, Subscription, Window};
 use one_core::storage::{StoredConnection, Workspace};
 use one_core::tab_container::{TabItem, TabOpenMode};
@@ -14,23 +15,62 @@ pub trait TabHost {
         cx: &mut App,
     ) -> bool;
 
+    /// 带来源打开 Tab；未覆盖的宿主退回旧接口（来源由宿主按默认规则处理）。
+    fn open_tab_with_options(
+        &mut self,
+        item: TabItem,
+        options: TabOpenOptions,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.open_tab(item, options.mode, window, cx)
+    }
+
     /// 打开并聚焦内容；终端一类需要键盘焦点的 Tab 使用它。
     fn open_tab_with_focus(&mut self, item: TabItem, window: &mut Window, cx: &mut App) -> bool {
-        self.open_tab(item, TabOpenMode::Activate, window, cx)
+        self.open_tab_with_focus_options(
+            item,
+            TabOpenOptions::manual(TabOpenMode::Activate),
+            window,
+            cx,
+        )
+    }
+
+    /// 带来源打开并聚焦；`options.mode` 为 Background 时不抢焦点。
+    fn open_tab_with_focus_options(
+        &mut self,
+        item: TabItem,
+        options: TabOpenOptions,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.open_tab_with_options(item, options, window, cx)
     }
 
     /// 按 id 惰性打开 Tab：已存在同 id 标签时直接激活，不执行 `build`。
     /// 数据库、Redis、端口转发等“打开即建立连接”的领域必须用它。
     fn open_tab_lazy(
         &mut self,
-        _id: String,
+        id: String,
         mode: TabOpenMode,
         window: &mut Window,
         cx: &mut App,
         build: Box<dyn FnOnce(&mut Window, &mut App) -> TabItem>,
     ) -> bool {
+        self.open_tab_lazy_with_options(id, TabOpenOptions::manual(mode), window, cx, build)
+    }
+
+    /// 带来源按 id 惰性打开 Tab。
+    fn open_tab_lazy_with_options(
+        &mut self,
+        _id: String,
+        options: TabOpenOptions,
+        window: &mut Window,
+        cx: &mut App,
+        build: Box<dyn FnOnce(&mut Window, &mut App) -> TabItem>,
+    ) -> bool {
         let item = build(window, cx);
-        self.open_tab(item, mode, window, cx)
+        self.open_tab_with_options(item, options, window, cx)
     }
 }
 

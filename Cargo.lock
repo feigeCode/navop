@@ -4021,6 +4021,7 @@ dependencies = [
  "futures",
  "interprocess",
  "process-util",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",

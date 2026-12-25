@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     RuntimeToolDescriptor, ToolAccessGuard, ToolAdapter, ToolAlias, ToolAnnotations,
-    ToolDescriptor, ToolError, ToolOrigin, ToolResult, ToolTargetSpec,
+    ToolCallContext, ToolDescriptor, ToolError, ToolOrigin, ToolResult, ToolTargetSpec,
 };
 
 pub type ToolFuture = Pin<Box<dyn Future<Output = Result<ToolResult, ToolError>> + Send + 'static>>;
@@ -14,6 +14,7 @@ pub type ToolFuture = Pin<Box<dyn Future<Output = Result<ToolResult, ToolError>>
 pub struct ToolContext {
     pub adapter: ToolAdapter,
     pub cancellation: CancellationToken,
+    pub call: ToolCallContext,
 }
 
 impl ToolContext {
@@ -21,11 +22,17 @@ impl ToolContext {
         Self {
             adapter,
             cancellation: CancellationToken::new(),
+            call: ToolCallContext::default(),
         }
     }
 
     pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
         self.cancellation = cancellation;
+        self
+    }
+
+    pub fn with_call(mut self, call: ToolCallContext) -> Self {
+        self.call = call;
         self
     }
 }

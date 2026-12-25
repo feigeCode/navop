@@ -161,6 +161,12 @@ impl AgentChatView {
             reference,
             mark_active,
         ) {
+            if let Some(session) = self
+                .runtime
+                .session(&SessionId::from_string(uid.to_string()))
+            {
+                session.set_title(Some(saved_title.clone()));
+            }
             // live 摘要也要换上新标题：merge 时 live 的名字会覆盖落盘行，不更新它
             // 的话侧栏要等到重启才能看到 agent 取的新名字。
             self.upsert_live_summary(uid.to_string(), saved_title, updated_at);

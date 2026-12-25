@@ -115,7 +115,10 @@ impl Tool for ToolRuntimeAgentTool {
             invocation.resource_id.clone(),
         )?;
         invocation.resource_id = invocation.resource_id.or(resource_id);
+        let call_context = tool_runtime::ToolCallContext::agent(invocation.session_id.to_string())
+            .with_session_title(invocation.session_title.clone());
         let context = tool_runtime::ToolContext::for_adapter(self.adapter)
+            .with_call(call_context)
             .with_cancellation(invocation.cancellation.clone());
         let result = self
             .registry

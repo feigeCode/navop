@@ -186,6 +186,7 @@ async fn tool_registry_dispatches_calls_to_matching_provider() {
             PublicMcpToolContext {
                 permission_mode: PermissionMode::Deny,
                 approver: Default::default(),
+                call: Default::default(),
             },
         )
         .await
@@ -205,6 +206,7 @@ async fn tool_registry_rejects_unknown_tools() {
             PublicMcpToolContext {
                 permission_mode: PermissionMode::Deny,
                 approver: Default::default(),
+                call: Default::default(),
             },
         )
         .await
@@ -278,6 +280,7 @@ async fn approval_context_allows_requested_operations_when_approved() {
     let outcome = PublicMcpToolContext {
         permission_mode: PermissionMode::Ask,
         approver: PublicMcpApprovalManager::new(approver.clone()),
+        call: Default::default(),
     }
     .request_approval(
         PublicMcpOperationKind::ExecuteRemoteCommand,
@@ -303,6 +306,7 @@ async fn approval_context_denies_requested_operations_when_denied() {
     let outcome = PublicMcpToolContext {
         permission_mode: PermissionMode::Ask,
         approver: PublicMcpApprovalManager::new(approver),
+        call: Default::default(),
     }
     .request_approval(
         PublicMcpOperationKind::ExecuteRemoteCommand,
@@ -330,5 +334,6 @@ fn denied_tool_context() -> PublicMcpToolContext {
     PublicMcpToolContext {
         permission_mode: PermissionMode::Deny,
         approver: Default::default(),
+        call: Default::default(),
     }
 }

@@ -149,9 +149,9 @@ pub use find_shortcut::{
 pub use input::{
     AgentComposerContext, AgentInput, AgentInputEvent, ComposerAgentOption, ComposerBranchOption,
     ComposerMenuOption, ComposerModel, ComposerModelGuide, ComposerModelOption, ComposerPlanItem,
-    ComposerScope,
-    ComposerTarget, ComposerWorkspaceInfo, ComposerWorkspaceOption, ComposerWorktreeState,
-    ImageAttachment, MentionCompletionProvider, MentionItem, SlashCommandItem,
+    ComposerScope, ComposerTarget, ComposerWorkspaceInfo, ComposerWorkspaceOption,
+    ComposerWorktreeState, ImageAttachment, MentionCompletionProvider, MentionItem,
+    SlashCommandItem,
 };
 pub use message::{
     ChatMessageUI, ChatMessageUIGeneric, ChatRole, MESSAGE_RENDER_LIMIT, MESSAGE_RENDER_STEP,
@@ -174,6 +174,7 @@ pub use pending_decision::{
     DecisionAuthority, DecisionCardSource, DecisionOption, DecisionOptionKind, PendingDecision,
     pending_decisions,
 };
+pub use persistence::session_title;
 pub use plan_tools::{
     PlanToolRegistryProvider, build_plan_tool_registry, set_plan_tool_registry_provider,
 };

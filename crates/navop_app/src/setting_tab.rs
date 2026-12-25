@@ -1108,7 +1108,6 @@ impl SettingsPanel {
                                             .label(t!("Settings.General.Font.import_custom_fonts"))
                                             .with_size(options.size())
                                             .on_click(|_, window, cx| {
-                                                let target_window = window.window_handle();
                                                 let future = cx.prompt_for_paths(PathPromptOptions {
                                                 files: true,
                                                 directories: false,
@@ -1123,23 +1122,13 @@ impl SettingsPanel {
                                                 window
                                                     .spawn(cx, async move |cx| {
                                                         if let Ok(Ok(Some(paths))) = future.await {
-                                                            let _ =
-                                                                cx.update(|_view, cx: &mut App| {
-                                                                    let message =
-                                                                        import_custom_fonts(
-                                                                            paths, cx,
-                                                                        );
-                                                                    let _ = cx.update_window(
-                                                                        target_window,
-                                                                        |_, window, cx| {
-                                                                            window
-                                                                                .push_notification(
-                                                                                    message, cx,
-                                                                                );
-                                                                            window.refresh();
-                                                                        },
-                                                                    );
-                                                                });
+                                                            let _ = cx.update(|window, cx| {
+                                                                let message =
+                                                                    import_custom_fonts(paths, cx);
+                                                                window
+                                                                    .push_notification(message, cx);
+                                                                window.refresh();
+                                                            });
                                                         }
                                                     })
                                                     .detach();
@@ -1802,7 +1791,6 @@ fn prompt_for_personal_sync_directory(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let target_window = window.window_handle();
     let future = cx.prompt_for_paths(PathPromptOptions {
         files: false,
         directories: true,
@@ -1814,16 +1802,15 @@ fn prompt_for_personal_sync_directory(
             if let Ok(Ok(Some(paths))) = future.await {
                 if let Some(path) = paths.into_iter().next() {
                     let path = path.to_string_lossy().to_string();
-                    let _ = cx.update(|_view, cx: &mut App| {
+                    // 直接使用当前 window，避免在异步窗口上下文内重入窗口更新。
+                    let _ = cx.update(|window, cx| {
                         AppSettings::update_and_save(cx, |settings| {
                             settings.personal_sync.path = path.clone();
                         });
-                        let _ = cx.update_window(target_window, |_, window, cx| {
-                            input.update(cx, |state, cx| {
-                                state.set_value(path, window, cx);
-                            });
-                            window.refresh();
+                        input.update(cx, |state, cx| {
+                            state.set_value(path, window, cx);
                         });
+                        window.refresh();
                     });
                 }
             }
@@ -2979,16 +2966,9 @@ fn render_account_section(_window: &mut Window, cx: &App) -> gpui::AnyElement {
                                                     )
                                                     .to_string(),
                                                 };
-                                                let _ = cx.update(|_view, cx: &mut App| {
-                                                    if let Some(window_id) = cx.active_window() {
-                                                        let _ = cx.update_window(
-                                                            window_id,
-                                                            |_, window, cx| {
-                                                                window
-                                                                    .push_notification(message, cx);
-                                                            },
-                                                        );
-                                                    }
+                                                let _ = cx.update(|window, cx| {
+                                                    window.push_notification(message, cx);
+                                                    window.refresh();
                                                 });
                                             }
                                         }
@@ -4822,6 +4802,21 @@ mod tests {
         assert!(
             pages[sync_start..account_start].contains("rest.push("),
             "同步页必须是独立条目，账户页不能并进它的 groups"
+        );
+    }
+
+    #[test]
+    fn personal_sync_picker_reuses_its_async_window_context() {
+        let source = implementation_source();
+        let picker = method_source(source, "fn prompt_for_personal_sync_directory(");
+
+        assert!(
+            picker.contains("cx.update(|window, cx|"),
+            "文件选择回调必须直接使用 AsyncWindowContext 提供的 window 回填输入框"
+        );
+        assert!(
+            !picker.contains("update_window") && !picker.contains("window_handle"),
+            "当前窗口已被 AsyncWindowContext 持有，不能重入 update_window 或另存窗口句柄"
         );
     }
 

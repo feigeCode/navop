@@ -16,7 +16,11 @@ use serde_json::Value;
 /// `init` 请求参数(host → ext)。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InitParams {
-    /// 宿主主程序版本(语义化版本字符串)。
+    /// 宿主主程序版本(语义化版本 release 三元组,如 `0.29.0`)。
+    ///
+    /// 预发布宿主的完整版本(如 `0.29.0-beta.2`)保存在 [`InitConfig::extra`]
+    /// 的 `host_version_full` 键中,避免外部驱动按严格 SemVer 比较时误判
+    /// 宿主版本过低。
     pub host_version: String,
     /// 宿主声明可以提供的 API 命名空间 → 版本字符串。
     ///
@@ -57,6 +61,8 @@ pub struct InitConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
     /// 任意宿主提供的额外参数(代理设置、特性开关等)。
+    ///
+    /// 宿主为预发布版本时包含 `host_version_full` 字段(完整语义化版本)。
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub extra: Value,
 }

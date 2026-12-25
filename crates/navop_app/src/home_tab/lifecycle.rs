@@ -84,14 +84,23 @@ impl HomePage {
                     let TabContainerEvent::TabDuplicated { id } = event else {
                         return;
                     };
-                    let terminal = tab_container
+                    let duplicated = tab_container
                         .read(cx)
                         .tabs()
                         .iter()
                         .find(|tab| tab.id() == id.as_str())
-                        .and_then(|tab| tab.content().view().downcast::<TerminalWorkspace>().ok());
+                        .cloned();
+                    let Some(duplicated) = duplicated else {
+                        return;
+                    };
+                    let source = duplicated.source();
+                    let terminal = duplicated
+                        .content()
+                        .view()
+                        .downcast::<TerminalWorkspace>()
+                        .ok();
                     if let Some(terminal) = terminal {
-                        this.subscribe_terminal_workspace_events(&terminal, window, cx);
+                        this.subscribe_terminal_workspace_events(&terminal, source, window, cx);
                     }
                 },
             )
@@ -300,19 +309,26 @@ impl HomePage {
     pub(super) fn subscribe_terminal_workspace_events(
         &mut self,
         terminal: &Entity<TerminalWorkspace>,
+        source: one_core::tab_source::TabSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let subscription_source = source;
         let subscription = cx.subscribe_in(
             terminal,
             window,
-            |_, _, event: &TerminalWorkspaceEvent, window, cx| {
+            move |_, _, event: &TerminalWorkspaceEvent, window, cx| {
                 let Some(host) = app_kit::shell_host() else {
                     return;
                 };
                 match event {
                     TerminalWorkspaceEvent::OpenSftp(connection) => {
-                        host.open_sftp(connection.clone(), window, cx);
+                        host.open_sftp_with_source(
+                            connection.clone(),
+                            subscription_source.clone(),
+                            window,
+                            cx,
+                        );
                     }
                     TerminalWorkspaceEvent::SaveAsConnection(connection) => {
                         host.save_temporary_connection(connection.clone(), window, cx);

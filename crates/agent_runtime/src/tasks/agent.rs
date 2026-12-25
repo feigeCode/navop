@@ -518,11 +518,13 @@ fn dispatch_context(
     turn_id: &TurnId,
     resources: &ResourceContext,
 ) -> ToolDispatchContext {
+    let session_title = session.title().or_else(|| session.title_hint());
     ToolDispatchContext {
         session_id: session.id().clone(),
         turn_id: turn_id.clone(),
         resources: resources.clone(),
         skills: session.skills(),
+        session_title,
     }
 }
 

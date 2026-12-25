@@ -1,4 +1,5 @@
 use crate::home_tab::HomePage;
+use domain_api::TabOpenOptions;
 use extension_view::{ExtensionViewHost, MarketplaceInstallOutcome};
 use gpui::{
     App, AppContext, AsyncApp, ClickEvent, Context, ParentElement, SharedString, Styled, Window,
@@ -9,14 +10,13 @@ use one_core::storage::{ConnectionType, ExtensionConnectionParams, StoredConnect
 // 32 位 Windows 那种「无 nsh-host」构建同样要编译这一段。
 #[cfg(feature = "shell")]
 use one_core::tab_container::TabItem;
-use one_core::tab_container::TabOpenMode;
 use std::sync::Arc;
 
 pub(crate) trait ConnectionOpenStrategy {
     fn open(
         self: Box<Self>,
         home: &mut HomePage,
-        mode: TabOpenMode,
+        options: TabOpenOptions,
         window: &mut Window,
         cx: &mut Context<HomePage>,
     );
@@ -44,11 +44,17 @@ impl ConnectionOpenStrategy for RegistryOpenStrategy {
     fn open(
         self: Box<Self>,
         home: &mut HomePage,
-        mode: TabOpenMode,
+        options: TabOpenOptions,
         window: &mut Window,
         cx: &mut Context<HomePage>,
     ) {
-        if !app_kit::registry().open_connection(&self.connection, mode, home, window, cx) {
+        if !app_kit::registry().open_connection_with_options(
+            &self.connection,
+            options,
+            home,
+            window,
+            cx,
+        ) {
             window.push_notification(
                 format!(
                     "当前产品不支持打开该连接：{}（{}）",
@@ -69,7 +75,7 @@ impl ConnectionOpenStrategy for ExtensionOpenStrategy {
     fn open(
         self: Box<Self>,
         _home: &mut HomePage,
-        mode: TabOpenMode,
+        options: TabOpenOptions,
         window: &mut Window,
         cx: &mut Context<HomePage>,
     ) {
@@ -92,12 +98,12 @@ impl ConnectionOpenStrategy for ExtensionOpenStrategy {
         };
         // 终端型连接不需要提供者进程,也不依赖 nsh 构建。
         if contribution.terminal.is_some() {
-            open_extension_terminal_connection(self.connection, &contribution, mode, window, cx);
+            open_extension_terminal_connection(self.connection, &contribution, options, window, cx);
             return;
         }
         // 扩展连接现在只有一种 UI：扩展自己的页面 —— 它跑在 nsh 宿主里，
         // 所以没有 nsh 构建时这些连接没有界面。
-        let _ = (service, contribution, mode);
+        let _ = (service, contribution, options);
         window.push_notification("This extension connection requires the nsh build", cx);
     }
 }
@@ -107,7 +113,7 @@ impl ConnectionOpenStrategy for ExtensionOpenStrategy {
     fn open(
         self: Box<Self>,
         _home: &mut HomePage,
-        mode: TabOpenMode,
+        options: TabOpenOptions,
         window: &mut Window,
         cx: &mut Context<HomePage>,
     ) {
@@ -132,7 +138,7 @@ impl ConnectionOpenStrategy for ExtensionOpenStrategy {
             return;
         };
         if contribution.terminal.is_some() {
-            open_extension_terminal_connection(self.connection, &contribution, mode, window, cx);
+            open_extension_terminal_connection(self.connection, &contribution, options, window, cx);
             return;
         }
         // 一条连接就是一个页面：不再有"声明了工作台就走原生 UI"的分支。
@@ -141,7 +147,8 @@ impl ConnectionOpenStrategy for ExtensionOpenStrategy {
             universal_plugins::ConnectionPageOpen {
                 connection: self.connection,
                 contribution,
-                mode,
+                mode: options.mode,
+                source: options.source,
             },
             window,
             cx,
@@ -159,16 +166,16 @@ impl ConnectionOpenStrategy for ExtensionOpenStrategy {
 fn open_extension_terminal_connection(
     connection: StoredConnection,
     contribution: &extension_runtime::RegisteredResourceConnectionContribution,
-    mode: TabOpenMode,
+    options: TabOpenOptions,
     window: &mut Window,
     cx: &mut App,
 ) {
     #[cfg(not(feature = "shell"))]
     {
-        let _ = (connection, contribution, mode, window, cx);
+        let _ = (connection, contribution, options, window, cx);
     }
     #[cfg(feature = "shell")]
-    open_extension_terminal_connection_shell(connection, contribution, mode, window, cx);
+    open_extension_terminal_connection_shell(connection, contribution, options, window, cx);
 }
 
 /// shell 领域下的终端型扩展连接启动实现。
@@ -176,7 +183,7 @@ fn open_extension_terminal_connection(
 fn open_extension_terminal_connection_shell(
     connection: StoredConnection,
     contribution: &extension_runtime::RegisteredResourceConnectionContribution,
-    mode: TabOpenMode,
+    options: TabOpenOptions,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -224,6 +231,8 @@ fn open_extension_terminal_connection_shell(
         &connection,
         Some(contribution),
     ));
+    let mode = options.mode;
+    let source = options.source;
     // 与其他终端标签一致:把创建与容器更新移出 HomePage 租约。
     #[cfg(feature = "shell")]
     window.defer(cx, move |window, cx| {
@@ -238,7 +247,7 @@ fn open_extension_terminal_connection_shell(
             )
         });
         tabs.update(cx, |tabs, cx| {
-            let tab = TabItem::new(tab_id, "terminal", view);
+            let tab = TabItem::new(tab_id, "terminal", view).with_source(source);
             tabs.add_tab_with_mode(tab, mode, window, cx);
         });
     });
@@ -256,7 +265,7 @@ impl ConnectionOpenStrategy for MiddlewareExtensionOpenStrategy {
     fn open(
         self: Box<Self>,
         _home: &mut HomePage,
-        mode: TabOpenMode,
+        options: TabOpenOptions,
         window: &mut Window,
         cx: &mut Context<HomePage>,
     ) {
@@ -270,9 +279,9 @@ impl ConnectionOpenStrategy for MiddlewareExtensionOpenStrategy {
             return;
         };
         if extension_connection_is_registered(&params, cx) {
-            open_extension_connection_now(connection, mode, window, cx);
+            open_extension_connection_now(connection, options, window, cx);
         } else {
-            install_middleware_extension(connection, params, mode, window, cx);
+            install_middleware_extension(connection, params, options, window, cx);
         }
     }
 }
@@ -305,7 +314,7 @@ fn extension_connection_is_registered(params: &ExtensionConnectionParams, cx: &A
 fn install_middleware_extension(
     connection: StoredConnection,
     params: ExtensionConnectionParams,
-    mode: TabOpenMode,
+    options: TabOpenOptions,
     window: &mut Window,
     cx: &mut Context<HomePage>,
 ) {
@@ -335,13 +344,13 @@ fn install_middleware_extension(
         let _ = cx.update_window(window_handle, |_, window, cx| match outcome {
             Ok(MarketplaceInstallOutcome::Installed(summary)) => {
                 host.refresh_after_extension_change(summary.kind, cx);
-                open_extension_connection_now(connection, mode, window, cx);
+                open_extension_connection_now(connection, options, window, cx);
             }
             Ok(MarketplaceInstallOutcome::NeedsPermission(downloaded)) => {
                 prompt_middleware_extension_install(
                     downloaded,
                     connection,
-                    mode,
+                    options,
                     host.clone(),
                     window,
                     cx,
@@ -363,7 +372,7 @@ fn install_middleware_extension(
 fn prompt_middleware_extension_install(
     downloaded: extension_view::DownloadedMarketplaceExtension,
     connection: StoredConnection,
-    mode: TabOpenMode,
+    options: TabOpenOptions,
     host: Arc<dyn ExtensionViewHost>,
     window: &mut Window,
     cx: &mut App,
@@ -377,6 +386,7 @@ fn prompt_middleware_extension_install(
         let staging = staging.clone();
         let connection = connection.clone();
         let expected_entry_id = expected_entry_id.clone();
+        let options = options.clone();
         dialog
             .title(SharedString::from(format!(
                 "Install extension {entry_name}"
@@ -391,7 +401,12 @@ fn prompt_middleware_extension_install(
                 match host.install_confirmed_staging(staging.clone(), expected_entry_id.clone()) {
                     Ok(summary) => {
                         host.refresh_after_extension_change(summary.kind, cx);
-                        open_extension_connection_now(connection.clone(), mode, window, cx);
+                        open_extension_connection_now(
+                            connection.clone(),
+                            options.clone(),
+                            window,
+                            cx,
+                        );
                     }
                     Err(error) => window.push_notification(
                         Notification::error(format!("Failed to install extension: {error}")),
@@ -407,7 +422,7 @@ fn prompt_middleware_extension_install(
 #[cfg(not(feature = "nsh-host"))]
 fn open_extension_connection_now(
     connection: StoredConnection,
-    mode: TabOpenMode,
+    options: TabOpenOptions,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -429,14 +444,14 @@ fn open_extension_connection_now(
         return;
     };
     // 扩展连接现在只有一种 UI：扩展自己的页面（跑在 nsh 宿主里）。
-    let _ = (contribution, mode);
+    let _ = (contribution, options);
     window.push_notification("This extension connection requires the nsh build", cx);
 }
 
 #[cfg(feature = "nsh-host")]
 fn open_extension_connection_now(
     connection: StoredConnection,
-    mode: TabOpenMode,
+    options: TabOpenOptions,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -465,7 +480,8 @@ fn open_extension_connection_now(
         universal_plugins::ConnectionPageOpen {
             connection,
             contribution,
-            mode,
+            mode: options.mode,
+            source: options.source,
         },
         window,
         cx,

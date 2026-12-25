@@ -43,6 +43,7 @@ pub async fn invoke(
     let ctx = PublicMcpToolContext {
         permission_mode: mode,
         approver: Default::default(),
+        call: Default::default(),
     };
     let result = registry.call_tool(&name, Some(input), ctx).await?;
     let failed = result.is_error == Some(true)

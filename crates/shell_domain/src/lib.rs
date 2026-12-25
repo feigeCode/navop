@@ -32,7 +32,7 @@ use settings::ShellSettingsProvider;
 
 use domain_api::{
     ConnectionOpener, Domain, DomainId, DomainRegistry, HomeContext, NotifyLevel, TabIntent,
-    TabOpener, TerminalProfileKind,
+    TabOpenOptions, TabOpener, TerminalProfileKind,
 };
 use gpui::{App, AppContext, Window};
 use known_hosts_view::KnownHostsPage;
@@ -117,8 +117,9 @@ fn register_mcp_toolsets() {
             };
             let service = global.service();
             let connections = mcp_host::connection_repository(cx).map(|repo| {
-                std::sync::Arc::new(universal_plugins::extension_tools::RepositoryConnectionSource::new(repo))
-                    as universal_plugins::extension_tools::ConnectionStore
+                std::sync::Arc::new(
+                    universal_plugins::extension_tools::RepositoryConnectionSource::new(repo),
+                ) as universal_plugins::extension_tools::ConnectionStore
             });
             let disabled = one_core::settings::AppSettings::current(cx)
                 .tool_exposure
@@ -227,17 +228,29 @@ impl TabOpener for SessionLogsTabOpener {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
+        self.open_with_options(intent, TabOpenOptions::manual(mode), home, window, cx)
+    }
+
+    fn open_with_options(
+        &self,
+        intent: &TabIntent,
+        options: TabOpenOptions,
+        home: &mut dyn HomeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         if !Self::supports(intent) {
             return false;
         }
-        home.open_tab_lazy(
+        let source = options.source.clone();
+        home.open_tab_lazy_with_options(
             "session-logs".to_string(),
-            mode,
+            options,
             window,
             cx,
             Box::new(move |window, cx| {
                 let page = cx.new(|cx| SessionLogsPage::new(window, cx));
-                TabItem::new("session-logs", "home", page)
+                TabItem::new("session-logs", "home", page).with_source(source)
             }),
         )
     }
@@ -260,12 +273,24 @@ impl TabOpener for KnownHostsTabOpener {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
+        self.open_with_options(intent, TabOpenOptions::manual(mode), home, window, cx)
+    }
+
+    fn open_with_options(
+        &self,
+        intent: &TabIntent,
+        options: TabOpenOptions,
+        home: &mut dyn HomeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         if !Self::supports(intent) {
             return false;
         }
         let page = cx.new(|cx| KnownHostsPage::new(window, cx));
-        let item = TabItem::from_dyn("known-hosts", "home", Arc::new(page));
-        home.open_tab(item, mode, window, cx)
+        let item = TabItem::from_dyn("known-hosts", "home", Arc::new(page))
+            .with_source(options.source.clone());
+        home.open_tab_with_options(item, options, window, cx)
     }
 }
 
@@ -281,7 +306,18 @@ impl TabOpener for TerminalTabOpener {
     fn open(
         &self,
         intent: &TabIntent,
-        _mode: TabOpenMode,
+        mode: TabOpenMode,
+        home: &mut dyn HomeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.open_with_options(intent, TabOpenOptions::manual(mode), home, window, cx)
+    }
+
+    fn open_with_options(
+        &self,
+        intent: &TabIntent,
+        options: TabOpenOptions,
         home: &mut dyn HomeContext,
         window: &mut Window,
         cx: &mut App,
@@ -293,7 +329,9 @@ impl TabOpener for TerminalTabOpener {
             return false;
         };
         let settings = AppSettings::global(cx);
-        let kind = profile.as_ref().map(|p| local_profile_kind(p.kind))
+        let kind = profile
+            .as_ref()
+            .map(|p| local_profile_kind(p.kind))
             .unwrap_or(settings.local_terminal_profile.kind);
         let (config, profile_title) = match profile.as_ref() {
             None => (
@@ -313,8 +351,12 @@ impl TabOpener for TerminalTabOpener {
                         home.notify(NotifyLevel::Error, "自定义本地终端配置不存在", window, cx);
                         return false;
                     };
-                    let title = (!custom.name.trim().is_empty()).then(|| custom.name.trim().to_string());
-                    (terminal::local_config_from_custom_profile(custom, None), title)
+                    let title =
+                        (!custom.name.trim().is_empty()).then(|| custom.name.trim().to_string());
+                    (
+                        terminal::local_config_from_custom_profile(custom, None),
+                        title,
+                    )
                 }
                 domain_api::TerminalProfileKind::Wsl => match descriptor.id.as_deref() {
                     Some(distro) if cfg!(target_os = "windows") => (
@@ -368,9 +410,10 @@ impl TabOpener for TerminalTabOpener {
                 cx,
             )
         });
-        let item =
-            TabItem::from_dyn(tab_id, "home", Arc::new(view)).with_metadata(restore_metadata);
-        home.open_tab_with_focus(item, window, cx)
+        let item = TabItem::from_dyn(tab_id, "home", Arc::new(view))
+            .with_metadata(restore_metadata)
+            .with_source(options.source.clone());
+        home.open_tab_with_focus_options(item, options, window, cx)
     }
 }
 
@@ -412,14 +455,25 @@ impl ConnectionOpener for SshConnectionOpener {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
+        self.open_with_options(connection, TabOpenOptions::manual(mode), home, window, cx)
+    }
+
+    fn open_with_options(
+        &self,
+        connection: &StoredConnection,
+        options: TabOpenOptions,
+        home: &mut dyn HomeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         if connection.connection_type != ConnectionType::SshSftp {
             return false;
         }
         // SSH 条目同时具备终端与双栏文件视图两种形态，按打开方式偏好分流。
         if connection.effective_open_mode() == one_core::storage::PreferredOpenMode::DualPane {
-            return self.open_sftp(connection, home, window, cx);
+            return self.open_sftp_with_options(connection, options, home, window, cx);
         }
-        self.open_ssh_terminal(connection, None, mode, home, window, cx)
+        self.open_ssh_terminal(connection, None, options, home, window, cx)
     }
 
     fn open_sftp(
@@ -429,7 +483,24 @@ impl ConnectionOpener for SshConnectionOpener {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        self.open_sftp_impl(connection, home, window, cx)
+        self.open_sftp_with_options(
+            connection,
+            TabOpenOptions::manual(TabOpenMode::Activate),
+            home,
+            window,
+            cx,
+        )
+    }
+
+    fn open_sftp_with_options(
+        &self,
+        connection: &StoredConnection,
+        options: TabOpenOptions,
+        home: &mut dyn HomeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.open_sftp_impl(connection, options, home, window, cx)
     }
 }
 
@@ -439,7 +510,7 @@ impl SshConnectionOpener {
         &self,
         connection: &StoredConnection,
         working_dir: Option<String>,
-        mode: TabOpenMode,
+        options: TabOpenOptions,
         home: &mut dyn HomeContext,
         window: &mut Window,
         cx: &mut App,
@@ -466,6 +537,7 @@ impl SshConnectionOpener {
             )
         });
         let window_handle = window.window_handle();
+        let subscription_source = options.source.clone();
         let subscription = cx.subscribe(&terminal, move |_, event: &TerminalWorkspaceEvent, cx| {
             let Some(host) = app_kit::shell_host() else {
                 return;
@@ -473,8 +545,9 @@ impl SshConnectionOpener {
             match event {
                 TerminalWorkspaceEvent::OpenSftp(connection) => {
                     let connection = connection.clone();
+                    let source = subscription_source.clone();
                     let _ = window_handle.update(cx, move |_, window, cx| {
-                        host.open_sftp(connection, window, cx);
+                        host.open_sftp_with_source(connection, source, window, cx);
                     });
                 }
                 TerminalWorkspaceEvent::SaveAsConnection(connection) => {
@@ -486,13 +559,14 @@ impl SshConnectionOpener {
             }
         });
         home.keep_subscription(subscription);
-        let item = TabItem::new(tab_id, "ssh", terminal);
-        home.open_tab(item, mode, window, cx)
+        let item = TabItem::new(tab_id, "ssh", terminal).with_source(options.source.clone());
+        home.open_tab_with_options(item, options, window, cx)
     }
 
     fn open_sftp_impl(
         &self,
         connection: &StoredConnection,
+        options: TabOpenOptions,
         home: &mut dyn HomeContext,
         window: &mut Window,
         cx: &mut App,
@@ -504,7 +578,7 @@ impl SshConnectionOpener {
             return false;
         }
         connection_openers::TabEnvironment {
-            mode: TabOpenMode::Activate,
+            options,
             home,
             window,
             cx,
@@ -524,6 +598,17 @@ impl ConnectionOpener for PortForwardingConnectionOpener {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
+        self.open_with_options(connection, TabOpenOptions::manual(mode), home, window, cx)
+    }
+
+    fn open_with_options(
+        &self,
+        connection: &StoredConnection,
+        options: TabOpenOptions,
+        home: &mut dyn HomeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         if connection.connection_type != ConnectionType::PortForwarding {
             return false;
         }
@@ -532,14 +617,15 @@ impl ConnectionOpener for PortForwardingConnectionOpener {
         };
         let connection_id = connection.id.unwrap_or(0);
         let tab_id = format!("port-forwarding-{connection_id}");
-        home.open_tab_lazy(
+        let source = options.source.clone();
+        home.open_tab_lazy_with_options(
             tab_id.clone(),
-            mode,
+            options,
             window,
             cx,
             Box::new(move |_window, cx| {
                 let tab = cx.new(|cx| PortForwardingTab::new(config, cx));
-                TabItem::new(tab_id, "home", tab)
+                TabItem::new(tab_id, "home", tab).with_source(source)
             }),
         )
     }
@@ -556,6 +642,17 @@ impl ConnectionOpener for RemoteDesktopConnectionOpener {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
+        self.open_with_options(connection, TabOpenOptions::manual(mode), home, window, cx)
+    }
+
+    fn open_with_options(
+        &self,
+        connection: &StoredConnection,
+        options: TabOpenOptions,
+        home: &mut dyn HomeContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         let protocol = match connection.connection_type {
             ConnectionType::Rdp => RemoteDesktopProtocol::Rdp,
             ConnectionType::Vnc => RemoteDesktopProtocol::Vnc,
@@ -565,16 +662,17 @@ impl ConnectionOpener for RemoteDesktopConnectionOpener {
         let Some(connection) = home.resolve_connection_credentials(connection, window, cx) else {
             return true;
         };
-        let Some(options) = remote_desktop_options(&connection, protocol) else {
+        let Some(options_remote) = remote_desktop_options(&connection, protocol) else {
             return true;
         };
         let tab_id = remote_desktop_tab_id(protocol, connection.id);
         let tab_index = home.next_tab_index(&connection.name, cx);
         let title = connection.name.clone();
         let tab_kind = remote_desktop_tab_kind(protocol);
-        home.open_tab_lazy(
+        let source = options.source.clone();
+        home.open_tab_lazy_with_options(
             tab_id.clone(),
-            mode,
+            options,
             window,
             cx,
             Box::new(move |window, cx| {
@@ -584,7 +682,7 @@ impl ConnectionOpener for RemoteDesktopConnectionOpener {
                     RemoteDesktopWorkspace::new(
                         RemoteDesktopWorkspaceConfig {
                             view: RemoteDesktopViewConfig {
-                                options,
+                                options: options_remote,
                                 title,
                                 tab_index,
                                 standalone_window: false,
@@ -597,7 +695,7 @@ impl ConnectionOpener for RemoteDesktopConnectionOpener {
                         cx,
                     )
                 });
-                TabItem::new(tab_id, tab_kind, workspace)
+                TabItem::new(tab_id, tab_kind, workspace).with_source(source)
             }),
         )
     }
