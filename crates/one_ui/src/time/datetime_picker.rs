@@ -1,6 +1,8 @@
 use std::rc::Rc;
 
-use super::{Cancel, Confirm, clear_button};
+use super::{
+    Cancel, Confirm, TimeUnit, build_time_input, clear_button, parse_time_unit, step_time_unit,
+};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use gpui::{
     App, AppContext, ClickEvent, Context, ElementId, Empty, Entity, EventEmitter, FocusHandle,
@@ -10,9 +12,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::calendar::{Calendar, CalendarEvent, CalendarState, Date, Matcher};
-use gpui_component::input::{
-    Delete, InputEvent, InputState, MaskPattern, NumberInput, NumberInputEvent, StepAction,
-};
+use gpui_component::input::{Delete, InputEvent, InputState, NumberInput, NumberInputEvent};
 use gpui_component::{
     ActiveTheme, Disableable, Icon, Sizable, Size, StyleSized, StyledExt, h_flex, v_flex,
 };
@@ -134,6 +134,12 @@ impl DateTimePickerState {
         if self.open {
             self.sync_inputs(window, cx);
         }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_open(&self) -> bool {
+        self.open
     }
 
     pub fn set_datetime(
@@ -202,7 +208,7 @@ impl DateTimePickerState {
         self.set_datetime(Some(now), window, cx);
     }
 
-    fn set_canlendar_disabled_matcher(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    fn set_calendar_disabled_matcher(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let matcher = self.disabled_matcher.clone();
         self.calendar
             .update(cx, |state, _| state.set_disabled_matcher_shared(matcher));
@@ -225,8 +231,7 @@ impl DateTimePickerState {
         if self.open {
             self.confirm(window, cx);
         } else {
-            self.open = true;
-            cx.notify();
+            self.set_open(true, window, cx);
         }
     }
 
@@ -252,11 +257,7 @@ impl DateTimePickerState {
     }
 
     fn toggle_picker(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.open = !self.open;
-        if self.open {
-            self.sync_inputs(window, cx);
-        }
-        cx.notify();
+        self.set_open(!self.open, window, cx);
     }
 
     pub fn format_datetime(&self) -> Option<String> {
@@ -329,7 +330,7 @@ impl DateTimePickerState {
         if self.updating_inputs {
             return;
         }
-        let value = parse_time_unit(input.read(cx).text().to_string(), unit.max_value());
+        let value = parse_time_unit(&input.read(cx).text().to_string(), unit.max_value());
         match event {
             InputEvent::Change => {
                 if let Some(value) = value {
@@ -358,12 +359,7 @@ impl DateTimePickerState {
         }
         match event {
             NumberInputEvent::Step(action) => {
-                let current = self.unit_value(unit);
-                let max = unit.max_value();
-                let next = match action {
-                    StepAction::Increment => current.saturating_add(1) % max,
-                    StepAction::Decrement => current.checked_sub(1).unwrap_or(max - 1),
-                };
+                let next = step_time_unit(self.unit_value(unit), unit.max_value(), action);
                 self.set_unit_value(unit, next, cx);
                 self.sync_inputs(window, cx);
             }
@@ -480,13 +476,24 @@ impl DateTimePicker {
 impl RenderOnce for DateTimePicker {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         self.state.update(cx, |state, cx| {
-            state.set_canlendar_disabled_matcher(window, cx);
+            state.set_calendar_disabled_matcher(window, cx);
         });
+        if self.disabled {
+            if self.state.read(cx).open {
+                self.state.update(cx, |state, cx| {
+                    state.set_open(false, window, cx);
+                });
+            }
+            if self.focus_handle(cx).contains_focused(window, cx) {
+                window.blur(cx);
+            }
+        }
 
-        let is_focused = self.focus_handle(cx).contains_focused(window, cx);
-        let (show_clean, display_title, hour_input, minute_input, second_input, is_open) = {
+        let is_focused = !self.disabled && self.focus_handle(cx).contains_focused(window, cx);
+        let (show_clean, display_title, has_value, hour_input, minute_input, second_input, is_open) = {
             let state = self.state.read(cx);
-            let show_clean = self.cleanable && state.datetime.is_some();
+            let has_value = state.datetime.is_some();
+            let show_clean = self.cleanable && has_value;
             let placeholder = self
                 .placeholder
                 .clone()
@@ -498,6 +505,7 @@ impl RenderOnce for DateTimePicker {
             (
                 show_clean,
                 display_title,
+                has_value,
                 state.hour_input.clone(),
                 state.minute_input.clone(),
                 state.second_input.clone(),
@@ -519,10 +527,16 @@ impl RenderOnce for DateTimePicker {
         div()
             .id(self.id.clone())
             .key_context(CONTEXT)
-            .track_focus(&self.focus_handle(cx).tab_stop(true))
-            .on_action(window.listener_for(&self.state, DateTimePickerState::on_enter))
-            .on_action(window.listener_for(&self.state, DateTimePickerState::on_delete))
-            .when(is_open, |this| {
+            .role(gpui::Role::ComboBox)
+            .aria_expanded(is_open && !self.disabled)
+            .when(!self.disabled, |this| {
+                this.track_focus(&self.focus_handle(cx).tab_stop(true))
+            })
+            .when(!self.disabled, |this| {
+                this.on_action(window.listener_for(&self.state, DateTimePickerState::on_enter))
+                    .on_action(window.listener_for(&self.state, DateTimePickerState::on_delete))
+            })
+            .when(is_open && !self.disabled, |this| {
                 this.on_action(window.listener_for(&self.state, DateTimePickerState::on_escape))
             })
             .flex_none()
@@ -532,7 +546,7 @@ impl RenderOnce for DateTimePicker {
             .refine_style(&self.style)
             .child(
                 div()
-                    .id("datetime-picker-input")
+                    .id(("datetime-picker-input", self.state.entity_id()))
                     .relative()
                     .flex()
                     .items_center()
@@ -543,13 +557,16 @@ impl RenderOnce for DateTimePicker {
                             .border_color(cx.theme().input)
                             .rounded(cx.theme().radius)
                             .when(cx.theme().shadow, |this| this.shadow_xs())
-                            .when(is_focused, |this| this.border_color(cx.theme().ring))
+                            .when(is_focused && !self.disabled, |this| {
+                                this.border_color(cx.theme().ring)
+                            })
                             .when(self.disabled, |this| {
                                 this.bg(cx.theme().muted)
                                     .text_color(cx.theme().muted_foreground)
                             })
                     })
                     .overflow_hidden()
+                    .when(self.disabled, |this| this.opacity(0.5))
                     .input_text_size(self.size)
                     .input_size(self.size)
                     .when(!is_open && !self.disabled, |this| {
@@ -560,14 +577,26 @@ impl RenderOnce for DateTimePicker {
                     .child(
                         h_flex()
                             .w_full()
+                            .min_w_0()
                             .items_center()
                             .justify_between()
                             .gap_1()
-                            .child(div().w_full().overflow_hidden().child(display_title))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .when(!has_value, |this| {
+                                        this.text_color(cx.theme().muted_foreground)
+                                    })
+                                    .child(display_title),
+                            )
                             .when(!self.disabled, |this| {
                                 this.when(show_clean, |this| {
                                     this.child(
-                                        clear_button(cx).on_click(
+                                        clear_button(self.state.entity_id(), cx).on_click(
                                             window.listener_for(
                                                 &self.state,
                                                 DateTimePickerState::clean,
@@ -585,7 +614,7 @@ impl RenderOnce for DateTimePicker {
                             }),
                     ),
             )
-            .when(is_open, |this| {
+            .when(is_open && !self.disabled, |this| {
                 this.child(
                     deferred(
                         anchored().snap_to_window_with_margin(px(8.)).child(
@@ -657,7 +686,7 @@ impl RenderOnce for DateTimePicker {
                                         .border_color(cx.theme().border)
                                         .justify_between()
                                         .child(
-                                            Button::new("now")
+                                            Button::new(("now", self.state.entity_id()))
                                                 .small()
                                                 .ghost()
                                                 .label(t!("TimePicker.now").to_string())
@@ -672,7 +701,7 @@ impl RenderOnce for DateTimePicker {
                                             h_flex()
                                                 .gap_2()
                                                 .child(
-                                                    Button::new("ok")
+                                                    Button::new(("ok", self.state.entity_id()))
                                                         .small()
                                                         .primary()
                                                         .label(t!("TimePicker.ok").to_string())
@@ -684,7 +713,7 @@ impl RenderOnce for DateTimePicker {
                                                         )),
                                                 )
                                                 .child(
-                                                    Button::new("cancel")
+                                                    Button::new(("cancel", self.state.entity_id()))
                                                         .small()
                                                         .ghost()
                                                         .label(t!("TimePicker.cancel").to_string())
@@ -702,51 +731,5 @@ impl RenderOnce for DateTimePicker {
                     .with_priority(2),
                 )
             })
-    }
-}
-
-#[derive(Clone, Copy)]
-enum TimeUnit {
-    Hour,
-    Minute,
-    Second,
-}
-
-fn parse_time_unit(value: String, max: u32) -> Option<u32> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let parsed = trimmed.parse::<u32>().ok()?;
-    if parsed >= max {
-        return None;
-    }
-    Some(parsed)
-}
-
-fn build_time_input(max: u32, window: &mut Window, cx: &mut Context<InputState>) -> InputState {
-    InputState::new(window, cx)
-        .mask_pattern(MaskPattern::number(None))
-        .validate(move |text, _| {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                return true;
-            }
-            if trimmed.chars().count() > 2 {
-                return false;
-            }
-            trimmed
-                .parse::<u32>()
-                .map(|value| value < max)
-                .unwrap_or(false)
-        })
-}
-
-impl TimeUnit {
-    fn max_value(self) -> u32 {
-        match self {
-            TimeUnit::Hour => 24,
-            TimeUnit::Minute | TimeUnit::Second => 60,
-        }
     }
 }

@@ -25,7 +25,11 @@ pub(crate) fn granted(
     contribution: &RegisteredShellAppContribution,
 ) -> (Capabilities, Vec<String>) {
     let (read, write, hosts, sockets, commands, http, picker, mut skipped) =
-        grants_from_permissions(&contribution.permissions, &contribution.extension_root);
+        grants_from_permissions(
+            &contribution.permissions,
+            &contribution.extension_root,
+            &contribution.extension_id,
+        );
     // 页面能调的宿主函数 = 它声明的模块对应的命名空间。裸名字和 `.*` 都要给：
     // `navop.log` 模块唯一的宿主函数就叫裸的 `navop.log`（host.post），而
     // `navop.log.*` 只按前缀 `navop.log.` 匹配，匹配不到它本身。
@@ -113,7 +117,11 @@ type Grants = (
     Vec<String>,
 );
 
-fn grants_from_permissions(permissions: &[String], extension_root: &Path) -> Grants {
+fn grants_from_permissions(
+    permissions: &[String],
+    extension_root: &Path,
+    extension_id: &str,
+) -> Grants {
     let mut read = Vec::new();
     let mut write = Vec::new();
     let mut hosts = Vec::new();
@@ -131,7 +139,10 @@ fn grants_from_permissions(permissions: &[String], extension_root: &Path) -> Gra
             PermissionKind::FileSystem => {
                 // 用户主动选文件只授予 Picker，不把任意路径展开成 fs.read 根。
                 // 旧宿主也认识 ${user_pick}，因此插件仍能加载并回退到剪贴板。
-                if permission.raw == "fs:read:${user_pick}" {
+                if matches!(
+                    permission.raw.as_str(),
+                    "fs:read:${user_pick}" | "fs:write:${user_pick}"
+                ) {
                     picker = true;
                     continue;
                 }
@@ -142,7 +153,7 @@ fn grants_from_permissions(permissions: &[String], extension_root: &Path) -> Gra
                 } else {
                     continue;
                 };
-                match expand_path(path, extension_root) {
+                match expand_path(path, extension_root, extension_id) {
                     Some(root) => {
                         // nsh 按**文本**比较根：macOS 的 /etc、/tmp 是指向
                         // /private/... 的符号链接，只给 canonical 文本会让
@@ -160,6 +171,20 @@ fn grants_from_permissions(permissions: &[String], extension_root: &Path) -> Gra
                         }
                     }
                     None => skipped.push(permission.raw.clone()),
+                }
+                // 扩展自己的临时上传/下载文件也属于插件空间：旧宿主已经接受
+                // `${pluginDir}`，新宿主把它同时映射到当前 app 的 nsh 数据目录。
+                if path == "${pluginDir}" || path.starts_with("${pluginDir}/") {
+                    if let Some(data_root) = one_core::app_dirs::data_dir()
+                        .map(|root| root.join("nsh").join(extension_id))
+                    {
+                        let data_root = data_root.to_string_lossy().into_owned();
+                        if is_read {
+                            read.push(data_root);
+                        } else {
+                            write.push(data_root);
+                        }
+                    }
                 }
             }
             PermissionKind::Network => {
@@ -281,8 +306,8 @@ fn split_host_port(rest: &str) -> Option<(String, Option<String>)> {
     }
 }
 
-/// 展开 `${pluginDir}`、`~`、`%VAR%`；无法展开返回 `None`（该权限作废）。
-fn expand_path(path: &str, extension_root: &Path) -> Option<PathBuf> {
+/// 展开 `${dataDir}`、`${pluginDir}`、`~`、`%VAR%`；无法展开返回 `None`（该权限作废）。
+fn expand_path(path: &str, extension_root: &Path, extension_id: &str) -> Option<PathBuf> {
     if let Some(variable_path) = path.strip_prefix('%') {
         let (variable, suffix) = variable_path.split_once('%')?;
         if variable.is_empty() || !suffix.starts_with(['/', '\\']) {
@@ -297,6 +322,11 @@ fn expand_path(path: &str, extension_root: &Path) -> Option<PathBuf> {
             return None;
         }
         return Some(expanded);
+    }
+    if let Some(rest) = path.strip_prefix("${dataDir}") {
+        let rest = rest.trim_start_matches('/');
+        return one_core::app_dirs::data_dir()
+            .map(|root| root.join("nsh").join(extension_id).join(rest));
     }
     if let Some(rest) = path.strip_prefix("${pluginDir}") {
         let rest = rest.trim_start_matches('/');
@@ -537,6 +567,20 @@ mod tests {
         assert!(capabilities.fs.write.is_empty());
         assert!(capabilities.process.execute.is_empty());
         assert!(capabilities.network.sockets.is_empty());
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn data_dir_permission_scopes_to_the_current_app_data_directory() {
+        let (capabilities, skipped) = granted(&view(&["shell:exec", "fs:write:${dataDir}"], &[]));
+        assert!(capabilities.fs.write.iter().any(|path| std::path::Path::new(path).ends_with("nsh/dev.navop.grant-test")), "{:?}", capabilities.fs.write);
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn plugin_dir_permission_also_grants_app_data_directory() {
+        let (capabilities, skipped) = granted(&view(&["shell:exec", "fs:write:${pluginDir}"], &[]));
+        assert!(capabilities.fs.write.iter().any(|path| std::path::Path::new(path).ends_with("nsh/dev.navop.grant-test")), "{:?}", capabilities.fs.write);
         assert!(skipped.is_empty(), "{skipped:?}");
     }
 

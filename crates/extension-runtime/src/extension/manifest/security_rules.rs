@@ -60,6 +60,7 @@ fn validate_fs_permission(permission: &str) -> Result<ValidatedPermission, Permi
         || windows_env_path_prefix(path).is_some()
         || path.starts_with('/')
         || path == "${task.workspace}"
+        || path == "${dataDir}"
         || path == "${user_pick}"
         || path == "${pluginDir}"
         || path.starts_with("${pluginDir}/");
@@ -68,7 +69,8 @@ fn validate_fs_permission(permission: &str) -> Result<ValidatedPermission, Permi
     }
     // shell 工具扩展会声明 ${pluginDir} 内读写自身数据；绝对路径写入
     //（如 /etc/hosts）本身就该在安装审批里以 High 呈现。
-    let in_plugin_dir = path == "${pluginDir}" || path.starts_with("${pluginDir}/");
+    let in_plugin_dir =
+        path == "${pluginDir}" || path == "${dataDir}" || path.starts_with("${pluginDir}/");
     let risk = if permission.starts_with("fs:write:") && !in_plugin_dir {
         PermissionRisk::High
     } else if path == "~" {
@@ -330,6 +332,12 @@ mod tests {
     #[test]
     fn fs_read_plugin_dir_is_allowed() {
         let permission = validate_permission("fs:read:${pluginDir}/assets").unwrap();
+        assert_eq!(permission.risk, PermissionRisk::Normal);
+    }
+
+    #[test]
+    fn fs_write_app_data_dir_is_allowed_as_plugin_owned_space() {
+        let permission = validate_permission("fs:write:${dataDir}").unwrap();
         assert_eq!(permission.risk, PermissionRisk::Normal);
     }
 

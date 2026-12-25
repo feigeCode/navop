@@ -19,7 +19,7 @@ use gpui::{
 };
 use gpui_component::calendar::Date;
 use gpui_component::date_picker::{DatePickerEvent, DatePickerState};
-use gpui_component::input::{InputEvent, InputState, MaskPattern};
+use gpui_component::input::{InputEvent, InputState, MaskPattern, TextareaState};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{
@@ -2769,15 +2769,9 @@ impl EditTableDelegate for EditorTableDelegate {
             }
             FieldType::DateTime => {
                 let edit_value_trimmed = edit_value.trim().to_string();
-                let (initial_value, initial_datetime) = if edit_value_trimmed.is_empty() {
-                    let now = chrono::Local::now().naive_local();
-                    (now.format("%Y-%m-%d %H:%M:%S").to_string(), Some(now))
-                } else {
-                    (edit_value.clone(), None)
-                };
                 let input = cx.new(|cx| {
                     let mut state = InputState::new(window, cx);
-                    state.set_value(initial_value, window, cx);
+                    state.set_value(edit_value.clone(), window, cx);
                     state.focus(window, cx);
                     state
                 });
@@ -2785,11 +2779,6 @@ impl EditTableDelegate for EditorTableDelegate {
                 let picker = cx.new(|cx| {
                     let mut state =
                         DateTimePickerState::new(window, cx).datetime_format("%Y-%m-%d %H:%M:%S");
-                    if let Some(datetime) = initial_datetime {
-                        state.set_datetime(Some(datetime), window, cx);
-                        state.set_open(true, window, cx);
-                        return state;
-                    }
                     let datetime = chrono::NaiveDateTime::parse_from_str(
                         &edit_value_trimmed,
                         "%Y-%m-%d %H:%M:%S",
@@ -2915,27 +2904,16 @@ impl EditTableDelegate for EditorTableDelegate {
             }
             FieldType::Time => {
                 let edit_value_trimmed = edit_value.trim().to_string();
-                let (initial_value, initial_time) = if edit_value_trimmed.is_empty() {
-                    let now = chrono::Local::now().time();
-                    (now.format("%H:%M:%S").to_string(), Some(now))
-                } else {
-                    (edit_value.clone(), None)
-                };
                 let input = cx.new(|cx| {
                     let mut state = InputState::new(window, cx);
 
-                    state.set_value(initial_value, window, cx);
+                    state.set_value(edit_value.clone(), window, cx);
                     state.focus(window, cx);
                     state
                 });
 
                 let picker = cx.new(|cx| {
                     let mut state = TimePickerState::new(window, cx).time_format("%H:%M:%S");
-                    if let Some(time) = initial_time {
-                        state.set_time(Some(time), window, cx);
-                        state.set_open(true, window, cx);
-                        return state;
-                    }
                     let time = chrono::NaiveTime::parse_from_str(&edit_value_trimmed, "%H:%M:%S")
                         .or_else(|_| {
                             chrono::NaiveTime::parse_from_str(&edit_value_trimmed, "%H:%M:%S%.f")
@@ -3016,6 +2994,26 @@ impl EditTableDelegate for EditorTableDelegate {
                     CellEditor::TimePickerInput { input, picker },
                     vec![input_subscription, picker_subscription],
                 ))
+            }
+            FieldType::Text | FieldType::LongText | FieldType::Json | FieldType::Unknown => {
+                let input = cx.new(|cx| {
+                    let mut state = TextareaState::new(window, cx).submit_on_enter(true);
+                    state.set_value(edit_value, window, cx);
+                    state.focus(window, cx);
+                    state
+                });
+                let input_subscription = cx.subscribe_in(
+                    &input,
+                    window,
+                    move |table, _, evt: &InputEvent, window, cx| match evt {
+                        InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                            table.commit_cell_edit(window, cx);
+                        }
+                        _ => {}
+                    },
+                );
+
+                Some((CellEditor::Textarea(input), vec![input_subscription]))
             }
             _ => {
                 // 使用 Input 组件
@@ -4116,6 +4114,137 @@ mod tests {
             cx.debug_bounds("edit-table-col-0-comment").is_none(),
             "开关关闭后注释行应整体消失"
         );
+    }
+
+    #[gpui::test]
+    fn entering_cell_edit_preserves_original_values_and_commit_is_noop(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, ParentElement as _, VisualTestContext};
+        use one_ui::edit_table::{CellEditor, EditTable, EditTableState};
+
+        struct TextEditHost {
+            table: gpui::Entity<EditTableState<EditorTableDelegate>>,
+        }
+
+        impl gpui::Render for TextEditHost {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::div().child(EditTable::new(&self.table))
+            }
+        }
+
+        let original = "<h1>标题</h1>\r\n<p>第一行</p>\n<p>第二行</p>";
+        let mut delegate = test_delegate(vec![vec![
+            Some("1".to_string()),
+            Some(original.to_string()),
+        ]]);
+        delegate.column_meta = vec![
+            ColumnInfo {
+                name: "id".to_string(),
+                data_type: "BIGINT".to_string(),
+                is_nullable: false,
+                is_primary_key: true,
+                default_value: None,
+                comment: None,
+                charset: None,
+                collation: None,
+                is_auto_increment: false,
+            },
+            ColumnInfo {
+                name: "name".to_string(),
+                data_type: "TEXT".to_string(),
+                is_nullable: true,
+                is_primary_key: false,
+                default_value: None,
+                comment: None,
+                charset: None,
+                collation: None,
+                is_auto_increment: false,
+            },
+        ];
+
+        cx.update(gpui_component::init);
+        cx.update(|cx| {
+            cx.set_global(one_core::settings::AppSettings::default());
+            one_ui::init_table_display_settings(cx, one_ui::TableDisplaySettings::default());
+        });
+        let mut table = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| EditTableState::new(delegate, window, cx));
+            table = Some(view.clone());
+            TextEditHost { table: view }
+        });
+        let table = table.expect("table view should be created");
+
+        VisualTestContext::update(visual, |window, cx| {
+            table.update(cx, |table, cx| {
+                for data_type in ["VARCHAR", "TEXT", "JSON", "CUSTOM"] {
+                    table.delegate_mut().column_meta[1].data_type = data_type.to_string();
+                    table.start_editing(0, 2, window, cx);
+                    assert_eq!(table.editing_cell(), Some((0, 2)));
+                    assert_eq!(
+                        table.editing_input().expect("cell editor").get_value(cx),
+                        original,
+                        "{data_type} 进入编辑不能删除文本中的换行"
+                    );
+
+                    table.commit_cell_edit(window, cx);
+                    assert!(table.delegate().modified_cells.is_empty());
+                    assert_eq!(table.delegate().rows[0][1].as_deref(), Some(original));
+                }
+
+                table.delegate_mut().rows[0][1] = None;
+                table.delegate_mut().original_rows[0][1] = None;
+                for data_type in ["DATE", "TIMESTAMP", "TIME"] {
+                    table.delegate_mut().column_meta[1].data_type = data_type.to_string();
+                    table.start_editing(0, 2, window, cx);
+                    assert_eq!(
+                        table.editing_input().expect("cell editor").get_value(cx),
+                        "",
+                        "{data_type} 的 NULL 进入编辑不能自动填值"
+                    );
+
+                    table.commit_cell_edit(window, cx);
+                    assert!(table.delegate().modified_cells.is_empty());
+                    assert_eq!(table.delegate().rows[0][1], None);
+                }
+
+                for (data_type, invalid) in [
+                    ("DATE", "not-a-date"),
+                    ("TIMESTAMP", "not-a-datetime"),
+                    ("TIME", "not-a-time"),
+                ] {
+                    table.delegate_mut().column_meta[1].data_type = data_type.to_string();
+                    table.delegate_mut().rows[0][1] = Some(invalid.to_string());
+                    table.delegate_mut().original_rows[0][1] = Some(invalid.to_string());
+                    table.start_editing(0, 2, window, cx);
+
+                    let has_legacy_fallback = match table.editing_input().expect("cell editor") {
+                        CellEditor::DatePickerInput { picker, .. } => {
+                            picker.read(cx).date().format("%Y-%m-%d").is_some()
+                        }
+                        CellEditor::DateTimePickerInput { picker, .. } => {
+                            picker.read(cx).datetime().is_some()
+                        }
+                        CellEditor::TimePickerInput { picker, .. } => {
+                            picker.read(cx).time().is_some()
+                        }
+                        _ => panic!("{data_type} 应创建对应的日期时间编辑器"),
+                    };
+                    assert!(
+                        has_legacy_fallback,
+                        "{data_type} 非空非法值应保持原有的当前值回退，不能静默清空"
+                    );
+
+                    table.cancel_cell_edit(cx);
+                    assert_eq!(table.delegate().rows[0][1].as_deref(), Some(invalid));
+                }
+            });
+        });
     }
 
     fn slice_function<'a>(source: &'a str, start: &str) -> &'a str {
