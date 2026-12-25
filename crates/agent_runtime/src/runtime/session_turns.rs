@@ -123,6 +123,20 @@ impl Session {
             .contains(turn_id)
     }
 
+    /// 取消后的子代理终态可以确认退出，但不能落进随后开启的新轮次。
+    pub fn should_emit_subagent_finish(&self, turn_id: &TurnId) -> bool {
+        match self
+            .turns
+            .lock()
+            .expect("session turn lock poisoned")
+            .active
+            .as_ref()
+        {
+            Some(active) => &active.turn_id == turn_id,
+            None => true,
+        }
+    }
+
     pub(super) fn with_writable_turn<R>(
         &self,
         turn_id: &TurnId,

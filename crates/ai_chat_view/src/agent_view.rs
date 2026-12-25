@@ -192,6 +192,8 @@ pub enum AgentChatViewEvent {
     SubagentDetailRequested {
         /// 发起选择的会话；切换会话后右侧详情随之重置。
         session_id: String,
+        /// 子代理工具调用 id，保证运行中/详情复用同一个页签。
+        subagent_id: String,
         /// 子会话的**协议** id（`session/load` 的地址，也是面板的稳定标识）。
         acp_session_id: String,
         /// 卡片标题（工具调用标题），面板头部用它标明「看的是哪只子代理」。
@@ -2344,10 +2346,11 @@ impl AgentChatView {
         let view = cx.weak_entity();
         let app: &mut App = cx;
         app.on_action(move |action: &OpenSubagentDetail, cx: &mut App| {
+            let subagent_id = action.subagent_id.clone();
             let acp_session_id = action.acp_session_id.clone();
             let title = action.title.clone();
             let _ = view.update(cx, |this, cx| {
-                this.open_subagent_detail(acp_session_id, title, cx);
+                this.open_subagent_detail(subagent_id, acp_session_id, title, cx);
             });
         });
     }
@@ -4647,7 +4650,7 @@ impl AgentChatView {
             subagent_session_of_card(&data)
         });
         if let Some(acp_session_id) = acp_session_id {
-            self.open_subagent_detail(acp_session_id, title, cx);
+            self.open_subagent_detail(subagent_id, acp_session_id, title, cx);
             return;
         }
         cx.emit(AgentChatViewEvent::SubagentPanelRequested {
@@ -4665,12 +4668,14 @@ impl AgentChatView {
     /// 用户点了才拉，才符合「我想看看这只子代理干了什么」的意图。
     pub(crate) fn open_subagent_detail(
         &mut self,
+        subagent_id: String,
         acp_session_id: String,
         title: String,
         cx: &mut Context<Self>,
     ) {
         cx.emit(AgentChatViewEvent::SubagentDetailRequested {
             session_id: self.current_session.clone(),
+            subagent_id,
             acp_session_id: acp_session_id.clone(),
             title,
         });
@@ -18401,6 +18406,10 @@ mod tests {
                 });
             }
         });
+        let mut initial_state =
+            crate::workbench::WorkbenchState::new(crate::workbench::WorkbenchPanelKind::Chat);
+        // 这个用例专门验证会话栏内容；默认收起时先显式展开，不改变产品默认值。
+        initial_state.set_nav_collapsed(false);
         let (shell, cx) = cx.add_window_view(move |window, cx| {
             let panel = cx.new(|cx| crate::DefaultAgentChatPanel::new_workbench(window, cx));
             crate::workbench::WorkbenchShell::new(
@@ -18411,9 +18420,7 @@ mod tests {
                     )],
                     session_nav: None,
                     session_source: Some(panel),
-                    initial_state: crate::workbench::WorkbenchState::new(
-                        crate::workbench::WorkbenchPanelKind::Chat,
-                    ),
+                    initial_state,
                     theme: None,
                     subscriptions: Vec::new(),
                     workspace_root: None,

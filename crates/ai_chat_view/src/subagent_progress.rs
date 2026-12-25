@@ -58,13 +58,13 @@ fn render_full_reasoning_entry(
     session_id: String,
 ) -> gpui::AnyElement {
     let title = item.name.to_string();
+    let subagent_id = item.id.to_string();
     let selector_session_id = session_id.clone();
     div()
         .debug_selector(move || format!("subagent-open-detail-{selector_session_id}"))
         .child(
             Button::new(SharedString::from(format!(
-                "subagent-open-detail-button-{}",
-                item.id
+                "subagent-open-detail-button-{subagent_id}"
             )))
             .ghost()
             .small()
@@ -72,6 +72,7 @@ fn render_full_reasoning_entry(
             .on_click(move |_, window, cx| {
                 window.dispatch_action(
                     Box::new(OpenSubagentDetail {
+                        subagent_id: subagent_id.clone(),
                         acp_session_id: session_id.clone(),
                         title: title.clone(),
                     }),

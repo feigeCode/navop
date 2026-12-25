@@ -2054,27 +2054,12 @@ fn subagent_item_row(
         .rounded_md()
         .child(Icon::new(icon).xsmall().text_color(icon_color))
         .child(
-            v_flex()
+            div()
                 .flex_1()
                 .min_w_0()
-                .gap(px(1.0))
-                .child(div().text_sm().truncate().child(item.name))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .truncate()
-                        .child(t!("AgentUi.purpose", value = item.task).to_string()),
-                )
-                .when(!item.summary.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .truncate()
-                            .child(t!("AgentUi.progress", value = item.summary).to_string()),
-                    )
-                }),
+                .text_sm()
+                .truncate()
+                .child(item.name),
         )
         .child(
             div()
@@ -3710,16 +3695,17 @@ mod tests {
             t!("AgentUi.subagents").as_ref()
         );
 
-        let items = vec![ComposerSubAgentItem::new(
-            "sub_1",
-            "reviewer",
-            "检查事件流",
-            "running",
-        )];
+        let items = ["researcher", "reviewer", "planner"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                ComposerSubAgentItem::new(format!("sub-{index}"), name, "并行任务", "running")
+            })
+            .collect::<Vec<_>>();
 
         assert_eq!(
             subagent_trigger_label(&items).as_ref(),
-            t!("AgentUi.subagent_count", count = 1).as_ref()
+            t!("AgentUi.subagent_count", count = 3).as_ref()
         );
     }
 

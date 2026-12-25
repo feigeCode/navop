@@ -26,6 +26,8 @@ use crate::subagent_progress::render_subagent_progress;
 pub struct SubagentDetailTarget {
     /// 发起详情的会话。
     pub session_id: String,
+    /// 子代理的工具调用 id；与运行中页签共用同一实例身份。
+    pub subagent_id: String,
     /// 子会话的协议 id。
     pub acp_session_id: String,
     /// 卡片标题；面板头部展示。
@@ -40,7 +42,7 @@ impl SubagentDetailTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum SubagentPanelTarget {
+pub enum SubagentPanelTarget {
     Running {
         session_id: String,
         subagent_id: String,
@@ -50,6 +52,18 @@ enum SubagentPanelTarget {
 }
 
 impl SubagentPanelTarget {
+    /// 同一个子代理在运行摘要与完整详情之间切换时仍定位到同一页签。
+    pub fn instance_key(&self) -> String {
+        match self {
+            Self::Running {
+                session_id,
+                subagent_id,
+                ..
+            } => format!("{session_id}:{subagent_id}"),
+            Self::Detail(target) => format!("{}:{}", target.session_id, target.subagent_id),
+        }
+    }
+
     fn session_id(&self) -> &str {
         match self {
             Self::Running { session_id, .. } => session_id,
@@ -57,7 +71,7 @@ impl SubagentPanelTarget {
         }
     }
 
-    fn title(&self) -> &str {
+    pub fn title(&self) -> &str {
         match self {
             Self::Running { title, .. } => title,
             Self::Detail(target) => &target.title,
@@ -84,40 +98,17 @@ pub struct SubagentDetailPanel {
 }
 
 impl SubagentDetailPanel {
-    pub fn new(chat: Entity<DefaultAgentChatPanel>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        chat: Entity<DefaultAgentChatPanel>,
+        target: SubagentPanelTarget,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let chat_events = cx.subscribe(&chat, |this, _, event: &DefaultAgentChatPanelEvent, cx| {
-            match event {
-                DefaultAgentChatPanelEvent::SubagentPanelRequested {
-                    session_id,
-                    subagent_id,
-                    title,
-                } => {
-                    this.select_target(SubagentPanelTarget::Running {
-                        session_id: session_id.clone(),
-                        subagent_id: subagent_id.clone(),
-                        title: title.clone(),
-                    });
+            if let DefaultAgentChatPanelEvent::SubagentDetailUpdated { detail_session_id } = event {
+                if matches!(&this.target, Some(SubagentPanelTarget::Detail(target)) if target.detail_session_id() == *detail_session_id)
+                {
                     cx.notify();
                 }
-                DefaultAgentChatPanelEvent::SubagentDetailRequested {
-                    session_id,
-                    acp_session_id,
-                    title,
-                } => {
-                    this.select_target(SubagentPanelTarget::Detail(SubagentDetailTarget {
-                        session_id: session_id.clone(),
-                        acp_session_id: acp_session_id.clone(),
-                        title: title.clone(),
-                    }));
-                    cx.notify();
-                }
-                DefaultAgentChatPanelEvent::SubagentDetailUpdated { detail_session_id } => {
-                    if matches!(&this.target, Some(SubagentPanelTarget::Detail(target)) if target.detail_session_id() == *detail_session_id)
-                    {
-                        cx.notify();
-                    }
-                }
-                _ => {}
             }
         });
         let chat_observation = cx.observe(&chat, |this, chat, cx| {
@@ -137,7 +128,7 @@ impl SubagentDetailPanel {
         });
         Self {
             chat,
-            target: None,
+            target: Some(target),
             cached_token: None,
             cached_messages: Vec::new(),
             cached_error: None,
@@ -145,11 +136,6 @@ impl SubagentDetailPanel {
             _chat_events: chat_events,
             _chat_observation: chat_observation,
         }
-    }
-
-    fn select_target(&mut self, target: SubagentPanelTarget) {
-        self.clear_target();
-        self.target = Some(target);
     }
 
     fn clear_target(&mut self) {
@@ -309,6 +295,7 @@ mod tests {
         };
         let detail = SubagentPanelTarget::Detail(SubagentDetailTarget {
             session_id: "session-a".to_string(),
+            subagent_id: "shared-call-id".to_string(),
             acp_session_id: "ses_child".to_string(),
             title: "reviewer".to_string(),
         });

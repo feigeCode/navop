@@ -465,7 +465,7 @@ async fn run_agent_loop(ctx: AgentLoopContext, cancellation: CancellationToken) 
         }
 
         for batch in executable_call_batches(executable_calls, |call| {
-            ctx.services.tools.supports_parallel(call)
+            supports_parallel_tool_call(call, ctx.services.tools.supports_parallel(call))
         }) {
             let observations = if batch.parallel {
                 futures::future::join_all(batch.calls.into_iter().map(|call| {
@@ -1008,6 +1008,13 @@ struct ExecutableCallBatch {
     calls: Vec<ToolCall>,
 }
 
+/// `delegate_task` 由 agent 自己执行，不在业务工具注册表里；但它和注册表
+/// 声明可并发的工具一样，可以安全地与其它调用同时启动。每个子代理持有独立的
+/// id，会话事件由 `Session` 统一串行归约，因此不会互相覆盖状态。
+fn supports_parallel_tool_call(call: &ToolCall, registry_supports_parallel: bool) -> bool {
+    registry_supports_parallel || call.tool_name.as_str() == DELEGATE_TASK_TOOL
+}
+
 fn executable_call_batches(
     calls: Vec<ToolCall>,
     supports_parallel: impl Fn(&ToolCall) -> bool,
@@ -1135,6 +1142,22 @@ mod tests {
 
         assert_eq!(batches.len(), 2);
         assert!(batches.iter().all(|batch| !batch.parallel));
+    }
+
+    #[test]
+    fn delegate_task_calls_share_one_parallel_batch() {
+        let calls = vec![
+            ToolCall::new(DELEGATE_TASK_TOOL, json!({"name": "a", "task": "任务 A"})),
+            ToolCall::new(DELEGATE_TASK_TOOL, json!({"name": "b", "task": "任务 B"})),
+            ToolCall::new(DELEGATE_TASK_TOOL, json!({"name": "c", "task": "任务 C"})),
+        ];
+
+        let batches =
+            executable_call_batches(calls, |call| supports_parallel_tool_call(call, false));
+
+        assert_eq!(1, batches.len());
+        assert!(batches[0].parallel);
+        assert_eq!(3, batches[0].calls.len(), "三个委派必须同时启动");
     }
 
     #[test]

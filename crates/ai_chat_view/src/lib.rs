@@ -198,7 +198,7 @@ pub use session_shortcut::{
     session_shortcut_defaults_for_platform,
 };
 pub use session_sidebar::{SessionSummary, format_timestamp, session_row};
-pub use subagent_detail_panel::{SubagentDetailPanel, SubagentDetailTarget};
+pub use subagent_detail_panel::{SubagentDetailPanel, SubagentDetailTarget, SubagentPanelTarget};
 pub use theme::{AgentChatTheme, AgentChatThemeBase};
 pub use transcript_scroll::{FollowState, TranscriptScrollState};
 pub use transcript_search::{

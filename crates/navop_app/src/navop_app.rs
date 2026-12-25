@@ -2130,7 +2130,7 @@ impl NavopApp {
     /// 某个资源栏现在是展开还是收起。
     ///
     /// 连接树自己维护折叠位（`connection_sidebar_expanded`），其它资源栏读设置里
-    /// 各自的条目；没有记录时按展开算，和「新开的资源栏默认可见」一致。
+    /// 各自的条目。AI 会话栏没有记录时默认收起，其它资源栏默认展开。
     fn resource_sidebar_expanded(&self, resource: ResourceKind, cx: &App) -> bool {
         if resource_uses_connection_tree_state(resource) {
             return self.connection_sidebar.read(cx).is_expanded();
@@ -2139,7 +2139,7 @@ impl NavopApp {
             .resource_sidebar_expanded
             .get(crate::resource_mount::stable_resource_key(resource))
             .copied()
-            .unwrap_or(true)
+            .unwrap_or(resource != ResourceKind::AiSessions)
     }
 
     pub(crate) fn toggle_application_resource(&mut self, cx: &mut Context<Self>) {
@@ -2841,8 +2841,8 @@ mod tests {
         assert!(helper.contains(".resource_sidebar_expanded"));
         assert!(helper.contains("stable_resource_key(resource)"));
         assert!(
-            helper.contains(".unwrap_or(true)"),
-            "没记录过的资源栏要默认展开，新资源不能一上来就是收起的"
+            helper.contains(".unwrap_or(resource != ResourceKind::AiSessions)"),
+            "AI 会话栏没有偏好记录时默认收起，其它资源栏仍默认展开"
         );
 
         let toggle = source

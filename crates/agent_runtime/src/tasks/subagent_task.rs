@@ -145,10 +145,17 @@ async fn collect_subagent_response(
     let mut text = String::new();
     let mut usage: Option<crate::model::TokenUsage> = None;
     let mut completed: Option<ModelResponse> = None;
-    while let Some(event) = stream.next().await {
-        if cancellation.is_cancelled() {
-            return Err(t!("AgentRuntime.subagent_cancelled").to_string());
-        }
+    loop {
+        let event = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                return Err(t!("AgentRuntime.subagent_cancelled").to_string());
+            }
+            event = stream.next() => event,
+        };
+        let Some(event) = event else {
+            break;
+        };
         match event
             .map_err(|error| t!("AgentRuntime.subagent_stream_failed", error = error).to_string())?
         {

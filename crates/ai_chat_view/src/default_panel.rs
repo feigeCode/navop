@@ -71,6 +71,7 @@ pub enum DefaultAgentChatPanelEvent {
     /// 用户点了子代理卡片上的「查看推理过程」。宿主据此把子代理详情面板切到前台。
     SubagentDetailRequested {
         session_id: String,
+        subagent_id: String,
         acp_session_id: String,
         title: String,
     },
@@ -1045,10 +1046,11 @@ impl DefaultAgentChatPanel {
                                                 title: title.clone(),
                                             });
                                         }
-                                        AgentChatViewEvent::SubagentDetailRequested { session_id, acp_session_id, title } => {
+                                        AgentChatViewEvent::SubagentDetailRequested { session_id, subagent_id, acp_session_id, title } => {
                                             cx.emit(
                                                 DefaultAgentChatPanelEvent::SubagentDetailRequested {
                                                     session_id: session_id.clone(),
+                                                    subagent_id: subagent_id.clone(),
                                                     acp_session_id: acp_session_id.clone(),
                                                     title: title.clone(),
                                                 },

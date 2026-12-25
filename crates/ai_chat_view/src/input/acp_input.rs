@@ -2609,27 +2609,12 @@ fn acp_subagent_item_row(
         .rounded_md()
         .child(Icon::new(icon).xsmall().text_color(icon_color))
         .child(
-            v_flex()
+            div()
                 .flex_1()
                 .min_w_0()
-                .gap(px(1.0))
-                .child(div().text_sm().truncate().child(item.name))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .truncate()
-                        .child(t!("AgentUi.purpose", value = item.task).to_string()),
-                )
-                .when(!item.summary.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .truncate()
-                            .child(t!("AgentUi.progress", value = item.summary).to_string()),
-                    )
-                }),
+                .text_sm()
+                .truncate()
+                .child(item.name),
         )
         .child(
             div()

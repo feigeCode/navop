@@ -313,6 +313,37 @@ impl ModelClient for MultiToolReasoningFollowupModel {
     }
 }
 
+struct PendingSubagentStreamModel {
+    calls: AtomicUsize,
+    subagent_started: Arc<Barrier>,
+}
+
+#[async_trait]
+impl ModelClient for PendingSubagentStreamModel {
+    async fn complete(&self, _request: ModelRequest) -> Result<ModelResponse, RuntimeError> {
+        Ok(ModelResponse::text("unused"))
+    }
+
+    async fn complete_stream(&self, _request: ModelRequest) -> Result<ModelStream, RuntimeError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let call = function_tool_call(
+                "c_sub_cancel",
+                "delegate_task",
+                json!({"name": "worker", "task": "等待取消"}).to_string(),
+            );
+            return Ok(agent_runtime::model::model_response_into_stream(
+                ModelResponse::tool_call(call),
+            ));
+        }
+        self.subagent_started.wait().await;
+        Ok(Box::pin(futures::stream::pending()))
+    }
+
+    fn model_name(&self) -> &str {
+        "pending-subagent-stream"
+    }
+}
+
 struct PendingStreamModel {
     called: Arc<Notify>,
 }
@@ -703,6 +734,41 @@ async fn custom_system_instruction_is_included_in_model_prompt() {
     assert_eq!(1, requests.len());
     let system = requests[0].messages[0].content_as_text();
     assert!(system.contains("始终用 DBA 视角回答。"));
+}
+
+#[tokio::test]
+async fn interrupt_cancels_subagent_while_its_stream_is_idle() {
+    let model = Arc::new(PendingSubagentStreamModel {
+        calls: AtomicUsize::new(0),
+        subagent_started: Arc::new(Barrier::new(2)),
+    });
+    let runtime = Runtime::new(RuntimeServices::new(
+        model.clone(),
+        Arc::new(ToolRouter::new(ToolRegistry::new())),
+    ));
+    let session = runtime.create_session(ResourceContext::new());
+    let mut rx = runtime.subscribe();
+    runtime
+        .start_turn(session.id(), "委派后停止".into(), TaskKind::Agent)
+        .expect("start parent turn");
+
+    tokio::time::timeout(Duration::from_secs(1), model.subagent_started.wait())
+        .await
+        .expect("subagent stream should start");
+    runtime.interrupt(session.id()).expect("stop parent turn");
+
+    let finished = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            if let RuntimeEvent::SubAgentFinished { success, .. } =
+                rx.recv().await.expect("subagent terminal event")
+            {
+                break success;
+            }
+        }
+    })
+    .await
+    .expect("stopping the parent must promptly finish the subagent");
+    assert!(!finished);
 }
 
 #[tokio::test]
