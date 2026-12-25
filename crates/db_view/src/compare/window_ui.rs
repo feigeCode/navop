@@ -432,7 +432,23 @@ fn sync_execution_requires_confirmation(
     snapshot.requires_confirmation() || (options.continue_on_error && !snapshot.is_empty())
 }
 
-pub(super) fn start_sync_sql_execution<T: 'static>(
+pub(crate) trait SyncSqlRecompare: Sized {
+    fn recompare_after_sync(&mut self, window: &mut Window, cx: &mut Context<Self>);
+}
+
+pub(super) fn sync_review_failure_status(
+    review_sync: bool,
+    normal_status: String,
+    error: impl Display,
+) -> String {
+    if review_sync {
+        format!("{}: {error}", t!("Compare.sync_completed_with_differences"))
+    } else {
+        normal_status
+    }
+}
+
+pub(super) fn start_sync_sql_execution<T: SyncSqlRecompare + 'static>(
     target: Option<CompareTargetScope>,
     current_plan: Entity<Option<SyncPlan>>,
     snapshot: SyncExecutionSnapshot,
@@ -502,11 +518,12 @@ pub(super) fn start_sync_sql_execution<T: 'static>(
         is_executing,
         execution_log,
         execution_log_scroll,
+        window,
         cx,
     );
 }
 
-fn open_destructive_sync_sql_dialog<T: 'static>(
+fn open_destructive_sync_sql_dialog<T: SyncSqlRecompare + 'static>(
     target: CompareTargetScope,
     current_plan: Entity<Option<SyncPlan>>,
     snapshot: SyncExecutionSnapshot,
@@ -561,7 +578,7 @@ fn open_destructive_sync_sql_dialog<T: 'static>(
                         this.child(t!("Common.irreversible").to_string())
                     }),
             )
-            .on_ok(move |_, _, cx| {
+            .on_ok(move |_, window, cx| {
                 let target = target.clone();
                 let current_plan = current_plan.clone();
                 let snapshot = snapshot.clone();
@@ -580,6 +597,7 @@ fn open_destructive_sync_sql_dialog<T: 'static>(
                         is_executing,
                         execution_log,
                         execution_log_scroll,
+                        window,
                         cx,
                     );
                 });
@@ -588,7 +606,7 @@ fn open_destructive_sync_sql_dialog<T: 'static>(
     });
 }
 
-fn execute_sync_sql_now<T: 'static>(
+fn execute_sync_sql_now<T: SyncSqlRecompare + 'static>(
     target: CompareTargetScope,
     current_plan: Entity<Option<SyncPlan>>,
     snapshot: SyncExecutionSnapshot,
@@ -597,6 +615,7 @@ fn execute_sync_sql_now<T: 'static>(
     is_executing: Entity<bool>,
     execution_log: Entity<Vec<SyncSqlExecutionLogEntry>>,
     execution_log_scroll: ScrollHandle,
+    window: &mut Window,
     cx: &mut Context<T>,
 ) {
     if !ensure_sync_execution_plan_current(
@@ -624,7 +643,7 @@ fn execute_sync_sql_now<T: 'static>(
         cx,
     );
 
-    cx.spawn(async move |_, cx: &mut AsyncApp| {
+    cx.spawn_in(window, async move |this, cx| {
         let runtime = SyncSqlExecutionRuntime {
             options,
             status,
@@ -634,12 +653,14 @@ fn execute_sync_sql_now<T: 'static>(
         // Keep the final plan check and execution start in the same foreground task
         // without an await between them, so another UI update cannot replace the plan
         // after validation but before the SQL is submitted.
-        let plan_matches = cx.update(|cx| {
-            let current_plan = current_plan.read(cx);
-            sync_execution_plan_matches(current_plan.as_ref(), &snapshot.plan_id)
-        });
+        let plan_matches = cx
+            .update(|_, cx| {
+                let current_plan = current_plan.read(cx);
+                sync_execution_plan_matches(current_plan.as_ref(), &snapshot.plan_id)
+            })
+            .unwrap_or(false);
         if !plan_matches {
-            let _ = cx.update(|cx| {
+            let _ = cx.update(|_, cx| {
                 runtime.fail_stale_plan(&is_executing, cx);
             });
             return;
@@ -649,14 +670,14 @@ fn execute_sync_sql_now<T: 'static>(
         let mut rx = match execute_sync_sql(target, sql, db_state, options, cx) {
             Ok(rx) => rx,
             Err(error) => {
-                let _ = cx.update(|cx| {
+                let _ = cx.update(|_, cx| {
                     runtime.fail_start(&is_executing, error, cx);
                 });
                 return;
             }
         };
         let summary = runtime.consume_progress(&mut rx, cx).await;
-        let _ = cx.update(|cx| {
+        let should_recompare = cx.update(|_, cx| {
             let executed_any = summary.success_count > 0;
             runtime.finish(&is_executing, summary, cx);
             if executed_any {
@@ -670,7 +691,13 @@ fn execute_sync_sql_now<T: 'static>(
                     cx,
                 );
             }
+            executed_any
         });
+        if matches!(should_recompare, Ok(true)) {
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.recompare_after_sync(window, cx);
+            });
+        }
     })
     .detach();
 }
@@ -1171,10 +1198,10 @@ mod tests {
 
     use super::{
         CompareSyncExecutionOptions, CompareTargetScope, ConnectionSelectItem,
-        SyncSqlExecutionLogEntry, SyncSqlExecutionSummary, connection_select_state,
-        execute_sync_sql_now, selected_connection_id, start_sync_sql_execution,
-        sync_execution_plan_matches, sync_sql_execution_summary_log_entry,
-        sync_sql_progress_error_log_entry,
+        SyncSqlExecutionLogEntry, SyncSqlExecutionSummary, SyncSqlRecompare,
+        connection_select_state, execute_sync_sql_now, selected_connection_id,
+        start_sync_sql_execution, sync_execution_plan_matches,
+        sync_sql_execution_summary_log_entry, sync_sql_progress_error_log_entry,
     };
     use crate::compare::sync_statement_picker::SyncExecutionSnapshot;
 
@@ -1201,6 +1228,10 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
         }
+    }
+
+    impl SyncSqlRecompare for SyncSqlExecutionTestRoot {
+        fn recompare_after_sync(&mut self, _: &mut Window, _: &mut Context<Self>) {}
     }
 
     #[gpui::test]
@@ -1483,7 +1514,7 @@ mod tests {
         });
         let snapshot = sync_snapshot("plan-1", true);
 
-        root.update_in(cx, |root, _, cx| {
+        root.update_in(cx, |root, window, cx| {
             root.current_plan.update(cx, |plan, cx| {
                 *plan = Some(sync_plan("plan-2"));
                 cx.notify();
@@ -1497,6 +1528,7 @@ mod tests {
                 root.is_executing.clone(),
                 root.execution_log.clone(),
                 root.execution_log_scroll.clone(),
+                window,
                 cx,
             );
         });
