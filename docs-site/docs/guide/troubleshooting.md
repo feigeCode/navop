@@ -26,7 +26,9 @@ Linux 启动报“无法创建表面”（Failed to create surface）说明宿�
 
 模型请求失败时检查 Provider 状态、API key、base URL、模型名、网络和额度。工具未出现时确认当前模式、资源引用和权限。ACP 登录或授权成功不保证 Public MCP 自动放行，二次审批属于正常设计。
 
-Public MCP 依次检查当前应用是否运行、服务模式、Node.js 20+、`npx`、客户端配置、discovery 权限、Tool Exposure 和实时 Schema。endpoint 重启后让客户端重连，不要继续使用缓存端口或猜测资源 ID。
+Public MCP 先运行 `navop status --json` 并检查 `result.backend`。桌面模式依次检查应用运行状态、服务模式、Node.js 20+、`npx`、客户端配置、discovery 权限和 Tool Exposure；server 模式检查 `navop-server --version`、`NAVOP_MCP_SERVER_BINARY`、共享 profile 解锁、`server.toml` 和连接 AI 权限。server 模式下 `discovery: null` 是正常结果，endpoint 重启后让客户端重连，不要继续使用缓存端口或猜测资源 ID。
+
+CLI 退出码 `3` 表示所选桌面或 server 启动不可用，`5` 表示当前宿主未暴露请求的工具，`10` 表示审批超时。按实际后端修复启动或工具策略后重试只读检查；审批超时需要重新核对请求。桌面连接成功后的工具、权限、审批或协议错误不会自动切换后端，也不要自动重试可能产生副作用的写操作。
 
 ## 同步、加密与更新
 

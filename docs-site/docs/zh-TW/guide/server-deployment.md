@@ -15,9 +15,11 @@
 | --- | --- | --- |
 | AI 用戶端與 MCP 在同一台機器 | `navop-server mcp --stdio` | 首選；由用戶端按需啟動，無需常駐 |
 | 遠端用戶端存取 MCP | `navop-server mcp-http ...` | 標準 Streamable HTTP，生產環境必須增加 HTTPS 或安全隧道 |
-| 同機 `@navop/mcp` 橋接 | `navop-server serve` | loopback TCP + discovery，不是公網 HTTP 服務 |
+| 需要跨命令共享背景工作的同機 `@navop/mcp` 橋接 | `navop-server serve` | 明確常駐的 loopback TCP + discovery，不是公網 HTTP 服務 |
 
 npm 啟動器無參數時等價於 `mcp --stdio`。`serve` 不應透過連接埠轉送暴露到公網；遠端部署使用 `mcp-http`，標準路徑為 `/mcp`。
+
+透過 `navop` CLI 或 `@navop/mcp` 存取時，預設 `--backend auto` 優先使用桌面 MCP，桌面不可用則按需啟動 `navop-server mcp --stdio`，不需要預先執行 `serve`。`--backend server` 可強制使用獨立 server，`NAVOP_MCP_SERVER_BINARY` 可指定原生二進位檔路徑；`navop status --json` 的 `result.backend` 會顯示實際後端。只有需要明確常駐服務、跨命令共享受追蹤的背景工作時，才使用 `serve` 及其 discovery 檔案。
 
 ## 安裝與目錄
 

@@ -26,7 +26,9 @@ Linux 啟動報「無法建立表面」（Failed to create surface）代表主�
 
 模型失敗時檢查 Provider、API key、base URL、模型、網路與額度。工具缺少可能來自模式、資源或權限；ACP 授權不會移除 Public MCP 的審批。
 
-Public MCP 檢查目前應用程式的執行狀態、服務模式、Node.js 20+、`npx`、用戶端設定、discovery 權限、Tool Exposure 和即時 Schema。endpoint 重啟後重新連線，不要猜測資源 ID。
+Public MCP 先執行 `navop status --json` 並檢查 `result.backend`。桌面模式檢查應用程式執行狀態、服務模式、Node.js 20+、`npx`、用戶端設定、discovery 權限和 Tool Exposure；server 模式檢查 `navop-server --version`、`NAVOP_MCP_SERVER_BINARY`、共享 profile 解鎖、`server.toml` 和連線 AI 權限。server 模式下 `discovery: null` 是正常結果。endpoint 重啟後重新連線，不要繼續使用快取連接埠或猜測資源 ID。
+
+CLI 退出碼 `3` 表示所選桌面或 server 無法啟動，`5` 表示目前宿主未開放請求的工具，`10` 表示審批逾時。按實際後端修正啟動或工具政策後，重試唯讀檢查；審批逾時需要重新核對請求。桌面連接成功後的工具、權限、審批或協定錯誤不會自動切換後端，也不要自動重試可能產生副作用的寫入操作。
 
 ## 同步、加密與更新
 

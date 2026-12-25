@@ -15,9 +15,11 @@ It is intended for these scenarios:
 | --- | --- | --- |
 | AI client and MCP on the same machine | `navop-server mcp --stdio` | Preferred; started on demand by the client, with no long-running process |
 | Remote client access to MCP | `navop-server mcp-http ...` | Standard Streamable HTTP; production must add HTTPS or a secure tunnel |
-| Same-machine `@navop/mcp` bridge | `navop-server serve` | loopback TCP + discovery, not a public HTTP service |
+| Same-machine `@navop/mcp` bridge that must share background jobs across commands | `navop-server serve` | Explicitly persistent loopback TCP + discovery, not a public HTTP service |
 
 Running the npm launcher with no arguments is equivalent to `mcp --stdio`. Do not expose `serve` to the public network through port forwarding; use `mcp-http` for remote deployments, with `/mcp` as the standard path.
+
+When accessed through the `navop` CLI or `@navop/mcp`, the default `--backend auto` prefers desktop MCP and starts `navop-server mcp --stdio` on demand if the desktop is unavailable; no prior `serve` process is needed. Use `--backend server` to require the standalone server and `NAVOP_MCP_SERVER_BINARY` to override its native binary path. `navop status --json` reports the selected host in `result.backend`. Use `serve` and its discovery file only for an explicitly persistent service that shares tracked background jobs across commands.
 
 ## Installation and directories
 
