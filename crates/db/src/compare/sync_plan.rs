@@ -342,7 +342,7 @@ impl SyncSqlDialect for RawSyncSqlDialect {
 /// - DELETE 语句默认不选中（`selected_by_default = false`）
 /// - 所有 DELETE 标记为破坏性操作（`destructive = true`）
 pub fn build_data_sync_plan(result: &DataCompareResult) -> SyncPlan {
-    build_data_sync_plan_with_dialect(result, "", None, &RawSyncSqlDialect)
+    build_data_sync_plan_with_dialect(result, "", None, &RawSyncSqlDialect, false)
 }
 
 pub fn build_data_sync_plan_with_plugin(
@@ -356,6 +356,7 @@ pub fn build_data_sync_plan_with_plugin(
         target_database,
         target_schema,
         &PluginSyncSqlDialect(plugin),
+        schema_sync_is_transactional(&plugin.name()),
     )
 }
 
@@ -448,6 +449,13 @@ fn build_data_sync_batch_plan_with_plans(
     warnings.extend(data_compare_batch_failure_warnings(result));
     warnings.extend(data_compare_batch_warnings(result));
 
+    let non_transactional = plans.iter().any(|plan| {
+        plan.non_transactional
+            || plan
+                .statements
+                .iter()
+                .any(|statement| !statement.transactional_safe)
+    });
     let (mut statements, dependency_cycle) =
         ordered_sync_statements(plans, &result.table_dependencies);
     if let Some(cycle) = dependency_cycle {
@@ -472,7 +480,7 @@ fn build_data_sync_batch_plan_with_plans(
         summary,
         warnings,
         sql_text,
-        non_transactional: false,
+        non_transactional,
         requires_rebuild: false,
         unsupported: false,
     }
@@ -727,6 +735,7 @@ fn build_data_sync_plan_with_dialect(
     target_database: &str,
     target_schema: Option<&str>,
     dialect: &dyn SyncSqlDialect,
+    transactional_ddl: bool,
 ) -> SyncPlan {
     let mut statements = Vec::new();
     let mut warnings = Vec::new();
@@ -750,7 +759,7 @@ fn build_data_sync_plan_with_dialect(
             object_name: Some(result.target_table.clone()),
             row_key: None,
             destructive: false,
-            transactional_safe: true,
+            transactional_safe: transactional_ddl,
             selected_by_default: true,
             warnings: vec![],
         });
@@ -880,7 +889,7 @@ fn build_data_sync_plan_with_dialect(
         summary,
         warnings,
         sql_text,
-        non_transactional: false,
+        non_transactional: ddl_count > 0 && !transactional_ddl,
         requires_rebuild: false,
         unsupported: false,
     }
@@ -2216,12 +2225,12 @@ fn build_schema_sync_plan_with_dialect(
             kind: SyncStatementKind::AlterTable,
             object_name: Some(edge.constraint.clone()),
             row_key: None,
-            destructive: false,
+            destructive: true,
             transactional_safe: true,
-            selected_by_default: true,
+            selected_by_default: false,
             warnings: vec![format!(
-                "此操作先移除指向即将删除的表 `{}` 的外键",
-                edge.ref_table
+                "此操作会删除保留表 `{}` 上指向待删除表 `{}` 的外键；仅在同时选择对应 DROP TABLE 时选择",
+                edge.table, edge.ref_table
             )],
         });
     }
@@ -2405,7 +2414,7 @@ fn build_schema_sync_plan_with_dialect(
                 if let Some(dependents) = dependency_plan.dependents_of(&table_diff.name) {
                     if !dependents.is_empty() {
                         drop_warnings.push(format!(
-                            "此表被以下外键引用，计划会先删除这些外键：{}",
+                            "此表被以下外键引用；执行 DROP TABLE 前需同时选择对应的入向外键删除语句：{}",
                             dependents.join(", ")
                         ));
                     }
@@ -4083,12 +4092,51 @@ mod tests {
         );
         assert!(create_table.selected_by_default);
         assert!(!create_table.destructive);
+        assert!(create_table.transactional_safe);
+        assert!(!plan.non_transactional);
         assert!(
             plan.warnings
                 .iter()
                 .any(|warning| warning.contains("CREATE TABLE"))
         );
         assert!(plan.sql_text.contains("INSERT INTO"));
+    }
+
+    #[test]
+    fn mysql_missing_target_ddl_marks_data_plan_non_transactional() {
+        use super::super::TableSchema;
+
+        let result = DataCompareResult {
+            source_table: "users".to_string(),
+            target_table: "users".to_string(),
+            target_table_missing: true,
+            missing_target_schema: Some(TableSchema {
+                name: "users".to_string(),
+                columns: vec![ColumnSchema {
+                    name: "id".to_string(),
+                    data_type: "int".to_string(),
+                    nullable: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let plugin = crate::mysql::MySqlPlugin::new();
+
+        let plan = build_data_sync_plan_with_plugin(&result, "app", None, &plugin);
+
+        assert!(plan.non_transactional);
+        assert!(plan.may_complete_partially());
+        assert!(!plan.statements[0].transactional_safe);
+
+        let batch = DataCompareBatchResult {
+            table_results: vec![result],
+            ..Default::default()
+        };
+        let batch_plan = build_data_sync_batch_plan_with_plugin(&batch, "app", None, &plugin);
+        assert!(batch_plan.non_transactional);
+        assert!(batch_plan.may_complete_partially());
     }
 
     #[test]
@@ -6701,9 +6749,25 @@ mod tests {
             .position(|statement| {
                 statement.object_name.as_deref() == Some("fk_order_items_order")
                     && statement.sql.contains("DROP CONSTRAINT")
-                    && !statement.destructive
             })
             .unwrap_or_else(|| panic!("必须先删入向外键：{:#?}", plan.statements));
+        let drop_fk = &plan.statements[drop_fk_position];
+        assert!(
+            drop_fk.destructive,
+            "删除保留表上的外键属于破坏性结构变更：{drop_fk:#?}"
+        );
+        assert!(
+            !drop_fk.selected_by_default,
+            "入向外键不得脱离 DROP TABLE 默认单独执行：{drop_fk:#?}"
+        );
+        assert!(
+            drop_fk
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("DROP TABLE") || warning.contains("删除的表")),
+            "必须提示该外键需与删表一起选择：{:?}",
+            drop_fk.warnings
+        );
         let drop_table_position = plan
             .statements
             .iter()
@@ -6714,7 +6778,6 @@ mod tests {
             "入向外键必须排在 DROP TABLE 之前：{:#?}",
             plan.statements
         );
-        let drop_fk = &plan.statements[drop_fk_position];
         assert!(
             drop_fk.sql.contains("\"order_items\""),
             "删外键语句必须作用于引用方表：{}",
@@ -6726,6 +6789,13 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("`order_items`")),
             "删表语句必须说明依赖它的表：{:?}",
+            drop.warnings
+        );
+        assert!(
+            drop.warnings
+                .iter()
+                .any(|warning| warning.contains("同时选择")),
+            "删表语句必须提示同时选择入向外键删除：{:?}",
             drop.warnings
         );
         assert!(!plan.sql_text.contains("CASCADE"));

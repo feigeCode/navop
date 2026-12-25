@@ -425,6 +425,13 @@ pub(super) fn compare_progress_view(progress: &CompareProgress, cx: &App) -> imp
     col
 }
 
+fn sync_execution_requires_confirmation(
+    snapshot: &SyncExecutionSnapshot,
+    options: CompareSyncExecutionOptions,
+) -> bool {
+    snapshot.requires_confirmation() || (options.continue_on_error && !snapshot.is_empty())
+}
+
 pub(super) fn start_sync_sql_execution<T: 'static>(
     target: Option<CompareTargetScope>,
     current_plan: Entity<Option<SyncPlan>>,
@@ -460,7 +467,7 @@ pub(super) fn start_sync_sql_execution<T: 'static>(
         return;
     }
 
-    if snapshot.requires_confirmation() {
+    if sync_execution_requires_confirmation(&snapshot, options) {
         if !ensure_sync_execution_plan_current(
             &current_plan,
             &snapshot,
@@ -1361,6 +1368,70 @@ mod tests {
             assert!(
                 window.has_active_dialog(cx),
                 "非事务 DDL 执行前必须弹出确认对话框"
+            );
+        });
+        let (is_executing, logs) = root.read_with(&cx, |root, cx| {
+            (
+                *root.is_executing.read(cx),
+                root.execution_log.read(cx).len(),
+            )
+        });
+        assert!(!is_executing, "确认前不得开始执行");
+        assert_eq!(logs, 0, "确认前不得写入执行日志");
+    }
+
+    #[gpui::test]
+    fn continue_on_error_sync_sql_opens_partial_completion_confirmation(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(gpui_component::theme::Theme::default());
+        });
+        let (root, window) = cx.update(|cx| {
+            let mut root_slot = None;
+            let window = cx
+                .open_window(WindowOptions::default(), |window, cx| {
+                    let current_plan = cx.new(|_| Some(sync_plan("plan-1")));
+                    let status = cx.new(|_| "compare complete".to_string());
+                    let is_executing = cx.new(|_| false);
+                    let execution_log = cx.new(|_| Vec::new());
+                    let root = cx.new(|_| SyncSqlExecutionTestRoot {
+                        current_plan,
+                        status,
+                        is_executing,
+                        execution_log,
+                        execution_log_scroll: ScrollHandle::new(),
+                    });
+                    root_slot = Some(root.clone());
+                    cx.new(|cx| Root::new(root, window, cx))
+                })
+                .expect("open sync sql confirmation window");
+            (root_slot.expect("test root view"), window)
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        root.update_in(&mut cx, |root, window, cx| {
+            start_sync_sql_execution(
+                Some(compare_target()),
+                root.current_plan.clone(),
+                sync_snapshot("plan-1", false),
+                CompareSyncExecutionOptions {
+                    continue_on_error: true,
+                    ..Default::default()
+                },
+                root.status.clone(),
+                root.is_executing.clone(),
+                root.execution_log.clone(),
+                root.execution_log_scroll.clone(),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            assert!(
+                window.has_active_dialog(cx),
+                "continue_on_error 会关闭事务，执行前必须提示部分完成风险"
             );
         });
         let (is_executing, logs) = root.read_with(&cx, |root, cx| {
