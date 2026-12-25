@@ -109,8 +109,82 @@ pub fn schema_sync_is_transactional(database_type: &DatabaseType) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct SchemaSyncPlanOptions {
     pub compare_column_order: bool,
+    pub ignore_auto_increment: bool,
     /// User-defined type mapping overrides for sync plan generation.
     pub type_mapping_overrides: super::TypeMappingOverrides,
+}
+
+fn qualify_designer_table_references(
+    sql: &str,
+    quoted_table: &str,
+    table_reference: &str,
+) -> String {
+    if quoted_table == table_reference {
+        return sql.to_string();
+    }
+    let mut qualified = sql.to_string();
+    for prefix in [
+        "CREATE TABLE",
+        "ALTER TABLE",
+        "COMMENT ON TABLE",
+        "COMMENT ON COLUMN",
+    ] {
+        qualified = replace_outside_sql_literals(
+            &qualified,
+            &format!("{prefix} {quoted_table}"),
+            &format!("{prefix} {table_reference}"),
+        );
+    }
+    replace_outside_sql_literals(
+        &qualified,
+        &format!(" ON {quoted_table}"),
+        &format!(" ON {table_reference}"),
+    )
+}
+
+fn replace_outside_sql_literals(sql: &str, needle: &str, replacement: &str) -> String {
+    let mut output = String::with_capacity(sql.len() + replacement.len());
+    let mut single_quoted = false;
+    let mut index = 0usize;
+    while index < sql.len() {
+        let character = sql[index..].chars().next().expect("character boundary");
+        if character == '\'' {
+            output.push(character);
+            index += character.len_utf8();
+            if single_quoted && sql[index..].starts_with('\'') {
+                output.push('\'');
+                index += 1;
+            } else {
+                single_quoted = !single_quoted;
+            }
+            continue;
+        }
+        if !single_quoted && sql[index..].starts_with(needle) {
+            output.push_str(replacement);
+            index += needle.len();
+            continue;
+        }
+        output.push(character);
+        index += character.len_utf8();
+    }
+    output
+}
+
+fn qualify_sqlserver_comment_schema(
+    sql: &str,
+    target_db_type: &DatabaseType,
+    target_schema: Option<&str>,
+) -> String {
+    let Some(schema) = target_schema.filter(|schema| !schema.trim().is_empty()) else {
+        return sql.to_string();
+    };
+    if !is_sqlserver_family(target_db_type) {
+        return sql.to_string();
+    }
+    sql.replace(
+        "@level0name=N'dbo'",
+        &format!("@level0name=N'{}'", schema.replace('\'', "''")),
+    )
 }
 
 trait SyncSqlDialect {
@@ -156,7 +230,27 @@ trait SyncSqlDialect {
         // 部分插件（如 SQL Server）把二级索引直接拼在建表语句里，`ON [table]`
         // 用的是不带限定的表名。只替换首个 CREATE TABLE 前缀会让这些索引落到
         // 默认 schema，所以这里把索引目标一并对齐到同一个表引用。
-        self.qualify_inline_index_targets(&sql, design, table_reference)
+        let sql = self.qualify_inline_index_targets(&sql, design, table_reference);
+        qualify_designer_table_references(
+            &sql,
+            &self.quote_identifier(&design.table_name),
+            table_reference,
+        )
+    }
+
+    fn build_alter_table_sql_with_reference(
+        &self,
+        original: &TableDesign,
+        new: &TableDesign,
+        table_reference: &str,
+    ) -> Option<String> {
+        self.build_alter_table_sql(original, new).map(|sql| {
+            qualify_designer_table_references(
+                &sql,
+                &self.quote_identifier(&new.table_name),
+                table_reference,
+            )
+        })
     }
 
     /// 把建表语句内联的 `CREATE ... INDEX ... ON <table>` 对齐到目标表引用。
@@ -170,10 +264,18 @@ trait SyncSqlDialect {
     ) -> String {
         let unqualified_target = format!(" ON {}", self.quote_identifier(&design.table_name));
         let qualified_target = format!(" ON {table_reference}");
-        create_table_sql.replace(&unqualified_target, &qualified_target)
+        replace_outside_sql_literals(create_table_sql, &unqualified_target, &qualified_target)
     }
 
     fn build_alter_table_sql(&self, original: &TableDesign, new: &TableDesign) -> Option<String>;
+    fn split_designer_sql_statements(&self, sql: &str) -> Vec<String> {
+        sql.split(';')
+            .map(str::trim)
+            .filter(|statement| !statement.is_empty())
+            .map(|statement| format!("{statement};"))
+            .collect()
+    }
+
     fn needs_raw_comment_statements(&self) -> bool;
 
     /// 按目标数据库类型和列类型格式化 SQL 字面量。
@@ -217,6 +319,10 @@ where
 
     fn build_alter_table_sql(&self, original: &TableDesign, new: &TableDesign) -> Option<String> {
         Some(DatabasePlugin::build_alter_table_sql(self, original, new))
+    }
+
+    fn split_designer_sql_statements(&self, sql: &str) -> Vec<String> {
+        DatabasePlugin::split_sql_statements(self, sql)
     }
 
     fn needs_raw_comment_statements(&self) -> bool {
@@ -264,6 +370,10 @@ impl SyncSqlDialect for PluginSyncSqlDialect<'_> {
 
     fn build_alter_table_sql(&self, original: &TableDesign, new: &TableDesign) -> Option<String> {
         Some(self.0.build_alter_table_sql(original, new))
+    }
+
+    fn split_designer_sql_statements(&self, sql: &str) -> Vec<String> {
+        self.0.split_sql_statements(sql)
     }
 
     fn needs_raw_comment_statements(&self) -> bool {
@@ -342,7 +452,7 @@ impl SyncSqlDialect for RawSyncSqlDialect {
 /// - DELETE 语句默认不选中（`selected_by_default = false`）
 /// - 所有 DELETE 标记为破坏性操作（`destructive = true`）
 pub fn build_data_sync_plan(result: &DataCompareResult) -> SyncPlan {
-    build_data_sync_plan_with_dialect(result, "", None, &RawSyncSqlDialect)
+    build_data_sync_plan_with_dialect(result, "", None, &RawSyncSqlDialect, false)
 }
 
 pub fn build_data_sync_plan_with_plugin(
@@ -356,6 +466,7 @@ pub fn build_data_sync_plan_with_plugin(
         target_database,
         target_schema,
         &PluginSyncSqlDialect(plugin),
+        schema_sync_is_transactional(&plugin.name()),
     )
 }
 
@@ -448,6 +559,13 @@ fn build_data_sync_batch_plan_with_plans(
     warnings.extend(data_compare_batch_failure_warnings(result));
     warnings.extend(data_compare_batch_warnings(result));
 
+    let non_transactional = plans.iter().any(|plan| {
+        plan.non_transactional
+            || plan
+                .statements
+                .iter()
+                .any(|statement| !statement.transactional_safe)
+    });
     let (mut statements, dependency_cycle) =
         ordered_sync_statements(plans, &result.table_dependencies);
     if let Some(cycle) = dependency_cycle {
@@ -472,7 +590,7 @@ fn build_data_sync_batch_plan_with_plans(
         summary,
         warnings,
         sql_text,
-        non_transactional: false,
+        non_transactional,
         requires_rebuild: false,
         unsupported: false,
     }
@@ -630,6 +748,7 @@ fn ordered_sync_statements(
                 dependency.table.clone(),
                 dependency.referenced_table.clone(),
             ))
+            || dependency.table == dependency.referenced_table
         {
             continue;
         }
@@ -727,6 +846,7 @@ fn build_data_sync_plan_with_dialect(
     target_database: &str,
     target_schema: Option<&str>,
     dialect: &dyn SyncSqlDialect,
+    transactional_ddl: bool,
 ) -> SyncPlan {
     let mut statements = Vec::new();
     let mut warnings = Vec::new();
@@ -750,7 +870,7 @@ fn build_data_sync_plan_with_dialect(
             object_name: Some(result.target_table.clone()),
             row_key: None,
             destructive: false,
-            transactional_safe: true,
+            transactional_safe: transactional_ddl,
             selected_by_default: true,
             warnings: vec![],
         });
@@ -880,7 +1000,7 @@ fn build_data_sync_plan_with_dialect(
         summary,
         warnings,
         sql_text,
-        non_transactional: false,
+        non_transactional: ddl_count > 0 && !transactional_ddl,
         requires_rebuild: false,
         unsupported: false,
     }
@@ -1022,14 +1142,22 @@ fn generate_drop_index_sql(
     table_name: &str,
     index_name: &str,
     dialect: &dyn SyncSqlDialect,
+    target_database: &str,
+    target_schema: Option<&str>,
 ) -> String {
+    let qualified_index_name =
+        compare_table_reference(dialect, target_database, target_schema, index_name);
     let index_name = dialect.quote_identifier(index_name);
     if is_mysql_family(target_db_type) {
         format!("ALTER TABLE {} DROP INDEX {};", table_name, index_name)
     } else if is_sqlserver_family(target_db_type) {
         format!("DROP INDEX {} ON {};", index_name, table_name)
-    } else if is_oracle_family(target_db_type) {
-        format!("DROP INDEX {};", index_name)
+    } else if is_oracle_family(target_db_type) || is_postgres_family(target_db_type) {
+        if is_oracle_family(target_db_type) {
+            format!("DROP INDEX {qualified_index_name};")
+        } else {
+            format!("DROP INDEX IF EXISTS {qualified_index_name};")
+        }
     } else if is_clickhouse_family(target_db_type) {
         format!("ALTER TABLE {} DROP INDEX {};", table_name, index_name)
     } else {
@@ -1373,12 +1501,17 @@ fn mssql_comment_property_sql(
     sql
 }
 
+fn normalized_column_default(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
 fn raw_column_definition_changed(
     source: &ColumnSchema,
     target: &ColumnSchema,
     source_db_type: &DatabaseType,
     target_db_type: &DatabaseType,
     overrides: Option<&super::TypeMappingOverrides>,
+    ignore_auto_increment: bool,
 ) -> bool {
     !column_types_equivalent(
         &source.data_type,
@@ -1390,13 +1523,115 @@ fn raw_column_definition_changed(
             None => SchemaTypeMappingContext::new(source_db_type, target_db_type),
         },
     ) || source.nullable != target.nullable
-        || source.default_value != target.default_value
+        || (!ignore_auto_increment && source.is_auto_increment != target.is_auto_increment)
+        || normalized_column_default(source.default_value.as_deref())
+            != normalized_column_default(target.default_value.as_deref())
         || source.charset != target.charset
         || source.collation != target.collation
 }
 
+struct FallbackColumnChange<'a> {
+    source: &'a ColumnSchema,
+    target: &'a ColumnSchema,
+    definition: &'a ColumnDefinition,
+    source_db_type: &'a DatabaseType,
+    target_db_type: &'a DatabaseType,
+    overrides: Option<&'a super::TypeMappingOverrides>,
+    ignore_auto_increment: bool,
+}
+
+fn fallback_column_modify_sql(
+    table_ref: &str,
+    change: FallbackColumnChange<'_>,
+    dialect: &dyn SyncSqlDialect,
+) -> Option<String> {
+    if is_mysql_family(change.target_db_type) {
+        return Some(format!(
+            "ALTER TABLE {} MODIFY COLUMN {};",
+            table_ref,
+            dialect.build_column_def(change.definition)
+        ));
+    }
+    if !change.ignore_auto_increment
+        && change.source.is_auto_increment != change.target.is_auto_increment
+    {
+        return None;
+    }
+    let quoted_column = dialect.quote_identifier(&change.source.name);
+    if is_sqlserver_family(change.target_db_type) {
+        if normalized_column_default(change.source.default_value.as_deref())
+            != normalized_column_default(change.target.default_value.as_deref())
+        {
+            return None;
+        }
+        let nullable = if change.source.nullable {
+            "NULL"
+        } else {
+            "NOT NULL"
+        };
+        return Some(format!(
+            "ALTER TABLE {} ALTER COLUMN {} {} {};",
+            table_ref, quoted_column, change.definition.data_type, nullable
+        ));
+    }
+    if !is_postgres_family(change.target_db_type)
+        || change.source.charset != change.target.charset
+        || change.source.collation != change.target.collation
+    {
+        return None;
+    }
+    let mut statements = Vec::new();
+    if !column_types_equivalent(
+        &change.source.data_type,
+        &change.target.data_type,
+        match change.overrides {
+            Some(overrides) => SchemaTypeMappingContext::with_overrides(
+                change.source_db_type,
+                change.target_db_type,
+                overrides,
+            ),
+            None => SchemaTypeMappingContext::new(change.source_db_type, change.target_db_type),
+        },
+    ) {
+        statements.push(format!(
+            "ALTER TABLE {} ALTER COLUMN {} TYPE {};",
+            table_ref, quoted_column, change.definition.data_type
+        ));
+    }
+    if change.source.nullable != change.target.nullable {
+        statements.push(format!(
+            "ALTER TABLE {} ALTER COLUMN {} {} NOT NULL;",
+            table_ref,
+            quoted_column,
+            if change.source.nullable {
+                "DROP"
+            } else {
+                "SET"
+            }
+        ));
+    }
+    if normalized_column_default(change.source.default_value.as_deref())
+        != normalized_column_default(change.target.default_value.as_deref())
+    {
+        statements.push(match executable_column_default(change.source) {
+            Some(default) => format!(
+                "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {};",
+                table_ref, quoted_column, default
+            ),
+            None => format!(
+                "ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT;",
+                table_ref, quoted_column
+            ),
+        });
+    }
+    (!statements.is_empty()).then(|| statements.join("\n"))
+}
+
 struct TableDesignerSyncOutcome {
     statement: Option<SyncStatement>,
+    deferred_foreign_key_adds: Vec<SyncStatement>,
+    foreign_key_drops: Vec<SyncStatement>,
+    handles_table: bool,
     warnings: Vec<String>,
     /// 语句存在且需要重建表。
     rebuilds_table: bool,
@@ -1442,12 +1677,16 @@ fn table_designer_sync_statement(
     source_schema: Option<&str>,
     source_db_type: &DatabaseType,
     target_db_type: &DatabaseType,
+    ignore_auto_increment: bool,
     dialect: &dyn SyncSqlDialect,
     compare_column_order: bool,
     overrides: Option<&super::TypeMappingOverrides>,
 ) -> TableDesignerSyncOutcome {
     let empty_outcome = TableDesignerSyncOutcome {
         statement: None,
+        deferred_foreign_key_adds: Vec::new(),
+        foreign_key_drops: Vec::new(),
+        handles_table: false,
         warnings: vec![],
         rebuilds_table: false,
         unsupported: false,
@@ -1458,7 +1697,63 @@ fn table_designer_sync_statement(
     let Some(target) = table_diff.target.as_ref() else {
         return empty_outcome;
     };
-    let original = table_schema_to_design(target_database, target);
+    if !ignore_auto_increment
+        && !is_mysql_family(target_db_type)
+        && !is_sqlite_family(target_db_type)
+        && table_diff
+            .column_diffs
+            .iter()
+            .any(|diff| match (&diff.source, &diff.target) {
+                (Some(source), Some(target)) => {
+                    source.is_auto_increment != target.is_auto_increment
+                }
+                _ => false,
+            })
+    {
+        return TableDesignerSyncOutcome {
+            statement: None,
+            deferred_foreign_key_adds: Vec::new(),
+            foreign_key_drops: Vec::new(),
+            handles_table: false,
+            warnings: vec![format!(
+                "Skipped auto-increment change on `{}`: the target driver requires an explicit identity/sequence migration or table rebuild.",
+                table_diff.name
+            )],
+            rebuilds_table: false,
+            unsupported: true,
+        };
+    }
+    if (is_sqlite_family(target_db_type)
+        || is_sqlserver_family(target_db_type)
+        || is_oracle_family(target_db_type))
+        && table_diff.index_diffs.iter().any(|diff| {
+            diff.source.as_ref().is_some_and(is_primary_index)
+                || diff.target.as_ref().is_some_and(is_primary_index)
+                || is_primary_index_name(&diff.name)
+        })
+    {
+        return TableDesignerSyncOutcome {
+            statement: None,
+            deferred_foreign_key_adds: Vec::new(),
+            foreign_key_drops: Vec::new(),
+            handles_table: true,
+            warnings: vec![format!(
+                "Skipped primary-key change on `{}`: the target requires a controlled rebuild or named-constraint migration.",
+                table_diff.name
+            )],
+            rebuilds_table: is_sqlite_family(target_db_type),
+            unsupported: true,
+        };
+    }
+    let mut original = table_schema_to_design(target_database, target);
+    // Primary-key changes use each designer's dedicated column-level handling.
+    // The primary index retained for CREATE TABLE order must not enter ALTER index diffing.
+    original.indexes.retain(|index| !index.is_primary);
+    if ignore_auto_increment {
+        for column in &mut original.columns {
+            column.is_auto_increment = false;
+        }
+    }
     let mapped = match mapped_table_schema_to_design(
         target_database,
         source,
@@ -1471,6 +1766,9 @@ fn table_designer_sync_statement(
         Err(warnings) => {
             return TableDesignerSyncOutcome {
                 statement: None,
+                deferred_foreign_key_adds: Vec::new(),
+                foreign_key_drops: Vec::new(),
+                handles_table: false,
                 warnings,
                 rebuilds_table: false,
                 unsupported: true,
@@ -1478,6 +1776,12 @@ fn table_designer_sync_statement(
         }
     };
     let mut new = mapped.design;
+    new.indexes.retain(|index| !index.is_primary);
+    if ignore_auto_increment {
+        for column in &mut new.columns {
+            column.is_auto_increment = false;
+        }
+    }
     if !compare_column_order {
         new.columns = compare_sync_columns_ignoring_order(new.columns, target);
     }
@@ -1489,31 +1793,134 @@ fn table_designer_sync_statement(
         target_schema,
         target_db_type,
     );
-    let Some(sql) = dialect.build_alter_table_sql(&original, &new) else {
+    let table_reference =
+        compare_table_reference(dialect, target_database, target_schema, &table_diff.name);
+    let Some(sql) = dialect.build_alter_table_sql_with_reference(&original, &new, &table_reference)
+    else {
         return empty_outcome;
     };
+    let sql = qualify_sqlserver_comment_schema(&sql, target_db_type, target_schema);
     if !has_executable_sync_sql(&sql) {
         return empty_outcome;
     };
-    let safety =
-        table_designer_statement_safety(table_diff, source_db_type, target_db_type, overrides);
-    let mut statement_warnings = safety.warnings;
-    statement_warnings.extend(mapped.warnings);
-    TableDesignerSyncOutcome {
-        rebuilds_table: safety.rebuilds_table,
-        unsupported: false,
-        statement: Some(SyncStatement {
+    let safety = table_designer_statement_safety(
+        table_diff,
+        source_db_type,
+        target_db_type,
+        ignore_auto_increment,
+        overrides,
+    );
+    let mut statement_warnings = safety.warnings.clone();
+    statement_warnings.extend(mapped.warnings.clone());
+    let mut deferred_sql = Vec::new();
+    let mut foreign_key_drop_sql = Vec::new();
+    let split_statements = dialect.split_designer_sql_statements(&sql);
+    let can_partition =
+        !(split_statements.len() == 1 && split_statements[0].trim_end_matches(';').contains(';'));
+    let statement_sql = split_statements
+        .into_iter()
+        .map(with_sql_terminator)
+        .filter(|statement| {
+            if can_partition && is_designer_foreign_key_add(statement) {
+                deferred_sql.push(statement.clone());
+                false
+            } else if can_partition && is_designer_foreign_key_drop(statement, table_diff) {
+                foreign_key_drop_sql.push(statement.clone());
+                false
+            } else {
+                true
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let selected_by_default = safety.selected_by_default && mapped.selected_by_default;
+    let deferred_selected_by_default = selected_by_default
+        && !table_diff
+            .foreign_key_diffs
+            .iter()
+            .any(|diff| diff.status == DiffStatus::Modified);
+    let statement = (!statement_sql.trim().is_empty()).then(|| SyncStatement {
+        id: uuid::Uuid::new_v4().to_string(),
+        sql: statement_sql,
+        kind: SyncStatementKind::AlterTable,
+        object_name: Some(table_diff.name.clone()),
+        row_key: None,
+        destructive: safety.destructive,
+        transactional_safe: true,
+        selected_by_default,
+        warnings: statement_warnings.clone(),
+    });
+    let deferred_foreign_key_adds = deferred_sql
+        .into_iter()
+        .map(|sql| SyncStatement {
+            id: uuid::Uuid::new_v4().to_string(),
+            sql: with_sql_terminator(sql),
+            kind: SyncStatementKind::AlterTable,
+            object_name: Some(table_diff.name.clone()),
+            row_key: None,
+            destructive: false,
+            transactional_safe: true,
+            selected_by_default: deferred_selected_by_default,
+            warnings: statement_warnings.clone(),
+        })
+        .collect();
+    let foreign_key_drops = foreign_key_drop_sql
+        .into_iter()
+        .map(|sql| SyncStatement {
             id: uuid::Uuid::new_v4().to_string(),
             sql,
             kind: SyncStatementKind::AlterTable,
             object_name: Some(table_diff.name.clone()),
             row_key: None,
-            destructive: safety.destructive,
+            destructive: true,
             transactional_safe: true,
-            selected_by_default: safety.selected_by_default && mapped.selected_by_default,
-            warnings: statement_warnings,
-        }),
+            selected_by_default: false,
+            warnings: statement_warnings.clone(),
+        })
+        .collect();
+    TableDesignerSyncOutcome {
+        rebuilds_table: safety.rebuilds_table,
+        unsupported: false,
+        statement,
+        deferred_foreign_key_adds,
+        foreign_key_drops,
+        handles_table: true,
         warnings: vec![],
+    }
+}
+
+fn is_designer_foreign_key_add(sql: &str) -> bool {
+    let upper = sql.to_ascii_uppercase();
+    upper.starts_with("ALTER TABLE")
+        && upper.contains("FOREIGN KEY")
+        && (upper.contains("ADD CONSTRAINT") || upper.contains("ADD FOREIGN KEY"))
+}
+
+fn is_designer_foreign_key_drop(sql: &str, table_diff: &super::TableDiff) -> bool {
+    let upper = sql.to_ascii_uppercase();
+    if !upper.starts_with("ALTER TABLE") {
+        return false;
+    }
+    if upper.contains("DROP FOREIGN KEY") {
+        return true;
+    }
+    if !upper.contains("DROP CONSTRAINT") {
+        return false;
+    }
+    table_diff
+        .target
+        .as_ref()
+        .into_iter()
+        .flat_map(|table| &table.foreign_keys)
+        .any(|foreign_key| upper.contains(&foreign_key.name.to_ascii_uppercase()))
+}
+
+fn with_sql_terminator(sql: String) -> String {
+    let sql = sql.trim();
+    if sql.ends_with(';') {
+        sql.to_string()
+    } else {
+        format!("{sql};")
     }
 }
 
@@ -1534,6 +1941,7 @@ fn table_designer_statement_safety(
     table_diff: &super::TableDiff,
     source_db_type: &DatabaseType,
     target_db_type: &DatabaseType,
+    ignore_auto_increment: bool,
     overrides: Option<&super::TypeMappingOverrides>,
 ) -> SyncStatementSafety {
     let destructive_column_diff = table_diff
@@ -1549,6 +1957,7 @@ fn table_designer_statement_safety(
                     source_db_type,
                     target_db_type,
                     overrides,
+                    ignore_auto_increment,
                 ),
                 _ => true,
             },
@@ -1620,6 +2029,9 @@ pub(super) fn format_value_for_database(
         }
     }
     if let Some(value) = value.as_bool() {
+        if database_type.as_ref().is_some_and(is_sqlserver_family) {
+            return if value { "1" } else { "0" }.to_string();
+        }
         return if value { "TRUE" } else { "FALSE" }.to_string();
     }
     if let Some(number) = value.as_number() {
@@ -2154,8 +2566,11 @@ fn build_schema_sync_plan_with_dialect(
     let mut requires_rebuild = false;
     let mut unsupported = false;
 
-    let mut dependency_plan = plan_drop_dependencies(result);
+    let mut dependency_plan =
+        plan_drop_dependencies(result, target_database, target_schema, target_db_type);
     warnings.append(&mut dependency_plan.warnings);
+    let ordered_table_diffs =
+        ordered_schema_table_diffs(result, &dependency_plan.drop_order.table_order);
 
     if !result.routine_diffs.is_empty() {
         warnings.push(format!(
@@ -2184,7 +2599,7 @@ fn build_schema_sync_plan_with_dialect(
     }
 
     // SQLite 不支持 `ALTER TABLE ... DROP CONSTRAINT`，删表本身又受已启用外键约束：
-    // 被删表仍被保留表引用时，既不能删外键，也不能安全删表，只能跳过并提示人工重建。
+    // 被删表仍被保留表引用，或被删表之间形成循环时，只能跳过并提示人工重建。
     let sqlite_inbound_foreign_keys_unsupported = is_sqlite_family(target_db_type);
     if sqlite_inbound_foreign_keys_unsupported {
         for edge in &dependency_plan.inbound_edges_to_dropped {
@@ -2193,17 +2608,28 @@ fn build_schema_sync_plan_with_dialect(
                 edge.ref_table, edge.constraint, edge.table, edge.table
             ));
         }
-        if !dependency_plan.inbound_edges_to_dropped.is_empty() {
+        for group in &dependency_plan.drop_order.circular_groups {
+            warnings.push(format!(
+                "Skipped dropping tables `{}`: SQLite cannot break their circular foreign-key dependencies without rebuilding tables.",
+                group.join("`, `")
+            ));
+        }
+        if !dependency_plan.inbound_edges_to_dropped.is_empty()
+            || !dependency_plan.drop_order.circular_groups.is_empty()
+        {
             unsupported = true;
         }
     }
 
-    for edge in &dependency_plan.inbound_edges_to_dropped {
+    for edge in dependency_plan
+        .inbound_edges_to_dropped
+        .iter()
+        .chain(&dependency_plan.drop_order.cycle_edges)
+    {
         if sqlite_inbound_foreign_keys_unsupported {
             continue;
         }
-        // 引用方自己不删时，必须先移除它指向被删表的外键，否则 DROP TABLE 会失败；
-        // 引用方也要删时无需单独处理（两表一起消失），循环依赖已在 warning 里说明。
+        // 所有入向及破环外键必须先于 DROP TABLE 执行，且由用户显式选择。
         let table_ref = dialect.format_table_reference(target_database, target_schema, &edge.table);
         inbound_foreign_key_drops.push(SyncStatement {
             id: uuid::Uuid::new_v4().to_string(),
@@ -2216,17 +2642,17 @@ fn build_schema_sync_plan_with_dialect(
             kind: SyncStatementKind::AlterTable,
             object_name: Some(edge.constraint.clone()),
             row_key: None,
-            destructive: false,
+            destructive: true,
             transactional_safe: true,
-            selected_by_default: true,
+            selected_by_default: false,
             warnings: vec![format!(
-                "此操作先移除指向即将删除的表 `{}` 的外键",
-                edge.ref_table
+                "此操作会删除表 `{}` 上指向待删除表 `{}` 的外键；仅在同时选择对应 DROP TABLE 时选择",
+                edge.table, edge.ref_table
             )],
         });
     }
 
-    for table_diff in &result.table_diffs {
+    for table_diff in ordered_table_diffs {
         if table_diff_involves_view(table_diff) {
             warnings.push(format!(
                 "Skipped view `{}`: view synchronization is not implemented.",
@@ -2275,7 +2701,11 @@ fn build_schema_sync_plan_with_dialect(
                     );
                     statements.push(SyncStatement {
                         id: stmt_id,
-                        sql: dialect.build_create_table_sql_with_reference(&design, &table_ref),
+                        sql: qualify_sqlserver_comment_schema(
+                            &dialect.build_create_table_sql_with_reference(&design, &table_ref),
+                            target_db_type,
+                            target_schema,
+                        ),
                         kind: SyncStatementKind::CreateTable,
                         object_name: Some(table_diff.name.clone()),
                         row_key: None,
@@ -2382,12 +2812,18 @@ fn build_schema_sync_plan_with_dialect(
                 }
             }
             DiffStatus::Removed => {
-                // SQLite 无法先删入向外键，被引用表的删除只能交给人工重建。
+                let sqlite_cycle_blocked = dependency_plan
+                    .drop_order
+                    .circular_groups
+                    .iter()
+                    .flatten()
+                    .any(|table| same_identifier(table, &table_diff.name));
+                let sqlite_inbound_blocked = dependency_plan
+                    .inbound_edges_to_dropped
+                    .iter()
+                    .any(|edge| same_identifier(&edge.ref_table, &table_diff.name));
                 if sqlite_inbound_foreign_keys_unsupported
-                    && dependency_plan
-                        .inbound_edges_to_dropped
-                        .iter()
-                        .any(|edge| same_identifier(&edge.ref_table, &table_diff.name))
+                    && (sqlite_cycle_blocked || sqlite_inbound_blocked)
                 {
                     continue;
                 }
@@ -2405,7 +2841,7 @@ fn build_schema_sync_plan_with_dialect(
                 if let Some(dependents) = dependency_plan.dependents_of(&table_diff.name) {
                     if !dependents.is_empty() {
                         drop_warnings.push(format!(
-                            "此表被以下外键引用，计划会先删除这些外键：{}",
+                            "此表被以下外键引用；执行 DROP TABLE 前需同时选择对应的入向外键删除语句：{}",
                             dependents.join(", ")
                         ));
                     }
@@ -2437,6 +2873,7 @@ fn build_schema_sync_plan_with_dialect(
                     source_schema,
                     source_db_type,
                     target_db_type,
+                    options.ignore_auto_increment,
                     dialect,
                     options.compare_column_order,
                     overrides,
@@ -2444,8 +2881,10 @@ fn build_schema_sync_plan_with_dialect(
                 warnings.extend(table_designer_outcome.warnings);
                 requires_rebuild |= table_designer_outcome.rebuilds_table;
                 unsupported |= table_designer_outcome.unsupported;
+                deferred_foreign_key_adds.extend(table_designer_outcome.deferred_foreign_key_adds);
+                foreign_key_drops.extend(table_designer_outcome.foreign_key_drops);
                 let table_designer_statement = table_designer_outcome.statement;
-                let table_designer_handles_table = table_designer_statement.is_some();
+                let table_designer_handles_table = table_designer_outcome.handles_table;
 
                 if !table_designer_handles_table
                     && sync_supports_foreign_keys(target_db_type)
@@ -2469,16 +2908,16 @@ fn build_schema_sync_plan_with_dialect(
                                 kind: SyncStatementKind::AlterTable,
                                 object_name: Some(fk_diff.name.clone()),
                                 row_key: None,
-                                destructive: false,
+                                destructive: true,
                                 transactional_safe: true,
-                                selected_by_default: fk_diff.status == DiffStatus::Removed,
+                                selected_by_default: false,
                                 warnings: if fk_diff.status == DiffStatus::Modified {
                                     vec![
                                         "此操作会重建目标外键，请先确认现有外键可被替换"
                                             .to_string(),
                                     ]
                                 } else {
-                                    vec![]
+                                    vec!["此操作会删除目标外键，请先确认依赖关系".to_string()]
                                 },
                             });
                         }
@@ -2592,6 +3031,7 @@ fn build_schema_sync_plan_with_dialect(
                                         source_db_type,
                                         target_db_type,
                                         overrides,
+                                        options.ignore_auto_increment,
                                     ) {
                                         if dialect.needs_raw_comment_statements() {
                                             if let Some(sql) = raw_column_comment_sql(
@@ -2619,19 +3059,25 @@ fn build_schema_sync_plan_with_dialect(
                                         }
                                         continue;
                                     }
-                                    let sql = if is_mysql_family(target_db_type) {
-                                        format!(
-                                            "ALTER TABLE {} MODIFY COLUMN {};",
-                                            table_ref,
-                                            dialect.build_column_def(&mapped_column.definition)
-                                        )
-                                    } else {
-                                        format!(
-                                            "ALTER TABLE {} ALTER COLUMN {} TYPE {};",
-                                            table_ref,
-                                            dialect.quote_identifier(&src.name),
-                                            mapped_column.definition.data_type
-                                        )
+                                    let Some(sql) = fallback_column_modify_sql(
+                                        &table_ref,
+                                        FallbackColumnChange {
+                                            source: src,
+                                            target,
+                                            definition: &mapped_column.definition,
+                                            source_db_type,
+                                            target_db_type,
+                                            overrides,
+                                            ignore_auto_increment: options.ignore_auto_increment,
+                                        },
+                                        dialect,
+                                    ) else {
+                                        unsupported = true;
+                                        warnings.push(format!(
+                                            "Skipped column `{}` on `{}`: the target driver cannot safely modify this definition without a controlled table rebuild.",
+                                            src.name, table_diff.name
+                                        ));
+                                        continue;
                                     };
 
                                     let mut statement_warnings = vec![
@@ -2709,6 +3155,20 @@ fn build_schema_sync_plan_with_dialect(
 
                     // 索引差异
                     for idx_diff in &table_diff.index_diffs {
+                        if (is_sqlite_family(target_db_type)
+                            || is_sqlserver_family(target_db_type)
+                            || is_oracle_family(target_db_type))
+                            && (idx_diff.source.as_ref().is_some_and(is_primary_index)
+                                || idx_diff.target.as_ref().is_some_and(is_primary_index)
+                                || is_primary_index_name(&idx_diff.name))
+                        {
+                            unsupported = true;
+                            warnings.push(format!(
+                                "Skipped primary-key change on `{}`: it requires a controlled rebuild or an explicit named-constraint migration.",
+                                table_diff.name
+                            ));
+                            continue;
+                        }
                         let stmt_id = uuid::Uuid::new_v4().to_string();
 
                         match idx_diff.status {
@@ -2789,6 +3249,8 @@ fn build_schema_sync_plan_with_dialect(
                                             &table_ref,
                                             index_name,
                                             dialect,
+                                            target_database,
+                                            target_schema,
                                         ),
                                         kind: SyncStatementKind::DropIndex,
                                         object_name: Some(idx_diff.name.clone()),
@@ -2853,6 +3315,8 @@ fn build_schema_sync_plan_with_dialect(
                                                 &table_ref,
                                                 drop_index_name,
                                                 dialect,
+                                                target_database,
+                                                target_schema,
                                             ),
                                             kind: SyncStatementKind::DropIndex,
                                             object_name: Some(idx_diff.name.clone()),
@@ -2933,11 +3397,24 @@ fn build_schema_sync_plan_with_dialect(
     // 最后补建外键。不使用 CASCADE 解决顺序问题。
     if !foreign_key_drops.is_empty() || !inbound_foreign_key_drops.is_empty() {
         let mut ordered_statements = inbound_foreign_key_drops;
-        ordered_statements.extend(foreign_key_drops);
+        for statement in foreign_key_drops {
+            if !ordered_statements
+                .iter()
+                .any(|existing| existing.sql == statement.sql)
+            {
+                ordered_statements.push(statement);
+            }
+        }
         ordered_statements.extend(statements);
         statements = ordered_statements;
     }
     statements.extend(deferred_foreign_key_adds);
+    if is_sqlserver_family(target_db_type) {
+        for statement in &mut statements {
+            statement.sql =
+                qualify_sqlserver_comment_schema(&statement.sql, target_db_type, target_schema);
+        }
+    }
 
     let has_statements = !statements.is_empty();
     let ddl_count = statements.len();
@@ -3006,6 +3483,16 @@ struct InboundForeignKeyEdge {
     ref_table: String,
 }
 
+#[derive(Debug, Default)]
+struct DropOrderPlan {
+    /// 引用方先于被引用方；无法排序时以显式破环边确定稳定顺序。
+    table_order: Vec<String>,
+    /// 非 SQLite 目标必须先删除这些边，才能按 table_order 删表。
+    cycle_edges: Vec<InboundForeignKeyEdge>,
+    /// 每次遇到循环时仍未排序的表；SQLite 必须整组阻止删除。
+    circular_groups: Vec<Vec<String>>,
+}
+
 /// 删表依赖分析结果。
 #[derive(Debug, Default)]
 struct DropDependencyPlan {
@@ -3013,6 +3500,7 @@ struct DropDependencyPlan {
     inbound_edges_to_dropped: Vec<InboundForeignKeyEdge>,
     /// 被删表 → 引用它的对象（用于删表语句上的依赖说明）。
     dependents: Vec<(String, Vec<String>)>,
+    drop_order: DropOrderPlan,
     warnings: Vec<String>,
 }
 
@@ -3029,13 +3517,47 @@ fn same_identifier(left: &str, right: &str) -> bool {
     left.trim().eq_ignore_ascii_case(right.trim())
 }
 
+fn edge_references_target_namespace(
+    edge: &SchemaForeignKeyEdge,
+    target_database: &str,
+    target_schema: Option<&str>,
+    target_db_type: &DatabaseType,
+) -> bool {
+    let Some(ref_schema) = edge.ref_schema.as_deref() else {
+        return true;
+    };
+    let target_namespace = target_schema
+        .map(str::trim)
+        .filter(|schema| !schema.is_empty())
+        .or_else(|| {
+            if is_mysql_family(target_db_type) || is_sqlite_family(target_db_type) {
+                Some(target_database)
+            } else if is_postgres_family(target_db_type) {
+                Some("public")
+            } else if is_sqlserver_family(target_db_type) {
+                Some("dbo")
+            } else {
+                None
+            }
+        });
+    let Some(target_namespace) = target_namespace else {
+        return true;
+    };
+    same_identifier(ref_schema, target_namespace)
+}
+
 /// 基于目标端外键关系图分析删表依赖。
 ///
 /// - 引用方不删 → 先删它的外键（`inbound_edges_to_dropped`）
 /// - 引用方也要删 → 只记录依赖关系用于说明；形成循环则写入 warning
 ///
 /// 这里绝不生成 `CASCADE`：无法安全排序的情况必须让用户看到。
-fn plan_drop_dependencies(result: &SchemaCompareResult) -> DropDependencyPlan {
+fn plan_drop_dependencies(
+    result: &SchemaCompareResult,
+    target_database: &str,
+    target_schema: Option<&str>,
+    target_db_type: &DatabaseType,
+) -> DropDependencyPlan {
     let dropped: Vec<&str> = result
         .table_diffs
         .iter()
@@ -3057,7 +3579,15 @@ fn plan_drop_dependencies(result: &SchemaCompareResult) -> DropDependencyPlan {
     let mut edges: Vec<&SchemaForeignKeyEdge> = result
         .target_foreign_key_edges
         .iter()
-        .filter(|edge| is_dropped(&edge.ref_table))
+        .filter(|edge| {
+            is_dropped(&edge.ref_table)
+                && edge_references_target_namespace(
+                    edge,
+                    target_database,
+                    target_schema,
+                    target_db_type,
+                )
+        })
         .collect();
     edges.sort_by(|left, right| {
         (&left.table, &left.constraint, &left.ref_table).cmp(&(
@@ -3095,34 +3625,103 @@ fn plan_drop_dependencies(result: &SchemaCompareResult) -> DropDependencyPlan {
         }
     }
 
-    // 循环依赖：被删表之间互相引用。删除顺序无法满足约束，必须明确告知；
-    // 两表都删时外键随表消失，所以只需说明而不补语句。
-    let mut cycles: Vec<(String, String)> = Vec::new();
-    for edge in &edges {
-        let mutual = edges.iter().any(|reverse| {
-            same_identifier(&reverse.table, &edge.ref_table)
-                && same_identifier(&reverse.ref_table, &edge.table)
-                && reverse.constraint != edge.constraint
-        });
-        if !mutual || !(is_dropped(&edge.table) && is_dropped(&edge.ref_table)) {
-            continue;
-        }
-        let pair = if edge.table <= edge.ref_table {
-            (edge.table.clone(), edge.ref_table.clone())
-        } else {
-            (edge.ref_table.clone(), edge.table.clone())
-        };
-        if !cycles.contains(&pair) {
-            cycles.push(pair);
-        }
-    }
-    for (left, right) in cycles {
+    plan.drop_order = plan_drop_order(&dropped, &edges);
+    for group in &plan.drop_order.circular_groups {
         plan.warnings.push(format!(
-            "circular foreign key dependency between `{left}` and `{right}`: both tables are dropped together, so their foreign keys disappear with them and no ordering can satisfy the constraints; CASCADE is not added automatically."
+            "circular foreign key dependency among `{}`: explicit foreign-key drops are required before DROP TABLE; CASCADE is not added automatically.",
+            group.join("`, `")
         ));
     }
 
     plan
+}
+
+fn plan_drop_order(dropped: &[&str], edges: &[&SchemaForeignKeyEdge]) -> DropOrderPlan {
+    let mut plan = DropOrderPlan::default();
+    let mut pending: Vec<String> = dropped.iter().map(|table| (*table).to_string()).collect();
+    while !pending.is_empty() {
+        if let Some(index) = ready_drop_table_index(&pending, edges, &plan.cycle_edges) {
+            plan.table_order.push(pending.remove(index));
+            continue;
+        }
+
+        // 稳定选择首个未排序表，删除所有仍指向它的内部外键来破环。
+        // SQLite 无法执行这些 DROP FK，会由调用方按 circular_groups 整组阻止。
+        let victim = pending[0].clone();
+        let incoming = edges.iter().filter(|edge| {
+            same_identifier(&edge.ref_table, &victim)
+                && !same_identifier(&edge.table, &victim)
+                && pending
+                    .iter()
+                    .any(|table| same_identifier(table, &edge.table))
+        });
+        for edge in incoming {
+            push_cycle_edge(&mut plan.cycle_edges, edge);
+        }
+        plan.circular_groups.push(pending.clone());
+        plan.table_order.push(pending.remove(0));
+    }
+    plan
+}
+
+fn ready_drop_table_index(
+    pending: &[String],
+    edges: &[&SchemaForeignKeyEdge],
+    cycle_edges: &[InboundForeignKeyEdge],
+) -> Option<usize> {
+    pending.iter().position(|candidate| {
+        !edges.iter().any(|edge| {
+            same_identifier(&edge.ref_table, candidate)
+                && !same_identifier(&edge.table, candidate)
+                && pending
+                    .iter()
+                    .any(|table| same_identifier(table, &edge.table))
+                && !cycle_edges.iter().any(|selected| {
+                    same_identifier(&selected.table, &edge.table)
+                        && selected.constraint == edge.constraint
+                })
+        })
+    })
+}
+
+fn push_cycle_edge(plan: &mut Vec<InboundForeignKeyEdge>, edge: &SchemaForeignKeyEdge) {
+    if plan.iter().any(|existing| {
+        same_identifier(&existing.table, &edge.table)
+            && same_identifier(&existing.ref_table, &edge.ref_table)
+            && existing.constraint == edge.constraint
+    }) {
+        return;
+    }
+    plan.push(InboundForeignKeyEdge {
+        table: edge.table.clone(),
+        constraint: edge.constraint.clone(),
+        ref_table: edge.ref_table.clone(),
+    });
+}
+
+fn ordered_schema_table_diffs<'a>(
+    result: &'a SchemaCompareResult,
+    drop_order: &[String],
+) -> Vec<&'a super::TableDiff> {
+    if drop_order.is_empty() {
+        return result.table_diffs.iter().collect();
+    }
+    let mut ordered_drops = drop_order.iter().filter_map(|name| {
+        result.table_diffs.iter().find(|table_diff| {
+            table_diff.status == DiffStatus::Removed && same_identifier(&table_diff.name, name)
+        })
+    });
+    result
+        .table_diffs
+        .iter()
+        .map(|table_diff| {
+            if table_diff.status == DiffStatus::Removed && !table_diff_involves_view(table_diff) {
+                ordered_drops.next().unwrap_or(table_diff)
+            } else {
+                table_diff
+            }
+        })
+        .collect()
 }
 
 fn table_diff_involves_view(table_diff: &super::TableDiff) -> bool {
@@ -3162,11 +3761,11 @@ fn table_schema_to_design(database: &str, table: &TableSchema) -> TableDesign {
     design.indexes = table
         .indexes
         .iter()
-        .filter(|index| !is_primary_index(index))
         .map(|index| {
             IndexDefinition::new(index.name.clone())
                 .columns(index.columns.clone())
                 .unique(index.unique)
+                .primary(is_primary_index(index))
         })
         .collect();
     design.foreign_keys = table
@@ -3258,11 +3857,39 @@ fn mapped_column_schema_to_definition(
         mapping.target_type
     };
 
+    if source.is_auto_increment
+        && is_postgres_family(target_db_type)
+        && !postgres_supports_serial_type(&definition.data_type)
+    {
+        return Err(format!(
+            "字段 `{}.{}` 的自增类型 `{}` 无法安全映射为 PostgreSQL serial/identity，已跳过同步 SQL",
+            table_name.trim(),
+            source.name.trim(),
+            definition.data_type
+        ));
+    }
+
     Ok(MappedColumnDefinition {
         definition,
         selected_by_default: mapping.compatibility.is_safe_for_automatic_sync(),
         warnings: mapping_warning.into_iter().collect(),
     })
+}
+
+fn postgres_supports_serial_type(data_type: &str) -> bool {
+    matches!(
+        data_type.trim().to_ascii_uppercase().as_str(),
+        "INT"
+            | "INTEGER"
+            | "INT2"
+            | "INT4"
+            | "INT8"
+            | "SMALLINT"
+            | "BIGINT"
+            | "SERIAL"
+            | "SMALLSERIAL"
+            | "BIGSERIAL"
+    )
 }
 
 fn mapped_table_schema_to_design(
@@ -3376,7 +4003,8 @@ fn sync_identifier_key(value: &str) -> String {
 fn column_schema_to_definition(column: &ColumnSchema) -> ColumnDefinition {
     let mut definition = ColumnDefinition::new(column.name.clone())
         .data_type(column.data_type.clone())
-        .nullable(column.nullable);
+        .nullable(column.nullable)
+        .auto_increment(column.is_auto_increment);
     if let Some(default_value) = executable_column_default(column) {
         definition = definition.default_value(default_value.clone());
     }
@@ -3391,7 +4019,7 @@ fn column_schema_to_definition(column: &ColumnSchema) -> ColumnDefinition {
 fn executable_column_default(column: &ColumnSchema) -> Option<String> {
     let default = column.default_value.as_deref()?.trim();
     if default.is_empty() {
-        return Some(String::new());
+        return None;
     }
     if is_raw_sql_default(default) {
         return Some(default.to_string());
@@ -3501,6 +4129,280 @@ mod tests {
             added_count: 1,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn table_reference_qualification_preserves_string_literals() {
+        let sql = "ALTER TABLE \"users\" ALTER COLUMN \"note\" SET DEFAULT 'keep ON \"users\"';\nCOMMENT ON TABLE \"users\" IS 'also ON \"users\"';";
+        let qualified = qualify_designer_table_references(sql, "\"users\"", "\"app\".\"users\"");
+        assert!(qualified.contains("ALTER TABLE \"app\".\"users\""));
+        assert!(qualified.contains("COMMENT ON TABLE \"app\".\"users\""));
+        assert!(qualified.contains("'keep ON \"users\"'"));
+        assert!(qualified.contains("'also ON \"users\"'"));
+    }
+
+    #[test]
+    fn fallback_column_modifications_use_dialect_specific_safe_sql() {
+        let mut source = schema_column("name", "VARCHAR(64)");
+        source.nullable = true;
+        let mut target = source.clone();
+        target.nullable = false;
+        let definition = column_schema_to_definition(&source);
+        let postgres = crate::postgresql::PostgresPlugin::new();
+        let sql = fallback_column_modify_sql(
+            "\"app\".\"users\"",
+            FallbackColumnChange {
+                source: &source,
+                target: &target,
+                definition: &definition,
+                source_db_type: &DatabaseType::PostgreSQL,
+                target_db_type: &DatabaseType::PostgreSQL,
+                overrides: None,
+                ignore_auto_increment: false,
+            },
+            &postgres,
+        )
+        .unwrap();
+        assert!(sql.contains("DROP NOT NULL"));
+        assert!(!sql.contains(" TYPE "));
+
+        let mssql = crate::mssql::MsSqlPlugin::new();
+        let sql = fallback_column_modify_sql(
+            "[app].[dbo].[users]",
+            FallbackColumnChange {
+                source: &source,
+                target: &target,
+                definition: &definition,
+                source_db_type: &DatabaseType::MSSQL,
+                target_db_type: &DatabaseType::MSSQL,
+                overrides: None,
+                ignore_auto_increment: false,
+            },
+            &mssql,
+        )
+        .unwrap();
+        assert!(sql.contains("ALTER COLUMN [name] VARCHAR(64) NULL"));
+        assert!(!sql.contains(" TYPE "));
+
+        let sqlite = crate::sqlite::SqlitePlugin::new();
+        assert!(
+            fallback_column_modify_sql(
+                "\"users\"",
+                FallbackColumnChange {
+                    source: &source,
+                    target: &target,
+                    definition: &definition,
+                    source_db_type: &DatabaseType::SQLite,
+                    target_db_type: &DatabaseType::SQLite,
+                    overrides: None,
+                    ignore_auto_increment: false,
+                },
+                &sqlite,
+            )
+            .is_none()
+        );
+
+        source.is_auto_increment = true;
+        assert!(
+            fallback_column_modify_sql(
+                "\"app\".\"users\"",
+                FallbackColumnChange {
+                    source: &source,
+                    target: &target,
+                    definition: &definition,
+                    source_db_type: &DatabaseType::PostgreSQL,
+                    target_db_type: &DatabaseType::PostgreSQL,
+                    overrides: None,
+                    ignore_auto_increment: false,
+                },
+                &postgres,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn drop_index_uses_target_schema_for_postgres_and_oracle() {
+        let postgres = crate::postgresql::PostgresPlugin::new();
+        let sql = generate_drop_index_sql(
+            &DatabaseType::PostgreSQL,
+            "\"app\".\"users\"",
+            "idx_users",
+            &postgres,
+            "app",
+            Some("app_schema"),
+        );
+        assert_eq!(sql, "DROP INDEX IF EXISTS \"app_schema\".\"idx_users\";");
+
+        let oracle = crate::oracle::OraclePlugin::new();
+        let sql = generate_drop_index_sql(
+            &DatabaseType::Oracle,
+            "\"APP\".\"USERS\"",
+            "IDX_USERS",
+            &oracle,
+            "APP",
+            Some("APP_SCHEMA"),
+        );
+        assert_eq!(sql, "DROP INDEX \"APP_SCHEMA\".\"IDX_USERS\";");
+    }
+
+    #[test]
+    fn create_table_preserves_auto_increment_metadata() {
+        let mut result = added_table_result("users", vec![schema_column("id", "INT")]);
+        result.table_diffs[0].source.as_mut().unwrap().columns[0].is_auto_increment = true;
+
+        let mysql_plan = build_schema_sync_plan_with_plugin(
+            &result,
+            "app",
+            None,
+            &crate::mysql::MySqlPlugin::new(),
+        );
+        assert!(
+            mysql_plan.sql_text.contains("AUTO_INCREMENT"),
+            "{}",
+            mysql_plan.sql_text
+        );
+
+        let mssql_plan = build_schema_sync_plan_with_plugin(
+            &result,
+            "app",
+            Some("dbo"),
+            &crate::mssql::MsSqlPlugin::new(),
+        );
+        assert!(
+            mssql_plan.sql_text.contains("IDENTITY(1,1)"),
+            "{}",
+            mssql_plan.sql_text
+        );
+    }
+
+    #[test]
+    fn create_table_qualifies_mssql_comment_schema() {
+        let mut result = added_table_result("users", vec![schema_column("id", "INT")]);
+        let source = result.table_diffs[0].source.as_mut().unwrap();
+        source.comment = Some("User table".to_string());
+        source.columns[0].comment = Some("Identifier".to_string());
+
+        let plan = build_schema_sync_plan_with_plugin(
+            &result,
+            "app",
+            Some("app_schema"),
+            &crate::mssql::MsSqlPlugin::new(),
+        );
+
+        assert!(
+            plan.sql_text.contains("[app].[app_schema].[users]"),
+            "{}",
+            plan.sql_text
+        );
+        assert!(
+            plan.sql_text.contains("@level0name=N'app_schema'"),
+            "{}",
+            plan.sql_text
+        );
+        assert!(
+            !plan.sql_text.contains("@level0name=N'dbo'"),
+            "{}",
+            plan.sql_text
+        );
+    }
+
+    #[test]
+    fn sync_plan_ignores_auto_increment_when_requested() {
+        use super::super::{ColumnDiff, TableDiff, TableSchema};
+
+        let mut source_column = schema_column("id", "INTEGER");
+        source_column.is_auto_increment = true;
+        source_column.nullable = true;
+        let mut target_column = source_column.clone();
+        target_column.is_auto_increment = false;
+        target_column.nullable = false;
+        let result = SchemaCompareResult {
+            table_diffs: vec![TableDiff {
+                name: "users".to_string(),
+                status: DiffStatus::Modified,
+                source: Some(TableSchema {
+                    name: "users".to_string(),
+                    columns: vec![source_column.clone()],
+                    ..Default::default()
+                }),
+                target: Some(TableSchema {
+                    name: "users".to_string(),
+                    columns: vec![target_column.clone()],
+                    ..Default::default()
+                }),
+                column_diffs: vec![ColumnDiff {
+                    name: "id".to_string(),
+                    status: DiffStatus::Modified,
+                    changes: vec![],
+                    source: Some(source_column),
+                    target: Some(target_column),
+                }],
+                index_diffs: vec![],
+                foreign_key_diffs: vec![],
+                comment_changed: false,
+                object_type: Default::default(),
+                changes: vec![],
+                table_options_changed: false,
+            }],
+            ..Default::default()
+        };
+
+        let plan = build_schema_sync_plan_with_plugin_options(
+            &result,
+            "app",
+            Some("public"),
+            &crate::postgresql::PostgresPlugin::new(),
+            SchemaSyncPlanOptions {
+                ignore_auto_increment: true,
+                ..Default::default()
+            },
+        );
+        assert!(!plan.unsupported, "{:#?}", plan);
+        assert!(plan.sql_text.contains("NOT NULL"), "{}", plan.sql_text);
+        assert!(!plan.sql_text.contains("SERIAL"), "{}", plan.sql_text);
+    }
+
+    #[test]
+    fn cross_database_auto_increment_rejects_unrepresentable_postgres_mapping() {
+        let mut result =
+            added_table_result("counters", vec![schema_column("id", "BIGINT UNSIGNED")]);
+        result.table_diffs[0].source.as_mut().unwrap().columns[0].is_auto_increment = true;
+
+        let plan = build_schema_sync_plan_with_plugin_for_source(
+            &result,
+            "app",
+            None,
+            &DatabaseType::MySQL,
+            &crate::postgresql::PostgresPlugin::new(),
+        );
+        assert!(plan.unsupported, "{:#?}", plan);
+        assert!(!plan.sql_text.contains("SERIAL"), "{}", plan.sql_text);
+    }
+
+    #[test]
+    fn create_table_preserves_composite_primary_key_order() {
+        let mut result = added_table_result(
+            "events",
+            vec![schema_column("a", "INT"), schema_column("b", "INT")],
+        );
+        result.table_diffs[0].source.as_mut().unwrap().indexes = vec![super::super::IndexSchema {
+            name: "PRIMARY".to_string(),
+            columns: vec!["b".to_string(), "a".to_string()],
+            unique: true,
+        }];
+
+        let plan = build_schema_sync_plan_with_plugin(
+            &result,
+            "app",
+            None,
+            &crate::mysql::MySqlPlugin::new(),
+        );
+        assert!(
+            plan.sql_text.contains("PRIMARY KEY (`b`, `a`)"),
+            "{}",
+            plan.sql_text
+        );
     }
 
     #[test]
@@ -3721,6 +4623,7 @@ mod tests {
             &plugin,
             SchemaSyncPlanOptions {
                 compare_column_order: false,
+                ignore_auto_increment: false,
                 type_mapping_overrides: overrides,
             },
         );
@@ -4083,12 +4986,51 @@ mod tests {
         );
         assert!(create_table.selected_by_default);
         assert!(!create_table.destructive);
+        assert!(create_table.transactional_safe);
+        assert!(!plan.non_transactional);
         assert!(
             plan.warnings
                 .iter()
                 .any(|warning| warning.contains("CREATE TABLE"))
         );
         assert!(plan.sql_text.contains("INSERT INTO"));
+    }
+
+    #[test]
+    fn mysql_missing_target_ddl_marks_data_plan_non_transactional() {
+        use super::super::TableSchema;
+
+        let result = DataCompareResult {
+            source_table: "users".to_string(),
+            target_table: "users".to_string(),
+            target_table_missing: true,
+            missing_target_schema: Some(TableSchema {
+                name: "users".to_string(),
+                columns: vec![ColumnSchema {
+                    name: "id".to_string(),
+                    data_type: "int".to_string(),
+                    nullable: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let plugin = crate::mysql::MySqlPlugin::new();
+
+        let plan = build_data_sync_plan_with_plugin(&result, "app", None, &plugin);
+
+        assert!(plan.non_transactional);
+        assert!(plan.may_complete_partially());
+        assert!(!plan.statements[0].transactional_safe);
+
+        let batch = DataCompareBatchResult {
+            table_results: vec![result],
+            ..Default::default()
+        };
+        let batch_plan = build_data_sync_batch_plan_with_plugin(&batch, "app", None, &plugin);
+        assert!(batch_plan.non_transactional);
+        assert!(batch_plan.may_complete_partially());
     }
 
     #[test]
@@ -4567,7 +5509,11 @@ mod tests {
 
         let plan = postgres_schema_plan(&result);
 
-        assert!(plan.sql_text.contains("CREATE TABLE \"users\""));
+        assert!(
+            plan.sql_text.contains("CREATE TABLE \"users\""),
+            "{}",
+            plan.sql_text
+        );
         assert!(
             plan.sql_text
                 .contains("COMMENT ON TABLE \"users\" IS 'User table';")
@@ -4577,6 +5523,34 @@ mod tests {
                 .contains("COMMENT ON COLUMN \"users\".\"name\" IS 'Display name';")
         );
         assert_eq!(1, plan.summary.ddl_count);
+
+        let qualified = build_schema_sync_plan_with_plugin(
+            &result,
+            "app",
+            Some("app_schema"),
+            &crate::postgresql::PostgresPlugin::new(),
+        );
+        assert!(
+            qualified
+                .sql_text
+                .contains("CREATE TABLE \"app_schema\".\"users\""),
+            "{}",
+            qualified.sql_text
+        );
+        assert!(
+            qualified
+                .sql_text
+                .contains("COMMENT ON TABLE \"app_schema\".\"users\""),
+            "{}",
+            qualified.sql_text
+        );
+        assert!(
+            qualified
+                .sql_text
+                .contains("COMMENT ON COLUMN \"app_schema\".\"users\".\"name\""),
+            "{}",
+            qualified.sql_text
+        );
     }
 
     #[test]
@@ -5421,9 +6395,37 @@ mod tests {
         assert_eq!(1, plan.statements.len());
         assert_eq!(
             plan.statements.first().unwrap().sql,
-            "ALTER TABLE `users` ADD COLUMN `email` varchar(255) AFTER `id`;"
+            "ALTER TABLE `app`.`users` ADD COLUMN `email` varchar(255) AFTER `id`;"
         );
         assert!(plan.statements.first().unwrap().selected_by_default);
+
+        let postgres_plan = build_schema_sync_plan_with_plugin(
+            &result,
+            "app",
+            Some("app_schema"),
+            &crate::postgresql::PostgresPlugin::new(),
+        );
+        assert!(
+            postgres_plan
+                .sql_text
+                .contains("ALTER TABLE \"app_schema\".\"users\""),
+            "{}",
+            postgres_plan.sql_text
+        );
+
+        let mssql_plan = build_schema_sync_plan_with_plugin(
+            &result,
+            "app",
+            Some("app_schema"),
+            &crate::mssql::MsSqlPlugin::new(),
+        );
+        assert!(
+            mssql_plan
+                .sql_text
+                .contains("ALTER TABLE [app].[app_schema].[users]"),
+            "{}",
+            mssql_plan.sql_text
+        );
     }
 
     #[test]
@@ -5487,7 +6489,7 @@ mod tests {
         assert_eq!(1, plan.statements.len());
         assert_eq!(
             plan.statements.first().unwrap().sql,
-            "ALTER TABLE `users` COMMENT='source comment';"
+            "ALTER TABLE `app`.`users` COMMENT='source comment';"
         );
         assert!(!plan.sql_text.contains("MODIFY COLUMN"));
         assert!(!plan.sql_text.contains(" AFTER "));
@@ -6003,7 +7005,8 @@ mod tests {
         assert_eq!(
             sql,
             vec![
-                "ALTER TABLE `order_items` DROP FOREIGN KEY `fk_order_items_legacy`;\nALTER TABLE `order_items` ADD CONSTRAINT `fk_order_items_order` FOREIGN KEY (`order_id`) REFERENCES `orders` (`id`);",
+                "ALTER TABLE `app`.`order_items` DROP FOREIGN KEY `fk_order_items_legacy`;",
+                "ALTER TABLE `app`.`order_items` ADD CONSTRAINT `fk_order_items_order` FOREIGN KEY (`order_id`) REFERENCES `orders` (`id`);",
             ]
         );
     }
@@ -6415,25 +7418,29 @@ mod tests {
         assert!(!sql.contains("source_app"), "{}", sql);
     }
 
+    fn removed_table_diff(table: &str) -> super::super::TableDiff {
+        super::super::TableDiff {
+            name: table.to_string(),
+            status: DiffStatus::Removed,
+            source: None,
+            target: Some(TableSchema {
+                name: table.to_string(),
+                columns: vec![schema_column("id", "INTEGER")],
+                ..Default::default()
+            }),
+            column_diffs: vec![],
+            index_diffs: vec![],
+            foreign_key_diffs: vec![],
+            comment_changed: false,
+            object_type: Default::default(),
+            changes: vec![],
+            table_options_changed: false,
+        }
+    }
+
     fn removed_table_result(table: &str) -> SchemaCompareResult {
         SchemaCompareResult {
-            table_diffs: vec![super::super::TableDiff {
-                name: table.to_string(),
-                status: DiffStatus::Removed,
-                source: None,
-                target: Some(TableSchema {
-                    name: table.to_string(),
-                    columns: vec![schema_column("id", "INTEGER")],
-                    ..Default::default()
-                }),
-                column_diffs: vec![],
-                index_diffs: vec![],
-                foreign_key_diffs: vec![],
-                comment_changed: false,
-                object_type: Default::default(),
-                changes: vec![],
-                table_options_changed: false,
-            }],
+            table_diffs: vec![removed_table_diff(table)],
             removed_count: 1,
             ..Default::default()
         }
@@ -6687,6 +7694,7 @@ mod tests {
                 table: "order_items".to_string(),
                 constraint: "fk_order_items_order".to_string(),
                 ref_table: "orders".to_string(),
+                ref_schema: None,
             }],
             ..Default::default()
         };
@@ -6701,9 +7709,25 @@ mod tests {
             .position(|statement| {
                 statement.object_name.as_deref() == Some("fk_order_items_order")
                     && statement.sql.contains("DROP CONSTRAINT")
-                    && !statement.destructive
             })
             .unwrap_or_else(|| panic!("必须先删入向外键：{:#?}", plan.statements));
+        let drop_fk = &plan.statements[drop_fk_position];
+        assert!(
+            drop_fk.destructive,
+            "删除保留表上的外键属于破坏性结构变更：{drop_fk:#?}"
+        );
+        assert!(
+            !drop_fk.selected_by_default,
+            "入向外键不得脱离 DROP TABLE 默认单独执行：{drop_fk:#?}"
+        );
+        assert!(
+            drop_fk
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("DROP TABLE") || warning.contains("删除的表")),
+            "必须提示该外键需与删表一起选择：{:?}",
+            drop_fk.warnings
+        );
         let drop_table_position = plan
             .statements
             .iter()
@@ -6714,7 +7738,6 @@ mod tests {
             "入向外键必须排在 DROP TABLE 之前：{:#?}",
             plan.statements
         );
-        let drop_fk = &plan.statements[drop_fk_position];
         assert!(
             drop_fk.sql.contains("\"order_items\""),
             "删外键语句必须作用于引用方表：{}",
@@ -6728,7 +7751,120 @@ mod tests {
             "删表语句必须说明依赖它的表：{:?}",
             drop.warnings
         );
+        assert!(
+            drop.warnings
+                .iter()
+                .any(|warning| warning.contains("同时选择")),
+            "删表语句必须提示同时选择入向外键删除：{:?}",
+            drop.warnings
+        );
         assert!(!plan.sql_text.contains("CASCADE"));
+    }
+
+    #[test]
+    fn schema_sync_plan_ignores_cross_schema_edges_for_other_namespaces() {
+        use super::super::SchemaForeignKeyEdge;
+
+        let mut result = removed_table_result("users");
+        result.target_foreign_key_edges = vec![SchemaForeignKeyEdge {
+            table: "orders".to_string(),
+            constraint: "fk_orders_audit_users".to_string(),
+            ref_table: "users".to_string(),
+            ref_schema: Some("audit".to_string()),
+        }];
+
+        let plan = build_schema_sync_plan_with_plugin(
+            &result,
+            "app",
+            Some("public"),
+            &crate::postgresql::PostgresPlugin::new(),
+        );
+        assert!(
+            !plan.sql_text.contains("DROP CONSTRAINT"),
+            "{}",
+            plan.sql_text
+        );
+        assert!(plan.sql_text.contains("DROP TABLE"), "{}", plan.sql_text);
+    }
+
+    #[test]
+    fn schema_sync_plan_deduplicates_inbound_and_designer_foreign_key_drops() {
+        use super::super::{ForeignKeyDiff, ForeignKeySchema, SchemaForeignKeyEdge, TableDiff};
+
+        let foreign_key = ForeignKeySchema {
+            name: "fk_orders_users".to_string(),
+            columns: vec!["user_id".to_string()],
+            ref_table: "users".to_string(),
+            ref_schema: None,
+            ref_columns: vec!["id".to_string()],
+            on_delete: None,
+            on_update: None,
+        };
+        let target_orders = TableSchema {
+            name: "orders".to_string(),
+            columns: vec![schema_column("user_id", "BIGINT")],
+            foreign_keys: vec![foreign_key.clone()],
+            ..Default::default()
+        };
+        let source_orders = TableSchema {
+            foreign_keys: vec![],
+            ..target_orders.clone()
+        };
+        let result = SchemaCompareResult {
+            table_diffs: vec![
+                TableDiff {
+                    name: "orders".to_string(),
+                    status: DiffStatus::Modified,
+                    source: Some(source_orders),
+                    target: Some(target_orders),
+                    column_diffs: vec![],
+                    index_diffs: vec![],
+                    foreign_key_diffs: vec![ForeignKeyDiff {
+                        name: foreign_key.name.clone(),
+                        status: DiffStatus::Removed,
+                        source: None,
+                        target: Some(foreign_key.clone()),
+                        changes: vec![],
+                    }],
+                    comment_changed: false,
+                    object_type: Default::default(),
+                    changes: vec![],
+                    table_options_changed: false,
+                },
+                removed_table_diff("users"),
+            ],
+            target_foreign_key_edges: vec![SchemaForeignKeyEdge {
+                table: "orders".to_string(),
+                constraint: foreign_key.name,
+                ref_table: "users".to_string(),
+                ref_schema: None,
+            }],
+            ..Default::default()
+        };
+
+        let plan = build_schema_sync_plan_with_plugin(
+            &result,
+            "app",
+            None,
+            &crate::mysql::MySqlPlugin::new(),
+        );
+        let drops = plan
+            .statements
+            .iter()
+            .filter(|statement| statement.sql.contains("DROP FOREIGN KEY `fk_orders_users`"))
+            .collect::<Vec<_>>();
+        assert_eq!(1, drops.len(), "{:#?}", plan.statements);
+        let drop_table = plan
+            .statements
+            .iter()
+            .position(|statement| matches!(statement.kind, SyncStatementKind::DropTable))
+            .unwrap();
+        let drop_fk = plan
+            .statements
+            .iter()
+            .position(|statement| statement.sql.contains("DROP FOREIGN KEY `fk_orders_users`"))
+            .unwrap();
+        assert!(drop_fk < drop_table, "{:#?}", plan.statements);
     }
 
     /// 回归（§9.4）：SQLite 不支持 `ALTER TABLE ... DROP CONSTRAINT`，且启用外键后
@@ -6761,6 +7897,7 @@ mod tests {
                 table: "order_items".to_string(),
                 constraint: "fk_order_items_order".to_string(),
                 ref_table: "orders".to_string(),
+                ref_schema: None,
             }],
             ..Default::default()
         };
@@ -6789,6 +7926,132 @@ mod tests {
             "必须提示人工重建引用方表：{:?}",
             plan.warnings
         );
+    }
+
+    #[test]
+    fn schema_sync_plan_drops_referencing_tables_before_referenced_tables() {
+        use super::super::SchemaForeignKeyEdge;
+
+        let mut result = removed_table_result("a_parent");
+        result.table_diffs.push(removed_table_diff("b_child"));
+        result.removed_count = 2;
+        result.target_foreign_key_edges = vec![SchemaForeignKeyEdge {
+            table: "b_child".to_string(),
+            constraint: "fk_child_parent".to_string(),
+            ref_table: "a_parent".to_string(),
+            ref_schema: None,
+        }];
+
+        let plan = postgres_schema_plan(&result);
+        let drops: Vec<&str> = plan
+            .statements
+            .iter()
+            .filter(|statement| matches!(statement.kind, SyncStatementKind::DropTable))
+            .filter_map(|statement| statement.object_name.as_deref())
+            .collect();
+
+        assert_eq!(drops, ["b_child", "a_parent"], "{:#?}", plan.statements);
+        assert_eq!(
+            2,
+            plan.statements.len(),
+            "both tables are dropped; no separate FK drop is needed"
+        );
+    }
+
+    #[test]
+    fn schema_sync_plan_defers_designer_foreign_key_adds_until_after_related_create() {
+        use super::super::{ForeignKeyDiff, ForeignKeySchema, IndexSchema, TableDiff, TableSchema};
+
+        let columns = || {
+            vec![
+                schema_column("id", "BIGINT"),
+                schema_column("user_id", "BIGINT"),
+            ]
+        };
+        let primary = || IndexSchema {
+            name: "PRIMARY".to_string(),
+            columns: vec!["id".to_string()],
+            unique: true,
+        };
+        let foreign_key = ForeignKeySchema {
+            name: "fk_orders_users".to_string(),
+            columns: vec!["user_id".to_string()],
+            ref_table: "z_users".to_string(),
+            ref_schema: None,
+            ref_columns: vec!["id".to_string()],
+            on_delete: None,
+            on_update: None,
+        };
+        let target_orders = TableSchema {
+            name: "a_orders".to_string(),
+            columns: columns(),
+            indexes: vec![primary()],
+            ..Default::default()
+        };
+        let source_orders = TableSchema {
+            foreign_keys: vec![foreign_key.clone()],
+            ..target_orders.clone()
+        };
+        let result = SchemaCompareResult {
+            table_diffs: vec![
+                TableDiff {
+                    name: "a_orders".to_string(),
+                    status: DiffStatus::Modified,
+                    source: Some(source_orders),
+                    target: Some(target_orders),
+                    foreign_key_diffs: vec![ForeignKeyDiff {
+                        name: foreign_key.name.clone(),
+                        status: DiffStatus::Added,
+                        source: Some(foreign_key),
+                        target: None,
+                        changes: vec![],
+                    }],
+                    column_diffs: vec![],
+                    index_diffs: vec![],
+                    comment_changed: false,
+                    object_type: Default::default(),
+                    changes: vec![],
+                    table_options_changed: false,
+                },
+                TableDiff {
+                    name: "z_users".to_string(),
+                    status: DiffStatus::Added,
+                    source: Some(TableSchema {
+                        name: "z_users".to_string(),
+                        columns: columns(),
+                        indexes: vec![primary()],
+                        ..Default::default()
+                    }),
+                    target: None,
+                    column_diffs: vec![],
+                    index_diffs: vec![],
+                    foreign_key_diffs: vec![],
+                    comment_changed: false,
+                    object_type: Default::default(),
+                    changes: vec![],
+                    table_options_changed: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let plan = build_schema_sync_plan_with_plugin(
+            &result,
+            "app",
+            None,
+            &crate::mysql::MySqlPlugin::new(),
+        );
+        let create = plan
+            .statements
+            .iter()
+            .position(|statement| statement.sql.contains("CREATE TABLE"))
+            .expect("create users");
+        let add_fk = plan
+            .statements
+            .iter()
+            .position(|statement| statement.sql.contains("ADD CONSTRAINT `fk_orders_users`"))
+            .expect("deferred foreign key");
+        assert!(create < add_fk, "{:#?}", plan.statements);
     }
 
     /// 回归（§9.3）：循环依赖无法排序时保持稳定顺序并写入 warning，不得用
@@ -6840,40 +8103,92 @@ mod tests {
                     table: "a".to_string(),
                     constraint: "fk_a_b".to_string(),
                     ref_table: "b".to_string(),
+                    ref_schema: None,
                 },
                 SchemaForeignKeyEdge {
                     table: "b".to_string(),
                     constraint: "fk_b_a".to_string(),
                     ref_table: "a".to_string(),
+                    ref_schema: None,
                 },
             ],
             ..Default::default()
         };
-        let plugin = crate::sqlite::SqlitePlugin::new();
+        let sqlite_plan = build_schema_sync_plan_with_plugin(
+            &result,
+            "main",
+            None,
+            &crate::sqlite::SqlitePlugin::new(),
+        );
+        assert!(sqlite_plan.unsupported, "{:#?}", sqlite_plan);
+        assert!(!sqlite_plan.sql_text.contains("DROP TABLE"));
+        assert!(!sqlite_plan.sql_text.contains("DROP CONSTRAINT"));
+        assert!(
+            sqlite_plan
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("circular"))
+        );
 
-        let plan = build_schema_sync_plan_with_plugin(&result, "main", None, &plugin);
-
+        let plan = postgres_schema_plan(&result);
         assert!(
             plan.warnings
                 .iter()
-                .any(|warning| warning.contains("circular")),
-            "循环依赖必须写入 warning：{:?}",
-            plan.warnings
+                .any(|warning| warning.contains("circular"))
         );
         assert!(!plan.sql_text.contains("CASCADE"));
-        // 两表一起删除时外键随表消失：不为循环补任何语句，只保留稳定的删表顺序。
+        let first = plan.statements.first().expect("cycle-breaking FK drop");
+        assert!(
+            first.sql.contains("DROP CONSTRAINT"),
+            "{:#?}",
+            plan.statements
+        );
+        assert!(first.sql.contains("fk_b_a"), "{:#?}", plan.statements);
+        assert!(!first.selected_by_default);
         let table_drops: Vec<&str> = plan
             .statements
             .iter()
+            .filter(|statement| matches!(statement.kind, SyncStatementKind::DropTable))
             .filter_map(|statement| statement.object_name.as_deref())
             .collect();
         assert_eq!(table_drops, ["a", "b"], "{:#?}", plan.statements);
+    }
+
+    #[test]
+    fn mysql_schema_sync_plan_preserves_external_foreign_key_database() {
+        use super::super::ForeignKeySchema;
+
+        let mut result =
+            added_table_result("order_items", vec![schema_column("order_id", "BIGINT")]);
+        result.table_diffs[0].source.as_mut().unwrap().foreign_keys = vec![ForeignKeySchema {
+            name: "fk_order_items_order".to_string(),
+            columns: vec!["order_id".to_string()],
+            ref_table: "orders".to_string(),
+            ref_schema: Some("other_db".to_string()),
+            ref_columns: vec!["id".to_string()],
+            on_delete: None,
+            on_update: None,
+        }];
+
+        let plan = build_schema_sync_plan_with_plugin_options_for_source_namespace(
+            &result,
+            "app",
+            None,
+            Some("source_db"),
+            None,
+            &DatabaseType::MySQL,
+            &crate::mysql::MySqlPlugin::new(),
+            SchemaSyncPlanOptions::default(),
+        );
         assert!(
-            plan.statements
-                .iter()
-                .all(|statement| !statement.sql.contains("DROP CONSTRAINT")),
-            "循环依赖不得生成多余的外键语句：{:#?}",
-            plan.statements
+            plan.sql_text.contains("REFERENCES `other_db`.`orders`"),
+            "{}",
+            plan.sql_text
+        );
+        assert!(
+            !plan.sql_text.contains("REFERENCES `app`.`orders`"),
+            "{}",
+            plan.sql_text
         );
     }
 

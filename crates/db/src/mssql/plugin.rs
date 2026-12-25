@@ -3409,12 +3409,7 @@ ORDER BY name;"#
             definitions.push(format!("  {}", self.build_column_def(col)));
         }
 
-        let pk_columns: Vec<&str> = design
-            .columns
-            .iter()
-            .filter(|c| c.is_primary_key)
-            .map(|c| c.name.as_str())
-            .collect();
+        let pk_columns = design.primary_key_columns();
         if !pk_columns.is_empty() {
             let pk_cols: Vec<String> = pk_columns
                 .iter()

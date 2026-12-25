@@ -1,7 +1,3 @@
-PRAGMA foreign_keys = OFF;
-
-BEGIN;
-
 CREATE TABLE workspaces_new (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -55,7 +51,3 @@ CREATE UNIQUE INDEX idx_workspaces_root_name_unique
 CREATE UNIQUE INDEX idx_workspaces_parent_name_unique
     ON workspaces(parent_id, name)
     WHERE parent_id IS NOT NULL;
-
-COMMIT;
-
-PRAGMA foreign_keys = ON;

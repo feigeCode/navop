@@ -1653,12 +1653,7 @@ impl DatabasePlugin for SqlitePlugin {
             definitions.push(format!("  {}", self.build_column_def(col)));
         }
 
-        let pk_columns: Vec<&str> = design
-            .columns
-            .iter()
-            .filter(|c| c.is_primary_key)
-            .map(|c| c.name.as_str())
-            .collect();
+        let pk_columns = design.primary_key_columns();
         // 单列自增主键已由 build_column_def 内联为 "PRIMARY KEY AUTOINCREMENT"，
         // 不能再追加表级 PRIMARY KEY，否则主键声明两次（SQLite 会报 more than one primary key）。
         let pk_inlined_in_column = design

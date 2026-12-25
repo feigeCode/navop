@@ -256,6 +256,7 @@ pub fn generate_schema_sync_plan_for_target(
         None,
         None,
         compare_column_order,
+        false,
         type_mapping_overrides,
     )
 }
@@ -270,6 +271,7 @@ pub fn generate_schema_sync_plan_for_target_with_source_namespace(
     source_database: Option<&str>,
     source_schema: Option<&str>,
     compare_column_order: bool,
+    ignore_auto_increment: bool,
     type_mapping_overrides: db::compare::TypeMappingOverrides,
 ) -> anyhow::Result<SyncPlan> {
     db_state.prepare_schema_sync_plan_for_target_with_source_namespace(
@@ -281,6 +283,7 @@ pub fn generate_schema_sync_plan_for_target_with_source_namespace(
         source_database,
         source_schema,
         compare_column_order,
+        ignore_auto_increment,
         type_mapping_overrides,
     )
 }
@@ -699,13 +702,16 @@ mod tests {
     }
 
     #[test]
-    fn resolve_key_columns_infers_only_common_primary_keys() {
+    fn resolve_key_columns_rejects_partial_composite_primary_keys() {
         let source = vec![column_info("id", true), column_info("tenant_id", true)];
         let target = vec![column_info("id", true), column_info("tenant_id", false)];
 
-        let result = resolve_key_columns(&[], &source, &target, false).unwrap();
+        let result = resolve_key_columns(&[], &source, &target, false);
 
-        assert_eq!(result, vec!["id".to_string()]);
+        assert!(
+            result.is_err(),
+            "a common subset of a composite key is not unique"
+        );
     }
 
     #[test]
@@ -1608,6 +1614,7 @@ mod tests {
             None,
             Some("onetcli_compare_src"),
             None,
+            false,
             false,
             db::compare::TypeMappingOverrides::default(),
         )?;

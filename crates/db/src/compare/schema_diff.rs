@@ -127,6 +127,7 @@ fn collect_foreign_key_edges(
                     table: table.name.clone(),
                     constraint: foreign_key.name.clone(),
                     ref_table: foreign_key.ref_table.clone(),
+                    ref_schema: foreign_key.ref_schema.clone(),
                 })
         })
         .collect();
@@ -470,7 +471,9 @@ fn column_eq(
 ) -> bool {
     data_type_eq(&left.data_type, &right.data_type, options, type_mapping)
         && left.nullable == right.nullable
-        && left.default_value == right.default_value
+        && (options.ignore_auto_increment || left.is_auto_increment == right.is_auto_increment)
+        && normalized_column_default(left.default_value.as_deref())
+            == normalized_column_default(right.default_value.as_deref())
         && (options.ignore_comments || left.comment == right.comment)
         && (options.ignore_charset_collation
             || (normalized_metadata(left.charset.as_deref())
@@ -504,6 +507,10 @@ fn normalized_data_type(value: &str, options: &SchemaCompareOptions) -> String {
     } else {
         normalized
     }
+}
+
+fn normalized_column_default(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
 }
 
 fn normalized_metadata(value: Option<&str>) -> Option<String> {
@@ -578,11 +585,19 @@ fn column_changes(
             target.nullable, source.nullable
         ));
     }
-    if source.default_value != target.default_value {
+    if normalized_column_default(source.default_value.as_deref())
+        != normalized_column_default(target.default_value.as_deref())
+    {
         changes.push(format!(
             "default: {} → {}",
             display_optional(target.default_value.as_deref()),
             display_optional(source.default_value.as_deref())
+        ));
+    }
+    if !options.ignore_auto_increment && source.is_auto_increment != target.is_auto_increment {
+        changes.push(format!(
+            "auto_increment: {} → {}",
+            target.is_auto_increment, source.is_auto_increment
         ));
     }
     if !options.ignore_comments && source.comment != target.comment {
@@ -896,16 +911,19 @@ mod tests {
                     table: "Order_Items".to_string(),
                     constraint: "fk_items_archive".to_string(),
                     ref_table: "order_archive".to_string(),
+                    ref_schema: None,
                 },
                 SchemaForeignKeyEdge {
                     table: "Order_Items".to_string(),
                     constraint: "fk_items_orders".to_string(),
                     ref_table: "Orders".to_string(),
+                    ref_schema: None,
                 },
                 SchemaForeignKeyEdge {
                     table: "order_audit".to_string(),
                     constraint: "fk_audit_orders".to_string(),
                     ref_table: "orders".to_string(),
+                    ref_schema: None,
                 },
             ]
         );
@@ -989,6 +1007,50 @@ mod tests {
         assert_eq!(result.added_count, 0);
         assert_eq!(result.removed_count, 0);
         assert_eq!(result.modified_count, 0);
+    }
+
+    #[test]
+    fn compare_schemas_honors_ignore_auto_increment_option() {
+        let mut auto = column("id", "int", false);
+        auto.is_auto_increment = true;
+        let source = vec![table("users", vec![auto])];
+        let target = vec![table("users", vec![column("id", "int", false)])];
+
+        let result = compare_schemas(
+            source.clone(),
+            target.clone(),
+            SchemaCompareOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(result.table_diffs.len(), 1);
+        assert!(
+            result.table_diffs[0].column_diffs[0]
+                .changes
+                .iter()
+                .any(|change| change.contains("auto_increment"))
+        );
+
+        let ignored = compare_schemas(
+            source,
+            target,
+            SchemaCompareOptions {
+                ignore_auto_increment: true,
+                ..SchemaCompareOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(ignored.table_diffs.is_empty());
+    }
+
+    #[test]
+    fn compare_schemas_treats_blank_default_as_missing() {
+        let source = vec![table("users", vec![column("name", "text", true)])];
+        let mut target_column = column("name", "text", true);
+        target_column.default_value = Some("   ".to_string());
+        let target = vec![table("users", vec![target_column])];
+
+        let result = compare_schemas(source, target, SchemaCompareOptions::default()).unwrap();
+        assert!(result.table_diffs.is_empty());
     }
 
     #[test]

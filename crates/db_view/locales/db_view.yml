@@ -4501,6 +4501,18 @@ Compare:
     en: Sync SQL was executed, so the old plan is expired. Run compare again to confirm the target no longer differs.
     zh-CN: 同步 SQL 已执行，旧计划已过期。请重新比较以确认目标结构已无差异
     zh-HK: 同步 SQL 已執行，舊計劃已過期。請重新比較以確認目標結構已無差異
+  sync_review_running:
+    en: Reviewing the target after sync execution...
+    zh-CN: 正在复核同步后的目标…
+    zh-HK: 正在復核同步後的目標…
+  sync_completed_with_differences:
+    en: CompletedWithDifferences — the target still differs after the sync review
+    zh-CN: 同步复核完成：目标仍有差异
+    zh-HK: 同步復核完成：目標仍有差異
+  sync_review_verified:
+    en: Sync review completed — no differences remain
+    zh-CN: 同步复核完成：目标已无差异
+    zh-HK: 同步復核完成：目標已無差異
   sync_sql_executing:
     en: Executing sync SQL...
     zh-CN: 正在执行同步 SQL…
