@@ -35,6 +35,8 @@ pub(crate) fn load_databases_then<T: 'static>(
     };
     prepare_load(&connection_id, &status, loading_key, cx);
     let db_state = cx.global::<GlobalDbState>().clone();
+    let expected_connection = connection_id.clone();
+    let connection_for_check = connection.clone();
     let view = cx.entity().clone();
     let mut after_load = Some(after_load);
     cx.spawn(async move |_, cx: &mut AsyncApp| {
@@ -48,6 +50,12 @@ pub(crate) fn load_databases_then<T: 'static>(
             }
         })
         .await;
+        let is_current = cx.update(|cx| {
+            selected_connection_value(&connection_for_check, cx) == expected_connection
+        });
+        if !is_current {
+            return;
+        }
         let loaded = result.is_ok();
         update_string_select_async(result, database.select, preferred, status, cx);
         if loaded {
@@ -91,6 +99,10 @@ pub(crate) fn load_schemas_then<T: 'static>(
         cx,
     );
     let db_state = cx.global::<GlobalDbState>().clone();
+    let expected_connection = connection_id.clone();
+    let expected_database = database_name.clone();
+    let connection_for_check = connection.clone();
+    let database_for_check = database.clone();
     let view = cx.entity().clone();
     let mut after_load = Some(after_load);
     cx.spawn(async move |_, cx: &mut AsyncApp| {
@@ -100,6 +112,14 @@ pub(crate) fn load_schemas_then<T: 'static>(
                 .await
         })
         .await;
+        let is_current = cx.update(|cx| {
+            selected_connection_value(&connection_for_check, cx) == expected_connection
+                && selected_database_name_for_schema_load(&database_for_check, cx)
+                    == expected_database
+        });
+        if !is_current {
+            return;
+        }
         let loaded = result.is_ok();
         update_string_select_async(result, schema.select, preferred, status, cx);
         if loaded {

@@ -34,10 +34,6 @@ use crate::compare::sync_statement_picker::{
     default_selected_statement_ids, refresh_sync_statement_list, selected_sync_execution_snapshot,
     selected_sync_sql_text_for_ids, sync_statement_list_state,
 };
-use crate::compare::table_picker::{
-    TableSelectionListState, table_selection_list_state, table_selection_list_tables,
-    table_selection_panel,
-};
 use crate::compare::target_picker::{
     StringSelect, selected_string, set_connection_select, set_string_select, string_select_state,
 };
@@ -59,6 +55,10 @@ use crate::compare::{
 use crate::db_object_selector::{
     DbObjectSelectorPolicy, db_object_selector_panel, effective_database_schema,
     policy_for_connection,
+};
+use crate::db_object_selector::{
+    TableSelectionListState, table_selection_list_state, table_selection_list_tables,
+    table_selection_panel,
 };
 use db::compare::{SchemaCompareResult, SyncPlan};
 use tokio_util::sync::CancellationToken;

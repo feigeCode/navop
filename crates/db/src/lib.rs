@@ -31,6 +31,8 @@ mod sql_literal_types;
 mod sql_literal_values;
 pub mod ssh_tunnel;
 pub mod streaming_parser;
+#[cfg(feature = "desktop")]
+pub mod transfer;
 pub mod types;
 
 // Database implementations

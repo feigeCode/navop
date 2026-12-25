@@ -409,6 +409,13 @@ pub struct TableDdlExport {
 }
 
 /// Database plugin trait for supporting multiple database types
+pub struct TransferSequenceRequest<'a> {
+    pub connection: &'a dyn DbConnection,
+    pub database: &'a str,
+    pub schema: Option<&'a str>,
+    pub table: &'a str,
+}
+
 #[async_trait]
 pub trait DatabasePlugin: Send + Sync {
     fn name(&self) -> DatabaseType;
@@ -3124,6 +3131,16 @@ pub trait DatabasePlugin: Send + Sync {
         _table: &str,
     ) -> Result<Option<String>> {
         Ok(None)
+    }
+
+    /// Advance target-owned sequences after a direct table transfer without
+    /// reusing dump-restore state snapshots.
+    async fn transfer_table_sequence_sync_sql(
+        &self,
+        request: TransferSequenceRequest<'_>,
+    ) -> Result<Vec<String>> {
+        let _ = request;
+        Ok(Vec::new())
     }
 
     /// Export statements that realign table-owned sequences with the exported data.

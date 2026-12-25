@@ -22,6 +22,19 @@ pub(crate) fn escape_postgres_export_literal(formatted: &str) -> String {
     format!("E'{}'", inner.replace('\\', "\\\\"))
 }
 
+pub(crate) fn quote_mysql_string(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+pub(crate) fn escape_mysql_export_literal(formatted: &str) -> String {
+    let bytes = formatted.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'\'' || bytes[bytes.len() - 1] != b'\'' {
+        return formatted.to_string();
+    }
+    let inner = &formatted[1..formatted.len() - 1];
+    format!("'{}'", inner.replace('\\', "\\\\"))
+}
+
 pub(crate) fn parse_boolean(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "t" | "1" => Some(true),

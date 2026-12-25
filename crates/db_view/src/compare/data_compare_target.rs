@@ -24,10 +24,6 @@ use crate::compare::data_diff_detail::data_diff_detail_panel;
 use crate::compare::sync_statement_picker::{
     selected_sync_sql_summary_for_ids, sync_statement_empty_picker, sync_statement_picker,
 };
-use crate::compare::table_picker::{
-    TableSelectionListState, clear_table_selection_list, refresh_table_selection_list_app,
-    table_selection_list_tables, table_selection_panel,
-};
 use crate::compare::target_picker::{
     CompareTargetCascadeAction, StringSelect, TargetConnectionControls, TargetStringControls,
     clear_string_select, database_change_cascade_actions, initial_compare_target_cascade_actions,
@@ -41,6 +37,10 @@ use crate::compare::window_ui::{
 use crate::db_object_selector::{
     DbObjectSelectorControls, db_object_selector_panel, effective_database_schema,
     policy_for_connection,
+};
+use crate::db_object_selector::{
+    TableSelectionListState, clear_table_selection_list, refresh_table_selection_list_app,
+    table_selection_list_tables, table_selection_panel,
 };
 
 impl DataCompareWindow {

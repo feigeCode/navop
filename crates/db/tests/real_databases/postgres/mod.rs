@@ -1,8 +1,10 @@
 mod close_sessions;
 mod compare_transfer;
 mod core_flow;
+mod cross_transfer;
 mod data;
 mod designer;
+mod direct_transfer;
 mod export_all_types_roundtrip;
 mod export_fk_order;
 mod export_serial_restore;

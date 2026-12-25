@@ -30,9 +30,6 @@ use crate::compare::schema_compare_window::SchemaCompareWindow;
 use crate::compare::sync_statement_picker::{
     selected_sync_sql_summary_for_ids, sync_statement_empty_picker, sync_statement_picker,
 };
-use crate::compare::table_picker::{
-    TableSelectionListState, clear_table_selection_list, refresh_table_selection_list_app,
-};
 use crate::compare::target_picker::{
     CompareTargetCascadeAction, TargetConnectionControls, TargetStringControls,
     clear_string_select, database_change_cascade_actions, initial_compare_target_cascade_actions,
@@ -45,6 +42,9 @@ use crate::compare::window_ui::{
 use crate::db_object_selector::{
     DbObjectSelectorControls, db_object_selector_panel, effective_database_schema,
     policy_for_connection,
+};
+use crate::db_object_selector::{
+    TableSelectionListState, clear_table_selection_list, refresh_table_selection_list_app,
 };
 
 const SCHEMA_DIFF_ROW_HEIGHT: f32 = 62.0;

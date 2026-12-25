@@ -4603,3 +4603,121 @@ DatabaseSidebar:
     en: Executed SQL
     zh-CN: 执行 SQL
     zh-HK: 執行 SQL
+
+TableTransfer:
+  title:
+    en: "Data Transfer: %{name}"
+    zh-CN: "数据传输：%{name}"
+    zh-HK: "數據傳輸：%{name}"
+  heading:
+    en: Direct table transfer
+    zh-CN: 表数据直接传输
+    zh-HK: 表數據直接傳輸
+  menu:
+    en: "Transfer Data..."
+    zh-CN: 传输数据…
+    zh-HK: 傳輸數據…
+  source:
+    en: Source
+    zh-CN: 源端
+    zh-HK: 來源
+  target:
+    en: Target
+    zh-CN: 目标端
+    zh-HK: 目標
+  tables:
+    en: Source tables
+    zh-CN: 源表
+    zh-HK: 來源表
+  include_structure:
+    en: Create basic structure when the target is missing
+    zh-CN: 目标表缺失时创建基础结构
+    zh-HK: 目標表缺失時建立基礎結構
+  structure_note:
+    en: Existing rows are preserved. Only columns, primary keys and nullability are copied for new tables; secondary indexes and other objects are excluded.
+    zh-CN: 保留目标已有数据。新表仅复制列、主键与可空性，不包含二级索引及其他对象。
+    zh-HK: 保留目標已有數據。新表僅複製列、主鍵與可空性，不包含二級索引及其他物件。
+  select_endpoints:
+    en: Select source and target connections and databases.
+    zh-CN: 请选择源端和目标端连接及数据库。
+    zh-HK: 請選擇來源和目標連接及數據庫。
+  select_tables:
+    en: Select at least one source table.
+    zh-CN: 请至少选择一张源表。
+    zh-HK: 請至少選擇一張來源表。
+  preflight:
+    en: Preview plan
+    zh-CN: 预检计划
+    zh-HK: 預檢計劃
+  preflight_summary:
+    en: Plan summary (execution validates again)
+    zh-CN: 计划摘要（执行前会重新校验）
+    zh-HK: 計劃摘要（執行前會重新校驗）
+  create_and_append:
+    en: Create and append
+    zh-CN: 建表并追加
+    zh-HK: 建表並追加
+  append:
+    en: Append
+    zh-CN: 追加
+    zh-HK: 追加
+  start:
+    en: Start transfer
+    zh-CN: 开始传输
+    zh-HK: 開始傳輸
+  ready:
+    en: Configure the transfer and run a read-only preview.
+    zh-CN: 配置传输后，先执行只读预检。
+    zh-HK: 配置傳輸後，先執行只讀預檢。
+  validating:
+    en: Checking source and target metadata…
+    zh-CN: 正在检查源端和目标端元数据…
+    zh-HK: 正在檢查來源和目標元數據…
+  preflight_ready:
+    en: Preview complete. Review the plan before starting.
+    zh-CN: 预检完成，请检查计划后开始传输。
+    zh-HK: 預檢完成，請檢查計劃後開始傳輸。
+  running:
+    en: Transferring…
+    zh-CN: 正在传输…
+    zh-HK: 正在傳輸…
+  cancelling:
+    en: Cancellation requested; waiting for the task to stop…
+    zh-CN: 已请求取消，等待任务停止…
+    zh-HK: 已請求取消，等待任務停止…
+  committing:
+    en: Committing the current table…
+    zh-CN: 正在提交当前表…
+    zh-HK: 正在提交當前表…
+  succeeded:
+    en: Transfer completed successfully.
+    zh-CN: 传输成功完成。
+    zh-HK: 傳輸成功完成。
+  failed:
+    en: Transfer failed.
+    zh-CN: 传输失败。
+    zh-HK: 傳輸失敗。
+  cancelled:
+    en: Transfer cancelled.
+    zh-CN: 传输已取消。
+    zh-HK: 傳輸已取消。
+  cancel:
+    en: Cancel transfer
+    zh-CN: 取消传输
+    zh-HK: 取消傳輸
+  back:
+    en: Back to configuration
+    zh-CN: 返回修改
+    zh-HK: 返回修改
+  current_table:
+    en: "Current table: %{table}"
+    zh-CN: "当前表：%{table}"
+    zh-HK: "當前表：%{table}"
+  rows:
+    en: "%{count} rows"
+    zh-CN: "%{count} 行"
+    zh-HK: "%{count} 行"
+  target_created:
+    en: Target table created
+    zh-CN: 已创建目标表
+    zh-HK: 已建立目標表
