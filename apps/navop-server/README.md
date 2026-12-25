@@ -172,17 +172,10 @@ uv run --no-project --python 3.12 --with asyncssh==2.24.2 python -B apps/navop-s
 # On Linux, with a built image:
 python3 -B apps/navop-server/tests/container.py navop-server:local
 cargo test --locked -p navop-server -p runtime_ssh -p public_mcp
-npm test --prefix apps/navop-server/npm
-python3 -B apps/navop-server/tests/npm.py target/debug/navop-server apps/navop-server/npm/bin/navop-server.js
 ```
 
-The tests use disposable profiles. `drivers.py` starts a synthetic Unix socket driver and verifies connection checks and cursor queries. `services.py` starts Redis and a local SSH/SFTP test server with ephemeral keys, a virtual file root and a fixed command response. `npm.py` exercises both direct binary commands and the npm launcher's default stdio mode against a real Rust binary. No existing saved connections are used.
+The tests use disposable profiles. `drivers.py` starts a synthetic Unix socket driver and verifies connection checks and cursor queries. `services.py` starts Redis and a local SSH/SFTP test server with ephemeral keys, a virtual file root and a fixed command response. No existing saved connections are used.
 
-## npm release workflow
+## npm releases
 
-`.github/workflows/navop-server-npm.yml` builds and tests macOS ARM64/x64, Linux x64/ARM64 and Windows x64/x86 packages independently of the desktop release workflow. Pull requests and manual dry-runs only validate and upload staging artifacts. Publishing requires the `NPM_TOKEN` repository secret and one of these explicit actions:
-
-- Push `navop-server-v<version>`; the tag must match `apps/navop-server/Cargo.toml` and all npm manifests.
-- Run the workflow manually with `publish=true`. The npm dist-tag is selected automatically (`beta` for prereleases, `latest` otherwise), or explicitly through `npm_tag`.
-
-The workflow publishes all six platform packages first and `@navop/mcp-server` last, with npm provenance enabled. If a retry finds an exact package version already in npm, it skips that immutable upload so an interrupted release can resume without moving dist-tags for an older release.
+The JS launcher, platform-specific packages and npm publishing for `@navop/mcp-server` are maintained in the separate [feigeCode/navop-mcp](https://github.com/feigeCode/navop-mcp) repository. This repository only contains the Rust `navop-server` binary and its deployment documentation.

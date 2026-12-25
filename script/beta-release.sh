@@ -6,10 +6,11 @@ set -Eeuo pipefail
 #   script/beta-release.sh --next --notes-file /private/tmp/navop-v0.23.0-beta.2-notes.md
 #   script/beta-release.sh --next --notes-file ... --dry-run
 #
-# 作用：在 dev 分支上一条命令发测试版。脚本会把 crates/navop_app、三个桌面 app crate
-# 与 apps/navop-server 的 [package].version 统一改成 X.Y.Z-beta.N（--base 从 beta.1
-# 起步，--next 递增当前 beta 序号），同步 Cargo.lock、npm manifests 与 CHANGELOG.md，
-# 提交后创建并推送 v* tag。所有产品必须一起 bump。
+# 作用：在 dev 分支上一条命令发测试版。脚本会把 crates/navop_app/Cargo.toml 与三个
+# app crate（apps/navop、apps/navop-shell、apps/navop-data）的
+# [package].version 统一改成 X.Y.Z-beta.N（--base 从 beta.1 起步，--next
+# 递增当前 beta 序号），同步 Cargo.lock 与 CHANGELOG.md，提交后创建并推送
+# v* tag。统一版本：一个 tag 同发三个产品，版本必须一起 bump。
 #
 # tag 推送会触发 release-trigger.yml -> release.yml。预发布 tag 自动走 beta
 # 通道：GitHub Release 打上 --prerelease，R2 更新清单写到
@@ -44,7 +45,6 @@ APP_MANIFESTS=(
 )
 LOCKFILE="${LOCKFILE:-${REPO_ROOT}/Cargo.lock}"
 CHANGELOG="${CHANGELOG:-CHANGELOG.md}"
-NPM_PACKAGE_DIR="${REPO_ROOT}/apps/navop-server/npm"
 COMMITTED="false"
 TAGGED="false"
 PUSHED="false"
@@ -95,7 +95,7 @@ on_error() {
     echo "  git reset --hard HEAD~1                # 回退版本 + changelog 提交" >&2
     echo "  git push --force-with-lease ${REMOTE} dev   # 若 dev 已推送" >&2
   else
-    echo "  git checkout -- ${MAIN_MANIFEST} ${APP_MANIFESTS[*]} ${LOCKFILE} ${CHANGELOG} ${NPM_PACKAGE_DIR}" >&2
+    echo "  git checkout -- ${MAIN_MANIFEST} ${LOCKFILE} ${CHANGELOG}" >&2
   fi
   exit "${code}"
 }
@@ -192,8 +192,7 @@ for app_manifest in "${APP_MANIFESTS[@]}"; do
     die "统一版本校验失败：${app_manifest} 为 ${app_version}，navop_app 为 ${current_version}。请先手动对齐再发 beta。"
   fi
 done
-echo "统一版本校验通过：navop_app 与所有产品 crate 均为 ${current_version}"
-python3 script/navop_server_npm.py verify "${current_version}" --root "${REPO_ROOT}"
+echo "统一版本校验通过：navop_app 与三个 app crate 均为 ${current_version}"
 
 # 2. 计算目标版本。
 if [[ "${NEXT}" == "true" ]]; then
@@ -245,18 +244,17 @@ echo "tag 唯一性校验通过：${TAG} 在本地、${REMOTE} 与 ${MIRROR_REMO
 if [[ "${DRY_RUN}" == "true" ]]; then
   echo ""
   echo "== --dry-run：以下操作不会执行 =="
-  echo "  1. 所有产品 manifest 的 [package].version: ${current_version} -> ${VERSION}"
+  echo "  1. 四个 manifest 的 [package].version: ${current_version} -> ${VERSION}"
   echo "     - ${MAIN_MANIFEST}"
   for app_manifest in "${APP_MANIFESTS[@]}"; do
     echo "     - ${app_manifest}"
   done
-  echo "  2. ${LOCKFILE}: 同步所有产品包版本到 ${VERSION}"
-  echo "  3. ${NPM_PACKAGE_DIR}: 同步 root、平台包与 optionalDependencies 版本"
-  echo "  4. CHANGELOG.md: python3 script/changelog.py upsert --tag ${TAG} --date $(date +%F) --notes-file ${NOTES_FILE} --changelog ${CHANGELOG}"
-  echo "  5. git add manifests npm packages ${LOCKFILE} ${CHANGELOG}"
-  echo "  6. git commit -m \"chore(release): 发布 ${TAG} 测试版\""
-  echo "  7. git tag -a ${TAG} -m ${TAG}"
-  echo "  8. git push ${REMOTE} dev && git push ${REMOTE} ${TAG}（镜像 ${MIRROR_REMOTE}）"
+  echo "  2. ${LOCKFILE}: 同步 navop_app 与三个 app 包版本到 ${VERSION}"
+  echo "  3. CHANGELOG.md: python3 script/changelog.py upsert --tag ${TAG} --date $(date +%F) --notes-file ${NOTES_FILE} --changelog ${CHANGELOG}"
+  echo "  4. git add 四个 manifest ${LOCKFILE} ${CHANGELOG}"
+  echo "  5. git commit -m \"chore(release): 发布 ${TAG} 测试版\""
+  echo "  6. git tag -a ${TAG} -m ${TAG}"
+  echo "  7. git push ${REMOTE} dev && git push ${REMOTE} ${TAG}（镜像 ${MIRROR_REMOTE}）"
   echo ""
   echo "本次 tag：${TAG}"
   echo "通道：beta"
@@ -297,8 +295,6 @@ if not updated:
 manifest_path.write_text("".join(lines), encoding="utf-8")
 PY
 done
-
-python3 script/navop_server_npm.py sync "${VERSION}" --root "${REPO_ROOT}"
 
 # 6. 同步 Cargo.lock：工作区成员的版本由本脚本精确改写。
 # 注意：`cargo metadata --no-deps` 不会重算 lock 里的成员版本，不能靠它；
@@ -360,7 +356,7 @@ python3 script/changelog.py validate \
 echo "CHANGELOG.md 已写入并校验：${TAG}"
 
 # 8. 提交、打 tag、推送。
-git add -- "${MAIN_MANIFEST}" "${APP_MANIFESTS[@]}" "${LOCKFILE}" "${CHANGELOG}" "${NPM_PACKAGE_DIR}"
+git add -- "${MAIN_MANIFEST}" "${APP_MANIFESTS[@]}" "${LOCKFILE}" "${CHANGELOG}"
 git commit -m "chore(release): 发布 ${TAG} 测试版"
 COMMITTED="true"
 

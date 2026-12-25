@@ -22,7 +22,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-# 统一版本：发布 bump 覆盖应用 crate、独立产品、Cargo.lock 与 npm manifests。
+# 统一版本约定：一个 tag 同发全量与两个独立产品，版本 bump 覆盖
+# 应用外壳 crate（navop_app，历史名 main）+ 三个 app crate 的 manifest 与 Cargo.lock。
 APP_MANIFEST_PATHS = (
     "crates/navop_app/Cargo.toml",
     "apps/navop/Cargo.toml",
@@ -30,32 +31,12 @@ APP_MANIFEST_PATHS = (
     "apps/navop-data/Cargo.toml",
     "apps/navop-server/Cargo.toml",
 )
-NPM_PACKAGE_PATHS = tuple(
-    f"apps/navop-server/npm/platforms/{platform}/package.json"
-    for platform in (
-        "darwin-arm64",
-        "darwin-x64",
-        "linux-x64",
-        "linux-arm64",
-        "win32-x64",
-        "win32-x86",
-    )
-)
-NPM_ROOT_PACKAGE = "apps/navop-server/npm/package.json"
-ALLOWED_FILES = (
-    "CHANGELOG.md",
-    "Cargo.lock",
-    *APP_MANIFEST_PATHS,
-    NPM_ROOT_PACKAGE,
-    *NPM_PACKAGE_PATHS,
-)
-VERSION_PATHS = ("Cargo.lock", *APP_MANIFEST_PATHS, NPM_ROOT_PACKAGE, *NPM_PACKAGE_PATHS)
+ALLOWED_FILES = ("CHANGELOG.md", "Cargo.lock", *APP_MANIFEST_PATHS)
+VERSION_PATHS = ("Cargo.lock", *APP_MANIFEST_PATHS)
 CHANGELOG_PATH = "CHANGELOG.md"
 MANIFEST_PATH = "crates/navop_app/Cargo.toml"
 LOCK_PATH = "Cargo.lock"
 VERSION_LINE_RE = re.compile(r'^[+-][ \t]*version[ \t]*=[ \t]*"')
-NPM_VERSION_LINE_RE = re.compile(r'^[+-][ \t]*"version"[ \t]*:')
-NPM_OPTIONAL_VERSION_LINE_RE = re.compile(r'^[+-][ \t]*"@navop/mcp-server-[a-z0-9-]+"[ \t]*:[ \t]*"')
 PACKAGE_SECTION_RE = re.compile(r"^\[package\]$")
 SECTION_RE = re.compile(r"^\[")
 NAME_RE = re.compile(r'^name[ \t]*=[ \t]*"([^"]+)"')
@@ -91,19 +72,14 @@ def version_paths_diff(base: str, head: str, cwd: Path) -> str:
 
 
 def only_version_lines_changed(diff: str) -> bool:
+    """True when every added/removed line is a `version = "..."` assignment."""
+
     for line in diff.splitlines():
         if not line.startswith(("+", "-")):
             continue
         if line.startswith(("+++", "---")):
             continue
-        if not any(
-            pattern.match(line)
-            for pattern in (
-                VERSION_LINE_RE,
-                NPM_VERSION_LINE_RE,
-                NPM_OPTIONAL_VERSION_LINE_RE,
-            )
-        ):
+        if VERSION_LINE_RE.match(line) is None:
             return False
     return True
 
@@ -183,19 +159,6 @@ def read(path: Path) -> str:
         raise ReleasePrError(f"file not found: {path}") from error
 
 
-def verify_npm_metadata(root: Path, version: str) -> None:
-    script_path = Path(__file__).resolve().with_name("navop_server_npm.py")
-    spec = importlib.util.spec_from_file_location("navop_server_npm", script_path)
-    if spec is None or spec.loader is None:
-        raise ReleasePrError(f"unable to load {script_path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    try:
-        module.verify_versions(root, version)
-    except module.NpmVersionError as error:
-        raise ReleasePrError(str(error)) from error
-
-
 def verify_release_metadata(root: Path, changelog: str) -> str:
     """Validate the release entry and the version set; return the version."""
 
@@ -205,15 +168,15 @@ def verify_release_metadata(root: Path, changelog: str) -> str:
         raise ReleasePrError(
             f"{MANIFEST_PATH} is {version} but {LOCK_PATH} pins navop_app at {locked}"
         )
-    # 所有产品与 npm 包必须同版本，避免自更新和工具协议错位。
+    # 三个 app crate 与 navop_app 必须同版本：一个 tag 同时发布三个产品，
+    # 任何一处落后都会让对应产品的自报版本与 feed 版本比较出错。
     for app_manifest in APP_MANIFEST_PATHS[1:]:
         app_version = manifest_version(read(root / app_manifest))
         if app_version != version:
             raise ReleasePrError(
                 f"{app_manifest} is {app_version} but {MANIFEST_PATH} is {version}; "
-                "unified product releases must bump every manifest together"
+                "unified product releases must bump all four manifests together"
             )
-    verify_npm_metadata(root, version)
     validate_changelog_entry(changelog, version)
     return version
 
