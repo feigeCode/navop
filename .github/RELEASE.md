@@ -35,6 +35,10 @@ The normal release sequence is:
 
 The build workflow checks out the requested tag, while the workflow itself runs from `main`. This keeps Cargo input caches and sccache data reusable across tags and repair runs.
 
+## Standalone MCP npm release
+
+The standalone MCP server npm packages (`@navop/mcp-server`, including the JS launcher and platform packages) and their npm release workflow live in the separate [navop-mcp](https://github.com/feigeCode/navop-mcp) repository. Tag and version inputs for npm releases are handled there; the main `release.yml` in this repository does not build or upload `navop-server` artifacts.
+
 ## Release-only pull requests
 
 A pull request that only carries the `CHANGELOG.md` entry and the version bump does not need the platform matrix. `.github/workflows/ci.yml` classifies every pull request in the `classify` job through `script/release_pr.py check`:

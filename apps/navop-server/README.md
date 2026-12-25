@@ -7,7 +7,20 @@ cargo build --locked --release -p navop-server
 ./target/release/navop-server --help
 ```
 
-Linux release archives are `navop-server-<version>-linux-x64.tar.gz` and `navop-server-<version>-linux-arm64.tar.gz`. Put the binary on `PATH` or use its absolute path.
+Prebuilt binaries for all supported platforms are distributed through the npm package below. For a locally built binary, put it on `PATH` or use its absolute path.
+
+## npm package
+
+`@navop/mcp-server` distributes the same standalone binary through platform-specific npm packages. It requires Node.js 20 or later and does not install or require the desktop app. Replace `<version>` with the exact release to install:
+
+```sh
+npm install --global @navop/mcp-server@<version>
+navop-server init
+navop-server connections import sample.json
+navop-server
+```
+
+With no arguments the npm launcher runs `navop-server mcp --stdio`; all other arguments are forwarded unchanged. An MCP client can also use `npx -y @navop/mcp-server@<exact-version>` directly. The package uses the normal shared Navop profile unless `--data-dir` or `NAVOP_DATA_DIR` explicitly selects another profile. `@navop/mcp` remains the separate desktop-runtime bridge.
 
 ## Start with a new profile
 
@@ -50,7 +63,7 @@ DIR/state/key_verification
 DIR/state/public-mcp.json                     serve mode only
 ```
 
-Without an override, Navop's normal installed/development path resolution applies. Set `NAVOP_MASTER_KEY_FILE` to the existing profile password. Server startup verifies and unlocks in memory; it does not load or change a remembered desktop key. It opens the profile SQLite database read-only, checks the migration set and fails on a mismatch. Only `init` and `connections import` explicitly write profile records.
+Without an override, Navop's normal installed/development path resolution applies. Set `NAVOP_MASTER_KEY_FILE` to the existing profile password. If it is unset, the server reads only the key-storage fields from the shared `settings.json` and attempts to restore the remembered desktop key from the configured system credential store or local-file backend. A profile that requires interactive startup unlock disables this fallback; use the explicit key file instead. Missing or incorrect keys fail closed. Startup never changes the remembered key's value, although loading a legacy key file may migrate it into the configured credential store. It opens the profile SQLite database read-only, checks the migration set and fails on a mismatch. Only `init` and `connections import` explicitly write profile records.
 
 ## External database drivers
 
@@ -67,12 +80,16 @@ navop-server driver doctor --probe dm
 
 `doctor` checks installed database manifests, duplicate IDs, version requirements and executable paths without running drivers. **`--probe ID` executes the selected driver** to verify IPC initialization and shutdown without opening a database. To test an actual database, import a connection with `database_type: "External:dm"` and run `connections test --target NAME` with the appropriate permission. Driver management does not require the master key.
 
-## Docker (Linux release)
+## Docker (Linux)
 
-Build from an extracted release directory containing only the packaged binary, Dockerfile and README, not from the workspace or data directory. Use the archive matching your Docker engine's architecture. This image does not include optional database drivers or vendor libraries.
+Build a release binary in a **Linux build environment** and create a context containing only that binary, the Dockerfile and this README, not the workspace or data directory. Use a binary matching your Docker engine's OS and architecture; a macOS or Windows host binary cannot run in the Linux image. This image does not include optional database drivers or vendor libraries.
 
 ```sh
-docker build -t navop-server:local .
+cargo build --locked --release -p navop-server
+context=$(mktemp -d)
+cp target/release/navop-server apps/navop-server/Dockerfile "$context/"
+cp apps/navop-server/README.md "$context/"
+docker build -t navop-server:local "$context"
 export NAVOP_DATA_DIR="$HOME/.navop-server"
 export NAVOP_MASTER_KEY_FILE=/run/secrets/navop-master-key
 mkdir -p "$NAVOP_DATA_DIR"
@@ -158,3 +175,7 @@ cargo test --locked -p navop-server -p runtime_ssh -p public_mcp
 ```
 
 The tests use disposable profiles. `drivers.py` starts a synthetic Unix socket driver and verifies connection checks and cursor queries. `services.py` starts Redis and a local SSH/SFTP test server with ephemeral keys, a virtual file root and a fixed command response. No existing saved connections are used.
+
+## npm releases
+
+The JS launcher, platform-specific packages and npm publishing for `@navop/mcp-server` are maintained in the separate [feigeCode/navop-mcp](https://github.com/feigeCode/navop-mcp) repository. This repository only contains the Rust `navop-server` binary and its deployment documentation.

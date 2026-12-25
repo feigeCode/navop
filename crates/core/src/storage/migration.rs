@@ -164,10 +164,21 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
 /// The server never migrates a desktop profile implicitly, in either direction.
 pub fn check_schema(conn: &Connection) -> Result<()> {
     let mut stmt = conn.prepare("SELECT version FROM _migrations")?;
-    let applied = stmt.query_map([], |row| row.get::<_, String>(0))?
+    let applied = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    let latest = MIGRATIONS
+        .iter()
+        .map(|(version, _)| *version)
+        .max()
+        .expect("at least one migration");
+    let has_current_schema = MIGRATIONS.iter().all(|(v, _)| applied.contains(*v));
+    // Upgraded desktop profiles retain historical records that have since been
+    // squashed into the baseline. Only records after our latest migration imply
+    // a newer, incompatible schema.
+    let has_future_schema = applied.iter().any(|version| version.as_str() > latest);
     anyhow::ensure!(
-        applied.len() == MIGRATIONS.len() && MIGRATIONS.iter().all(|(v, _)| applied.contains(*v)),
+        has_current_schema && !has_future_schema,
         "profile schema differs from this Navop version; use a matching server"
     );
     Ok(())
@@ -226,7 +237,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MIGRATIONS, run_migrations};
+    use super::{MIGRATIONS, check_schema, run_migrations};
     use rusqlite::{Connection, params};
 
     fn mark_all_migrations_except(conn: &Connection, target_version: &str) {
@@ -246,6 +257,66 @@ mod tests {
             found_target,
             "migration {target_version} must be registered"
         );
+    }
+
+    fn schema_with_current_migrations() -> Connection {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE _migrations (
+                version TEXT PRIMARY KEY,
+                applied_at INTEGER NOT NULL
+            );",
+        )
+        .expect("create migration table");
+        for (version, _) in MIGRATIONS {
+            conn.execute(
+                "INSERT INTO _migrations (version, applied_at) VALUES (?1, 1)",
+                [version],
+            )
+            .expect("mark current migration as applied");
+        }
+        conn
+    }
+
+    #[test]
+    fn schema_check_accepts_current_migrations() {
+        let conn = schema_with_current_migrations();
+        check_schema(&conn).expect("accept the current schema");
+    }
+
+    #[test]
+    fn schema_check_accepts_legacy_migration_records() {
+        let conn = schema_with_current_migrations();
+        for version in ["20241219000001", "20260316000001", "20260608000002"] {
+            conn.execute(
+                "INSERT INTO _migrations (version, applied_at) VALUES (?1, 1)",
+                [version],
+            )
+            .expect("mark legacy migration as applied");
+        }
+        check_schema(&conn).expect("accept legacy records with the current schema");
+    }
+
+    #[test]
+    fn schema_check_rejects_missing_current_migration() {
+        let conn = schema_with_current_migrations();
+        conn.execute(
+            "DELETE FROM _migrations WHERE version = ?1",
+            [MIGRATIONS[0].0],
+        )
+        .expect("remove a current migration");
+        assert!(check_schema(&conn).is_err());
+    }
+
+    #[test]
+    fn schema_check_rejects_future_migration() {
+        let conn = schema_with_current_migrations();
+        conn.execute(
+            "INSERT INTO _migrations (version, applied_at) VALUES ('99991231000001', 1)",
+            [],
+        )
+        .expect("mark future migration as applied");
+        assert!(check_schema(&conn).is_err());
     }
 
     #[test]
