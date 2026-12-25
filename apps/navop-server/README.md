@@ -11,10 +11,10 @@ Prebuilt binaries for all supported platforms are distributed through the npm pa
 
 ## npm package
 
-`@navop/mcp-server` distributes the same standalone binary through platform-specific npm packages. It requires Node.js 20 or later and does not install or require the desktop app:
+`@navop/mcp-server` distributes the same standalone binary through platform-specific npm packages. It requires Node.js 20 or later and does not install or require the desktop app. Replace `<version>` with the exact release to install:
 
 ```sh
-npm install --global @navop/mcp-server@0.29.0-beta.2
+npm install --global @navop/mcp-server@<version>
 navop-server init
 navop-server connections import sample.json
 navop-server
@@ -63,7 +63,7 @@ DIR/state/key_verification
 DIR/state/public-mcp.json                     serve mode only
 ```
 
-Without an override, Navop's normal installed/development path resolution applies. Set `NAVOP_MASTER_KEY_FILE` to the existing profile password. If it is unset, the server reads only the key-storage fields from the shared `settings.json` and attempts to restore the remembered desktop key from the configured system credential store or local-file backend. A profile that requires interactive startup unlock disables this fallback; use the explicit key file instead. Missing or incorrect keys fail closed. Startup never changes the remembered key. It opens the profile SQLite database read-only, checks the migration set and fails on a mismatch. Only `init` and `connections import` explicitly write profile records.
+Without an override, Navop's normal installed/development path resolution applies. Set `NAVOP_MASTER_KEY_FILE` to the existing profile password. If it is unset, the server reads only the key-storage fields from the shared `settings.json` and attempts to restore the remembered desktop key from the configured system credential store or local-file backend. A profile that requires interactive startup unlock disables this fallback; use the explicit key file instead. Missing or incorrect keys fail closed. Startup never changes the remembered key's value, although loading a legacy key file may migrate it into the configured credential store. It opens the profile SQLite database read-only, checks the migration set and fails on a mismatch. Only `init` and `connections import` explicitly write profile records.
 
 ## External database drivers
 
