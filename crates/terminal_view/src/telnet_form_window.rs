@@ -37,10 +37,24 @@ use rust_i18n::t;
 #[derive(Clone)]
 pub struct TelnetFormWindowConfig {
     pub editing_connection: Option<StoredConnection>,
+    /// 复制已有连接时提供：仅用于预填，不进入编辑态（保存为新连接）。
+    pub initial_connection: Option<StoredConnection>,
     /// 新建连接向导打开时指定的目标分组：仅新建（非编辑、非复制）时预选，用户仍可修改。
     pub initial_workspace_id: Option<i64>,
     pub workspaces: Vec<Workspace>,
     pub teams: Vec<TeamOption>,
+}
+
+impl TelnetFormWindowConfig {
+    pub fn is_editing(&self) -> bool {
+        self.editing_connection.is_some()
+    }
+
+    fn connection_to_load(&self) -> Option<&StoredConnection> {
+        self.editing_connection
+            .as_ref()
+            .or(self.initial_connection.as_ref())
+    }
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -107,6 +121,7 @@ pub struct TelnetFormWindow {
     editing_cloud_id: Option<String>,
     editing_last_synced_at: Option<i64>,
     editing_owner_id: Option<String>,
+    metadata_source: Option<StoredConnection>,
 
     // 基本信息
     name_input: Entity<InputState>,
@@ -155,7 +170,8 @@ impl TelnetFormWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let is_editing = config.editing_connection.is_some();
+        let is_editing = config.is_editing();
+        let connection_to_load = config.connection_to_load().cloned();
         let editing_id = config.editing_connection.as_ref().and_then(|c| c.id);
         let editing_cloud_id = config
             .editing_connection
@@ -212,8 +228,8 @@ impl TelnetFormWindow {
         let team_select = create_team_select(&config.teams, None, window, cx);
 
         let mut sync_enabled = true;
-        // 新建连接向导指定了目标分组时预选该分组（编辑连接走下面的回填逻辑）。
-        let mut workspace_id: Option<i64> = if is_editing {
+        // 已有连接（编辑或复制）会回填自己的分组；只有完全没有预填时才用新建向导指定的分组。
+        let mut workspace_id: Option<i64> = if connection_to_load.is_some() {
             None
         } else {
             config.initial_workspace_id
@@ -222,8 +238,8 @@ impl TelnetFormWindow {
         let mut credential_reference = None;
         let mut login_script_steps = Vec::new();
 
-        // 编辑模式：加载已有数据
-        if let Some(ref conn) = config.editing_connection {
+        // 编辑 / 复制模式：加载已有数据
+        if let Some(ref conn) = connection_to_load {
             sync_enabled = conn.sync_enabled;
 
             if let Ok(params) = conn.to_telnet_params() {
@@ -287,6 +303,7 @@ impl TelnetFormWindow {
             editing_cloud_id,
             editing_last_synced_at,
             editing_owner_id,
+            metadata_source: connection_to_load,
             name_input,
             host_input,
             port_input,
@@ -502,6 +519,7 @@ impl TelnetFormWindow {
         if !remark.is_empty() {
             conn.remark = Some(remark);
         }
+        self.apply_preserved_metadata(&mut conn);
 
         let storage = cx
             .global::<one_core::storage::GlobalStorageState>()
@@ -553,6 +571,12 @@ impl TelnetFormWindow {
         }
     }
 
+    fn apply_preserved_metadata(&self, conn: &mut StoredConnection) {
+        if let Some(source) = &self.metadata_source {
+            conn.ai_access_level = source.ai_access_level;
+        }
+    }
+
     /// 保存已经落地：把表单切到「已保存」（编辑）状态。
     ///
     /// 不能依赖「窗口反正会消失」来结束这轮操作：关闭漏斗返回 `Retained` 时窗口会留在
@@ -598,6 +622,10 @@ fn resolve_telnet_test_params(params: TelnetParams, cx: &App) -> Result<TelnetPa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::TestAppContext;
+    use one_core::cloud_sync::{TeamKeyCacheStatus, TeamOption};
+    use one_core::settings::AppSettings;
+    use one_core::storage::TeamMembershipState;
 
     #[test]
     fn collect_login_script_steps_skips_blank_rows() {
@@ -673,6 +701,173 @@ mod tests {
         assert!(resolve < connect);
         assert!(source.contains("resolve_connection_for_runtime(connection, cx)"));
         assert!(source.contains(".to_telnet_params()"));
+    }
+    fn telnet_connection_with_metadata(
+        name: &str,
+        host: &str,
+        workspace_id: i64,
+    ) -> StoredConnection {
+        let mut connection = StoredConnection::new_telnet(
+            name.to_string(),
+            TelnetParams {
+                host: host.to_string(),
+                port: 2323,
+                credential_reference: None,
+                prompt_username: None,
+                prompt_password: None,
+                backspace_code: TelnetBackspaceCode::Backspace,
+                login_script: vec![TelnetLoginStep {
+                    expect: "login:".to_string(),
+                    send: "admin".to_string(),
+                }],
+            },
+            Some(workspace_id),
+        );
+        connection.id = Some(42);
+        connection.cloud_id = Some("cloud-42".to_string());
+        connection.last_synced_at = Some(1_700_000_000);
+        connection.owner_id = Some("owner-42".to_string());
+        connection.team_id = Some("team-1".to_string());
+        connection.remark = Some("copied remark".to_string());
+        connection.sync_enabled = false;
+        connection.ai_access_level = connection_form::ai_access::all_levels()
+            .find(|level| level.as_str() == "denied")
+            .expect("denied AI access level");
+        connection
+    }
+
+    fn telnet_workspace(id: i64, name: &str) -> Workspace {
+        let mut workspace = Workspace::new(name.to_string());
+        workspace.id = Some(id);
+        workspace
+    }
+
+    fn telnet_team(id: &str) -> TeamOption {
+        TeamOption {
+            id: id.to_string(),
+            name: "Team".to_string(),
+            key_status: TeamKeyCacheStatus::Cached,
+            key_version: 1,
+            key_verification: None,
+            last_verified_at: None,
+            role: Some("owner".to_string()),
+            membership_state: TeamMembershipState::Active,
+        }
+    }
+
+    #[test]
+    fn telnet_form_initial_connection_does_not_enter_edit_mode() {
+        let config = super::TelnetFormWindowConfig {
+            editing_connection: None,
+            initial_connection: Some(telnet_connection_with_metadata(
+                "copied telnet",
+                "copied.example.test",
+                1,
+            )),
+            initial_workspace_id: None,
+            workspaces: Vec::new(),
+            teams: Vec::new(),
+        };
+
+        assert!(!config.is_editing());
+        assert_eq!(
+            Some("copied telnet"),
+            config
+                .connection_to_load()
+                .map(|connection| connection.name.as_str())
+        );
+    }
+
+    #[test]
+    fn telnet_form_editing_connection_takes_precedence_over_initial_connection() {
+        let config = super::TelnetFormWindowConfig {
+            editing_connection: Some(telnet_connection_with_metadata(
+                "existing telnet",
+                "existing.example.test",
+                1,
+            )),
+            initial_connection: Some(telnet_connection_with_metadata(
+                "copied telnet",
+                "copied.example.test",
+                2,
+            )),
+            initial_workspace_id: None,
+            workspaces: Vec::new(),
+            teams: Vec::new(),
+        };
+
+        assert!(config.is_editing());
+        assert_eq!(
+            Some("existing telnet"),
+            config
+                .connection_to_load()
+                .map(|connection| connection.name.as_str())
+        );
+    }
+
+    #[gpui::test]
+    fn telnet_form_prefills_initial_connection_without_edit_identity(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let initial = telnet_connection_with_metadata("copied telnet", "copied.example.test", 1);
+        let expected_ai_access = initial.ai_access_level;
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            super::TelnetFormWindow::new(
+                super::TelnetFormWindowConfig {
+                    editing_connection: None,
+                    initial_connection: Some(initial),
+                    initial_workspace_id: Some(2),
+                    workspaces: vec![telnet_workspace(1, "One"), telnet_workspace(2, "Two")],
+                    teams: vec![telnet_team("team-1")],
+                },
+                window,
+                cx,
+            )
+        });
+
+        form.read_with(cx, |form, cx| {
+            assert!(!form.is_editing);
+            assert_eq!(None, form.editing_id);
+            assert_eq!(None, form.editing_cloud_id);
+            assert_eq!(None, form.editing_last_synced_at);
+            assert_eq!(None, form.editing_owner_id);
+            assert_eq!("copied telnet", form.name_input.read(cx).text().to_string());
+            assert_eq!(
+                "copied.example.test",
+                form.host_input.read(cx).text().to_string()
+            );
+            assert_eq!(Some(2323), form.get_port(cx));
+            assert_eq!(Some(1), form.get_workspace_id(cx));
+            assert_eq!(Some("team-1".to_string()), form.get_team_id(cx));
+            assert!(!form.sync_enabled);
+            assert_eq!(
+                "copied remark",
+                form.remark_input.read(cx).text().to_string()
+            );
+            assert_eq!(1, form.login_script_rows.len());
+
+            let params = form.build_telnet_params(cx).expect("预填 Telnet 参数");
+            assert_eq!(params.host, "copied.example.test");
+            assert_eq!(params.port, 2323);
+            assert_eq!(params.backspace_code, TelnetBackspaceCode::Backspace);
+            assert_eq!(
+                params.login_script,
+                vec![TelnetLoginStep {
+                    expect: "login:".to_string(),
+                    send: "admin".to_string(),
+                }]
+            );
+
+            let mut saved = StoredConnection::new_telnet("new telnet".to_string(), params, Some(1));
+            form.apply_preserved_metadata(&mut saved);
+            assert_eq!(None, saved.id);
+            assert_eq!(None, saved.cloud_id);
+            assert_eq!(None, saved.last_synced_at);
+            assert_eq!(None, saved.owner_id);
+            assert_eq!(expected_ai_access, saved.ai_access_level);
+        });
     }
 }
 

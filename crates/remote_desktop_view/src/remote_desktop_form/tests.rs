@@ -1,10 +1,19 @@
-use one_core::storage::{RdpAudioMode, RdpKeyboardHookMode, RdpSettings, RemoteDesktopProtocol};
+use gpui::TestAppContext;
+use one_core::cloud_sync::{TeamKeyCacheStatus, TeamOption};
+use one_core::settings::AppSettings;
+use one_core::storage::{
+    RdpAudioMode, RdpKeyboardHookMode, RdpSettings, RemoteDesktopParams, RemoteDesktopProtocol,
+    StoredConnection, TeamMembershipState, Workspace,
+};
 
 use super::view::{
     apply_keyboard_hook_mode, apply_legacy_security_compatible, keyboard_hook_mode_for,
     legacy_security_compatible_for,
 };
-use super::{audio_playback_for_protocol, rdp_settings_for_protocol};
+use super::{
+    RemoteDesktopFormWindow, RemoteDesktopFormWindowConfig, audio_playback_for_protocol,
+    rdp_settings_for_protocol,
+};
 
 #[test]
 fn audio_playback_is_only_enabled_for_rdp() {
@@ -212,4 +221,214 @@ fn disabling_legacy_security_restores_the_default_policy() {
     assert_eq!(0, settings.security.authentication_level);
     assert!(!settings.security.public_mode);
     assert!(!legacy_security_compatible_for(Some(&settings)));
+}
+
+fn remote_desktop_connection(name: &str, host: &str, workspace_id: i64) -> StoredConnection {
+    let mut connection = StoredConnection::new_remote_desktop(
+        name.to_string(),
+        RemoteDesktopParams {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: host.to_string(),
+            port: 3389,
+            username: Some("administrator".to_string()),
+            password: Some("secret".to_string()),
+            credential_reference: None,
+            domain: Some("EXAMPLE".to_string()),
+            read_only: true,
+            audio_playback: true,
+            proxy: None,
+            backend_preference: Default::default(),
+            rdp: None,
+        },
+        Some(workspace_id),
+    );
+    connection.id = Some(42);
+    connection.cloud_id = Some("cloud-42".to_string());
+    connection.last_synced_at = Some(1_700_000_000);
+    connection.owner_id = Some("owner-42".to_string());
+    connection.team_id = Some("team-1".to_string());
+    connection.remark = Some("copied remark".to_string());
+    connection.sync_enabled = false;
+    connection.ai_access_level = connection_form::ai_access::all_levels()
+        .find(|level| level.as_str() == "denied")
+        .expect("denied AI access level");
+    connection
+}
+
+fn remote_desktop_workspace(id: i64, name: &str) -> Workspace {
+    let mut workspace = Workspace::new(name.to_string());
+    workspace.id = Some(id);
+    workspace
+}
+
+fn remote_desktop_team(id: &str) -> TeamOption {
+    TeamOption {
+        id: id.to_string(),
+        name: "Team".to_string(),
+        key_status: TeamKeyCacheStatus::Cached,
+        key_version: 1,
+        key_verification: None,
+        last_verified_at: None,
+        role: Some("owner".to_string()),
+        membership_state: TeamMembershipState::Active,
+    }
+}
+
+#[test]
+fn initial_connection_prefills_without_entering_edit_mode() {
+    let config = RemoteDesktopFormWindowConfig {
+        protocol: RemoteDesktopProtocol::Rdp,
+        editing_connection: None,
+        initial_connection: Some(remote_desktop_connection(
+            "copied desktop",
+            "copied.example.test",
+            1,
+        )),
+        initial_workspace_id: None,
+        workspaces: Vec::new(),
+        teams: Vec::new(),
+    };
+
+    assert!(!config.is_editing());
+    assert_eq!(
+        Some("copied desktop"),
+        config
+            .connection_to_load()
+            .map(|connection| connection.name.as_str())
+    );
+}
+
+#[test]
+fn editing_connection_takes_precedence_over_initial_connection() {
+    let config = RemoteDesktopFormWindowConfig {
+        protocol: RemoteDesktopProtocol::Rdp,
+        editing_connection: Some(remote_desktop_connection(
+            "existing desktop",
+            "existing.example.test",
+            1,
+        )),
+        initial_connection: Some(remote_desktop_connection(
+            "copied desktop",
+            "copied.example.test",
+            2,
+        )),
+        initial_workspace_id: None,
+        workspaces: Vec::new(),
+        teams: Vec::new(),
+    };
+
+    assert!(config.is_editing());
+    assert_eq!(
+        Some("existing desktop"),
+        config
+            .connection_to_load()
+            .map(|connection| connection.name.as_str())
+    );
+}
+
+#[gpui::test]
+fn remote_desktop_form_prefills_initial_connection_without_edit_identity(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(AppSettings::default());
+        gpui_component::init(cx);
+    });
+    let initial = remote_desktop_connection("copied desktop", "copied.example.test", 1);
+    let expected_ai_access = initial.ai_access_level;
+    let (form, cx) = cx.add_window_view(|window, cx| {
+        RemoteDesktopFormWindow::new(
+            RemoteDesktopFormWindowConfig {
+                protocol: RemoteDesktopProtocol::Rdp,
+                editing_connection: None,
+                initial_connection: Some(initial),
+                initial_workspace_id: Some(2),
+                workspaces: vec![
+                    remote_desktop_workspace(1, "One"),
+                    remote_desktop_workspace(2, "Two"),
+                ],
+                teams: vec![remote_desktop_team("team-1")],
+            },
+            window,
+            cx,
+        )
+    });
+
+    form.read_with(cx, |form, cx| {
+        assert!(!form.is_editing);
+        assert_eq!(None, form.editing_id);
+        assert_eq!(None, form.editing_cloud_id);
+        assert_eq!(None, form.editing_last_synced_at);
+        assert!(form.editing_connection.is_none());
+        assert_eq!(
+            "copied desktop",
+            form.name_input.read(cx).text().to_string()
+        );
+        assert_eq!(
+            "copied.example.test",
+            form.host_input.read(cx).text().to_string()
+        );
+        assert_eq!(Some(1), form.workspace_id(cx));
+        assert_eq!(Some("team-1".to_string()), form.team_id(cx));
+        assert!(!form.sync_enabled);
+        assert!(form.read_only);
+
+        let params = form.build_params(cx).expect("预填远程桌面参数");
+        assert_eq!(params.host, "copied.example.test");
+        assert_eq!(params.username.as_deref(), Some("administrator"));
+        assert_eq!(params.domain.as_deref(), Some("EXAMPLE"));
+
+        let mut saved =
+            StoredConnection::new_remote_desktop("new desktop".to_string(), params, Some(1));
+        form.apply_preserved_metadata(&mut saved);
+        assert_eq!(None, saved.id);
+        assert_eq!(None, saved.cloud_id);
+        assert_eq!(None, saved.last_synced_at);
+        assert_eq!(None, saved.owner_id);
+        assert_eq!(expected_ai_access, saved.ai_access_level);
+        assert_eq!(Some("copied remark".to_string()), saved.remark);
+    });
+}
+
+#[gpui::test]
+fn remote_desktop_form_editing_connection_wins_over_initial_prefill(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(AppSettings::default());
+        gpui_component::init(cx);
+    });
+    let existing = remote_desktop_connection("existing desktop", "existing.example.test", 1);
+    let existing_id = existing.id;
+    let (form, cx) = cx.add_window_view(|window, cx| {
+        RemoteDesktopFormWindow::new(
+            RemoteDesktopFormWindowConfig {
+                protocol: RemoteDesktopProtocol::Rdp,
+                editing_connection: Some(existing),
+                initial_connection: Some(remote_desktop_connection(
+                    "copied desktop",
+                    "copied.example.test",
+                    2,
+                )),
+                initial_workspace_id: Some(2),
+                workspaces: vec![
+                    remote_desktop_workspace(1, "One"),
+                    remote_desktop_workspace(2, "Two"),
+                ],
+                teams: Vec::new(),
+            },
+            window,
+            cx,
+        )
+    });
+
+    form.read_with(cx, |form, cx| {
+        assert!(form.is_editing);
+        assert_eq!(existing_id, form.editing_id);
+        assert_eq!(
+            "existing desktop",
+            form.name_input.read(cx).text().to_string()
+        );
+        assert_eq!(
+            "existing.example.test",
+            form.host_input.read(cx).text().to_string()
+        );
+        assert_eq!(Some(1), form.workspace_id(cx));
+    });
 }

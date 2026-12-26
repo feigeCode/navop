@@ -140,6 +140,7 @@ app 是误报；二是没有宿主的地方（`nsh test`、`nsh preview`）会�
 | `host.call` | `navop.runtime.info` | provider 运行时信息 |
 | `nativeModule("navop")` | `App.open` | 打开本扩展或其他扩展的 app tab（`modules: ["app"]`） |
 | `nativeModule("navop")` | `Ui.notify` | 宿主 toast 通知 `{ title, message?, level? }`（`modules: ["ui"]`） |
+| `nativeModule("navop")` | `Connections.{openConnection,openConnectionEditor}` | 按 ID 或内存草稿打开连接；预填新建/编辑/复制表单（`modules: ["connections"]` + `connections:open/editor`） |
 | `nativeModule("navop")` | `Terminal.{list,read,write,wait}` | 终端会话：列会话/读屏幕文本/写输入/等输出变化（`modules: ["terminal"]`，写入高权限） |
 | `nativeModule("navop")` | `Terminal.{exec,sshExec}` | 执行命令：`exec` 打进活动终端（走用户 shell，本地/SSH 均可）并等输出；`sshExec` 在 SSH 会话上独立执行（stdout/stderr 分开、可后台） |
 | `nativeModule("navop")` | `Db.{listConnections,openSession,execute,closeSession,refreshTree}` | 数据库会话与查询（`modules: ["db"]` + 清单 `db:*` 权限） |
@@ -170,7 +171,8 @@ try {
 稳定码：`INVALID_ARGUMENT` / `PERMISSION_DENIED` / `BACKEND_NOT_FOUND` /
 `BACKEND_START_FAILED` / `RUNTIME_UNAVAILABLE` / `INVALID_HANDLE` /
 `STALE_HANDLE` / `REQUEST_CANCELLED` / `REQUEST_TIMEOUT` / `RESULT_TOO_LARGE` /
-`PROTOCOL_ERROR` / `EXTENSION_UNLOADED`。页面关闭时在途调用一律
+`PROTOCOL_ERROR` / `EXTENSION_UNLOADED`。连接编辑器还会使用 `EPHEMERAL_UNSUPPORTED` /
+`KIND_UNAVAILABLE` / `SECRET_FIELD_DENIED` / `SECRET_RESOLUTION_FAILED`。页面关闭时在途调用一律
 `REQUEST_CANCELLED`。
 
 **超时**：`host.call` 第三参数 `{ timeout }`（毫秒），不传时 nsh 默认 30 秒，
@@ -270,9 +272,9 @@ const volumes = await invoke<{ volumes: Volume[] }>("docker/volume/list", {});
 ```
 
 `modules` 的合法值只有 `resource` / `job` / `event` / `blob` / `runtime` /
-`log` / `dev` / `app` / `ui` / `terminal` / `db`；声明 `resource` / `job` /
+`log` / `dev` / `app` / `ui` / `connections` / `terminal` / `db`；声明 `resource` / `job` /
 `event` / `blob` 的页面必须有 `backends`。**声明了就代表你授权了这个模块**，
-页面没用到的不声明。`app`/`ui`/`terminal`/`db` 是 nativeModule 能力面，
+页面没用到的不声明。`app`/`ui`/`connections`/`terminal`/`db` 是 nativeModule 能力面，
 `resource`/`job`/`event`/`blob` 是 `host.call` 字符串通道，
 `ai` 授予 `navop.ai.*`（页面用 `nativeComponent("navop.ai")` 自己嵌 AI 聊天面板，`host.post("navop.ai.context")` 上报上下文）。
 
@@ -292,6 +294,68 @@ await api.App.open({
 
 目标 tab 按 `(extensionId, route)` 复用：已有同 key tab 时只激活，`context`
 不会重新注入（同一 key 视为同一页面场景）。
+
+`connections` 模块提供统一连接入口。清单同时声明：
+
+```jsonc
+{
+  "permissions": ["shell:exec", "connections:open", "connections:editor"],
+  "contributes": { "shellApp": { "modules": ["connections"] } }
+}
+```
+
+```ts
+import { nativeModule } from "nsh";
+
+type ConnectionKind = "database" | "ssh_sftp" | "ftp" | "redis" | "mongodb" |
+  "serial" | "telnet" | "port_forwarding" | "rdp" | "vnc" | "extension";
+type ConnectionDraft = { kind: ConnectionKind; values: Record<string, unknown> };
+type OpenConnectionOptions =
+  | { connectionId: string; connection?: never; mode?: "activate" | "background" }
+  | { connectionId?: never; connection: ConnectionDraft; mode?: "activate" | "background" };
+type OpenEditorOptions =
+  | { connectionId: string; connection?: never; editorMode?: "edit" | "duplicate"; workspaceId?: number }
+  | { connectionId?: never; connection: ConnectionDraft; editorMode?: "new"; workspaceId?: number };
+type ConnectionResult = {
+  accepted: boolean;
+  connection: { id: string | null; name: string; kind: ConnectionKind };
+  editorMode?: "new" | "edit" | "duplicate";
+};
+
+const { Connections } = nativeModule<{
+  Connections: {
+    openConnection(options: OpenConnectionOptions): Promise<ConnectionResult>;
+    openConnectionEditor(options: OpenEditorOptions): Promise<ConnectionResult>;
+  };
+}>("navop");
+
+await Connections.openConnection({ connectionId: "42", mode: "activate" });
+await Connections.openConnectionEditor({
+  connection: {
+    kind: "ssh_sftp",
+    values: {
+      name: "JumpServer / web-01", host: "10.0.0.10", port: 22, username: "root",
+      jump_server: {
+        host: "jms.example.com", port: 2222, username: "alice", mode: "BastionDirect",
+        bastion: { asset: "asset-uuid", account: "root", user_format: "JumpServer" },
+      },
+    },
+  },
+  workspaceId: 7,
+});
+```
+
+- `connectionId` 与 `connection` 必须且只能提供一个；草稿不保存、不参与云同步。
+- `openConnection` 的 `accepted: true` 只表示宿主已受理，不代表远端已连接成功。
+- `openConnectionEditor` 只打开表单；新建/复制保存后始终产生新连接。
+- 未保存的 `extension` 草稿不能直接打开，会返回 `EPHEMERAL_UNSUPPORTED`；先走编辑器保存。
+- 敏感字段可传本次调用的明文，或写成 `{ "secretRef": "secret://self/<connectionId>:<field>" }`。
+  后者还需要 `secrets:read:self.*`，只能用于该 kind/contribution 声明为 secret 的字段，
+  不能读取其他扩展或任意全局凭据。扩展字段既可写在声明的 `config` 输入位置，也可写在
+  `values.secrets.<field>`；宿主最终都会把它们放入专用 `secrets` 区域（保存时加密），
+  不会留在公开 `config`。`secrets` 使用扁平键，嵌套 Auth 密码写成 `"auth.password"`，
+  不使用嵌套对象。结果和错误都不会回显明文、Token 或参数。
+- 终端型扩展连接若要启动本地进程，仍要求 `shell:exec`。
 
 **没有第二套"声明式 UI"机制了**：没有工作台描述、没有 operation 派发、
 没有宿主注入的 route/selection。页面要选容器/选索引/选主题，就自己拉列表、

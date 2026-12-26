@@ -959,6 +959,32 @@ mod tests {
             modules.split(',').any(|module| module == "Ui"),
             "nativeModule 缺 Ui: {native}"
         );
+        #[cfg(feature = "nsh-connections")]
+        {
+            let capabilities = probe("capabilities");
+            assert!(
+                capabilities["modules"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|module| module == "connections"),
+                "App.getCapabilities 缺 connections: {capabilities}"
+            );
+            assert!(
+                modules.split(',').any(|module| module == "Connections"),
+                "nativeModule 缺 Connections: {native}"
+            );
+            for kind in ["connections-open", "connections-editor"] {
+                let result = probe(kind);
+                assert!(
+                    result["error"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("INVALID_ARGUMENT"),
+                    "{kind} 应进入参数互斥校验: {result}"
+                );
+            }
+        }
         let notify = probe("native-notify");
         assert_eq!(
             notify["ok"],
@@ -1137,6 +1163,20 @@ function probe() {
         report({kind:"db-probe", ddl, rows:page.rows, count:page.totalCount, sets:script.results.length, denied, isolated:again.rows.length === 1, bound:bound.rows[0][0], stream, stale, omitted:omittedDatabase.tables[0]?.name, invalidCursor, writeDenied, unchanged:unchanged.rows.length === 2, scriptError:failedScript.results[1]?.rows?.[0]?.[1], scriptDenied, openMissing});
       })().catch(error => report({kind:"db-probe",step,error:String(error)}));
     }
+    api.App
+      .getCapabilities()
+      .then((answer) => report({ kind: "capabilities", modules: answer?.modules ?? [] }))
+      .catch((error) => report({ kind: "capabilities", error: String(error) }));
+    if (api.Connections) {
+      api.Connections
+        .openConnection({})
+        .then(() => report({ kind: "connections-open", error: null }))
+        .catch((error) => report({ kind: "connections-open", error: String(error) }));
+      api.Connections
+        .openConnectionEditor({ connectionId: "42", connection: { kind: "redis", values: {} } })
+        .then(() => report({ kind: "connections-editor", error: null }))
+        .catch((error) => report({ kind: "connections-editor", error: String(error) }));
+    }
     api.Ui
       .notify({ level: "info", title: "探针通知" })
       .then((answer) => report({ kind: "native-notify", ok: answer?.ok === true }))
@@ -1177,12 +1217,18 @@ mount(App);
                 // nativeModule 的鉴权走同一份清单：探针要调 App/Ui 就得声明。
                 ShellHostModule::App,
                 ShellHostModule::Ui,
+                ShellHostModule::Connections,
                 ShellHostModule::Db,
                 ShellHostModule::Editor,
             ]
             .into_iter()
             .collect(),
-            permissions: vec!["db:read:42".into(), "db:metadata:42".into()],
+            permissions: vec![
+                "db:read:42".into(),
+                "db:metadata:42".into(),
+                "connections:open".into(),
+                "connections:editor".into(),
+            ],
             shell_api_version: "2".into(),
             required_nsh_version: Some("0.3.0".into()),
         }
