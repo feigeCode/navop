@@ -33,6 +33,19 @@ pub(super) fn validate_permission(
     if permission.starts_with("db:") {
         return validate_db_permission(permission);
     }
+    if matches!(permission, "connections:open" | "connections:editor") {
+        return Ok(valid(
+            permission,
+            PermissionKind::Host,
+            PermissionRisk::Normal,
+        ));
+    }
+    if permission.starts_with("connections:") {
+        return invalid(
+            permission,
+            "连接权限必须是 connections:open 或 connections:editor",
+        );
+    }
     if permission.starts_with("ui:") {
         return validate_ui_permission(permission);
     }
@@ -308,7 +321,18 @@ fn is_valid_db_scope(scope: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PermissionRisk, validate_permission};
+    use super::{PermissionKind, PermissionRisk, validate_permission};
+
+    #[test]
+    fn connection_permissions_are_explicit_and_scoped() {
+        for permission in ["connections:open", "connections:editor"] {
+            let validated = validate_permission(permission).unwrap();
+            assert_eq!(PermissionKind::Host, validated.kind);
+            assert_eq!(PermissionRisk::Normal, validated.risk);
+        }
+        assert!(validate_permission("connections:*").is_err());
+        assert!(validate_permission("connections:delete").is_err());
+    }
 
     #[test]
     fn secret_permission_allows_termius_localkey_scope() {

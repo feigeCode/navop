@@ -7,6 +7,7 @@ edition.workspace = true
 [dependencies]
 one-assets = { workspace = true }
 agent_runtime = { workspace = true }
+app_kit = { workspace = true, optional = true }
 tool_runtime = { workspace = true }
 ai_chat_view = { workspace = true, optional = true }
 anyhow.workspace = true
@@ -26,6 +27,7 @@ db = { workspace = true, optional = true }
 public_mcp = { workspace = true, optional = true }
 terminal_view = { workspace = true, optional = true }
 extension_view.workspace = true
+navop_runtime = { workspace = true, optional = true }
 gpui.workspace = true
 gpui-component.workspace = true
 nsh-platform-gpui = { workspace = true, optional = true }
@@ -74,6 +76,10 @@ db-plane = []
 # navop.terminal 能力面：复用 terminal_view 的 Public MCP 终端注册表。
 nsh-terminal = ["nsh-host", "dep:terminal_view", "dep:public_mcp", "terminal-plane"]
 terminal-plane = []
+# navop.connections 能力面：通用草稿解析在 navop_runtime，桌面动作由 app_kit
+# 注册的 ConnectionHost 执行；完整 Navop 产品负责注册实现。
+nsh-connections = ["nsh-host", "dep:app_kit", "dep:navop_runtime", "connections-plane"]
+connections-plane = []
 
 [lints]
 workspace = true

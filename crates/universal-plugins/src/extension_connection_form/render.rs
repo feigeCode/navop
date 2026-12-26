@@ -327,6 +327,7 @@ mod tests {
                     initial_workspace_id: None,
                     contribution: two_tab_contribution(),
                     editing_connection: None,
+                    initial_connection: None,
                     workspaces: Vec::new(),
                     teams: Vec::new(),
                 },

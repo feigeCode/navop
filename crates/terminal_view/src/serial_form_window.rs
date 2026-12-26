@@ -35,10 +35,24 @@ use baud_rate::{custom_baud_rate_text, is_valid_baud_rate_text, resolve_baud_rat
 #[derive(Clone)]
 pub struct SerialFormWindowConfig {
     pub editing_connection: Option<StoredConnection>,
+    /// 复制已有连接时提供：仅用于预填，不进入编辑态（保存为新连接）。
+    pub initial_connection: Option<StoredConnection>,
     /// 新建连接向导打开时指定的目标分组：仅新建（非编辑、非复制）时预选，用户仍可修改。
     pub initial_workspace_id: Option<i64>,
     pub workspaces: Vec<Workspace>,
     pub teams: Vec<TeamOption>,
+}
+
+impl SerialFormWindowConfig {
+    pub fn is_editing(&self) -> bool {
+        self.editing_connection.is_some()
+    }
+
+    fn connection_to_load(&self) -> Option<&StoredConnection> {
+        self.editing_connection
+            .as_ref()
+            .or(self.initial_connection.as_ref())
+    }
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -186,6 +200,7 @@ pub struct SerialFormWindow {
     editing_cloud_id: Option<String>,
     editing_last_synced_at: Option<i64>,
     editing_owner_id: Option<String>,
+    metadata_source: Option<StoredConnection>,
 
     // 基本信息
     name_input: Entity<InputState>,
@@ -227,7 +242,8 @@ impl SerialFormWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let is_editing = config.editing_connection.is_some();
+        let is_editing = config.is_editing();
+        let connection_to_load = config.connection_to_load().cloned();
         let editing_id = config.editing_connection.as_ref().and_then(|c| c.id);
         let editing_cloud_id = config
             .editing_connection
@@ -353,16 +369,16 @@ impl SerialFormWindow {
         let team_select = create_team_select(&config.teams, None, window, cx);
 
         let mut sync_enabled = true;
-        // 新建连接向导指定了目标分组时预选该分组（编辑连接走下面的回填逻辑）。
-        let mut workspace_id: Option<i64> = if is_editing {
+        // 已有连接（编辑或复制）会回填自己的分组；只有完全没有预填时才用新建向导指定的分组。
+        let mut workspace_id: Option<i64> = if connection_to_load.is_some() {
             None
         } else {
             config.initial_workspace_id
         };
         let mut team_id: Option<String> = None;
 
-        // 编辑模式：加载已有数据
-        if let Some(ref conn) = config.editing_connection {
+        // 编辑 / 复制模式：加载已有数据
+        if let Some(ref conn) = connection_to_load {
             sync_enabled = conn.sync_enabled;
 
             if let Ok(params) = conn.to_serial_params() {
@@ -422,6 +438,7 @@ impl SerialFormWindow {
             editing_cloud_id,
             editing_last_synced_at,
             editing_owner_id,
+            metadata_source: connection_to_load,
             name_input,
             port_name_input,
             port_select,
@@ -618,6 +635,7 @@ impl SerialFormWindow {
         if !remark.is_empty() {
             conn.remark = Some(remark);
         }
+        self.apply_preserved_metadata(&mut conn);
 
         let storage = cx
             .global::<one_core::storage::GlobalStorageState>()
@@ -679,6 +697,12 @@ impl SerialFormWindow {
         // 完成后补上）。保留这一步是为了不让窗口在保存期间一直开着 —— 那样连点两次「保存」
         // 会并发插两条。
         let _ = one_core::window_close::close_window_for_reuse(window, cx);
+    }
+
+    fn apply_preserved_metadata(&self, conn: &mut StoredConnection) {
+        if let Some(source) = &self.metadata_source {
+            conn.ai_access_level = source.ai_access_level;
+        }
     }
 
     /// 保存已经落地：把表单切到「已保存」（编辑）状态。
@@ -944,8 +968,12 @@ impl Render for SerialFormWindow {
 mod tests {
     use gpui::TestAppContext;
     use gpui_component::select::SelectEvent;
+    use one_core::cloud_sync::{TeamKeyCacheStatus, TeamOption};
     use one_core::settings::AppSettings;
-    use one_core::storage::{SerialFlowControl, SerialParams, SerialParity, StoredConnection};
+    use one_core::storage::{
+        SerialFlowControl, SerialParams, SerialParity, StoredConnection, TeamMembershipState,
+        Workspace,
+    };
 
     fn custom_baud_rate_connection() -> StoredConnection {
         StoredConnection::new_serial(
@@ -972,6 +1000,7 @@ mod tests {
         let (form, cx) = cx.add_window_view(|window, cx| {
             super::SerialFormWindow::new(
                 super::SerialFormWindowConfig {
+                    initial_connection: None,
                     initial_workspace_id: None,
                     editing_connection: Some(custom_baud_rate_connection()),
                     workspaces: Vec::new(),
@@ -1006,6 +1035,7 @@ mod tests {
         let (form, cx) = cx.add_window_view(|window, cx| {
             super::SerialFormWindow::new(
                 super::SerialFormWindowConfig {
+                    initial_connection: None,
                     initial_workspace_id: None,
                     editing_connection: None,
                     workspaces: Vec::new(),
@@ -1043,6 +1073,7 @@ mod tests {
         let (form, cx) = cx.add_window_view(|window, cx| {
             super::SerialFormWindow::new(
                 super::SerialFormWindowConfig {
+                    initial_connection: None,
                     initial_workspace_id: None,
                     editing_connection: Some(custom_baud_rate_connection()),
                     workspaces: Vec::new(),
@@ -1069,5 +1100,163 @@ mod tests {
         });
         assert_eq!(custom_baud_rate, "");
         assert_eq!(built_baud_rate, 921_600);
+    }
+
+    fn serial_connection_with_metadata(
+        name: &str,
+        port_name: &str,
+        workspace_id: i64,
+    ) -> StoredConnection {
+        let mut connection = StoredConnection::new_serial(
+            name.to_string(),
+            SerialParams {
+                port_name: port_name.to_string(),
+                baud_rate: 57_600,
+                data_bits: 7,
+                stop_bits: 2,
+                parity: SerialParity::Even,
+                flow_control: SerialFlowControl::Hardware,
+            },
+            Some(workspace_id),
+        );
+        connection.id = Some(42);
+        connection.cloud_id = Some("cloud-42".to_string());
+        connection.last_synced_at = Some(1_700_000_000);
+        connection.owner_id = Some("owner-42".to_string());
+        connection.team_id = Some("team-1".to_string());
+        connection.remark = Some("copied remark".to_string());
+        connection.sync_enabled = false;
+        connection.ai_access_level = connection_form::ai_access::all_levels()
+            .find(|level| level.as_str() == "denied")
+            .expect("denied AI access level");
+        connection
+    }
+
+    fn serial_workspace(id: i64, name: &str) -> Workspace {
+        let mut workspace = Workspace::new(name.to_string());
+        workspace.id = Some(id);
+        workspace
+    }
+
+    fn serial_team(id: &str) -> TeamOption {
+        TeamOption {
+            id: id.to_string(),
+            name: "Team".to_string(),
+            key_status: TeamKeyCacheStatus::Cached,
+            key_version: 1,
+            key_verification: None,
+            last_verified_at: None,
+            role: Some("owner".to_string()),
+            membership_state: TeamMembershipState::Active,
+        }
+    }
+
+    #[test]
+    fn serial_form_initial_connection_does_not_enter_edit_mode() {
+        let config = super::SerialFormWindowConfig {
+            editing_connection: None,
+            initial_connection: Some(serial_connection_with_metadata(
+                "copied serial",
+                "/dev/ttyUSB9",
+                1,
+            )),
+            initial_workspace_id: None,
+            workspaces: Vec::new(),
+            teams: Vec::new(),
+        };
+
+        assert!(!config.is_editing());
+        assert_eq!(
+            Some("copied serial"),
+            config
+                .connection_to_load()
+                .map(|connection| connection.name.as_str())
+        );
+    }
+
+    #[test]
+    fn serial_form_editing_connection_takes_precedence_over_initial_connection() {
+        let config = super::SerialFormWindowConfig {
+            editing_connection: Some(serial_connection_with_metadata(
+                "existing serial",
+                "/dev/ttyUSB0",
+                1,
+            )),
+            initial_connection: Some(serial_connection_with_metadata(
+                "copied serial",
+                "/dev/ttyUSB9",
+                2,
+            )),
+            initial_workspace_id: None,
+            workspaces: Vec::new(),
+            teams: Vec::new(),
+        };
+
+        assert!(config.is_editing());
+        assert_eq!(
+            Some("existing serial"),
+            config
+                .connection_to_load()
+                .map(|connection| connection.name.as_str())
+        );
+    }
+
+    #[gpui::test]
+    fn serial_form_prefills_initial_connection_without_edit_identity(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let initial = serial_connection_with_metadata("copied serial", "/dev/ttyUSB9", 1);
+        let expected_ai_access = initial.ai_access_level;
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            super::SerialFormWindow::new(
+                super::SerialFormWindowConfig {
+                    editing_connection: None,
+                    initial_connection: Some(initial),
+                    initial_workspace_id: Some(2),
+                    workspaces: vec![serial_workspace(1, "One"), serial_workspace(2, "Two")],
+                    teams: vec![serial_team("team-1")],
+                },
+                window,
+                cx,
+            )
+        });
+
+        form.read_with(cx, |form, cx| {
+            assert!(!form.is_editing);
+            assert_eq!(None, form.editing_id);
+            assert_eq!(None, form.editing_cloud_id);
+            assert_eq!(None, form.editing_last_synced_at);
+            assert_eq!(None, form.editing_owner_id);
+            assert_eq!("copied serial", form.name_input.read(cx).text().to_string());
+            assert_eq!(
+                "/dev/ttyUSB9",
+                form.port_name_input.read(cx).text().to_string()
+            );
+            assert_eq!(Some(1), form.get_workspace_id(cx));
+            assert_eq!(Some("team-1".to_string()), form.get_team_id(cx));
+            assert!(!form.sync_enabled);
+            assert_eq!(
+                "copied remark",
+                form.remark_input.read(cx).text().to_string()
+            );
+
+            let params = form.build_serial_params(cx).expect("预填串口参数");
+            assert_eq!(params.port_name, "/dev/ttyUSB9");
+            assert_eq!(params.baud_rate, 57_600);
+            assert_eq!(params.data_bits, 7);
+            assert_eq!(params.stop_bits, 2);
+            assert_eq!(params.parity, SerialParity::Even);
+            assert_eq!(params.flow_control, SerialFlowControl::Hardware);
+
+            let mut saved = StoredConnection::new_serial("new serial".to_string(), params, Some(1));
+            form.apply_preserved_metadata(&mut saved);
+            assert_eq!(None, saved.id);
+            assert_eq!(None, saved.cloud_id);
+            assert_eq!(None, saved.last_synced_at);
+            assert_eq!(None, saved.owner_id);
+            assert_eq!(expected_ai_access, saved.ai_access_level);
+        });
     }
 }

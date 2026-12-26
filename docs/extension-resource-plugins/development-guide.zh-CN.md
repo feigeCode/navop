@@ -422,7 +422,10 @@ team_id
 - `spawn:` 必须与 manifest 中的 command 完全一致。
 - `net:tcp:<host>:<port>` 用于 `resource/open` endpoint preflight。
 - `net:tcp:*:<port>` 允许该端口上的任意主机，属于高权限声明，应谨慎使用。
-- `secrets:read:self.*` 只允许 provider 解析属于自身扩展连接的 secret reference。
+- `secrets:read:self.*` 只允许 provider 解析属于自身扩展连接的 secret reference；`Connections` 草稿的
+  `{ "secretRef": "secret://self/…" }` 也使用同一权限，并额外限制到已声明的 secret 字段。
+- `connections:open` / `connections:editor` 分别授权 `Connections.openConnection` /
+  `openConnectionEditor`；两者还要求 `modules: ["connections"]`，编辑器不会自动保存连接。
 - `shell:exec` 仅在声明 shell view 时需要。
 - Native provider 与 nsh 页面属于同一扩展信任主体；当前不提供完整 OS 网络 sandbox。
 

@@ -18,12 +18,15 @@ pub(super) fn list_kinds_with_registry(registry: &IpcDriverRegistry) -> Value {
         "kinds": [
             { "kind": "database", "database_types": database_type_keys(registry) },
             { "kind": "ssh_sftp" },
+            { "kind": "ftp" },
             { "kind": "redis" },
             { "kind": "mongodb" },
             { "kind": "serial" },
+            { "kind": "telnet" },
             { "kind": "port_forwarding" },
             { "kind": "rdp" },
-            { "kind": "vnc" }
+            { "kind": "vnc" },
+            { "kind": "extension" }
         ]
     })
 }
@@ -40,12 +43,15 @@ pub(super) fn schema_for_with_registry(
     let fields = match kind {
         "database" => database_schema(&input, registry)?,
         "ssh_sftp" => ssh_schema(),
+        "ftp" => ftp_schema(),
         "redis" => redis_schema(),
         "mongodb" => mongodb_schema(),
         "serial" => serial_schema(),
+        "telnet" => telnet_schema(),
         "port_forwarding" => port_forwarding_schema(),
         "rdp" => remote_desktop_schema(3389, true),
         "vnc" => remote_desktop_schema(5900, false),
+        "extension" => extension_schema(),
         other => {
             return Err(ToolError::Failed {
                 message: format!("unknown connection kind: {other}"),
@@ -401,7 +407,88 @@ fn ssh_schema() -> Value {
         field("port", "integer", false, json!(22)),
         field("username", "string", true, Value::Null),
         secret_field("password"),
-        field("default_directory", "string", false, Value::Null)
+        ssh_auth_method_schema(),
+        field("default_directory", "string", false, Value::Null),
+        field("connect_timeout", "integer", false, Value::Null),
+        field("keepalive_interval", "integer", false, Value::Null),
+        field("keepalive_max", "integer", false, Value::Null),
+        field("init_script", "string", false, Value::Null),
+        field("keyboard_interactive", "boolean", false, Value::Null),
+        field("x11_forwarding", "boolean", false, Value::Null),
+        field("forward_agent", "boolean", false, Value::Null),
+        field("isolate_session", "boolean", false, Value::Null),
+        ssh_jump_server_schema("jump_server"),
+        ssh_jump_server_schema("disabled_jump_server"),
+        {
+            "name":"proxy", "type":"object", "required":false,
+            "properties": {"password":{"type":"string", "secret":true}}
+        },
+        field("proxy_command", "string", false, Value::Null),
+        {
+            "name":"sftp_account", "type":"object", "required":false,
+            "properties": {"password":{"type":"string", "secret":true}}
+        },
+        {
+            "name":"remote_file", "type":"object", "required":false,
+            "properties": {"ftp":{"type":"object", "properties":{
+                "password":{"type":"string", "secret":true}
+            }}}
+        },
+        {
+            "name":"otp", "type":"object", "required":false,
+            "properties": {"secret":{"type":"string", "secret":true}}
+        }
+    ])
+}
+
+fn ssh_auth_method_schema() -> Value {
+    json!({
+        "name":"auth_method", "type":["string", "object"], "required":false,
+        "default":"AutoPublicKey",
+        "properties": {
+            "Password":{"type":"object", "properties":{
+                "password":{"type":"string", "secret":true}
+            }},
+            "PrivateKey":{"type":"object", "properties":{
+                "passphrase":{"type":"string", "secret":true}
+            }},
+            "PrivateKeyContent":{"type":"object", "properties":{
+                "private_key":{"type":"string", "secret":true},
+                "passphrase":{"type":"string", "secret":true}
+            }}
+        }
+    })
+}
+
+fn ssh_jump_server_schema(name: &str) -> Value {
+    json!({
+        "name":name, "type":"object", "required":false,
+        "properties": {
+            "host":{"type":"string"}, "port":{"type":"integer", "default":22},
+            "username":{"type":"string"},
+            "password":{"type":"string", "secret":true},
+            "auth_method":ssh_auth_method_schema(),
+            "mode":{"type":"string", "enum":["ProxyJump", "BastionDirect"]},
+            "bastion":{
+                "type":"object", "properties":{
+                    "asset":{"type":"string"}, "account":{"type":"string"},
+                    "user_format":{"type":"string", "enum":["JumpServer", "H3cSecPath"]}
+                }
+            }
+        }
+    })
+}
+
+fn ftp_schema() -> Value {
+    json!([
+        field("name", "string", true, Value::Null),
+        field("host", "string", true, Value::Null),
+        field("port", "integer", false, json!(21)),
+        field("username", "string", false, Value::Null),
+        secret_field("password"),
+        field("passive_mode", "boolean", false, json!(true)),
+        field("use_tls", "boolean", false, json!(false)),
+        field("connect_timeout", "integer", false, Value::Null)
     ])
 }
 
@@ -448,6 +535,34 @@ fn serial_schema() -> Value {
             false,
             json!("None"),
         )
+    ])
+}
+
+fn telnet_schema() -> Value {
+    json!([
+        field("name", "string", true, Value::Null),
+        field("host", "string", true, Value::Null),
+        field("port", "integer", false, json!(23)),
+        enum_field(
+            "backspace_code",
+            &["delete", "backspace"],
+            false,
+            json!("delete")
+        ),
+        field("login_script", "array", false, json!([])),
+        field("prompt_username", "boolean", false, Value::Null),
+        field("prompt_password", "boolean", false, Value::Null)
+    ])
+}
+
+fn extension_schema() -> Value {
+    json!([
+        field("name", "string", true, Value::Null),
+        field("extensionId", "string", true, Value::Null),
+        field("contributionId", "string", true, Value::Null),
+        field("config", "object", false, json!({})),
+        {"name":"secrets", "type":"object", "required":false, "secret":true,
+         "description":"Secret keys are declared by the registered extension contribution."}
     ])
 }
 

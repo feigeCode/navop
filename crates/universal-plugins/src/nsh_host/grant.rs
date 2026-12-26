@@ -401,7 +401,11 @@ mod tests {
     fn host_capability_follows_declared_modules() {
         let (capabilities, _) = granted(&view(
             &["shell:exec"],
-            &[ShellHostModule::Resource, ShellHostModule::Log],
+            &[
+                ShellHostModule::Resource,
+                ShellHostModule::Log,
+                ShellHostModule::Connections,
+            ],
         ));
         // 裸名字和 `.*` 都在：`navop.log` 是 log 模块唯一宿主函数的真名，
         // `navop.resource.*` 才是它命名空间下函数的前缀匹配。
@@ -410,6 +414,8 @@ mod tests {
             "navop.resource.*",
             "navop.log",
             "navop.log.*",
+            "navop.connections",
+            "navop.connections.*",
         ] {
             assert!(
                 capabilities.host.iter().any(|host| host == expected),

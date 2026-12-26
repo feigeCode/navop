@@ -23,11 +23,14 @@ fn missing_required(input: &Value) -> Vec<String> {
     let required = match kind {
         "database" => database_required(input),
         "ssh_sftp" => vec!["name", "host", "username"],
+        "ftp" => vec!["name", "host"],
         "redis" => vec!["name", "host"],
         "mongodb" => mongodb_required(values),
         "serial" => vec!["name", "port_name"],
+        "telnet" => vec!["name", "host"],
         "port_forwarding" => port_forwarding_required(values),
         "rdp" | "vnc" => vec!["name", "host"],
+        "extension" => vec!["name", "extensionId", "contributionId"],
         _ => vec!["kind"],
     };
     required
@@ -85,7 +88,7 @@ fn invalid_fields(input: &Value) -> Vec<Value> {
     let values = input.get("values").unwrap_or(&Value::Null);
     let mut invalid = Vec::new();
     match kind {
-        "database" | "ssh_sftp" => add_invalid_u16(values, "port", &mut invalid),
+        "database" | "ssh_sftp" | "ftp" | "telnet" => add_invalid_u16(values, "port", &mut invalid),
         "mongodb" => {
             add_invalid_u16(values, "port", &mut invalid);
             add_invalid_enum(
@@ -132,6 +135,23 @@ fn invalid_fields(input: &Value) -> Vec<Value> {
             add_invalid_enum(values, "egfx", &["auto", "always", "never"], &mut invalid);
         }
         "vnc" => add_invalid_u16(values, "port", &mut invalid),
+        "extension" => {
+            for field in ["config", "secrets"] {
+                if values.get(field).is_some_and(|value| !value.is_object()) {
+                    invalid.push(json!({"field": field, "message": "must be an object"}));
+                }
+            }
+            if let Some(secrets) = values.get("secrets").and_then(Value::as_object) {
+                for (field, value) in secrets {
+                    if !value.is_string() {
+                        invalid.push(json!({
+                            "field": format!("secrets.{field}"),
+                            "message": "must be a flat string secret value"
+                        }));
+                    }
+                }
+            }
+        }
         _ => {}
     }
     invalid

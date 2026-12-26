@@ -61,6 +61,7 @@ impl FormBuilder<'_> {
         } = self;
         let config = FtpFormWindowConfig {
             editing_connection: request.editing_connection,
+            initial_connection: request.initial_connection,
             initial_workspace_id: request.initial_workspace_id,
             workspaces: environment.workspaces,
             teams: environment.teams,
@@ -77,6 +78,7 @@ impl FormBuilder<'_> {
         } = self;
         let config = SerialFormWindowConfig {
             editing_connection: request.editing_connection,
+            initial_connection: request.initial_connection,
             initial_workspace_id: request.initial_workspace_id,
             workspaces: environment.workspaces,
             teams: environment.teams,
@@ -94,6 +96,7 @@ impl FormBuilder<'_> {
         } = self;
         let config = TelnetFormWindowConfig {
             editing_connection: request.editing_connection,
+            initial_connection: request.initial_connection,
             initial_workspace_id: request.initial_workspace_id,
             workspaces: environment.workspaces,
             teams: environment.teams,
@@ -111,6 +114,7 @@ impl FormBuilder<'_> {
         } = self;
         let config = PortForwardingFormWindowConfig {
             editing_connection: request.editing_connection,
+            initial_connection: request.initial_connection,
             initial_workspace_id: request.initial_workspace_id,
             ssh_connections: ssh_connections(cx),
             workspaces: environment.workspaces,
@@ -134,6 +138,7 @@ impl FormBuilder<'_> {
         let config = RemoteDesktopFormWindowConfig {
             protocol,
             editing_connection: request.editing_connection,
+            initial_connection: request.initial_connection,
             initial_workspace_id: request.initial_workspace_id,
             workspaces: environment.workspaces,
             teams: environment.teams,
@@ -144,9 +149,6 @@ impl FormBuilder<'_> {
 }
 
 /// 构造请求对应的表单；未知 kind 返回 `None`，由宿主提示。
-///
-/// 除 SSH 外的表单结构体都没有 `initial_connection` 字段，复制连接时无法预填内容，
-/// 因此这里只转发 `editing_connection`（用复制源当编辑连接会在保存时覆盖原连接）。
 pub(crate) fn build(
     request: ConnectionFormRequest,
     window: &mut Window,
@@ -189,4 +191,23 @@ fn ssh_connections(cx: &App) -> Vec<StoredConnection> {
         .into_iter()
         .filter(|connection| connection.connection_type == ConnectionType::SshSftp)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn build_forwards_initial_connection_to_every_connection_form() {
+        let source = include_str!("forms.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("forms source");
+
+        assert_eq!(
+            source
+                .matches("initial_connection: request.initial_connection,")
+                .count(),
+            6,
+            "FTP/Serial/Telnet/PortForwarding/RDP/VNC 表单都必须透传复制来源"
+        );
+    }
 }
