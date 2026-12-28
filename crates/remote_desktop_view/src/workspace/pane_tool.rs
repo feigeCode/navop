@@ -4,6 +4,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, Context, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    relative,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::tooltip::Tooltip;
@@ -21,15 +22,12 @@ impl RemoteDesktopWorkspace {
         title: SharedString,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let split = self.panes.len() > 1;
-        if !split && !self.native_chrome_required(cx) {
+        if self.panes.len() <= 1 {
             return gpui::Empty.into_any_element();
         }
         let active = self.active_pane_id == pane_id;
         let workspace = cx.entity().downgrade();
-        let drag_source = split
-            .then(|| self.external_tab_drag_source(pane_id, workspace.clone()))
-            .flatten();
+        let drag_source = self.external_tab_drag_source(pane_id, workspace.clone());
         let background = if active {
             cx.theme().tab_active.opacity(0.94)
         } else {
@@ -43,21 +41,24 @@ impl RemoteDesktopWorkspace {
 
         h_flex()
             .id(("remote-desktop-pane-floating-tool", pane_id.value()))
-            .w_full()
-            .h_8()
-            .flex_shrink_0()
+            .absolute()
+            .top_2()
+            .right_2()
+            .min_w(px(160.0))
+            .max_w(relative(0.8))
             .items_center()
             .gap_1()
-            .px_2()
-            .border_b_1()
-            .border_color(border)
+            .px_1()
+            .py_0p5()
+            .rounded_md()
             .bg(background)
+            .border_1()
+            .border_color(border)
             .text_color(cx.theme().foreground)
+            .when(cx.theme().shadow, |this| this.shadow_md())
             .child(Self::render_drag_title(pane_id, title, drag_source))
-            .when(split, |this| {
-                this.child(Self::render_cancel_split_button(pane_id, workspace.clone()))
-                    .child(Self::render_close_button(pane_id, workspace.clone()))
-            })
+            .child(Self::render_cancel_split_button(pane_id, workspace.clone()))
+            .child(Self::render_close_button(pane_id, workspace))
             .into_any_element()
     }
 

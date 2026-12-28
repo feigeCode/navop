@@ -19,8 +19,8 @@ impl RemoteDesktopWorkspace {
             metadata,
         } = insertion;
         if self.close_all_in_progress
-            || !self.split_supported(cx)
-            || !pane.read(cx).is_split_supported()
+            || !self.canvas_split_supported(cx)
+            || !pane.read(cx).is_canvas_presentation()
         {
             return false;
         }
@@ -34,14 +34,9 @@ impl RemoteDesktopWorkspace {
         self.pane_tab_metadata.insert(pane_id, metadata);
         self.subscribe_to_pane(pane_id, pane.clone(), window, cx);
         self.active_pane_id = pane_id;
-        for (existing_id, existing) in &self.panes {
-            if *existing_id != pane_id {
-                existing.update(cx, |pane, _| pane.set_workspace_pane_inactive());
-            }
-        }
         let tab_active = self.tab_active;
-        pane.update(cx, |pane, _| {
-            pane.set_workspace_presentation_activity(tab_active, true)
+        pane.update(cx, |pane, cx| {
+            pane.set_workspace_tab_active(tab_active, window, cx)
         });
         pane.read(cx).focus_handle(cx).focus(window, cx);
         cx.emit(TabContentEvent::StateChanged);
@@ -65,11 +60,6 @@ impl RemoteDesktopWorkspace {
             return;
         }
         self.active_pane_id = pane_id;
-        for (other_id, other) in &self.panes {
-            if *other_id != pane_id {
-                other.update(cx, |pane, _| pane.set_workspace_pane_inactive());
-            }
-        }
         cx.emit(TabContentEvent::StateChanged);
         cx.notify();
     }
@@ -172,13 +162,6 @@ impl RemoteDesktopWorkspace {
             self.active_pane_id = fallback;
         }
         self.prune_split_states();
-        if was_active {
-            let tab_active = self.tab_active;
-            let active = self.active_pane();
-            active.update(cx, |pane, _| {
-                pane.set_workspace_presentation_activity(tab_active, true)
-            });
-        }
         cx.emit(TabContentEvent::StateChanged);
         cx.notify();
         (was_active && self.tab_active).then(|| self.active_pane().read(cx).focus_handle(cx))

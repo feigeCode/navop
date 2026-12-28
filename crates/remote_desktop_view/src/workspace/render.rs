@@ -58,18 +58,11 @@ impl RemoteDesktopWorkspace {
         };
         let active = self.active_pane_id == pane_id;
         let split = self.panes.len() > 1;
-        let native_chrome = self.native_chrome_required(cx);
         let title = pane.read(cx).title(cx);
         let border = if active {
             cx.theme().drag_border
         } else {
             cx.theme().border
-        };
-        let header = self.render_pane_tool(pane_id, title, cx);
-        let header = if native_chrome {
-            self.render_tab_drop_target(pane_id, header, cx)
-        } else {
-            header
         };
         let content = v_flex()
             .id(("remote-desktop-workspace-pane", pane_id.value()))
@@ -80,7 +73,6 @@ impl RemoteDesktopWorkspace {
             .min_h_0()
             .overflow_hidden()
             .when(split, |this| this.border_1().border_color(border))
-            .child(header)
             .child(
                 div()
                     .flex_1()
@@ -89,12 +81,9 @@ impl RemoteDesktopWorkspace {
                     .overflow_hidden()
                     .child(pane),
             )
+            .child(self.render_pane_tool(pane_id, title, cx))
             .into_any_element();
-        if native_chrome {
-            content
-        } else {
-            self.render_tab_drop_target(pane_id, content, cx)
-        }
+        self.render_tab_drop_target(pane_id, content, cx)
     }
 }
 

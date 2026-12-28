@@ -112,16 +112,9 @@ impl RemoteDesktopWorkspace {
         self.panes.remove(&pane_id);
         self.pane_tab_metadata.remove(&pane_id);
         self.pane_subscriptions.remove(&pane_id);
-        pane.update(cx, |pane, _| {
-            pane.set_workspace_presentation_activity(false, false)
-        });
+        pane.update(cx, |pane, _| pane.set_canvas_tab_active(false));
         if was_active {
             self.active_pane_id = fallback;
-            let tab_active = self.tab_active;
-            let active = self.active_pane();
-            active.update(cx, |pane, _| {
-                pane.set_workspace_presentation_activity(tab_active, true)
-            });
             self.focus_active_pane(window, cx);
         }
         self.prune_split_states();

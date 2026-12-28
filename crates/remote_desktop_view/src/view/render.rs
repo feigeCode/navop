@@ -237,28 +237,24 @@ impl EventEmitter<TabContentEvent> for RemoteDesktopView {}
 impl EventEmitter<RemoteDesktopPaneEvent> for RemoteDesktopView {}
 
 impl RemoteDesktopView {
-    pub(crate) fn set_workspace_presentation_activity(
+    pub(crate) fn set_workspace_tab_active(
         &mut self,
-        tab_active: bool,
-        pane_active: bool,
+        active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
-        self.tab_active = tab_active;
-        self.pane_active = pane_active;
-        self.activity_revision = self.activity_revision.wrapping_add(1);
-        #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
-        {
-            self.windows_native_lifecycle_dirty = true;
-            self.windows_native_focus_requested = tab_active && pane_active;
+        if self.is_canvas_presentation() {
+            self.set_canvas_tab_active(active);
+        } else if active {
+            self.on_activate(window, cx);
+        } else {
+            self.on_deactivate(window, cx);
         }
     }
 
-    pub(crate) fn set_workspace_pane_inactive(&mut self) {
-        self.pane_active = false;
-        self.activity_revision = self.activity_revision.wrapping_add(1);
-        #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
-        {
-            self.windows_native_focus_requested = false;
-        }
+    pub(crate) fn set_canvas_tab_active(&mut self, active: bool) {
+        debug_assert!(self.is_canvas_presentation());
+        self.tab_active = active;
     }
 }
 
@@ -286,8 +282,6 @@ impl TabContent for RemoteDesktopView {
         // Pure Rust intent only: native activate/focus runs in the maintenance
         // operation outside any entity borrow (COM calls pump messages).
         self.tab_active = true;
-        self.pane_active = true;
-        self.activity_revision = self.activity_revision.wrapping_add(1);
         #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
         {
             self.windows_native_lifecycle_dirty = true;
@@ -299,8 +293,6 @@ impl TabContent for RemoteDesktopView {
         // Pure Rust intent only; native deactivate runs in the maintenance
         // operation outside any entity borrow.
         self.tab_active = false;
-        self.pane_active = false;
-        self.activity_revision = self.activity_revision.wrapping_add(1);
         #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
         {
             self.windows_native_lifecycle_dirty = true;
@@ -410,10 +402,7 @@ impl Render for RemoteDesktopView {
             }
         }
         #[cfg(all(feature = "windows-native-rdp", target_os = "windows"))]
-        {
-            self.drain_native_surface_removals(window);
-            self.sync_native_overlay_cloak(window);
-        }
+        self.sync_native_overlay_cloak(window);
         self.drain_output(window, cx);
         self.sync_local_clipboard(window, cx);
         self.ensure_presentation(window, cx);
