@@ -8,8 +8,112 @@ use domain_api::{ConnectionFormRequest, ConnectionKindDescriptor};
 use gpui::{AnyView, AnyWindowHandle, App, Window};
 use one_core::storage::StoredConnection;
 use one_core::tab_source::TabSource;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+
+/// `nativeModule("navop").Connections` 的可信调用方。身份只能来自 `SurfaceApi`，
+/// 不能接受页面在参数里自报扩展 id。
+#[derive(Debug, Clone)]
+pub struct ConnectionHostCaller {
+    pub extension_id: String,
+    pub permissions: Vec<String>,
+}
+
+impl ConnectionHostCaller {
+    pub fn has_permission(&self, permission: &str) -> bool {
+        self.permissions.iter().any(|item| item == permission)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionHostOpenMode {
+    Activate,
+    Background,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionHostEditorMode {
+    New,
+    Edit,
+    Duplicate,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectionHostOpenRequest {
+    pub caller: ConnectionHostCaller,
+    pub connection_id: Option<String>,
+    pub connection: Option<Value>,
+    pub mode: ConnectionHostOpenMode,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectionHostEditorRequest {
+    pub caller: ConnectionHostCaller,
+    pub connection_id: Option<String>,
+    pub connection: Option<Value>,
+    pub mode: ConnectionHostEditorMode,
+    pub workspace_id: Option<i64>,
+}
+
+/// 公开连接信息；刻意没有 params/values/secrets 字段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionPublicInfo {
+    pub id: Option<String>,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectionHostResult {
+    pub accepted: bool,
+    pub connection: ConnectionPublicInfo,
+    pub editor_mode: Option<ConnectionHostEditorMode>,
+}
+
+impl ConnectionHostResult {
+    pub fn into_json(self) -> Value {
+        let mode = self.editor_mode.map(|mode| match mode {
+            ConnectionHostEditorMode::New => "new",
+            ConnectionHostEditorMode::Edit => "edit",
+            ConnectionHostEditorMode::Duplicate => "duplicate",
+        });
+        json!({
+            "accepted": self.accepted,
+            "connection": {
+                "id": self.connection.id,
+                "name": self.connection.name,
+                "kind": self.connection.kind,
+            },
+            "editorMode": mode,
+        })
+    }
+}
+
+/// 应用壳注册的通用连接宿主。nsh 只传纯数据，由产品实现复用各自的打开策略。
+pub trait ConnectionHost: Send + Sync {
+    fn open_connection(
+        &self,
+        request: ConnectionHostOpenRequest,
+        cx: &mut App,
+    ) -> Result<ConnectionHostResult, String>;
+
+    fn open_connection_editor(
+        &self,
+        request: ConnectionHostEditorRequest,
+        cx: &mut App,
+    ) -> Result<ConnectionHostResult, String>;
+}
+
+static CONNECTION_HOST: OnceLock<Arc<dyn ConnectionHost>> = OnceLock::new();
+
+pub fn set_connection_host(host: Arc<dyn ConnectionHost>) {
+    let _ = CONNECTION_HOST.set(host);
+}
+
+pub fn connection_host() -> Option<Arc<dyn ConnectionHost>> {
+    CONNECTION_HOST.get().cloned()
+}
 
 /// 应用壳为 shell 领域提供的事件出口。
 pub trait ShellHost: Send + Sync {
@@ -107,6 +211,15 @@ pub trait ExtensionsHost: Send + Sync {
         _window: &mut Window,
         _cx: &mut App,
     ) -> Option<AnyView> {
+        None
+    }
+
+    /// 扩展连接对应的通用表单 kind；历史 MQTT 由产品实现先迁移再解析。
+    fn kind_for_connection(
+        &self,
+        _connection: &StoredConnection,
+        _cx: &App,
+    ) -> Option<gpui::SharedString> {
         None
     }
 }

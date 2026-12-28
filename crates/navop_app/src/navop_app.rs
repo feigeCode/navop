@@ -161,10 +161,7 @@ impl app_kit::ExtensionsHost for NavopExtensionsHost {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<gpui::AnyView> {
-        // 编辑 / 复制走主页的连接动作（`HomePage::show_extension_form`），向导只新建。
-        if request.editing_connection.is_some() || request.initial_connection.is_some() {
-            return None;
-        }
+        // 编辑 / 复制 / 外部草稿都走同一通用表单；保存动作仍由表单在用户确认后执行。
         let (extension_id, contribution_id) = split_extension_kind_id(request.kind_id.as_ref())?;
         let contribution = crate::connection_visuals::extension_catalog_from_cx(cx)?
             .resource_connection(extension_id, contribution_id)?
@@ -181,7 +178,8 @@ impl app_kit::ExtensionsHost for NavopExtensionsHost {
         };
         let config = universal_plugins::ExtensionConnectionFormConfig {
             contribution,
-            editing_connection: None,
+            editing_connection: request.editing_connection,
+            initial_connection: request.initial_connection,
             initial_workspace_id: request.initial_workspace_id,
             workspaces,
             teams,
@@ -190,6 +188,18 @@ impl app_kit::ExtensionsHost for NavopExtensionsHost {
             cx.new(|cx| universal_plugins::ExtensionConnectionForm::new(config, window, cx))
                 .into(),
         )
+    }
+
+    fn kind_for_connection(
+        &self,
+        connection: &one_core::storage::StoredConnection,
+        _cx: &App,
+    ) -> Option<gpui::SharedString> {
+        if connection.connection_type != one_core::storage::ConnectionType::Extension {
+            return None;
+        }
+        let params = connection.to_extension_params().ok()?;
+        Some(extension_kind_id(&params.extension_id, &params.contribution_id).into())
     }
 }
 
@@ -1088,6 +1098,8 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
     // 新建连接向导的「更多连接 / 安装扩展」入口由应用壳实现，`app_kit` 不感知扩展运行时。
     #[cfg(feature = "nsh-host")]
     app_kit::set_extensions_host(Arc::new(NavopExtensionsHost));
+    #[cfg(feature = "nsh-connections")]
+    app_kit::set_connection_host(Arc::new(crate::connection_host::NavopConnectionHost));
     ai_chat_view::init(cx);
     mcp_approval::init(cx);
     crate::ai_chat_acp::init(cx);
@@ -2130,7 +2142,7 @@ impl NavopApp {
     /// 某个资源栏现在是展开还是收起。
     ///
     /// 连接树自己维护折叠位（`connection_sidebar_expanded`），其它资源栏读设置里
-    /// 各自的条目；没有记录时按展开算，和「新开的资源栏默认可见」一致。
+    /// 各自的条目。AI 会话栏没有记录时默认收起，其它资源栏默认展开。
     fn resource_sidebar_expanded(&self, resource: ResourceKind, cx: &App) -> bool {
         if resource_uses_connection_tree_state(resource) {
             return self.connection_sidebar.read(cx).is_expanded();
@@ -2139,7 +2151,7 @@ impl NavopApp {
             .resource_sidebar_expanded
             .get(crate::resource_mount::stable_resource_key(resource))
             .copied()
-            .unwrap_or(true)
+            .unwrap_or(resource != ResourceKind::AiSessions)
     }
 
     pub(crate) fn toggle_application_resource(&mut self, cx: &mut Context<Self>) {
@@ -2841,8 +2853,8 @@ mod tests {
         assert!(helper.contains(".resource_sidebar_expanded"));
         assert!(helper.contains("stable_resource_key(resource)"));
         assert!(
-            helper.contains(".unwrap_or(true)"),
-            "没记录过的资源栏要默认展开，新资源不能一上来就是收起的"
+            helper.contains(".unwrap_or(resource != ResourceKind::AiSessions)"),
+            "AI 会话栏没有偏好记录时默认收起，其它资源栏仍默认展开"
         );
 
         let toggle = source

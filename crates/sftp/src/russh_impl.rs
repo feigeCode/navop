@@ -236,6 +236,17 @@ fn remote_download_root(remote_path: &str) -> &str {
     }
 }
 
+/// 把目录项名拼接到已列出的目录路径后，得到可直接用于 STAT 的远端路径。
+fn join_remote_child_path(directory: &str, name: &str) -> String {
+    if directory.is_empty() || directory == "." {
+        name.to_string()
+    } else if directory == "/" {
+        format!("/{name}")
+    } else {
+        format!("{}/{}", directory.trim_end_matches('/'), name)
+    }
+}
+
 /// 把 SFTP 条目路径转换成「只由合法单层名字组成」的本机相对路径。
 ///
 /// `strip_prefix` 是纯词法操作、不解析 `..`，所以切割后还要逐分量复核；
@@ -2510,6 +2521,7 @@ impl RusshSftpClient {
             let metadata = entry.metadata();
             let size = metadata.size.unwrap_or(0);
             let is_dir = metadata.is_dir();
+            let is_symlink = metadata.is_symlink();
             let permissions = metadata.permissions.unwrap_or(0);
             let uid = metadata.uid;
             let gid = metadata.gid;
@@ -2521,12 +2533,20 @@ impl RusshSftpClient {
                 .and_then(|mtime| UNIX_EPOCH.checked_add(Duration::from_secs(mtime as u64)))
                 .unwrap_or_else(SystemTime::now);
 
+            // 目录列表里的属性是 lstat 语义：指向目录的符号链接 `is_dir == false`。
+            // 只对符号链接额外 STAT 一次来判断目标类型，供文件管理器展示与
+            // 双击进入使用；写操作仍按链接本身处理。
+            let is_symlink_to_dir =
+                is_symlink && !is_dir && self.resolve_symlink_target_is_dir(path, &file_name).await;
+
             entries.push(FileEntry {
                 name: file_name.clone(),
                 path: file_name,
                 size,
                 modified,
                 is_dir,
+                is_symlink,
+                is_symlink_to_dir,
                 permissions,
                 uid,
                 gid,
@@ -2538,9 +2558,9 @@ impl RusshSftpClient {
         self.resolve_entry_owners(&mut entries).await;
 
         entries.sort_by(|a, b| {
-            if a.is_dir == b.is_dir {
+            if a.is_browsable_dir() == b.is_browsable_dir() {
                 a.name.to_lowercase().cmp(&b.name.to_lowercase())
-            } else if a.is_dir {
+            } else if a.is_browsable_dir() {
                 std::cmp::Ordering::Less
             } else {
                 std::cmp::Ordering::Greater
@@ -2548,6 +2568,22 @@ impl RusshSftpClient {
         });
 
         Ok(entries)
+    }
+
+    /// 用 SSH_FXP_STAT（跟随链接）判断符号链接目标是否为目录。
+    async fn resolve_symlink_target_is_dir(&self, directory: &str, name: &str) -> bool {
+        let full_path = join_remote_child_path(directory, name);
+        match self.sftp.metadata(&full_path).await {
+            Ok(target) => target.is_dir(),
+            Err(error) => {
+                tracing::debug!(
+                    path = %full_path,
+                    %error,
+                    "无法解析符号链接目标类型，按普通文件处理"
+                );
+                false
+            }
+        }
     }
 }
 
@@ -3228,6 +3264,8 @@ impl RemoteFileClient for RusshSftpClient {
                     size: entry.size,
                     modified: entry.modified,
                     is_dir: entry.is_dir,
+                    is_symlink: entry.is_symlink,
+                    is_symlink_to_dir: entry.is_symlink_to_dir,
                     permissions: entry.permissions,
                     uid: entry.uid,
                     gid: entry.gid,

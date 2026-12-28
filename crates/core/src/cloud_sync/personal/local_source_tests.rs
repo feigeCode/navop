@@ -162,16 +162,14 @@ async fn connection_downloaded_before_its_workspace_still_lands_in_the_group() {
 async fn local_source_does_not_reenable_disabled_connection_from_remote_history() {
     let fixture = Fixture::new();
     let disabled_id = fixture.insert_connection("disabled local", None, false);
-    let mut disabled = fixture
-        .connections
-        .get(disabled_id)
-        .expect("connection query")
-        .expect("disabled connection exists");
-    disabled.cloud_id = Some("connection-cloud-disabled".to_string());
     fixture
         .connections
-        .update(&disabled)
-        .expect("disabled connection updated");
+        .update_sync_status(
+            disabled_id,
+            Some("connection-cloud-disabled".to_string()),
+            None,
+        )
+        .expect("disabled connection sync metadata");
 
     let remote_id = fixture.insert_connection("remote historical", None, true);
     let remote_item = fixture

@@ -57,12 +57,18 @@ pub async fn handle_delegate_task(
     };
     let name = args.name;
     let subagent_id = SubAgentId::from_string(call.call_id.as_str().to_string());
-    session.start_subagent(
+    if !session.start_subagent(
         turn_id,
         subagent_id.clone(),
         name.clone(),
         args.task.clone(),
-    );
+    ) {
+        return ToolObservation::failure(
+            call.call_id.clone(),
+            call.tool_name.clone(),
+            t!("AgentRuntime.subagent_cancelled").to_string(),
+        );
+    }
 
     match run_subagent_model(
         session,

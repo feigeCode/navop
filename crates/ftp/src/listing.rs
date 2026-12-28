@@ -107,6 +107,8 @@ pub(super) fn parse_list_line(line: &str) -> ListLine {
         size,
         modified,
         is_dir,
+        is_symlink,
+        is_symlink_to_dir: false,
         // FTP LIST 不提供可靠的数值权限；填 0，UI 不展示伪造权限。
         permissions: 0,
         uid: None,
@@ -277,6 +279,11 @@ mod tests {
         let entry = entry_of("lrwxrwxrwx 1 user group 7 Jan 01 12:00 link -> target/dir");
         assert_eq!(entry.name, "link");
         assert!(!entry.is_dir, "symlink 类型不应按目录处理");
+        assert!(entry.is_symlink);
+        assert!(
+            !entry.is_symlink_to_dir,
+            "LIST 行本身无法判断目标类型，由 list_entries 额外探测"
+        );
     }
 
     #[test]

@@ -843,10 +843,16 @@ async fn disconnect_transfer_pool(pool: Arc<TransferClientPool>) {
     }
 }
 
-fn format_permissions(mode: u32, is_dir: bool) -> String {
+fn format_permissions(mode: u32, is_dir: bool, is_symlink: bool) -> String {
     let mut result = String::with_capacity(10);
 
-    result.push(if is_dir { 'd' } else { '-' });
+    result.push(if is_symlink {
+        'l'
+    } else if is_dir {
+        'd'
+    } else {
+        '-'
+    });
 
     result.push(if mode & 0o400 != 0 { 'r' } else { '-' });
     result.push(if mode & 0o200 != 0 { 'w' } else { '-' });
@@ -2664,11 +2670,15 @@ impl SftpView {
             Ok(dir_entries) => {
                 for entry in dir_entries.flatten() {
                     if let Ok(metadata) = entry.metadata() {
+                        let is_symlink = metadata.file_type().is_symlink();
+                        let is_symlink_to_dir = is_symlink
+                            && std::fs::metadata(entry.path()).is_ok_and(|target| target.is_dir());
                         entries.push(FileItem {
                             name: entry.file_name().to_string_lossy().to_string(),
                             size: metadata.len(),
                             modified: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                             is_dir: metadata.is_dir(),
+                            is_symlink_to_dir,
                             permissions: String::new(),
                             owner: local_file_owner(&metadata),
                             directory_size: DirectorySizeState::Unknown,
@@ -2737,12 +2747,15 @@ impl SftpView {
                         .into_iter()
                         .map(|e| {
                             let owner = e.owner_display();
+                            let permissions =
+                                format_permissions(e.permissions, e.is_dir, e.is_symlink);
                             FileItem {
                                 name: e.name,
                                 size: e.size,
                                 modified: e.modified,
                                 is_dir: e.is_dir,
-                                permissions: format_permissions(e.permissions, e.is_dir),
+                                is_symlink_to_dir: e.is_symlink_to_dir,
+                                permissions,
                                 owner,
                                 directory_size: DirectorySizeState::Unknown,
                             }
@@ -4577,9 +4590,9 @@ impl SftpView {
 
                 let mut sorted_entries = entries;
                 sorted_entries.sort_by(|a, b| {
-                    if a.is_dir == b.is_dir {
+                    if a.is_browsable_dir() == b.is_browsable_dir() {
                         a.name.to_lowercase().cmp(&b.name.to_lowercase())
-                    } else if a.is_dir {
+                    } else if a.is_browsable_dir() {
                         std::cmp::Ordering::Less
                     } else {
                         std::cmp::Ordering::Greater
@@ -4589,12 +4602,14 @@ impl SftpView {
                     .into_iter()
                     .map(|e| {
                         let owner = e.owner_display();
+                        let permissions = format_permissions(e.permissions, e.is_dir, e.is_symlink);
                         FileItem {
                             name: e.name,
                             size: e.size,
                             modified: e.modified,
                             is_dir: e.is_dir,
-                            permissions: format_permissions(e.permissions, e.is_dir),
+                            is_symlink_to_dir: e.is_symlink_to_dir,
+                            permissions,
                             owner,
                             directory_size: DirectorySizeState::Unknown,
                         }
@@ -5231,7 +5246,8 @@ impl SftpView {
                 name: entry.name.clone(),
                 local_path,
                 remote_path: join_remote_path(&remote_path, &entry.name),
-                is_dir: entry.is_dir,
+                // 下载是只读操作：指向目录的符号链接按目录下载，行为与双击进入一致。
+                is_dir: entry.is_browsable_dir(),
                 has_conflict: conflict,
                 archive_entries: None,
             });
@@ -8471,14 +8487,14 @@ mod tests {
         UploadConflictResolver, UploadConflictSession, acquire_transfer_client,
         active_external_transfer_ids, apply_global_transfer_snapshot, archive_download_name,
         archive_download_name_for_date, bounded_disconnect, breadcrumb_item_min_width,
-        is_valid_entry_name, join_remote_path, mark_server_copy_directory_replacements,
-        prepare_global_archive_download, prepare_global_download, prepare_global_remote_delete,
-        prepare_global_upload, reconcile_global_transfer_snapshot, release_transfer_client,
-        remote_path_parent, resolve_initial_local_directory, resolve_upload_conflict,
-        resolve_upload_conflicts, safe_local_download_path, server_copy_conflict_flags,
-        should_apply_local_listing, should_apply_remote_listing, should_refresh_transfer_target,
-        tab_connection_status, transfer_error_summary, transfer_task_state_from_global,
-        upload_directory_conflict_policy,
+        format_permissions, is_valid_entry_name, join_remote_path,
+        mark_server_copy_directory_replacements, prepare_global_archive_download,
+        prepare_global_download, prepare_global_remote_delete, prepare_global_upload,
+        reconcile_global_transfer_snapshot, release_transfer_client, remote_path_parent,
+        resolve_initial_local_directory, resolve_upload_conflict, resolve_upload_conflicts,
+        safe_local_download_path, server_copy_conflict_flags, should_apply_local_listing,
+        should_apply_remote_listing, should_refresh_transfer_target, tab_connection_status,
+        transfer_error_summary, transfer_task_state_from_global, upload_directory_conflict_policy,
     };
     use crate::FtpConnectConfig;
     use anyhow::{Result, anyhow};
@@ -8508,6 +8524,13 @@ mod tests {
     use std::time::Duration;
     use std::time::SystemTime;
     use tokio::sync::oneshot;
+
+    #[test]
+    fn permissions_render_symlink_prefix_before_directory_prefix() {
+        assert_eq!("drwxr-xr-x", format_permissions(0o755, true, false));
+        assert_eq!("-rw-r--r--", format_permissions(0o644, false, false));
+        assert_eq!("lrwxrwxrwx", format_permissions(0o777, false, true));
+    }
 
     #[test]
     fn root_breadcrumb_does_not_reserve_regular_item_width() {
@@ -8957,6 +8980,7 @@ mod tests {
             size: if is_dir { 0 } else { 128 },
             modified: SystemTime::UNIX_EPOCH,
             is_dir,
+            is_symlink_to_dir: false,
             permissions: "-rw-r--r--".to_string(),
             owner: Some("deploy".to_string()),
             directory_size: DirectorySizeState::Unknown,
@@ -9906,6 +9930,7 @@ mod tests {
             size: 0,
             modified: std::time::SystemTime::UNIX_EPOCH,
             is_dir,
+            is_symlink_to_dir: false,
             permissions: String::new(),
             owner: None,
             directory_size: super::DirectorySizeState::Unknown,
@@ -10759,6 +10784,38 @@ mod default_open_wiring_tests {
         assert!(
             editor_default.contains("open_remote_file_with_default("),
             "default editor open reuses the shared routing helper"
+        );
+    }
+
+    /// issue #782：指向目录的符号链接双击要进入目录而不是进编辑器；
+    /// 下载按目录处理，删除仍按链接本身（lstat `is_dir`）处理。
+    #[test]
+    fn directory_symlinks_browse_like_directories_but_delete_like_links() {
+        let panel = include_str!("file_list_panel.rs");
+        let row_double_click = panel
+            .split(".on_double_click(cx.listener({")
+            .nth(1)
+            .and_then(|source| source.split(".context_menu(").next())
+            .expect("file row double click handler");
+        assert!(row_double_click.contains("is_dir: is_browsable_dir"));
+
+        let lib = include_str!("lib.rs");
+        let remote_double_click = method_body(lib, "on_remote_item_double_click");
+        assert!(
+            remote_double_click.contains("} else if is_dir {"),
+            "双击事件里的目录标记必须驱动导航分支"
+        );
+
+        let download = method_body(lib, "download_selected_into");
+        assert!(
+            download.contains("is_dir: entry.is_browsable_dir()"),
+            "下载符号链接目录时按目录下载"
+        );
+
+        let delete = method_body(lib, "delete_remote_selected");
+        assert!(
+            delete.contains("filter(|e| !e.is_dir)") && !delete.contains("is_browsable_dir"),
+            "删除必须保持 lstat 语义，不能把符号链接目录当真实目录递归删除"
         );
     }
 

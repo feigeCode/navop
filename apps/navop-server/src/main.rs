@@ -4,6 +4,7 @@ mod drivers;
 mod host;
 mod http;
 mod profile;
+mod shutdown;
 mod transport;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -11,7 +12,7 @@ use config::Config;
 use one_core::{app_paths, storage};
 use std::{env, path::PathBuf, sync::Arc};
 
-const USAGE: &str = "navop-server [--data-dir DIR] <command>\n\n  init\n  connections import FILE.json\n  tools list\n  tool NAME --json JSON_OR_DASH\n  GROUP OPERATION [--target ID_OR_NAME] [--field value ...]\n  groups: connections, db, mongo, redis, sftp, ssh\n  driver list\n  driver install FILE.tar.gz [--sha256 HEX]\n  driver catalog --file PATH\n  driver install-online ID --file PATH [--sha256 HEX]\n  driver doctor [--probe ID]\n  mcp-http [--bind IP] [--port PORT] --token-file PATH\n  mcp --stdio\n  serve\n\nSet NAVOP_MASTER_KEY_FILE to a private file containing the profile password.";
+const USAGE: &str = "navop-server [--data-dir DIR] <command>\n\n  init\n  connections import FILE.json\n  tools list\n  tool NAME --json JSON_OR_DASH\n  GROUP OPERATION [--target ID_OR_NAME] [--field value ...]\n  groups: connections, db, mongo, redis, sftp, ssh\n  driver list\n  driver install FILE.tar.gz [--sha256 HEX]\n  driver catalog --file PATH\n  driver install-online ID --file PATH [--sha256 HEX]\n  driver doctor [--probe ID]\n  mcp-http [--bind IP] [--port PORT] --token-file PATH\n  mcp --stdio\n  serve\n\nSet NAVOP_MASTER_KEY_FILE to a private file containing the profile password. Existing profiles otherwise try the remembered desktop key; init requires the key file.";
 
 #[tokio::main]
 async fn main() -> Result<()> {

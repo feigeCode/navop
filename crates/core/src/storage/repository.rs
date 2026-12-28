@@ -462,8 +462,6 @@ impl Repository for ConnectionRepository {
         let selected_databases = item.selected_databases.clone();
         let remark = item.remark.clone();
         let sync_enabled = if item.sync_enabled { 1i64 } else { 0i64 };
-        let cloud_id = item.cloud_id.clone();
-        let last_synced_at = item.last_synced_at;
         let team_id = item.team_id.clone();
         let owner_id = item.owner_id.clone();
         let preferred_open_mode = serialize_preferred_open_mode(item.preferred_open_mode)?;
@@ -473,9 +471,10 @@ impl Repository for ConnectionRepository {
         let ts = now();
 
         self.conn.with_connection(|conn| {
+            // 同步元数据只能由同步路径写入，避免旧表单快照覆盖并发同步结果。
             let updated = conn.execute(
-                "UPDATE connections SET name = ?1, connection_type = ?2, params = ?3, workspace_id = ?4, selected_databases = ?5, remark = ?6, sync_enabled = ?7, cloud_id = ?8, last_synced_at = ?9, team_id = ?10, owner_id = ?11, preferred_open_mode = ?12, ai_access_level = ?13, updated_at = ?14, credential_revision = credential_revision + 1 WHERE id = ?15 AND credential_revision < ?16",
-                params![name, connection_type, params_str, workspace_id, selected_databases, remark, sync_enabled, cloud_id, last_synced_at, team_id, owner_id, preferred_open_mode, ai_access_level, ts, id, i64::MAX],
+                "UPDATE connections SET name = ?1, connection_type = ?2, params = ?3, workspace_id = ?4, selected_databases = ?5, remark = ?6, sync_enabled = ?7, team_id = ?8, owner_id = ?9, preferred_open_mode = ?10, ai_access_level = ?11, updated_at = ?12, credential_revision = credential_revision + 1 WHERE id = ?13 AND credential_revision < ?14",
+                params![name, connection_type, params_str, workspace_id, selected_databases, remark, sync_enabled, team_id, owner_id, preferred_open_mode, ai_access_level, ts, id, i64::MAX],
             )?;
             anyhow::ensure!(
                 updated == 1,
@@ -1778,6 +1777,37 @@ mod tests {
             .expect("clear workspace");
         let unassigned = repo.get(connection_id).expect("read").expect("connection");
         assert_eq!(None, unassigned.workspace_id);
+    }
+
+    #[test]
+    fn connection_update_preserves_sync_metadata_from_stale_snapshots() {
+        let (_, repo) = test_repository();
+        let mut connection = ssh_connection("A (副本)");
+        let connection_id = repo
+            .insert(&mut connection)
+            .expect("insert cloned connection");
+        let mut stale_form_snapshot = repo
+            .get(connection_id)
+            .expect("read connection before opening form")
+            .expect("cloned connection");
+        assert_eq!(None, stale_form_snapshot.cloud_id);
+        assert_eq!(None, stale_form_snapshot.last_synced_at);
+
+        repo.update_sync_status(connection_id, Some("cloud-clone".to_string()), Some(100))
+            .expect("finish the clone's first upload while the form is open");
+
+        stale_form_snapshot.name = "B".to_string();
+        repo.update(&stale_form_snapshot)
+            .expect("rename from the stale form snapshot");
+
+        let stored = repo
+            .get(connection_id)
+            .expect("read renamed connection")
+            .expect("renamed connection");
+        assert_eq!("B", stored.name);
+        assert_eq!(Some("cloud-clone".to_string()), stored.cloud_id);
+        assert_eq!(Some(100), stored.last_synced_at);
+        assert_eq!(1, repo.count().expect("rename must not add a connection"));
     }
 
     #[test]

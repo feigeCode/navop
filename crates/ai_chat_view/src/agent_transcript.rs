@@ -3436,6 +3436,34 @@ mod tests {
     }
 
     #[test]
+    fn three_parallel_subagents_remain_independent_in_the_projection() {
+        let mut tr = AgentTranscript::new();
+        for (id, name) in [
+            ("sub_1", "researcher"),
+            ("sub_2", "reviewer"),
+            ("sub_3", "planner"),
+        ] {
+            tr.apply(&RuntimeEvent::SubAgentStarted {
+                session_id: sid(),
+                turn_id: tid(),
+                subagent_id: SubAgentId::from_string(id),
+                name: name.to_string(),
+                task: format!("{name} task"),
+            });
+        }
+
+        assert_eq!(3, tr.active_subagents().len());
+        assert!(tr.active_subagents().iter().all(|item| item.running));
+        assert_eq!(
+            tr.active_subagents()
+                .iter()
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>(),
+            ["researcher", "reviewer", "planner"]
+        );
+    }
+
+    #[test]
     fn turn_started_preserves_latest_plan() {
         let mut tr = AgentTranscript::new();
         let plan = Plan::new("目标", PlanSource::Llm).with_steps(vec![PlanStep::new("step", "")]);

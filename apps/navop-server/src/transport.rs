@@ -28,16 +28,5 @@ pub async fn serve(
     let _runtime =
         PublicMcpRuntime::start_with_tool_registry(registry, PublicMcpMode::Persistent, mode, path)
             .await?;
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut termination = signal(SignalKind::terminate())?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result?,
-            _ = termination.recv() => (),
-        }
-    }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await?;
-    Ok(())
+    crate::shutdown::wait().await
 }

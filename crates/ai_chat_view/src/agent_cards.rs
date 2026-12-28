@@ -352,6 +352,7 @@ impl ChatCard for ToolCard {
         // `data` 借用打架。
         let subagent_target = subagent_session_of_card(&data);
         let subagent_open_id = subagent_target.clone().unwrap_or_default();
+        let subagent_open_call_id = data.call_id.clone();
         let subagent_open_title = tool_row_title(&data);
 
         // 一次工具调用 = 一行。没有容器、没有边框、没有底色:重装饰会让一摞
@@ -423,6 +424,7 @@ impl ChatCard for ToolCard {
                             .on_click(move |_, window, cx| {
                                 window.dispatch_action(
                                     Box::new(OpenSubagentDetail {
+                                        subagent_id: subagent_open_call_id.clone(),
                                         acp_session_id: subagent_open_id.clone(),
                                         title: subagent_open_title.clone(),
                                     }),
@@ -1633,6 +1635,8 @@ pub struct OpenFileInReview {
 #[derive(Clone, Action, PartialEq, Eq, Deserialize)]
 #[action(namespace = ai_chat_view, no_json)]
 pub struct OpenSubagentDetail {
+    /// 子代理的工具调用 id，用于定位它已有的页签。
+    pub subagent_id: String,
     /// 子代理子会话的协议 id。
     pub acp_session_id: String,
     /// 卡片标题，作为详情面板的表头。

@@ -105,7 +105,7 @@ impl WorkbenchPanelKind {
     /// 实例，同一面板可并存多个标签；`false` 的面板（审查、文件）重复
     /// 打开只会定位到已开的那个标签。
     pub fn multi_instance(self) -> bool {
-        matches!(self, Self::Terminal)
+        matches!(self, Self::Terminal | Self::Subagent)
     }
 }
 
@@ -235,7 +235,7 @@ pub struct WorkbenchState {
 impl WorkbenchState {
     pub fn new(center: WorkbenchPanelKind) -> Self {
         Self {
-            nav_collapsed: false,
+            nav_collapsed: true,
             center: Some(WorkbenchTab::new(center)),
             left: None,
             bottom: None,
@@ -628,7 +628,7 @@ impl WorkbenchState {
     pub fn to_settings(&self) -> WorkbenchLayoutSettings {
         let persisted = |tab: &WorkbenchTab| tab.kind.persists_layout();
         WorkbenchLayoutSettings {
-            nav_collapsed: self.nav_collapsed,
+            nav_collapsed: Some(self.nav_collapsed),
             center: self
                 .center
                 .filter(persisted)
@@ -669,7 +669,7 @@ impl WorkbenchState {
     /// 出现在侧边位一律忽略、激活项不在标签组里则回落到第一个标签。
     pub fn from_settings(settings: &WorkbenchLayoutSettings) -> Self {
         let mut state = Self::new(WorkbenchPanelKind::Chat);
-        state.nav_collapsed = settings.nav_collapsed;
+        state.nav_collapsed = settings.nav_collapsed.unwrap_or(true);
 
         // 中心区同样要过一遍持久化守卫：配置文件是外部输入，手改过的文件不该能把
         // 一个「没有内容可显示」的面板摆到中心。
@@ -753,7 +753,7 @@ mod tests {
         assert_eq!(None, state.bottom());
         assert!(state.right_tabs().is_empty());
         assert_eq!(None, state.right_active());
-        assert!(!state.nav_collapsed());
+        assert!(state.nav_collapsed(), "没有历史偏好时默认收起会话栏");
     }
 
     #[test]
@@ -1154,6 +1154,7 @@ mod tests {
     fn setting_nav_collapsed_reports_only_real_changes() {
         let mut state = WorkbenchState::new(WorkbenchPanelKind::Chat);
 
+        assert!(state.set_nav_collapsed(false));
         assert!(state.set_nav_collapsed(true));
         assert!(!state.set_nav_collapsed(true));
         assert!(state.nav_collapsed());
@@ -1167,9 +1168,9 @@ mod tests {
 
         // 收起、展开都要报「变了」，否则调用方的 commit 会吞掉重绘。
         assert!(state.toggle_nav());
-        assert!(state.nav_collapsed());
-        assert!(state.toggle_nav());
         assert!(!state.nav_collapsed());
+        assert!(state.toggle_nav());
+        assert!(state.nav_collapsed());
     }
 
     #[test]
@@ -1179,7 +1180,7 @@ mod tests {
         state.toggle_nav();
         open_right(&mut state, WorkbenchPanelKind::Files);
 
-        assert!(state.nav_collapsed());
+        assert!(!state.nav_collapsed());
         assert_eq!(
             Some(WorkbenchPanelKind::Files),
             state.right_active().map(|t| t.kind)
@@ -1195,11 +1196,12 @@ mod tests {
     }
 
     #[test]
-    fn only_terminal_is_multi_instance() {
+    fn terminal_and_subagent_are_multi_instance() {
         assert!(!WorkbenchPanelKind::Chat.multi_instance());
         assert!(!WorkbenchPanelKind::Review.multi_instance());
         assert!(!WorkbenchPanelKind::Files.multi_instance());
         assert!(WorkbenchPanelKind::Terminal.multi_instance());
+        assert!(WorkbenchPanelKind::Subagent.multi_instance());
     }
 
     #[test]
@@ -1329,7 +1331,7 @@ mod tests {
     #[test]
     fn restoring_ignores_unknown_and_duplicate_ids() {
         let settings = WorkbenchLayoutSettings {
-            nav_collapsed: false,
+            nav_collapsed: Some(false),
             center: Some("chat".into()),
             left: Some("files".into()),
             bottom: Some("unreleased-panel".into()),
@@ -1435,8 +1437,23 @@ mod tests {
         assert_eq!(RIGHT_WIDTH_RANGE.1, state.right_width());
 
         let state = WorkbenchState::from_settings(&WorkbenchLayoutSettings::default());
+        assert!(state.nav_collapsed());
         assert_eq!(DEFAULT_NAV_WIDTH, state.nav_width());
         assert_eq!(DEFAULT_RIGHT_WIDTH, state.right_width());
+    }
+
+    #[test]
+    fn missing_nav_preference_defaults_to_collapsed_and_explicit_choice_roundtrips() {
+        let missing: WorkbenchLayoutSettings =
+            serde_json::from_str("{}").expect("空配置应使用默认布局");
+        assert!(WorkbenchState::from_settings(&missing).nav_collapsed());
+
+        for expanded in [false, true] {
+            let mut state = WorkbenchState::new(WorkbenchPanelKind::Chat);
+            state.set_nav_collapsed(!expanded);
+            let restored = WorkbenchState::from_settings(&state.to_settings());
+            assert_eq!(expanded, !restored.nav_collapsed());
+        }
     }
 
     #[test]

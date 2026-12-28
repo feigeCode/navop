@@ -235,6 +235,11 @@ pub(crate) fn composer_popover_surface(theme: &AgentChatTheme) -> Div {
         .text_color(theme.foreground)
 }
 
+/// 子代理并行列表使用固定弹层尺寸，避免长任务文本把浮层撑满窗口。
+pub(crate) const SUBAGENT_POPOVER_WIDTH: f32 = 360.0;
+pub(crate) const SUBAGENT_POPOVER_HEIGHT: f32 = 420.0;
+pub(crate) const SUBAGENT_POPOVER_LIST_MAX_HEIGHT: f32 = 360.0;
+
 /// chip 的内容：`[图标] [可截断标签]`。
 ///
 /// 不带 `⌄`：整块卡片原来有六条小箭头，一起消失是减线里最见效的一步。

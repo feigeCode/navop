@@ -18,6 +18,8 @@ mod ai_chat_acp;
 mod app_init;
 mod chrome_palette;
 mod connection_deeplink;
+#[cfg(feature = "nsh-connections")]
+mod connection_host;
 mod connection_sort;
 mod connection_type_menu;
 mod connection_visuals;

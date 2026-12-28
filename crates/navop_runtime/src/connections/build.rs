@@ -4,23 +4,26 @@ use super::input::{
     required_object, required_str, required_value_str, tool_error,
 };
 use one_core::storage::{
-    ConnectionType, DatabaseType, DbConnectionConfig, MongoDBParams, RedisMode, RedisParams,
-    SshAuthMethod, SshParams, StoredConnection,
+    ConnectionType, DatabaseType, DbConnectionConfig, ExtensionConnectionParams, MongoDBParams,
+    RedisMode, RedisParams, SshAuthMethod, SshParams, StoredConnection,
 };
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use tool_runtime::ToolError;
 
 pub(super) fn build_connection(input: &Value) -> Result<StoredConnection, ToolError> {
     match required_str(input, "kind")? {
         "database" => build_database(input),
         "ssh_sftp" => build_ssh(input),
+        "ftp" => extended_build::build_ftp(input),
         "redis" => build_redis(input),
         "mongodb" => build_mongodb(input),
         "serial" => extended_build::build_serial(input),
+        "telnet" => extended_build::build_telnet(input),
         "port_forwarding" => extended_build::build_port_forwarding(input),
         "rdp" => extended_build::build_remote_desktop(input, "rdp"),
         "vnc" => extended_build::build_remote_desktop(input, "vnc"),
+        "extension" => build_extension(input),
         other => Err(ToolError::Failed {
             message: format!("unknown connection kind: {other}"),
         }),
@@ -98,6 +101,18 @@ fn build_ssh(input: &Value) -> Result<StoredConnection, ToolError> {
         account_expect: Default::default(),
         proxy_command: None,
     };
+    // 以完整默认参数为底座做深合并，避免草稿只实现 host/password 子集而丢掉
+    // JumpServer、认证链、终端设置等已有模型字段。
+    let mut serialized = serde_json::to_value(&params).map_err(tool_error)?;
+    let mut overrides = values.clone();
+    let object = overrides.as_object_mut().expect("values checked as object");
+    object.remove("name");
+    object.remove("password");
+    normalize_jump_server(object.get_mut("jump_server"));
+    normalize_jump_server(object.get_mut("disabled_jump_server"));
+    merge_json(&mut serialized, overrides);
+    let params =
+        serde_json::from_value(serialized).map_err(|_| tool_error("invalid ssh_sftp values"))?;
     Ok(with_common_fields(
         StoredConnection::new_ssh(
             required_value_str(values, "name")?.to_string(),
@@ -106,6 +121,39 @@ fn build_ssh(input: &Value) -> Result<StoredConnection, ToolError> {
         ),
         input,
     ))
+}
+
+fn normalize_jump_server(value: Option<&mut Value>) {
+    let Some(object) = value.and_then(Value::as_object_mut) else {
+        return;
+    };
+    if object.contains_key("auth_method") {
+        object.remove("password");
+        return;
+    }
+    let auth_method = match object.remove("password") {
+        Some(Value::String(password)) => json!({"Password": {"password": password}}),
+        _ => json!("AutoPublicKey"),
+    };
+    object.insert("auth_method".into(), auth_method);
+}
+
+fn merge_json(target: &mut Value, patch: Value) {
+    match (target.as_object_mut(), patch) {
+        (Some(target), Value::Object(patch)) => {
+            for (key, value) in patch {
+                match target.get_mut(&key) {
+                    Some(existing) if existing.is_object() && value.is_object() => {
+                        merge_json(existing, value);
+                    }
+                    _ => {
+                        target.insert(key, value);
+                    }
+                }
+            }
+        }
+        (_, patch) => *target = patch,
+    }
 }
 
 fn build_redis(input: &Value) -> Result<StoredConnection, ToolError> {
@@ -178,6 +226,39 @@ fn build_mongodb(input: &Value) -> Result<StoredConnection, ToolError> {
     ))
 }
 
+fn build_extension(input: &Value) -> Result<StoredConnection, ToolError> {
+    let values = required_object(input, "values")?;
+    let extension_id = required_value_str(values, "extensionId")?;
+    let contribution_id = required_value_str(values, "contributionId")?;
+    let config = values
+        .get("config")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let secrets = values
+        .get("secrets")
+        .and_then(Value::as_object)
+        .map(|secrets| {
+            secrets
+                .iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_string()))
+                })
+                .collect::<BTreeMap<_, _>>()
+        })
+        .unwrap_or_default();
+    let params = ExtensionConnectionParams::new(extension_id, contribution_id, config, secrets)
+        .map_err(tool_error)?;
+    Ok(with_common_fields(
+        StoredConnection::new_extension(
+            required_value_str(values, "name")?.to_string(),
+            params,
+            optional_i64(input, "workspace_id"),
+        ),
+        input,
+    ))
+}
+
 fn with_common_fields(mut connection: StoredConnection, input: &Value) -> StoredConnection {
     connection.remark = optional_str(input, "remark").map(str::to_string);
     if let Some(sync_enabled) = optional_bool(input, "sync_enabled") {
@@ -217,12 +298,15 @@ pub(super) fn mcp_kind(connection_type: ConnectionType) -> &'static str {
     match connection_type {
         ConnectionType::Database => "database",
         ConnectionType::SshSftp => "ssh_sftp",
+        ConnectionType::Ftp => "ftp",
         ConnectionType::Redis => "redis",
         ConnectionType::MongoDB => "mongodb",
         ConnectionType::Serial => "serial",
+        ConnectionType::Telnet => "telnet",
         ConnectionType::PortForwarding => "port_forwarding",
         ConnectionType::Rdp => "rdp",
         ConnectionType::Vnc => "vnc",
+        ConnectionType::Extension | ConnectionType::Mqtt => "extension",
         _ => "unsupported",
     }
 }

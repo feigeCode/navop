@@ -9,8 +9,8 @@
 //!    页面拿到的是强类型对象（`nativeModule<{ Db: DbApi }>("navop").Db`），
 //!    函数直接调 Rust，参数由 nsh 逐个检查、类型不对抛 `TypeError`。
 //!
-//! 能力面（数据库 / 终端 / 应用导航 / UI）走第二条：见本模块的 `Db`、
-//! `Terminal`、`App`、`Ui` 四个模块。它们都从 [`SurfaceApi::current`] 取
+//! 能力面（数据库 / 终端 / 应用导航 / 连接 / UI）走第二条：见本模块的 `Db`、
+//! `Terminal`、`App`、`Connections`、`Ui` 五个模块。它们都从 [`SurfaceApi::current`] 取
 //! 当前 surface 的上下文（扩展身份、声明的能力面、清单权限、主线程队列、
 //! 会话），再复用宿主既有的实现（`ExtensionDbGateway`、终端注册表）。
 //!
@@ -41,6 +41,8 @@ use serde_json::Value;
 use super::dispatch::MainThread;
 use super::session::NshSession;
 
+#[cfg(feature = "nsh-connections")]
+mod connections;
 #[cfg(feature = "nsh-db")]
 pub(super) mod cursor;
 #[cfg(feature = "nsh-db")]
@@ -170,6 +172,8 @@ pub(crate) fn registry() -> Registry {
     let mut registry = Registry::ui_set(UI_SET);
     registry.module::<App>();
     registry.module::<Ui>();
+    #[cfg(feature = "nsh-connections")]
+    registry.module::<connections::Connections>();
     #[cfg(feature = "nsh-db")]
     registry.module::<Db>();
     #[cfg(feature = "nsh-db")]
@@ -199,13 +203,26 @@ impl App {
         let api = SurfaceApi::current()?;
         api.require("navop.app")?;
         let modules: Vec<_> = [
-            "app", "ui", "db", "terminal", "editor", "results", "event", "resource", "job", "blob",
-            "runtime", "ai", "log",
+            "app",
+            "ui",
+            "connections",
+            "db",
+            "terminal",
+            "editor",
+            "results",
+            "event",
+            "resource",
+            "job",
+            "blob",
+            "runtime",
+            "ai",
+            "log",
         ]
         .into_iter()
         .filter(|name| match *name {
             "db" | "editor" | "results" => cfg!(feature = "nsh-db"),
             "terminal" => cfg!(feature = "nsh-terminal"),
+            "connections" => cfg!(feature = "nsh-connections"),
             _ => true,
         })
         .filter(|name| api.abi.has_module(&format!("navop.{name}")))

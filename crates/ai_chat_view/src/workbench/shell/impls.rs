@@ -401,6 +401,11 @@ impl WorkbenchShell {
         let on_select = cx.listener(move |this, _, _, cx| this.select_right_tab_instance(tab, cx));
         let on_close =
             cx.listener(move |this, _, window, cx| this.close_right_tab_instance(tab, window, cx));
+        let title = self
+            .custom_tab_titles
+            .get(&tab)
+            .cloned()
+            .unwrap_or_else(|| tab.display_title(ordinal));
 
         h_flex()
             .id(SharedString::from(format!(
@@ -428,7 +433,7 @@ impl WorkbenchShell {
                     } else {
                         theme.muted_foreground
                     })
-                    .child(tab.display_title(ordinal)),
+                    .child(title),
             )
             .child(
                 IconButton::new(

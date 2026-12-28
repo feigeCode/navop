@@ -90,24 +90,20 @@ impl TabContent for RemoteDesktopWorkspace {
         self.active_pane().read(cx).icon(cx)
     }
 
-    fn on_activate(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_active = true;
-        let active_pane_id = self.active_pane_id;
-        for (pane_id, pane) in &self.panes {
-            let pane_active = *pane_id == active_pane_id;
-            pane.update(cx, |pane, _| {
-                pane.set_workspace_presentation_activity(true, pane_active)
+        for pane in self.panes.values().cloned().collect::<Vec<_>>() {
+            pane.update(cx, |pane, cx| {
+                pane.set_workspace_tab_active(true, window, cx)
             });
         }
     }
 
-    fn on_deactivate(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_deactivate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_active = false;
-        let active_pane_id = self.active_pane_id;
-        for (pane_id, pane) in &self.panes {
-            let pane_active = *pane_id == active_pane_id;
-            pane.update(cx, |pane, _| {
-                pane.set_workspace_presentation_activity(false, pane_active)
+        for pane in self.panes.values().cloned().collect::<Vec<_>>() {
+            pane.update(cx, |pane, cx| {
+                pane.set_workspace_tab_active(false, window, cx)
             });
         }
     }

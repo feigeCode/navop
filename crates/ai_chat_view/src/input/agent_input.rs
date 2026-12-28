@@ -40,10 +40,11 @@ use crate::input::PromptHistory;
 use crate::input::attachment::ImageAttachment;
 use crate::input::completion::ComposerCompletionProvider;
 use crate::input::composer_chrome::{
-    CHIP_HEIGHT, MODEL_TRIGGER_MAX_WIDTH, action_button_radius, action_button_size,
-    capability_chip, composer_capability_row, composer_capability_slot, composer_card,
-    composer_editor_frame, composer_model_chip, composer_permission_slot, composer_popover_surface,
-    composer_root, composer_toolbar, ghost_chip, model_menu_width,
+    CHIP_HEIGHT, MODEL_TRIGGER_MAX_WIDTH, SUBAGENT_POPOVER_HEIGHT,
+    SUBAGENT_POPOVER_LIST_MAX_HEIGHT, SUBAGENT_POPOVER_WIDTH, action_button_radius,
+    action_button_size, capability_chip, composer_capability_row, composer_capability_slot,
+    composer_card, composer_editor_frame, composer_model_chip, composer_permission_slot,
+    composer_popover_surface, composer_root, composer_toolbar, ghost_chip, model_menu_width,
 };
 use crate::input::context::{
     AgentComposerContext, ComposerMenuOption, ComposerModelOption, ComposerPlanItem,
@@ -116,6 +117,8 @@ pub enum AgentInputEvent {
     DeclineElicitation,
     /// 关掉这条提问（等价于取消，agent 会走降级路径）。
     CancelElicitation,
+    /// 用户点了并行子代理列表中的某一项——由工作台打开或定位右侧详情。
+    OpenSubagentPanel { subagent_id: String, title: String },
     /// 用户在用量详情里点了「查看历史」——由上层打开独立用量视图。
     OpenUsageHistory,
     /// 输入框内容（文字或附件）变了——上层据此防抖保存草稿。
@@ -836,11 +839,12 @@ impl AgentInput {
             })
     }
 
-    fn render_subagent_mode_tab(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_subagent_mode_tab(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let view = cx.entity();
         let is_open = self.open_menu == Some(ComposerMenuKind::SubAgent);
         let subagents = self.context.subagent_items.clone();
         let trigger_label = subagent_trigger_label(&subagents);
+        let panel_view = self.context.subagent_panel_enabled.then(|| view.clone());
 
         Popover::new("agent-subagents-popover")
             .p_0()
@@ -863,8 +867,11 @@ impl AgentInput {
                 cx,
             ))
             .content({
-                move |_state, _window, cx| render_subagent_mode_content(subagents.clone(), cx)
+                move |_state, _window, cx| {
+                    render_subagent_mode_content(subagents.clone(), panel_view.clone(), cx)
+                }
             })
+            .into_any_element()
     }
 
     /// 参数行里的能力 chip（计划 / 子代理 / 上下文 / Skill）：26 高的 ghost chip。
@@ -1959,30 +1966,44 @@ fn plan_status_label(status: &str) -> String {
 
 fn render_subagent_mode_content(
     subagents: Vec<ComposerSubAgentItem>,
+    panel_view: Option<Entity<AgentInput>>,
     cx: &mut Context<gpui_component::popover::PopoverState>,
 ) -> gpui::AnyElement {
     let theme = active_agent_chat_theme(cx);
     let muted = theme.muted_foreground;
-    let mut col = composer_popover_surface(&theme).min_w(sp(300.0));
+    let mut col = composer_popover_surface(&theme)
+        .w(sp(SUBAGENT_POPOVER_WIDTH))
+        .max_w(sp(SUBAGENT_POPOVER_WIDTH))
+        .max_h(sp(SUBAGENT_POPOVER_HEIGHT))
+        .overflow_hidden();
 
     col = col.child(context_group_label(
         t!("AgentUi.subagents").to_string(),
         &theme,
     ));
     if subagents.is_empty() {
-        col = col.child(
-            div()
-                .px_2()
-                .py_2()
-                .text_sm()
-                .text_color(muted)
-                .child(t!("AgentUi.no_subagents").to_string()),
-        );
+        return col
+            .child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(t!("AgentUi.no_subagents").to_string()),
+            )
+            .into_any_element();
     }
+    let mut list = v_flex()
+        .id("agent-subagent-popover-list")
+        .debug_selector(|| "agent-subagent-popover-list".to_string())
+        .w_full()
+        .min_w_0()
+        .max_h(sp(SUBAGENT_POPOVER_LIST_MAX_HEIGHT))
+        .overflow_y_scroll();
     for subagent in subagents {
-        col = col.child(subagent_item_row(subagent, muted, cx));
+        list = list.child(subagent_item_row(subagent, panel_view.clone(), cx));
     }
-    col.into_any_element()
+    col.child(list).into_any_element()
 }
 
 fn subagent_trigger_label(subagents: &[ComposerSubAgentItem]) -> SharedString {
@@ -2008,51 +2029,61 @@ fn resource_pool_trigger_label(context: &AgentComposerContext) -> SharedString {
 
 fn subagent_item_row(
     item: ComposerSubAgentItem,
-    muted: gpui::Hsla,
+    panel_view: Option<Entity<AgentInput>>,
     cx: &mut Context<gpui_component::popover::PopoverState>,
 ) -> gpui::AnyElement {
+    let theme = active_agent_chat_theme(cx);
+    let muted = theme.muted_foreground;
+    let hover = theme.panel_hover;
     let (icon, icon_color) = subagent_item_status_style(item.status.as_ref(), muted, cx);
-    h_flex()
+    let subagent_id = item.id.clone();
+    let title = item.name.clone();
+    let selector = format!("agent-running-subagent-{}", item.id);
+    let row = h_flex()
+        .debug_selector(move || selector.clone())
         .id(SharedString::from(format!(
             "agent-running-subagent-{}",
             item.id
         )))
         .w_full()
+        .min_w_0()
         .items_center()
         .gap_2()
         .px_2()
         .py_1p5()
+        .rounded_md()
         .child(Icon::new(icon).xsmall().text_color(icon_color))
         .child(
-            v_flex()
+            div()
                 .flex_1()
                 .min_w_0()
-                .gap(px(1.0))
-                .child(div().text_sm().truncate().child(item.name))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .truncate()
-                        .child(t!("AgentUi.purpose", value = item.task).to_string()),
-                )
-                .when(!item.summary.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .truncate()
-                            .child(t!("AgentUi.progress", value = item.summary).to_string()),
-                    )
-                }),
+                .text_sm()
+                .truncate()
+                .child(item.name),
         )
         .child(
             div()
                 .text_xs()
                 .text_color(muted)
                 .child(plan_status_label(item.status.as_ref())),
-        )
-        .into_any_element()
+        );
+    if let Some(view) = panel_view {
+        row.cursor_pointer()
+            .hover(move |this| this.bg(hover))
+            .on_click(move |_, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.open_menu = None;
+                    cx.emit(AgentInputEvent::OpenSubagentPanel {
+                        subagent_id: subagent_id.to_string(),
+                        title: title.to_string(),
+                    });
+                    cx.notify();
+                });
+            })
+            .into_any_element()
+    } else {
+        row.into_any_element()
+    }
 }
 
 fn subagent_item_status_style(
@@ -3664,16 +3695,17 @@ mod tests {
             t!("AgentUi.subagents").as_ref()
         );
 
-        let items = vec![ComposerSubAgentItem::new(
-            "sub_1",
-            "reviewer",
-            "检查事件流",
-            "running",
-        )];
+        let items = ["researcher", "reviewer", "planner"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                ComposerSubAgentItem::new(format!("sub-{index}"), name, "并行任务", "running")
+            })
+            .collect::<Vec<_>>();
 
         assert_eq!(
             subagent_trigger_label(&items).as_ref(),
-            t!("AgentUi.subagent_count", count = 1).as_ref()
+            t!("AgentUi.subagent_count", count = 3).as_ref()
         );
     }
 
@@ -3948,6 +3980,87 @@ mod tests {
         let got = referenced_mentions_in_text("请检查 @production", &mentions);
 
         assert!(got.is_empty());
+    }
+
+    /// 入口先开固定宽度的并行任务列表；点击具体子代理才请求右侧详情。
+    #[gpui::test]
+    fn workbench_subagent_popover_opens_one_running_task(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::init(cx);
+        });
+        let (root, cx) = cx.add_window_view(AgentInputLayoutRoot::new);
+        let cx: &mut VisualTestContext = cx;
+        let input = root.read_with(cx, |root, _| root.input.clone());
+        input.update(cx, |input, cx| {
+            input.set_context(
+                AgentComposerContext {
+                    subagent_items: vec![
+                        ComposerSubAgentItem::new(
+                            "sub-1",
+                            "reviewer",
+                            "很长的运行任务".repeat(200),
+                            "running",
+                        ),
+                        ComposerSubAgentItem::new("sub-2", "researcher", "并行检索", "running"),
+                    ],
+                    subagent_panel_enabled: true,
+                    ..AgentComposerContext::default()
+                },
+                cx,
+            );
+        });
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_for_subscribe = seen.clone();
+        cx.update(|_window: &mut Window, cx: &mut App| {
+            cx.subscribe(&input, move |_, event: &AgentInputEvent, _cx| {
+                if let AgentInputEvent::OpenSubagentPanel { subagent_id, title } = event {
+                    seen_for_subscribe
+                        .lock()
+                        .unwrap()
+                        .push((subagent_id.clone(), title.clone()));
+                }
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+
+        let trigger = cx
+            .debug_bounds("agent-subagents-trigger")
+            .expect("子代理入口应该渲染");
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            Some(ComposerMenuKind::SubAgent),
+            input.read_with(cx, |input, _| input.open_menu)
+        );
+        assert!(seen.lock().unwrap().is_empty(), "点入口只开弹层");
+        let surface = cx
+            .debug_bounds("agent-input-popover-surface")
+            .expect("子代理弹层应该渲染");
+        assert!(
+            surface.size.width <= px(380.0),
+            "长任务不能把弹层撑满屏幕：{surface:?}"
+        );
+        let first = cx.debug_bounds("agent-running-subagent-sub-1");
+        let second = cx.debug_bounds("agent-running-subagent-sub-2");
+        let list = cx.debug_bounds("agent-subagent-popover-list");
+        assert!(
+            second.is_some(),
+            "并行行缺失：first={first:?}, list={list:?}, surface={surface:?}"
+        );
+
+        let row = cx
+            .debug_bounds("agent-running-subagent-sub-1")
+            .expect("第一个子代理应该渲染");
+        cx.simulate_click(row.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        assert_eq!(
+            vec![("sub-1".to_string(), "reviewer".to_string())],
+            *seen.lock().unwrap()
+        );
+        assert_eq!(None, input.read_with(cx, |input, _| input.open_menu));
     }
 
     /// 点缩略图开预览、再点一下关掉；关掉后 `previewed_attachment` 必须回到

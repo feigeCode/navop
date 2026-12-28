@@ -20,7 +20,7 @@ Ask 适合问答、解释和生成草稿，通常不主动推进复杂工具流�
 
 使用 `@` 从资源池引用连接、查询结果、文件或其他可用上下文，也可以添加图片附件。只提供解决当前问题所需的最小数据；资源名称、结果行和截图都可能包含敏感信息。
 
-Skill 为 AI Agent 提供特定工作流和规则，可导入、启用、管理或移除。Navop Skill 允许 Codex 等终端型 AI Agent 通过 `navop ... --json` 按需操作 Navop 资源，只在任务需要时发现命令和 Schema，不必在每轮上下文中携带完整 MCP 工具目录，因此可减少重复工具定义带来的 Token 开销。CLI 底层仍连接 Navop 的本机 Public MCP runtime，不能突破 Tool Exposure、权限和审批。安装前阅读来源与权限，更新后重新检查行为。
+Skill 为 AI Agent 提供特定工作流和规则，可导入、启用、管理或移除。Navop Skill 允许 Codex 等终端型 AI Agent 通过 `navop ... --json` 按需操作 Navop 资源，只在任务需要时发现命令和 Schema，不必在每轮上下文中携带完整 MCP 工具目录，因此可减少重复工具定义带来的 Token 开销。CLI 默认使用 `--backend auto`：桌面 MCP 可用时连接桌面端，不可用时按需启动独立 server；`navop status --json` 的 `result.backend` 可确认实际后端。两种模式都不能突破宿主工具策略、权限和审批，桌面端使用 Tool Exposure，server 使用独立的 `server.toml` 与连接 AI 权限。安装前阅读来源与权限，更新后重新检查行为。
 
 ## 会话、任务与工具确认
 

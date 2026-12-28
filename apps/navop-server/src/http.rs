@@ -57,11 +57,13 @@ pub async fn serve(protocol: PublicMcpServer, bind: SocketAddr, token: String) -
             result
         }
     });
+    let shutdown = crate::shutdown::wait();
+    tokio::pin!(shutdown);
     loop {
         let (stream, _) = tokio::select! {
             connection = listener.accept() => connection?,
             _ = cancellation.cancelled() => break,
-            result = shutdown_signal() => { result?; break; },
+            result = &mut shutdown => { result?; break; },
         };
         let io = TokioIo::new(stream);
         let service = service.clone();
@@ -72,21 +74,6 @@ pub async fn serve(protocol: PublicMcpServer, bind: SocketAddr, token: String) -
         });
     }
     cancellation.cancel();
-    Ok(())
-}
-
-async fn shutdown_signal() -> Result<()> {
-    #[cfg(unix)]
-    {
-        let mut termination =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result?,
-            _ = termination.recv() => {},
-        }
-    }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await?;
     Ok(())
 }
 

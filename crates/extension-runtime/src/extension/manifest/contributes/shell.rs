@@ -24,6 +24,9 @@ pub enum ShellHostModule {
     /// 跨 surface 导航（`host.call("navop.app.open")`）：打开本扩展或
     /// 其他扩展的 shell app tab，可带 route 与参数。
     App,
+    /// 通用连接打开与表单预填（`nativeModule("navop").Connections`）。
+    /// 方法级权限分别使用 `connections:open` 与 `connections:editor`。
+    Connections,
     /// 数据库能力面（`host.call("navop.db.*")`）：列连接、开会话、执行
     /// SQL、列库/Schema、关会话、刷新 DB 树。权限沿用清单 `db:*` 声明，
     /// 复用 WASM 侧同一套 `ExtensionDbGateway` 校验。
@@ -75,6 +78,7 @@ impl ShellHostModule {
                 | Self::Runtime
                 | Self::Dev
                 | Self::App
+                | Self::Connections
                 | Self::Db
                 | Self::Editor
                 | Self::Results
@@ -102,6 +106,7 @@ impl ShellHostModule {
             Self::Runtime => "navop.runtime",
             Self::Dev => "navop.dev",
             Self::App => "navop.app",
+            Self::Connections => "navop.connections",
             Self::Db => "navop.db",
             Self::Editor => "navop.editor",
             Self::Results => "navop.results",
@@ -128,6 +133,7 @@ impl ShellHostModule {
         Self::Runtime,
         Self::Dev,
         Self::App,
+        Self::Connections,
         Self::Db,
         Self::Editor,
         Self::Results,
@@ -217,6 +223,7 @@ mod tests {
                 "navop.runtime",
                 "navop.dev",
                 "navop.app",
+                "navop.connections",
                 "navop.db",
                 "navop.editor",
                 "navop.results",

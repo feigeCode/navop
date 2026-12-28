@@ -1,8 +1,10 @@
 """Black-box MCP regression test. Uses only temporary profiles and SQLite."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import sqlite3
+import signal
 import socket
 import time
 import subprocess
@@ -10,10 +12,14 @@ import sys
 import tempfile
 
 
+def command(binary, *args):
+    return [*(binary if isinstance(binary, list) else [binary]), *args]
+
+
 class Client:
-    def __init__(self, binary, env):
-        command = binary if isinstance(binary, list) else [binary]
-        self.process = subprocess.Popen([*command, 'mcp', '--stdio'], env=env,
+    def __init__(self, binary, env, default_command=False):
+        args = [] if default_command else ['mcp', '--stdio']
+        self.process = subprocess.Popen(command(binary, *args), env=env,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.seq = 0
         self.call('initialize', {'protocolVersion': '2025-06-18', 'capabilities': {},
@@ -39,23 +45,24 @@ class Client:
         assert self.process.wait(timeout=10) == 0
 
 
-def test(binary, root):
+def test(binary, root, tcp=True):
     key = root / 'key'
     key.write_text('temporary-test-password\n')
     db = root / 'sample.db'
-    with sqlite3.connect(db) as conn:
-        conn.execute('create table sample (id integer)')
-        conn.execute('insert into sample values (729)')
+    with closing(sqlite3.connect(db)) as conn:
+        with conn:
+            conn.execute('create table sample (id integer)')
+            conn.execute('insert into sample values (729)')
     env = dict(os.environ, NAVOP_DATA_DIR=str(root), NAVOP_MASTER_KEY_FILE=str(key))
-    subprocess.run([binary, 'init'], env=env, check=True)
+    subprocess.run(command(binary, 'init'), env=env, check=True)
     source = root / 'input.json'
     source.write_text(json.dumps({'kind': 'database', 'database_type': 'SQLite',
                                   'values': {'name': 'demo', 'host': str(db)}}))
-    subprocess.run([binary, 'connections', 'import', source], env=env, check=True)
-    cli = subprocess.run([binary, 'db', 'query', '--target', 'demo', '--sql', 'select id from sample'],
+    subprocess.run(command(binary, 'connections', 'import', source), env=env, check=True)
+    cli = subprocess.run(command(binary, 'db', 'query', '--target', 'demo', '--sql', 'select id from sample'),
                          env=env, capture_output=True, text=True, check=True)
     assert '729' in str(json.loads(cli.stdout)['structuredContent'])
-    denied_cli = subprocess.run([binary, 'db', 'exec', '--target', 'demo', '--sql', 'delete from sample'],
+    denied_cli = subprocess.run(command(binary, 'db', 'exec', '--target', 'demo', '--sql', 'delete from sample'),
                                 env=env, capture_output=True, text=True)
     assert denied_cli.returncode and json.loads(denied_cli.stdout)['isError']
     stored_key = root / 'state/key_storage'
@@ -64,7 +71,7 @@ def test(binary, root):
     driver.mkdir(parents=True)
     (driver / 'driver.json').write_text(json.dumps({'id': 'demo', 'name': 'Demo',
         'entry': {'command': './driver'}, 'transport': {'name': 'demo.sock'}}))
-    assert 'demo' in subprocess.check_output([binary, 'driver', 'list'], env=env, text=True)
+    assert 'demo' in subprocess.check_output(command(binary, 'driver', 'list'), env=env, text=True)
     client = Client(binary, env)
     tools = {tool['name'] for tool in client.call('tools/list', {})['result']['tools']}
     assert {'db_query', 'redis_get', 'sftp_read', 'connections_list'} <= tools, tools
@@ -77,11 +84,18 @@ def test(binary, root):
     client.close()
     assert not list(root.rglob('public-mcp.json'))
     check_permissions(binary, env, root)
-    check_tcp(binary, env, root)
+    if tcp:
+        check_tcp(binary, env, root)
     key.write_text('incorrect')
-    invalid = subprocess.run([binary, 'mcp', '--stdio'], env=env, input=b'', capture_output=True)
+    invalid = subprocess.run(command(binary, 'mcp', '--stdio'), env=env, input=b'', capture_output=True)
     assert invalid.returncode != 0 and not invalid.stdout and b'incorrect' not in invalid.stderr
     assert stored_key.read_bytes() == b'keep-desktop-key'
+
+
+def set_ai_access(profile, level):
+    with closing(sqlite3.connect(profile)) as conn:
+        with conn:
+            conn.execute('update connections set ai_access_level=?', (level,))
 
 
 def check_permissions(binary, env, root):
@@ -93,13 +107,11 @@ def check_permissions(binary, env, root):
     allowed = client.tool('db_exec', target='demo', sql='insert into sample values (42)')
     assert not allowed['result'].get('isError'), allowed
     profile = root / 'config/one-hub.db'
-    with sqlite3.connect(profile) as conn:
-        conn.execute("update connections set ai_access_level='read_only'")
+    set_ai_access(profile, 'read_only')
     denied = client.tool('db_exec', target='demo', sql='delete from sample')
     assert 'error' in denied or denied['result']['isError'], denied
     assert '42' in str(client.tool('db_query', target='demo', sql='select id from sample'))
-    with sqlite3.connect(profile) as conn:
-        conn.execute("update connections set ai_access_level='denied'")
+    set_ai_access(profile, 'denied')
     assert 'demo' not in str(client.tool('connections_list'))
     assert 'demo' not in str(client.tool('connections_list_sessions'))
     assert 'error' in client.tool('db_query', target='1', sql='select id from sample')
@@ -108,22 +120,33 @@ def check_permissions(binary, env, root):
 
 def check_tcp(binary, env, root):
     discovery = root / 'state/public-mcp.json'
-    server = subprocess.Popen([binary, 'serve'], env=env)
+    options = {'env': env}
+    if os.name == 'nt':
+        options['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP
+    server = subprocess.Popen(command(binary, 'serve'), **options)
     try:
         for _ in range(200):
             if discovery.exists() or server.poll() is not None:
                 break
             time.sleep(0.05)
         info = json.loads(discovery.read_text())
-        assert info['host'] == '127.0.0.1' and info['pid'] == server.pid
-        assert discovery.stat().st_mode & 0o077 == 0
+        assert info['host'] == '127.0.0.1'
+        if isinstance(binary, list):
+            assert info['pid'] > 0 and info['pid'] != server.pid
+        else:
+            assert info['pid'] == server.pid
+        if os.name != 'nt':
+            assert discovery.stat().st_mode & 0o077 == 0
         with socket.create_connection((info['host'], info['port']), timeout=5) as conn:
             request = {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
                 'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'smoke', 'version': '1'}}}
             conn.sendall((info['token'] + '\n' + json.dumps(request) + '\n').encode())
             assert 'serverInfo' in json.loads(conn.makefile().readline())['result']
     finally:
-        server.terminate()
+        if os.name == 'nt':
+            server.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            server.terminate()
         server.wait(timeout=10)
     assert server.returncode == 0 and not discovery.exists()
 

@@ -7,7 +7,9 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use gpui::{AnyView, AppContext as _, Context, Entity, FocusHandle, Subscription, Window};
+use gpui::{
+    AnyView, AppContext as _, Context, Entity, FocusHandle, SharedString, Subscription, Window,
+};
 use gpui_component::input::{InputEvent, InputState};
 use one_core::settings::AppSettings;
 
@@ -89,6 +91,10 @@ pub struct WorkbenchShell {
     /// 面板视图，按标签实例身份存放。宿主注入的初始面板用 `seq = 0`；
     /// 多例面板（终端）的新实例由 `panel_factory` 创建后以新标签身份入表。
     pub(super) panels: HashMap<WorkbenchTab, AnyView>,
+    /// 有稳定业务 id 的动态实例（子代理）→ 页签身份。
+    pub(super) custom_tab_ids: HashMap<String, WorkbenchTab>,
+    /// 动态实例的页签名，例如 researcher / reviewer。
+    pub(super) custom_tab_titles: HashMap<WorkbenchTab, SharedString>,
     /// 尚未实体化的懒面板：标签身份 -> 工厂。首次显示时从这张表里取走并建视图。
     pub(super) lazy_panels: HashMap<
         WorkbenchTab,
@@ -223,6 +229,8 @@ impl WorkbenchShell {
         Self {
             state: initial_state,
             panels: materialized,
+            custom_tab_ids: HashMap::new(),
+            custom_tab_titles: HashMap::new(),
             lazy_panels,
             nav: session_nav,
             session_source,
@@ -588,6 +596,54 @@ impl WorkbenchShell {
         }
     }
 
+    /// 在普通右侧栏里显示面板，不继承此前的「放大占满」状态。
+    ///
+    /// 用于子代理这类从对话里打开、需要与对话并排阅读的内容。显式的放大按钮
+    /// 仍然可以再次占满；这里只保证入口本身不会把对话区突然遮掉。
+    pub fn reveal_panel_in_sidebar(&mut self, kind: WorkbenchPanelKind, cx: &mut Context<Self>) {
+        if self.state.right_maximized() {
+            let changed = self.state.toggle_right_maximized();
+            self.commit(changed, cx);
+        }
+        self.reveal_panel(kind, cx);
+    }
+
+    /// 按稳定实例 id 打开或定位右侧页签，并强制展开普通侧栏。
+    ///
+    /// 子代理以 `会话 id + 子代理 id` 作为实例 id：多个子代理并存独立页签，
+    /// 重复点击同一个只更新内容并定位过去，不会无限新增同名页签。
+    pub fn reveal_panel_instance_in_sidebar(
+        &mut self,
+        instance_id: String,
+        title: SharedString,
+        view: AnyView,
+        cx: &mut Context<Self>,
+    ) {
+        self.custom_tab_ids
+            .retain(|_, tab| self.state.right_tabs().contains(tab));
+        self.custom_tab_titles
+            .retain(|tab, _| self.state.right_tabs().contains(tab));
+        let existing = self.custom_tab_ids.get(&instance_id).copied();
+        let tab = existing.unwrap_or_else(|| {
+            self.state
+                .open_new_tab(WorkbenchPanelKind::Subagent)
+                .expect("子代理页签可停靠")
+        });
+        self.custom_tab_ids.insert(instance_id, tab);
+        self.custom_tab_titles.insert(tab, title);
+        self.panels.insert(tab, view);
+
+        let mut changed = true; // 新视图已插入，即使页签身份没变也要重绘。
+        changed |= self.state.set_right_active_tab(tab);
+        if self.state.right_collapsed() {
+            changed |= self.state.set_right_collapsed(false);
+        }
+        if self.state.right_maximized() {
+            changed |= self.state.toggle_right_maximized();
+        }
+        self.commit(changed, cx);
+    }
+
     /// 把面板打开到指定落位（右侧即为加入标签组）。
     pub fn open_panel(
         &mut self,
@@ -951,16 +1007,16 @@ mod tests {
                     shell.toggle_session_nav(window, cx);
                 });
                 assert_eq!(1, toggles.load(Ordering::Relaxed));
-                assert!(!shell.read(cx).state().nav_collapsed());
+                assert!(shell.read(cx).state().nav_collapsed());
 
-                // 没人接管时开关回到本地：折叠、再展开。
+                // 没人接管时开关回到本地：从默认收起展开，再收起。
                 shell.update(cx, |shell, cx| {
                     shell.set_external_session_nav(false, cx);
                     shell.toggle_session_nav(window, cx);
                 });
-                assert!(shell.read(cx).state().nav_collapsed());
-                shell.update(cx, |shell, cx| shell.toggle_session_nav(window, cx));
                 assert!(!shell.read(cx).state().nav_collapsed());
+                shell.update(cx, |shell, cx| shell.toggle_session_nav(window, cx));
+                assert!(shell.read(cx).state().nav_collapsed());
                 shell
             })
             .expect("window opens");
@@ -1038,6 +1094,106 @@ mod tests {
                     "隐藏工作区分组后应退回外壳焦点"
                 );
 
+                shell
+            })
+            .expect("window opens");
+        });
+    }
+
+    #[gpui::test]
+    fn revealing_subagent_restores_the_normal_right_sidebar(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(gpui_component::Theme::default());
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let chat = cx.new(|_| DummyPanel);
+                let subagent = cx.new(|_| DummyPanel);
+                let shell = cx.new(|cx| {
+                    WorkbenchShell::new(
+                        config(vec![
+                            WorkbenchPanelEntry::new(WorkbenchPanelKind::Chat, chat),
+                            WorkbenchPanelEntry::new(WorkbenchPanelKind::Subagent, subagent),
+                        ]),
+                        window,
+                        cx,
+                    )
+                });
+                shell.update(cx, |shell, cx| {
+                    shell.open_panel(WorkbenchPanelKind::Subagent, WorkbenchPlacement::Right, cx);
+                    shell.toggle_right_maximized(cx);
+                    assert!(shell.state.right_maximized());
+
+                    shell.reveal_panel_in_sidebar(WorkbenchPanelKind::Subagent, cx);
+
+                    assert!(!shell.state.right_maximized());
+                    assert!(!shell.state.right_collapsed());
+                    assert_eq!(
+                        Some(WorkbenchPanelKind::Subagent),
+                        shell.state.right_active().map(|tab| tab.kind)
+                    );
+                    assert_eq!(1, shell.state.right_tabs().len());
+                });
+                shell
+            })
+            .expect("window opens");
+        });
+    }
+
+    #[gpui::test]
+    fn subagent_instances_open_named_tabs_and_expand_the_sidebar(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(gpui_component::Theme::default());
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let shell = cx.new(|cx| {
+                    WorkbenchShell::new(
+                        config(vec![WorkbenchPanelEntry::new(
+                            WorkbenchPanelKind::Chat,
+                            cx.new(|_| DummyPanel),
+                        )]),
+                        window,
+                        cx,
+                    )
+                });
+                shell.update(cx, |shell, cx| {
+                    shell.state.set_right_collapsed(true);
+                    for (id, title) in [("sub-1", "researcher"), ("sub-2", "reviewer")] {
+                        shell.reveal_panel_instance_in_sidebar(
+                            format!("session:{id}"),
+                            title.into(),
+                            cx.new(|_| DummyPanel).into(),
+                            cx,
+                        );
+                    }
+
+                    assert!(!shell.state.right_collapsed(), "点击后必须自动展开");
+                    assert_eq!(2, shell.state.right_tabs().len());
+                    let reviewer = shell.state.right_active().expect("reviewer active");
+                    assert_eq!(
+                        Some("reviewer"),
+                        shell
+                            .custom_tab_titles
+                            .get(&reviewer)
+                            .map(|title| title.as_ref())
+                    );
+
+                    shell.reveal_panel_instance_in_sidebar(
+                        "session:sub-1".to_string(),
+                        "researcher".into(),
+                        cx.new(|_| DummyPanel).into(),
+                        cx,
+                    );
+                    assert_eq!(2, shell.state.right_tabs().len(), "重复点击不新增页签");
+                    let researcher = shell.state.right_active().expect("researcher active");
+                    assert_eq!(0, researcher.seq());
+                    assert_eq!(
+                        Some("researcher"),
+                        shell
+                            .custom_tab_titles
+                            .get(&researcher)
+                            .map(|title| title.as_ref())
+                    );
+                });
                 shell
             })
             .expect("window opens");

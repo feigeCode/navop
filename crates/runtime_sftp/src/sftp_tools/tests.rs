@@ -25,6 +25,8 @@ fn sftp_list_entry_json_exposes_remote_owner_metadata() {
         size: 42,
         modified: UNIX_EPOCH,
         is_dir: false,
+        is_symlink: false,
+        is_symlink_to_dir: false,
         permissions: 0o100640,
         uid: Some(1001),
         gid: Some(1002),
