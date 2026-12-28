@@ -24,12 +24,11 @@ impl RemoteDesktopWorkspace {
         content: AnyElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !self.split_supported(cx) {
+        if !self.canvas_split_supported(cx) {
             return content;
         }
         div()
             .id(("remote-desktop-tab-drop-region", pane_id.value()))
-            .debug_selector(move || format!("remote-desktop-drop-region-{}", pane_id.value()))
             .relative()
             .size_full()
             .min_w_0()
@@ -75,7 +74,7 @@ impl RemoteDesktopWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.split_tree.contains(pane_id) || !self.split_supported(cx) {
+        if !self.split_tree.contains(pane_id) || !self.canvas_split_supported(cx) {
             cx.notify();
             return;
         }
@@ -133,7 +132,7 @@ impl RemoteDesktopWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(source_pane) = single_split_pane(&tab, cx) else {
+        let Some(source_pane) = single_canvas_pane(&tab, cx) else {
             cx.emit(TabContentEvent::OpenTab {
                 tab,
                 mode: TabOpenMode::Background,
@@ -168,7 +167,7 @@ impl RemoteDesktopWorkspace {
         {
             return Err(tab);
         }
-        let Some(source_pane) = single_split_pane(&tab, cx) else {
+        let Some(source_pane) = single_canvas_pane(&tab, cx) else {
             return Err(tab);
         };
         let insertion = RemoteDesktopPaneInsertion {
@@ -185,14 +184,14 @@ impl RemoteDesktopWorkspace {
     }
 }
 
-fn single_split_pane(tab: &TabItem, cx: &App) -> Option<Entity<RemoteDesktopView>> {
+fn single_canvas_pane(tab: &TabItem, cx: &App) -> Option<Entity<RemoteDesktopView>> {
     let source_workspace = tab
         .content()
         .view()
         .downcast::<RemoteDesktopWorkspace>()
         .ok()?;
     let source_state = source_workspace.read(cx);
-    if !source_state.split_supported(cx) {
+    if !source_state.canvas_split_supported(cx) {
         return None;
     }
     let pane_id = source_state.split_tree.transferable_pane()?;
@@ -217,7 +216,7 @@ fn remote_desktop_tab_source(
         return None;
     }
     let source_state = workspace.read(cx);
-    if !source_state.split_supported(cx) {
+    if !source_state.canvas_split_supported(cx) {
         return None;
     }
     let pane_id = source_state.split_tree.transferable_pane()?;
