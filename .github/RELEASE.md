@@ -53,9 +53,9 @@ A release pull request keeps the fast path after `main` is merged back into `dev
 
 ## Branch model
 
-- `dev` is the beta development branch. Changes are pushed and validated here before a release.
-- `main` is the stable release branch and is protected: changes land via pull request, and CI must pass before merging.
-- Cut a release by merging the validated work from `dev` into `main` — including the four-manifest version bump (`crates/navop_app/Cargo.toml` + `apps/*/Cargo.toml`) and `Cargo.lock` — then creating the `v*` tag on `main` with `script/release-tag.sh`. The version bump must ride the pull request because direct pushes to `main` are rejected (GH006); only the tag is pushed directly.
+- `dev` is the development branch. Changes are pushed and validated here before a release; **no release tag may be created on `dev`**.
+- `main` is the release branch and is protected: changes land via pull request, and CI must pass before merging. All release tags — stable and beta — must be created on `main`.
+- Cut a release by merging the validated work from `dev` into `main` — including the five-manifest version bump (`crates/navop_app/Cargo.toml` + `apps/*/Cargo.toml`) and `Cargo.lock` — then creating the `v*` tag on `main` with `script/release-tag.sh` (or `script/beta-release.sh` for beta). The version bump must ride the pull request because direct pushes to `main` are rejected (GH006); only the tag is pushed directly.
 
 ## Unified product releases（统一 tag 三产品发布）
 
@@ -79,24 +79,25 @@ beta 通道把测试版与稳定版的更新清单彻底分开：稳定通道继
 - 不要给已发布的稳定版开补丁 beta 线（例如 `0.22.1-beta`）：那会让老客户端把测试版当成同一版本线的修复更新。
 - 同一 base 的 beta 依次递增：`0.23.0-beta.1`、`0.23.0-beta.2`……每个 beta 都是独立 tag、独立 Release、独立安装包前缀 `releases/<tag>/`。
 
-### 一条命令发 beta
+### 发布流程（tag 只能在 main 上）
 
-beta 版本线走 `dev` 分支，前置条件是工作区干净、`dev` 已同步、四个 manifest 版本已对齐。脚本会把 `crates/navop_app/Cargo.toml` 与三个 app crate 的版本统一改成 `X.Y.Z-beta.N`、同步 `Cargo.lock`、写入 `CHANGELOG.md` 双语条目、提交、打 tag，并推送 `dev` 与 tag：
+beta 与稳定版共用同一套 `dev` → `main` 发布 PR 流程，**禁止在 `dev` 或其它分支上创建发布 tag**：
 
-```bash
-script/beta-release.sh --base 0.23.0 --notes-file /private/tmp/navop-v0.23.0-beta.1.md
-script/beta-release.sh --next --notes-file /private/tmp/navop-v0.23.0-beta.2.md
-```
+1. 在 `dev` 上准备发布 PR：把 5 个 manifest（`crates/navop_app/Cargo.toml`、`apps/navop/Cargo.toml`、`apps/navop-shell/Cargo.toml`、`apps/navop-data/Cargo.toml`、`apps/navop-server/Cargo.toml`）的版本统一改成 `X.Y.Z-beta.N`（`X.Y.Z` 是下一个稳定版），同步 `Cargo.lock`，并写入 `CHANGELOG.md` 双语条目（中文 `更新内容` / `修复与优化` + 英文 `What's New` / `Fixes and Improvements` + CNB 镜像行）。
+2. 走 `dev` → `main` 发布 PR，等 `CI gate` 通过后合并。`main` 受保护，版本变更不能直接 push。
+3. 在 `main` 上（工作区干净、已同步 `origin/main`）运行：
 
-- `--base X.Y.Z`：把版本设为 `X.Y.Z-beta.1`。
-- `--next`：要求当前版本是 `X.Y.Z-beta.N`，递增为 `beta.N+1`。
-- `--notes-file`：必填，内容规则与正常发布相同（中文 `更新内容` / `修复与优化` + 英文 `What's New` / `Fixes and Improvements` + CNB 镜像行）；`release.yml` 会硬校验 `CHANGELOG.md` 里有 `## [v<tag>] - YYYY-MM-DD` 条目。
-- `--dry-run`：只打印将要执行的步骤与最终 tag，不写任何文件、不提交、不打 tag、不推送。
+   ```bash
+   script/beta-release.sh
+   ```
+
+   脚本只接受已合入 `main` 的 `X.Y.Z-beta.N` 统一版本，校验后委托 `script/release-tag.sh vX.Y.Z-beta.N` 创建并推送 tag；`--dry-run` 只打印将要发布的 tag。也可以直接运行 `script/release-tag.sh vX.Y.Z-beta.N`。脚本不会修改版本、写 CHANGELOG，也不会提交或推送 `dev`。
+4. tag 推送触发 `Release Trigger`；它会先校验该 tag 能从 `main` 到达，再派发 `Release`。`release.yml` 的 `prepare` 与 `upload-r2.yml` 会重复同样的校验，不在 `main` 历史中的 tag 直接报错退出，不会构建或写更新清单。
 
 ### 发一个 beta 会发生什么
 
-1. `git push cnb <tag>` 触发 `Release Trigger`。
-2. `Release` 始终取 `main` 分支上的 workflow 定义运行，`prepare` job 按 tag 推导出 `channel=beta`。
+1. `git push origin <tag>` 触发 `Release Trigger`；校验 tag 位于 `main` 历史后派发 `Release`。
+2. `Release` 取 `main` 分支上的 workflow 定义运行；`prepare` job 再次校验 tag 位于 `main` 上，并按 tag 推导出 `channel=beta`。
 3. 构建完成后创建/更新 GitHub Release，并追加 `--prerelease`。必须如此：否则 GitHub 的 `/releases/latest` 会把 beta 当成最新稳定版推给所有老客户端。
 4. 派发 `upload-r2.yml` 时显式带 `-f channel=beta`：安装包照常上传到 `releases/<tag>/`，更新清单写到 `updates/beta/latest.json`。
 5. 稳定清单 `updates/latest.json` 完全不动，所有走稳定通道的现有用户不受影响。
@@ -107,7 +108,7 @@ beta 验证稳定后，按正常发布流程把 `dev` 合进 `main`：在 releas
 
 ### 回滚
 
-- beta 发布失败（tag 打错、changelog 缺条目）：`git tag -d vX.Y.Z-beta.N`、`git push cnb :refs/tags/vX.Y.Z-beta.N`，必要时 `git reset --hard HEAD~1`。beta 不影响稳定清单，通常无须额外回滚。
+- beta 发布失败（tag 打错、changelog 缺条目）：删除 tag（`git tag -d vX.Y.Z-beta.N`、`git push origin :refs/tags/vX.Y.Z-beta.N`），修正后通过新的 `dev` → `main` 发布 PR 合入再打 tag。beta 不影响稳定清单，通常无须额外回滚。
 - 万一稳定清单被污染（例如误用 beta tag 跑了 stable 通道）：用一个已知正确的稳定 tag 重跑 `upload-r2.yml`（`-f tag=vX.Y.Z -f channel=stable`），脚本会幂等重建 `updates/latest.json` 与 `releases/<tag>/` 下的安装包。
 - `node script/test-release-packaging.mjs` 里有一组回归断言（含假 aws 仿真），保证 beta tag 永远只写 `updates/beta/latest.json`。
 

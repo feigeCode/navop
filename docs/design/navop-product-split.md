@@ -1671,8 +1671,9 @@ UI（161 处）。本批把这些入口改造成「公共壳调注册表/领域�
   `crates/one_ui/tests/dialog_footer_contract.rs`、`crates/windows_rdp_host/tests/contract.rs`）
   同步指向新路径。
 - 发布链路同步：`script/release_pr.py`（`MANIFEST_PATH = "crates/navop_app/Cargo.toml"`、
-  `lock_app_version` 按 `navop_app` 取 `Cargo.lock` 版本）、`script/beta-release.sh` 的版本
-  包名集合、`script/release-tag.sh` / `.github/workflows/*` / `.github/RELEASE.md` 的清单路径与
+  `lock_app_version` 按 `navop_app` 取 `Cargo.lock` 版本）、`script/beta-release.sh` /
+  `script/release-tag.sh` 的版本校验与 main-only tag 归属、
+  `.github/workflows/*` / `.github/RELEASE.md` 的清单路径与
   `-p main` → `-p navop_app`。
 - 顺带修 `crates/app_kit/src/update/install.rs::expected_binary_name` 的 cfg 过宽（`macos|linux`
   但只有 linux 调用点，macOS 构建 dead_code；自 b696f4ddb 引入，CI `-D warnings` 会拦）。

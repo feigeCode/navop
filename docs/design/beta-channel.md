@@ -93,11 +93,11 @@ if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then CHANNEL=stable; else CHANNEL=
 
 | 文件 | 职责 |
 | --- | --- |
-| `.github/workflows/release-trigger.yml` | 无改动：push `v*` → 派发 `release.yml`（workflow 定义永远取 `main`） |
-| `.github/workflows/release.yml` | `prepare` 推导并输出 `channel`；创建/更新 GitHub Release 时仅 beta 追加 `--prerelease`；派发 `upload-r2.yml` 带 `-f channel="$CHANNEL"` |
-| `.github/workflows/upload-r2.yml` | 新增 `channel` input；推导 + 白名单校验；清单 key `stable → updates/latest.json`、`beta → updates/beta/latest.json`；上传/回读校验逻辑复用 |
-| `script/beta-release.sh` | 一条命令完成 beta 版本 + changelog + commit + tag + push（`--base` / `--next` / `--notes-file` / `--dry-run`） |
-| `script/test-release-packaging.mjs` | 文本断言 + 假 aws 仿真：beta tag 只写 `updates/beta/latest.json` |
+| `.github/workflows/release-trigger.yml` | push `v*` → 校验 tag 能从 `main` 到达 → 派发 `release.yml`（workflow 定义永远取 `main`） |
+| `.github/workflows/release.yml` | `prepare` 校验 tag 能从 `main` 到达并推导输出 `channel`；创建/更新 GitHub Release 时仅 beta 追加 `--prerelease`；派发 `upload-r2.yml` 带 `-f channel="$CHANNEL"` |
+| `.github/workflows/upload-r2.yml` | 校验 tag 能从 `main` 到达；新增 `channel` input；推导 + 白名单校验；清单 key `stable → updates/latest.json`、`beta → updates/beta/latest.json`；上传/回读校验逻辑复用 |
+| `script/beta-release.sh` | 仅允许在 `main` 上为已合入的 `X.Y.Z-beta.N` 打 tag（薄封装，委托 `script/release-tag.sh`；不再修改文件、提交或推送 `dev`） |
+| `script/test-release-packaging.mjs` | 文本断言 + 仿真：tag 必须在 `main` 历史中；beta tag 只写 `updates/beta/latest.json` |
 
 `--prerelease` 的实现细节：用数组承载可选参数，空数组在 `set -u` 下展开必须写成
 `${prerelease_args[@]+"${prerelease_args[@]}"}`，否则 stable 发布会因 unbound variable 直接失败。
@@ -141,8 +141,13 @@ if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then CHANNEL=stable; else CHANNEL=
 4. **老客户端只认 `updates/latest.json`**：这个 key 不得改名、不得移入子目录、不得改为按 tag 分目录。
 5. **不得给 beta tag 派发 `channel=stable`**：显式 channel 优先，一旦传错就是全体用户升级到 beta。
 6. **CHANGELOG 硬门禁不变**：`release.yml` 在构建前校验 `## [v<tag>] - YYYY-MM-DD` 条目；
-   `beta-release.sh` 强制 `--notes-file` 正是为了不在这道门上翻车。
+   beta 版本与发布说明必须随 `dev` → `main` 发布 PR 预先合入 `main`。
 7. **不改 tag 正则**：现有正则已允许 `-beta.N`，放宽或收紧都会改变触发面。
+8. **发布 tag 必须在 `main` 历史中**：`release-trigger.yml`、`release.yml` 的 `prepare` 与
+   `upload-r2.yml` 都通过 GitHub Compare（`<tag>...main` 的 status 为 `ahead` / `identical`）硬校验；
+   本地 `script/release-tag.sh` 要求当前分支为 `main` 且本地 `main` 与 `origin/main` 一致，
+   `script/beta-release.sh` 仅允许在 `main` 上读取已合入的 beta 版本并打 tag。禁止在 `dev` 上
+   bump / commit / tag 发布。
 
 ## 8. 验收
 

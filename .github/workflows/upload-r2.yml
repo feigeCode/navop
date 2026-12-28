@@ -89,6 +89,25 @@ jobs:
           echo "Release channel: ${{ steps.release.outputs.channel }}"
           echo "R2 public base URL: ${{ steps.r2_config.outputs.base_url }}"
 
+      - name: Verify release tag is on main
+        if: ${{ steps.r2_config.outputs.skip != 'true' && steps.release.outputs.skip != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # 发布 tag 必须位于 main 历史中：禁止从 dev 等其它分支直接打 tag 发布。
+          compare_status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${RELEASE_TAG}...main" --jq '.status')"
+          case "$compare_status" in
+            ahead|identical)
+              echo "Verified ${RELEASE_TAG} is reachable from main (${compare_status})"
+              ;;
+            *)
+              echo "::error::Release tag ${RELEASE_TAG} is not on main (compare status: ${compare_status}); only tags on main may be published."
+              exit 1
+              ;;
+          esac
+
       - name: Check out release tag
         if: ${{ steps.r2_config.outputs.skip != 'true' && steps.release.outputs.skip != 'true' }}
         uses: actions/checkout@v7

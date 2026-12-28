@@ -1857,6 +1857,76 @@ esac
   }
 });
 
+test("release workflows reject tags that are not reachable from main", () => {
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "navop-main-guard-"));
+  const binDir = path.join(fixtureDir, "bin");
+  const logPath = path.join(fixtureDir, "gh.log");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(binDir, "gh"),
+    `#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "api" ]; then
+  printf '%s\\n' "$*" >> "$FAKE_GH_LOG"
+  printf '%s\\n' "\${FAKE_COMPARE_STATUS:-ahead}"
+  exit 0
+fi
+echo "unexpected gh invocation: $*" >&2
+exit 42
+`,
+    { mode: 0o755 },
+  );
+
+  const runGuard = (step, status) => {
+    const runScript = step
+      .match(/run: \|\n([\s\S]*)/)?.[1]
+      .split("\n")
+      .map((line) => line.replace(/^ {10}/, ""))
+      .join("\n");
+    assert.ok(runScript, "Verify release tag is on main step must have a run script");
+    fs.writeFileSync(logPath, "");
+    return spawnSync("bash", ["-c", runScript], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GH_TOKEN: "test-token",
+        GITHUB_REPOSITORY: "feigeCode/navop",
+        RELEASE_TAG: "v0.29.0-beta.3",
+        FAKE_GH_LOG: logPath,
+        FAKE_COMPARE_STATUS: status,
+      },
+    });
+  };
+
+  try {
+    for (const workflowPath of [
+      ".github/workflows/release-trigger.yml",
+      ".github/workflows/release.yml",
+      ".github/workflows/upload-r2.yml",
+    ]) {
+      const step = workflowStep(read(workflowPath), "Verify release tag is on main");
+      for (const status of ["ahead", "identical"]) {
+        const result = runGuard(step, status);
+        assert.equal(result.status, 0, `${workflowPath} (${status}): ${result.stderr}`);
+      }
+      for (const status of ["behind", "diverged"]) {
+        const result = runGuard(step, status);
+        assert.notEqual(result.status, 0, `${workflowPath} must reject ${status} tags`);
+        assert.match(result.stdout, /::error::Release tag .* is not on main/);
+      }
+      const invocation = read(logPath).trim();
+      assert.match(
+        invocation,
+        /compare\/v0\.29\.0-beta\.3\.\.\.main --jq \.status$/,
+        `${workflowPath} must compare the tag against main`,
+      );
+    }
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});
+
 test("update feed assets ride the GitHub Release so the CNB mirror can serve them", () => {
   const upload = read(".github/workflows/upload-r2.yml");
 
