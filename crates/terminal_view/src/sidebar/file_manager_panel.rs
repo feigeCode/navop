@@ -715,9 +715,19 @@ struct RemoteFileItem {
     size: u64,
     modified: SystemTime,
     is_dir: bool,
+    /// 符号链接且目标为目录：仅用于图标、排序与双击进入等浏览判断。
+    /// 删除/递归传输等写操作仍按 `is_dir`（链接本身）处理。
+    is_symlink_to_dir: bool,
     permissions: String,
     owner: Option<String>,
     directory_size: DirectorySizeState,
+}
+
+impl RemoteFileItem {
+    /// 浏览语义下是否按目录处理：真实目录，或指向目录的符号链接。
+    fn is_browsable_dir(&self) -> bool {
+        self.is_dir || self.is_symlink_to_dir
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -933,7 +943,7 @@ fn format_file_size(size: u64) -> String {
 }
 
 fn size_sort_key(item: &RemoteFileItem) -> (u8, u64) {
-    if !item.is_dir {
+    if !item.is_browsable_dir() {
         return (0, item.size);
     }
 
@@ -945,7 +955,7 @@ fn size_sort_key(item: &RemoteFileItem) -> (u8, u64) {
 }
 
 fn size_label(item: &RemoteFileItem) -> String {
-    if !item.is_dir {
+    if !item.is_browsable_dir() {
         return format_file_size(item.size);
     }
 
@@ -1449,7 +1459,8 @@ fn download_targets_for_selection(
             Some(DownloadTarget {
                 name: item.name.clone(),
                 path: join_remote_path(current_path, &item.name),
-                is_dir: item.is_dir,
+                // 下载是只读操作：指向目录的符号链接按目录下载，行为与双击进入一致。
+                is_dir: item.is_browsable_dir(),
             })
         })
         .collect()
@@ -2957,6 +2968,7 @@ impl FileManagerPanel {
                                     size: e.size,
                                     modified: e.modified,
                                     is_dir: e.is_dir,
+                                    is_symlink_to_dir: e.is_symlink_to_dir,
                                     permissions: format!("{:o}", e.permissions & 0o7777),
                                     owner,
                                     directory_size: DirectorySizeState::Unknown,
@@ -3051,8 +3063,8 @@ impl FileManagerPanel {
 
         self.items.sort_by(|a, b| {
             // 文件夹始终排在前面
-            if a.is_dir != b.is_dir {
-                return if a.is_dir {
+            if a.is_browsable_dir() != b.is_browsable_dir() {
+                return if a.is_browsable_dir() {
                     std::cmp::Ordering::Less
                 } else {
                     std::cmp::Ordering::Greater
@@ -5928,7 +5940,7 @@ impl FileManagerPanel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let name = item.name.clone();
-        let is_dir = item.is_dir;
+        let is_dir = item.is_browsable_dir();
         let directory_size = item.directory_size;
         let size = size_label(item);
         let path_for_size = full_path.to_string();
@@ -6041,6 +6053,7 @@ impl FileManagerPanel {
         name: &str,
         full_path: &str,
         is_dir: bool,
+        is_browsable_dir: bool,
         view: &Entity<Self>,
         window: &mut Window,
         cx: &mut Context<PopupMenu>,
@@ -6051,7 +6064,7 @@ impl FileManagerPanel {
         let name_for_rename = name.to_string();
         let path_for_rename = full_path.to_string();
         let path_for_download = full_path.to_string();
-        let is_dir_for_download = is_dir;
+        let is_dir_for_download = is_browsable_dir;
         let path_for_edit = full_path.to_string();
         let name_for_extract = name.to_string();
         let path_for_extract = full_path.to_string();
@@ -6059,7 +6072,7 @@ impl FileManagerPanel {
         let name_for_delete = name.to_string();
         let path_for_delete = full_path.to_string();
         let is_dir_for_delete = is_dir;
-        let target_dir_for_paste = if is_dir {
+        let target_dir_for_paste = if is_browsable_dir {
             full_path.to_string()
         } else {
             view.read(cx).current_path.clone()
@@ -6162,7 +6175,7 @@ impl FileManagerPanel {
                 ),
         );
 
-        if !is_dir {
+        if !is_browsable_dir {
             let view_edit = view.clone();
             menu = menu.item(
                 PopupMenuItem::new(t!("Common.edit"))
@@ -6213,7 +6226,7 @@ impl FileManagerPanel {
         }
 
         // 文件夹：在终端中 CD
-        if is_dir {
+        if is_browsable_dir {
             let view_cd = view.clone();
             let view_favorite = view.clone();
             menu = menu.item(
@@ -6869,6 +6882,7 @@ impl FileManagerPanel {
                                                     state.selected_indices.contains(&filtered_ix);
                                                 let item_name = item.name.clone();
                                                 let is_dir = item.is_dir;
+                                                let is_browsable_dir = item.is_browsable_dir();
                                                 let full_path = if current_path.ends_with('/') {
                                                     format!("{}{}", current_path, item_name)
                                                 } else {
@@ -6879,6 +6893,7 @@ impl FileManagerPanel {
                                                 let ctx_name = item_name.clone();
                                                 let ctx_full_path = full_path.clone();
                                                 let ctx_is_dir = is_dir;
+                                                let ctx_is_browsable_dir = is_browsable_dir;
                                                 let ctx_view = view.clone();
                                                 let drag_payload = FileManagerDrag {
                                                     name: item_name.clone(),
@@ -6924,7 +6939,7 @@ impl FileManagerPanel {
                                                               drag: &FileManagerDrag,
                                                               window,
                                                               cx| {
-                                                            if is_dir {
+                                                            if is_browsable_dir {
                                                                 this.move_dragged_entry_to(
                                                                     drag,
                                                                     drop_target.clone(),
@@ -6956,7 +6971,7 @@ impl FileManagerPanel {
                                                     .on_double_click(cx.listener({
                                                         let fp = full_path.clone();
                                                         move |this, _, window, cx| {
-                                                            if is_dir {
+                                                            if is_browsable_dir {
                                                                 this.navigate_to(
                                                                     fp.clone(),
                                                                     cx,
@@ -6978,6 +6993,7 @@ impl FileManagerPanel {
                                                                 &ctx_name,
                                                                 &ctx_full_path,
                                                                 ctx_is_dir,
+                                                                ctx_is_browsable_dir,
                                                                 &ctx_view,
                                                                 window,
                                                                 cx,
@@ -8774,6 +8790,7 @@ mod tests {
             size: 0,
             modified: std::time::UNIX_EPOCH,
             is_dir: false,
+            is_symlink_to_dir: false,
             permissions: String::new(),
             owner: None,
             directory_size: super::DirectorySizeState::Unknown,
@@ -8783,6 +8800,7 @@ mod tests {
             size: 0,
             modified: std::time::UNIX_EPOCH,
             is_dir: true,
+            is_symlink_to_dir: false,
             permissions: String::new(),
             owner: None,
             directory_size: super::DirectorySizeState::Ready(0),
@@ -8803,6 +8821,68 @@ mod tests {
         assert_eq!("0 B", super::size_label(&ready_directory));
     }
 
+    fn symlink_dir_item(name: &str) -> super::RemoteFileItem {
+        super::RemoteFileItem {
+            name: name.to_string(),
+            size: 0,
+            modified: std::time::UNIX_EPOCH,
+            is_dir: false,
+            is_symlink_to_dir: true,
+            permissions: String::new(),
+            owner: None,
+            directory_size: super::DirectorySizeState::Unknown,
+        }
+    }
+
+    /// issue #782：指向目录的符号链接必须能像目录一样双击进入与下载；
+    /// 删除/剪切仍按链接本身（`is_dir == false`）处理，避免递归删掉目标内容。
+    #[test]
+    fn symlink_to_dir_is_browsable_but_never_deleted_as_directory() {
+        let link = symlink_dir_item("docs-link");
+        assert!(!link.is_dir);
+        assert!(link.is_browsable_dir());
+        assert_eq!(
+            (2, 0),
+            super::size_sort_key(&link),
+            "指向目录的符号链接在大小列按目录展示"
+        );
+
+        let items = vec![link];
+        let delete_targets =
+            super::delete_targets_for_selection("/srv", &items, &[0], &HashSet::from([0usize]));
+        assert_eq!(1, delete_targets.len());
+        assert!(
+            !delete_targets[0].is_dir,
+            "删除符号链接不能走 delete_recursive，否则会删掉目标目录内容"
+        );
+
+        let download_targets =
+            super::download_targets_for_selection("/srv", &items, &[0], &HashSet::from([0usize]));
+        assert_eq!(1, download_targets.len());
+        assert!(download_targets[0].is_dir, "下载符号链接目录应按目录下载");
+
+        let clipboard_entries =
+            super::clipboard_entries_for_selection("/srv", &items, &[0], &HashSet::from([0usize]));
+        assert_eq!(1, clipboard_entries.len());
+        assert!(!clipboard_entries[0].is_dir, "复制/剪切仍按链接本身处理");
+    }
+
+    /// 双击入口必须使用浏览语义判断，不能把指向目录的符号链接送进编辑器。
+    #[test]
+    fn double_click_routes_symlink_to_dir_through_navigation() {
+        let source = include_str!("file_manager_panel.rs");
+        let marker = "let is_browsable_dir = item.is_browsable_dir();";
+        assert!(source.contains(marker));
+        let double_click = source
+            .split(".on_double_click(cx.listener({")
+            .nth(1)
+            .and_then(|source| source.split(".context_menu(").next())
+            .expect("double click handler");
+        assert!(double_click.contains("if is_browsable_dir"));
+        assert!(double_click.contains("this.navigate_to("));
+        assert!(double_click.contains("open_remote_file_default("));
+    }
+
     #[test]
     fn delete_targets_follow_filtered_selection_order() {
         let items = vec![
@@ -8811,6 +8891,7 @@ mod tests {
                 size: 10,
                 modified: std::time::UNIX_EPOCH,
                 is_dir: false,
+                is_symlink_to_dir: false,
                 permissions: String::new(),
                 owner: None,
                 directory_size: super::DirectorySizeState::Unknown,
@@ -8820,6 +8901,7 @@ mod tests {
                 size: 0,
                 modified: std::time::UNIX_EPOCH,
                 is_dir: true,
+                is_symlink_to_dir: false,
                 permissions: String::new(),
                 owner: None,
                 directory_size: super::DirectorySizeState::Unknown,
@@ -8829,6 +8911,7 @@ mod tests {
                 size: 20,
                 modified: std::time::UNIX_EPOCH,
                 is_dir: false,
+                is_symlink_to_dir: false,
                 permissions: String::new(),
                 owner: None,
                 directory_size: super::DirectorySizeState::Unknown,
@@ -8861,6 +8944,7 @@ mod tests {
                 size: 10,
                 modified: std::time::UNIX_EPOCH,
                 is_dir: false,
+                is_symlink_to_dir: false,
                 permissions: String::new(),
                 owner: None,
                 directory_size: super::DirectorySizeState::Unknown,
@@ -8870,6 +8954,7 @@ mod tests {
                 size: 0,
                 modified: std::time::UNIX_EPOCH,
                 is_dir: true,
+                is_symlink_to_dir: false,
                 permissions: String::new(),
                 owner: None,
                 directory_size: super::DirectorySizeState::Unknown,
@@ -8879,6 +8964,7 @@ mod tests {
                 size: 20,
                 modified: std::time::UNIX_EPOCH,
                 is_dir: false,
+                is_symlink_to_dir: false,
                 permissions: String::new(),
                 owner: None,
                 directory_size: super::DirectorySizeState::Unknown,
@@ -8919,6 +9005,7 @@ mod tests {
                 size: 10,
                 modified: std::time::UNIX_EPOCH,
                 is_dir: false,
+                is_symlink_to_dir: false,
                 permissions: String::new(),
                 owner: None,
                 directory_size: super::DirectorySizeState::Unknown,
@@ -8928,6 +9015,7 @@ mod tests {
                 size: 10,
                 modified: std::time::UNIX_EPOCH,
                 is_dir: false,
+                is_symlink_to_dir: false,
                 permissions: String::new(),
                 owner: None,
                 directory_size: super::DirectorySizeState::Unknown,
@@ -8954,6 +9042,7 @@ mod tests {
                 size: 10,
                 modified: std::time::UNIX_EPOCH,
                 is_dir: false,
+                is_symlink_to_dir: false,
                 permissions: String::new(),
                 owner: None,
                 directory_size: super::DirectorySizeState::Unknown,
@@ -8963,6 +9052,7 @@ mod tests {
                 size: 20,
                 modified: std::time::UNIX_EPOCH,
                 is_dir: false,
+                is_symlink_to_dir: false,
                 permissions: String::new(),
                 owner: None,
                 directory_size: super::DirectorySizeState::Unknown,
@@ -8989,6 +9079,7 @@ mod tests {
             size: 10,
             modified: std::time::UNIX_EPOCH,
             is_dir: false,
+            is_symlink_to_dir: false,
             permissions: String::new(),
             owner: None,
             directory_size: super::DirectorySizeState::Unknown,
@@ -9111,6 +9202,7 @@ mod tests {
                 size: 10,
                 modified: std::time::UNIX_EPOCH,
                 is_dir: false,
+                is_symlink_to_dir: false,
                 permissions: String::new(),
                 owner: None,
                 directory_size: super::DirectorySizeState::Unknown,
@@ -9120,6 +9212,7 @@ mod tests {
                 size: 0,
                 modified: std::time::UNIX_EPOCH,
                 is_dir: true,
+                is_symlink_to_dir: false,
                 permissions: String::new(),
                 owner: None,
                 directory_size: super::DirectorySizeState::Unknown,
@@ -9129,6 +9222,7 @@ mod tests {
                 size: 20,
                 modified: std::time::UNIX_EPOCH,
                 is_dir: false,
+                is_symlink_to_dir: false,
                 permissions: String::new(),
                 owner: None,
                 directory_size: super::DirectorySizeState::Unknown,

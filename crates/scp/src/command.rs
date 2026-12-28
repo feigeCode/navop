@@ -291,6 +291,8 @@ fn parse_entry_line(
         size,
         modified,
         is_dir: first == 'd',
+        is_symlink: first == 'l',
+        is_symlink_to_dir: false,
         permissions: parse_mode(perms),
         uid,
         gid,
@@ -356,6 +358,17 @@ pub(crate) fn ls_command(path: &str, single: bool) -> String {
 
 pub(crate) fn stat_command(path: &str) -> String {
     ls_command(path, true)
+}
+
+/// 判断路径（跟随符号链接后）是否为目录。
+///
+/// `ls -l` 对符号链接显示的是链接本身（`l...`），要区分「指向目录的链接」
+/// 需要在远端跟随链接探测；`test -d` 是所有 POSIX shell 都支持的最短路径。
+pub(crate) fn test_directory_command(path: &str) -> String {
+    format!(
+        "if [ -d {} ]; then printf '%s\\n' 'dir'; else printf '%s\\n' 'other'; fi",
+        path_operand(path)
+    )
 }
 
 pub(crate) fn mkdir_command(path: &str) -> String {
@@ -564,6 +577,8 @@ mod tests {
         assert_eq!(entries[0].path, "/srv/a b c.txt");
         assert_eq!(entries[1].name, "link");
         assert!(!entries[1].is_dir);
+        assert!(entries[1].is_symlink);
+        assert!(!entries[1].is_symlink_to_dir);
     }
 
     #[test]
@@ -609,6 +624,11 @@ mod tests {
         assert_eq!(rename_command("/srv/a", "/srv/b"), "mv -f /srv/a /srv/b");
         assert_eq!(chmod_command(0o755, "/srv/a"), "chmod 755 /srv/a");
         assert_eq!(remove_tree_command("/srv/a;b"), "rm -rf '/srv/a;b'");
+        assert_eq!(
+            test_directory_command("/srv/link"),
+            "if [ -d /srv/link ]; then printf '%s\\n' 'dir'; else printf '%s\\n' 'other'; fi"
+        );
+        assert!(test_directory_command("/srv/a b").contains("[ -d '/srv/a b' ]"));
     }
 
     /// BSD/macOS 与 BusyBox 的 `chmod` 把 `--` 当文件名，所以任何命令都不能带 `--`。

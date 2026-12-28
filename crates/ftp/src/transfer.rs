@@ -61,6 +61,18 @@ pub(super) fn child_path(parent: &str, name: &str) -> String {
     format!("{}/{}", parent.trim_end_matches('/'), name)
 }
 
+/// 把目录项名拼到当前列举路径后，供符号链接目标探测使用。
+///
+/// `LIST` 不带参数（`path` 为空或 `.`）时列举的是当前工作目录，子路径
+/// 只能是裸名字；其余情况沿用 `child_path`。
+fn symlink_probe_child_path(parent: &str, name: &str) -> String {
+    if parent.is_empty() || parent == "." {
+        name.to_string()
+    } else {
+        child_path(parent, name)
+    }
+}
+
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// 生成真正唯一的临时名后缀：进程 ID + 进程内序号 + 纳秒时间。
@@ -290,6 +302,12 @@ impl crate::FtpClient {
                 "Failed to parse any entries from FTP LIST output ({unparsable} unparsable lines, sample: {:?})",
                 sample.map(str::trim).unwrap_or("")
             ));
+        }
+        for entry in &mut entries {
+            if entry.is_symlink && !entry.is_dir {
+                let child = symlink_probe_child_path(path, &entry.name);
+                entry.is_symlink_to_dir = self.probe_symlink_target_is_dir(&child).await?;
+            }
         }
         Ok(entries)
     }
@@ -1032,6 +1050,31 @@ impl crate::FtpClient {
         }
     }
 
+    /// 探测符号链接目标是否为目录：CWD 会跟随链接。
+    ///
+    /// 不复用 `stat_path`：后者在 CWD/SIZE 都失败时会回退到父目录 LIST，
+    /// 而调用方正在解析该父目录，遇到自引用符号链接会无限递归。
+    async fn probe_symlink_target_is_dir(&mut self, path: &str) -> Result<bool> {
+        let previous = self.stream.pwd().await.ok();
+        match self.stream.cwd(path).await {
+            Ok(()) => {
+                if let Some(previous) = previous {
+                    let _ = self.stream.cwd(&previous).await;
+                } else {
+                    let _ = self.stream.cdup().await;
+                }
+                Ok(true)
+            }
+            Err(error) => {
+                if ftp_status_code(&error).is_none() {
+                    // 连接中断或协议异常：必须与"路径不存在"区分。
+                    return Err(error.into());
+                }
+                Ok(false)
+            }
+        }
+    }
+
     /// stat 探测：CWD 判目录 → SIZE 判文件 → 父目录 LIST 兜底。
     ///
     /// 语义：路径不存在返回 `Ok(None)`；连接中断或协议异常返回 `Err`；
@@ -1236,6 +1279,8 @@ mod tests {
             size: 0,
             modified: SystemTime::UNIX_EPOCH,
             is_dir,
+            is_symlink: false,
+            is_symlink_to_dir: false,
             permissions: 0,
             uid: None,
             gid: None,
@@ -1344,6 +1389,8 @@ mod tests {
         existing_size: Option<u64>,
         /// STOR 之后数据连接只接收不回 226（模拟停滞）。
         stall_after_stor: bool,
+        /// CWD 允许进入的路径（用于模拟跟随符号链接进入目录）。
+        cwd_dirs: &'static [&'static str],
     }
 
     async fn spawn_fake_ftp_server(
@@ -1396,7 +1443,12 @@ mod tests {
                 } else if command.starts_with("PWD") {
                     b"257 \"/home\" is current directory\r\n"
                 } else if command.starts_with("CWD") {
-                    b"550 no such directory\r\n"
+                    let path = command.trim_start_matches("CWD").trim();
+                    if behavior.cwd_dirs.contains(&path) {
+                        b"250 directory changed\r\n"
+                    } else {
+                        b"550 no such directory\r\n"
+                    }
                 } else if command.starts_with("SIZE") {
                     match behavior.existing_size {
                         Some(size) => {
@@ -1590,6 +1642,70 @@ mod tests {
                 "listing {listing:?} should yield no entries"
             );
         }
+    }
+
+    /// 回归（issue #782）：LIST 里的符号链接要探测目标类型，指向目录时
+    /// 标记 `is_symlink_to_dir` 让文件管理器双击可以进入；`is_dir` 保持
+    /// lstat 语义，避免删除/递归传输误把链接当目录。
+    #[tokio::test]
+    async fn list_entries_probes_symlink_target_directory_type() {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn_fake_ftp_server_with(
+            recorded.clone(),
+            "drwxr-xr-x 1 u g 0 Jan 01 2025 docs\r\n\
+             lrwxrwxrwx 1 u g 9 Jan 01 2025 docs_link -> docs\r\n\
+             lrwxrwxrwx 1 u g 7 Jan 01 2025 file_link -> notes.txt\r\n\
+             -rw-r--r-- 1 u g 5 Jan 01 2025 notes.txt\r\n",
+            &[],
+            FakeServerBehavior {
+                cwd_dirs: &["/srv/docs_link"],
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut client = connect_to_fake_server(addr.port()).await;
+
+        let entries = client
+            .list_entries("/srv", None)
+            .await
+            .expect("symlink probe must not fail the listing");
+        let find = |name: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .expect("entry should be listed")
+        };
+
+        let docs = find("docs");
+        assert!(docs.is_dir);
+        assert!(!docs.is_symlink);
+
+        let docs_link = find("docs_link");
+        assert!(!docs_link.is_dir, "is_dir 必须保持链接本身（lstat）语义");
+        assert!(docs_link.is_symlink);
+        assert!(docs_link.is_symlink_to_dir);
+        assert!(docs_link.is_browsable_dir());
+
+        let file_link = find("file_link");
+        assert!(file_link.is_symlink);
+        assert!(!file_link.is_symlink_to_dir);
+        assert!(!file_link.is_browsable_dir());
+
+        let commands = recorded_commands(&recorded);
+        assert!(
+            commands
+                .iter()
+                .any(|command| command == "CWD /srv/docs_link")
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| command == "CWD /srv/file_link")
+        );
+        assert!(
+            !commands.iter().any(|command| command == "CWD /srv/docs"),
+            "普通目录不应触发符号链接探测：{commands:?}"
+        );
     }
 
     /// 回归：数据流正常 EOF 后服务端发 426 → 226 残留序列时，

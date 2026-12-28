@@ -323,12 +323,18 @@ impl SftpView {
                         .into_iter()
                         .map(|entry| {
                             let owner = entry.owner_display();
+                            let permissions = format_permissions(
+                                entry.permissions,
+                                entry.is_dir,
+                                entry.is_symlink,
+                            );
                             FileItem {
                                 name: entry.name,
                                 size: entry.size,
                                 modified: entry.modified,
                                 is_dir: entry.is_dir,
-                                permissions: format_permissions(entry.permissions, entry.is_dir),
+                                is_symlink_to_dir: entry.is_symlink_to_dir,
+                                permissions,
                                 owner,
                                 directory_size: crate::DirectorySizeState::Unknown,
                             }

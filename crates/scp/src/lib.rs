@@ -251,6 +251,12 @@ impl ScpClient {
         self.run(command).await?.into_checked(what)
     }
 
+    /// 探测符号链接目标是否为目录（跟随链接）。
+    async fn probe_symlink_target_is_dir(&self, path: &str) -> Result<bool> {
+        let output = self.run(command::test_directory_command(path)).await?;
+        Ok(output.stdout_lossy().trim() == "dir")
+    }
+
     fn ensure_not_cancelled(cancelled: &AtomicBool) -> Result<()> {
         if cancelled.load(Ordering::Relaxed) {
             return Err(sftp::TransferCancelled.into());
@@ -287,7 +293,15 @@ impl RemoteFileClient for ScpClient {
             .into_checked("列出远端目录")?;
         let stdout = output.stdout_lossy();
         match command::parse_ls_stdout(&stdout, path, false) {
-            ListResult::Entries(entries) => Ok(entries),
+            ListResult::Entries(mut entries) => {
+                for entry in &mut entries {
+                    if entry.is_symlink && !entry.is_dir {
+                        entry.is_symlink_to_dir =
+                            self.probe_symlink_target_is_dir(&entry.path).await?;
+                    }
+                }
+                Ok(entries)
+            }
             ListResult::Unsupported => bail!(
                 "远端 ls 不支持 --time-style / -D / --full-time，SCP 模式无法枚举目录；请改用 SFTP"
             ),

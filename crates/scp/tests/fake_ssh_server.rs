@@ -523,6 +523,13 @@ async fn scp_client_round_trips_over_real_ssh_channel() {
     std::fs::create_dir_all(&remote).expect("remote dir");
     std::fs::write(remote.join("existing.txt"), b"hello scp").expect("seed file");
     std::fs::create_dir_all(remote.join("nested")).expect("nested dir");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(remote.join("nested"), remote.join("dir_link"))
+            .expect("dir symlink");
+        std::os::unix::fs::symlink(remote.join("existing.txt"), remote.join("file_link"))
+            .expect("file symlink");
+    }
     let local_file = root.join("upload.txt");
     std::fs::write(&local_file, b"uploaded through scp").expect("local file");
 
@@ -562,6 +569,28 @@ async fn scp_client_round_trips_over_real_ssh_channel() {
         .expect("existing.txt");
     assert_eq!(existing.size, 9);
     assert!(!existing.is_dir);
+
+    // issue #782：指向目录的符号链接要能识别目标类型供文件管理器双击进入；
+    // is_dir 保持 lstat 语义，避免写操作把链接当真实目录递归。
+    #[cfg(unix)]
+    {
+        let dir_link = entries
+            .iter()
+            .find(|entry| entry.name == "dir_link")
+            .expect("dir_link");
+        assert!(!dir_link.is_dir);
+        assert!(dir_link.is_symlink);
+        assert!(dir_link.is_symlink_to_dir);
+        assert!(dir_link.is_browsable_dir());
+
+        let file_link = entries
+            .iter()
+            .find(|entry| entry.name == "file_link")
+            .expect("file_link");
+        assert!(file_link.is_symlink);
+        assert!(!file_link.is_symlink_to_dir);
+        assert!(!file_link.is_browsable_dir());
+    }
 
     // 元数据。
     let metadata = client
