@@ -1014,10 +1014,7 @@ impl SyncEngine {
                     SyncError::StorageError("ConnectionRepository not found".to_string())
                 })?;
 
-                repo.update(&updated)
-                    .map_err(|e| SyncError::StorageError(e.to_string()))?;
-
-                Ok(())
+                Self::persist_updated_local_connection(repo.as_ref(), &updated)
             }
             ConflictResolution::UseLocal => {
                 self.apply_use_local_connection_conflict(&resolved.conflict)
@@ -1066,10 +1063,7 @@ impl SyncEngine {
                     SyncError::StorageError("ConnectionRepository not found".to_string())
                 })?;
 
-                repo.update(&updated)
-                    .map_err(|e| SyncError::StorageError(e.to_string()))?;
-
-                Ok(())
+                Self::persist_updated_local_connection(repo.as_ref(), &updated)
             }
         }
     }

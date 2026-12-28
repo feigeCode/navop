@@ -762,3 +762,68 @@ async fn engine_aligns_connection_group_when_local_link_drifted() {
         "对齐不能改动云端记录"
     );
 }
+
+fn connection_cloud_record(
+    device: &Device,
+    connection: &StoredConnection,
+    cloud_id: &str,
+    deleted_at: Option<i64>,
+) -> CloudSyncData {
+    let mut record = device
+        .service
+        .read()
+        .expect("service lock")
+        .prepare_sync_data_upload_with_workspace_cloud_id(connection, None, &[], None)
+        .expect("connection payload");
+    record.id = cloud_id.to_string();
+    record.deleted_at = deleted_at;
+    record
+}
+
+#[tokio::test]
+async fn engine_uploads_new_connection_when_only_deleted_cloud_record_has_same_name() {
+    let store = FakeCloudStore::new();
+    let device = Device::new(store.clone());
+    let local_id = device.insert_connection("shared-name", None);
+    let local = device.connection(local_id);
+    store.upsert(&connection_cloud_record(
+        &device,
+        &local,
+        "deleted-cloud",
+        Some(100_000),
+    ));
+
+    let result = device.sync().await;
+
+    assert_eq!(1, result.uploaded);
+    let cloud_id = device
+        .connection(local_id)
+        .cloud_id
+        .expect("new connection should be uploaded");
+    assert_ne!("deleted-cloud", cloud_id);
+    assert_eq!(2, store.records_of_type(data_type::CONNECTION).len());
+}
+
+#[tokio::test]
+async fn engine_still_claims_active_cloud_connection_with_same_name() {
+    let store = FakeCloudStore::new();
+    let device = Device::new(store.clone());
+    let local_id = device.insert_connection("shared-name", None);
+    let local = device.connection(local_id);
+    store.upsert(&connection_cloud_record(
+        &device,
+        &local,
+        "active-cloud",
+        None,
+    ));
+
+    let result = device.sync().await;
+
+    assert_eq!(0, result.uploaded);
+    assert_eq!(1, result.downloaded);
+    assert_eq!(
+        Some("active-cloud"),
+        device.connection(local_id).cloud_id.as_deref()
+    );
+    assert_eq!(1, store.records_of_type(data_type::CONNECTION).len());
+}
