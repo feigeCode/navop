@@ -454,10 +454,6 @@ jobs:
           # feature 列表）。逐包构建保留各产品的 feature 边界，避免 Cargo 把
           # 全量产品的 database 等特性合并进独立产品；相同依赖仍复用缓存。
           read -r -a products <<< '${{ matrix.products }}'
-          # Build separately so Cargo never unifies desktop features into the server.
-          if [[ '${{ runner.os }}' == Linux && " ${products[*]} " == *' navop '* ]]; then
-            products+=(navop-server)
-          fi
           for product in "${products[@]}"; do
             if [ "${{ runner.os }}" = "Linux" ]; then
               # The glibc 2.28 target is what makes the single Linux package run on
@@ -640,18 +636,6 @@ jobs:
             cp "$archive" "${public_basename}.tar.gz"
             mv "${product}-${{ matrix.target }}.dmg" "${public_basename}.dmg"
           done
-
-      - name: Package standalone MCP server (Linux)
-        if: runner.os == 'Linux' && contains(format(' {0} ', matrix.products), ' navop ')
-        shell: bash
-        run: |
-          set -euo pipefail
-          dir="target/${{ matrix.target }}/release"
-          script/check-linux-glibc-baseline.sh "$dir/navop-server" 2.28
-          timeout 120 python3 -B apps/navop-server/tests/smoke.py "$dir/navop-server"
-          timeout 120 python3 -B apps/navop-server/tests/drivers.py "$dir/navop-server"
-          tar -czf "navop-server-${ONETCLI_VERSION}-${{ matrix.public_label }}.tar.gz" \
-            -C "$dir" navop-server -C "$GITHUB_WORKSPACE/apps/navop-server" README.md Dockerfile
 
       - name: Package (Linux)
         if: runner.os == 'Linux'

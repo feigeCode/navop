@@ -45,6 +45,7 @@ Navop 是一个**基于 Rust 与 GPUI 原生构建**的桌面工作台：没有 
 - 原生资源工作台（Docker 等）：[资源工作台](./guide/resource-workbench)
 - Notes Markdown 预览与源码编辑：[Notes](./guide/notes)
 - AI 工作台、Navop Skill 与 Public MCP：[AI 与 MCP](./guide/ai-workbench)
+- 无桌面 MCP、Linux 服务器与容器部署：[Navop Server 部署](./guide/server-deployment)
 - 团队同步与安全：[团队同步](./guide/teams-sync-security)
 - 设置与疑难排解：[设置与疑难排解](./guide/settings-shortcuts)
 

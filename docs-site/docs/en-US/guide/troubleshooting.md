@@ -26,7 +26,9 @@ A Linux launch failing with "Failed to create surface" means the host lacks the 
 
 For models, check Provider state, API key, base URL, model, network, and quota. Missing tools can come from mode, resources, or permissions. ACP authorization does not remove Public MCP approval.
 
-For Public MCP, check that the current app is running, server mode, Node.js 20+, `npx`, client configuration, discovery permissions, Tool Exposure, and live schema. Reconnect after endpoint restart and never guess resource IDs.
+For Public MCP, run `navop status --json` and inspect `result.backend`. For desktop mode, check that the app is running, its server mode, Node.js 20+, `npx`, client configuration, discovery permissions, and Tool Exposure. For server mode, check `navop-server --version`, `NAVOP_MCP_SERVER_BINARY`, shared-profile unlocking, `server.toml`, and connection AI permissions. `discovery: null` is expected in server mode. Reconnect after endpoint restart and never guess resource IDs.
+
+CLI exit `3` means the selected desktop or server could not start, `5` means the selected host does not expose the requested tool, and `10` means approval timed out. Fix startup or tool policy for the actual backend, then retry read-only checks; review the request again after an approval timeout. Tool, permission, approval, or protocol failures after a successful desktop connection do not trigger an automatic backend switch, and potentially mutating operations must not be retried automatically.
 
 ## Diagnose sync and update
 

@@ -1,0 +1,22 @@
+services:
+  navop-server:
+    image: ${NAVOP_IMAGE:-navop-server:local}
+    container_name: ${NAVOP_CONTAINER_NAME:-navop-server}
+    restart: unless-stopped
+    ports:
+      - "${NAVOP_BIND:-127.0.0.1}:${NAVOP_PORT:-8080}:8080"
+    volumes:
+      - "${NAVOP_DATA_DIR:-./data}:/data"
+      - "${NAVOP_MASTER_KEY_FILE:?set NAVOP_MASTER_KEY_FILE}:/run/secrets/navop-master-key:ro"
+      - "${NAVOP_MCP_TOKEN_FILE:?set NAVOP_MCP_TOKEN_FILE}:/run/secrets/navop-mcp-token:ro"
+    environment:
+      NAVOP_DATA_DIR: /data
+      NAVOP_MASTER_KEY_FILE: /run/secrets/navop-master-key
+    command:
+      - mcp-http
+      - --bind
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --token-file
+      - /run/secrets/navop-mcp-token
