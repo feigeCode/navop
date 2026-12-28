@@ -2678,10 +2678,14 @@ ORDER BY User, Host;"#
     }
 
     fn format_table_reference(&self, database: &str, schema: Option<&str>, table: &str) -> String {
-        let database = schema
-            .map(str::trim)
-            .filter(|schema| !schema.is_empty())
-            .unwrap_or(database);
+        // MySQL schema 即 database。通用节点元数据里可能同时出现无实际意义的
+        // `schema=public`，因此显式 database 优先；仅在外键等调用方没有提供
+        // database 时才使用 schema 作为命名空间。
+        let database = if database.trim().is_empty() {
+            schema.unwrap_or(database)
+        } else {
+            database
+        };
         if database.trim().is_empty() {
             return self.quote_identifier(table);
         }

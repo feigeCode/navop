@@ -1206,6 +1206,7 @@ fn generate_drop_primary_key_sql(
 
 fn generate_add_foreign_key_sql(
     table_name: &str,
+    target_db_type: &DatabaseType,
     foreign_key: &super::ForeignKeySchema,
     target_database: &str,
     target_schema: Option<&str>,
@@ -1225,8 +1226,16 @@ fn generate_add_foreign_key_sql(
         source_schema,
         target_schema,
     );
-    let ref_table =
-        dialect.format_table_reference(target_database, referenced_schema, &foreign_key.ref_table);
+    let (referenced_database, referenced_schema) = if is_mysql_family(target_db_type) {
+        (referenced_schema.unwrap_or(target_database), None)
+    } else {
+        (target_database, referenced_schema)
+    };
+    let ref_table = dialect.format_table_reference(
+        referenced_database,
+        referenced_schema,
+        &foreign_key.ref_table,
+    );
     let ref_columns = foreign_key
         .ref_columns
         .iter()
@@ -2792,6 +2801,7 @@ fn build_schema_sync_plan_with_dialect(
                                 id: uuid::Uuid::new_v4().to_string(),
                                 sql: generate_add_foreign_key_sql(
                                     &table_ref,
+                                    target_db_type,
                                     foreign_key,
                                     target_database,
                                     target_schema,
@@ -3363,6 +3373,7 @@ fn build_schema_sync_plan_with_dialect(
                                     id: uuid::Uuid::new_v4().to_string(),
                                     sql: generate_add_foreign_key_sql(
                                         &table_ref,
+                                        target_db_type,
                                         foreign_key,
                                         target_database,
                                         target_schema,
