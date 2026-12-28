@@ -4,6 +4,36 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 
 <!-- NAVOP_RELEASES -->
 
+## [v0.29.0-beta.3] - 2026-12-28
+
+#### 更新内容
+
+- 标签系统支持分组与来源标识：可创建、重命名标签分组并设置颜色与折叠状态，支持重启后保留或仅在本次会话保留；来自 AI 会话与 Public MCP 的标签会按来源自动归组，并支持按来源筛选、关闭同来源标签等操作（#771）。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.29.0-beta.3) 下载桌面端安装包。
+
+#### 修复与优化
+
+- 修复表格文本与日期时间单元格的编辑状态：长文本、JSON 等改用多行输入并保留原始换行；空日期时间进入编辑时保持为空，不再自动填入当前时间；禁用日期时间组件时正确关闭弹层并释放焦点，同时对齐内联多行编辑框样式（#768）。
+- 修复选择本地文件后路径不立即回填的问题，覆盖同步目录、JSON / 数据库迁移包，以及自定义字体、主题与 License 文件选择（#760）。
+- 修复受限 SSH 设备的探测通道无响应时连接流程无限等待的问题；探测超时后会降级处理并保留已建立的交互通道。
+- 修复 beta 等预发布构建中外部扩展与驱动因严格 SemVer 校验宿主版本而过低而无法连接的问题（如 gbase 8a），初始化握手改用 release 三元组版本；扩展现可将 `${dataDir}` 与 `${pluginDir}` 声明为自身数据目录权限。
+
+---
+
+#### What's New
+
+- Tab groups and source identification: create and rename tab groups with colors and collapse state, and choose whether a group persists across restarts or lasts only for the current session. Tabs opened by AI sessions and Public MCP are grouped automatically by source, with source filtering and closing tabs from the same source (#771).
+
+#### Fixes and Improvements
+
+- Fixed table text and date/time cell editing: long text, JSON and similar cells now use a multiline editor that preserves original line breaks; empty date/time cells stay empty when editing instead of being filled with the current time; disabling a date/time control now closes its popover and releases focus, and inline multiline editors match the cell styling (#768).
+- Fixed selected local file paths not being filled back immediately, covering sync directories, JSON / database migration bundles, and custom font, theme and License file pickers (#760).
+- Fixed connection setup waiting indefinitely when a restricted SSH device never answers the shell-integration probe channel; a timed-out probe now degrades gracefully while keeping the established interactive channel.
+- Fixed external extensions and drivers failing to connect in prerelease builds such as beta when strict SemVer checks considered the host version too low (for example gbase 8a). The init handshake now passes the release triple, and extensions can declare `${dataDir}` and `${pluginDir}` as their own data-directory permissions.
+
+**Full Changelog**: https://github.com/feigeCode/navop/compare/v0.29.0-beta.2...v0.29.0-beta.3
+
 ## [v0.29.0-beta.2] - 2026-12-21
 
 #### 更新内容
