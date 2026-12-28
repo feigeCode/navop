@@ -94,9 +94,6 @@ impl SyncEngine {
             .collect();
         tracing::info!("[同步] 可处理的云端连接数据: {} 个", cloud_sync_data.len());
 
-        // 解密一次建立 cloud_id → name 映射
-        let cloud_name_map = self.build_cloud_name_map(&cloud_sync_data);
-
         let soft_deleted_cloud_ids =
             self.process_cloud_soft_deleted_sync_data(&cloud_sync_data, &local_connections)?;
         if !soft_deleted_cloud_ids.is_empty() {
@@ -114,6 +111,9 @@ impl SyncEngine {
             .filter(|d| d.deleted_at.is_none())
             .collect();
         tracing::info!("[同步] 活跃云端连接数据: {} 个", active_cloud_data.len());
+
+        // 已删除记录不参与同名认领，避免同名的新连接被静默跳过上传。
+        let cloud_name_map = self.build_cloud_name_map(&active_cloud_data);
 
         let readable_team_ids = self.readable_team_ids();
         let plan = self.calculate_sync_plan(
@@ -886,7 +886,14 @@ impl SyncEngine {
             .get::<ConnectionRepository>()
             .ok_or_else(|| SyncError::StorageError("ConnectionRepository not found".to_string()))?;
 
-        repo.update(&updated)
+        Self::persist_updated_local_connection(repo.as_ref(), &updated)
+    }
+
+    pub(crate) fn persist_updated_local_connection(
+        repo: &ConnectionRepository,
+        updated: &StoredConnection,
+    ) -> Result<(), SyncError> {
+        repo.update(updated)
             .map_err(|e| SyncError::StorageError(e.to_string()))?;
         // 同 `persist_downloaded_connection`：把同步基线对齐到写库后的 `updated_at`
         if let Some(id) = updated.id {
