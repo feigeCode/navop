@@ -2,6 +2,7 @@
 mod tests;
 
 mod build;
+mod draft;
 mod extended_build;
 mod input;
 mod management;
@@ -19,6 +20,13 @@ use tool_runtime::{
     ResourceCapability, RiskLevel, ToolAdapter, ToolAnnotations, ToolCallContext, ToolContext,
     ToolDescriptor, ToolError, ToolFuture, ToolHandler, ToolMode, ToolRegistry, ToolResult,
     ToolTargetSpec,
+};
+
+pub use draft::{
+    CONNECTION_KINDS, ConnectionEditorMode, ConnectionOpenMode, ConnectionTarget,
+    OpenConnectionEditorRequest, OpenConnectionRequest, build_connection_draft,
+    parse_connection_editor_request, parse_connection_open_request, public_connection_json,
+    public_connection_kind, resolve_draft_secret_refs,
 };
 
 #[derive(Clone, Copy)]
@@ -608,7 +616,7 @@ fn kind_value_schema() -> Value {
     json!({
         "type": "string",
         "description": "Connection kind id. Use connections.list_kinds for supported values.",
-        "enum": ["database", "ssh_sftp", "redis", "mongodb", "serial", "port_forwarding", "rdp", "vnc"]
+        "enum": CONNECTION_KINDS
     })
 }
 

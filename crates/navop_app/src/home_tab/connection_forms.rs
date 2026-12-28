@@ -77,6 +77,7 @@ impl HomePage {
             initial_workspace_id: None,
             contribution,
             editing_connection: Some(connection.clone()),
+            initial_connection: None,
             workspaces: self.workspaces.clone(),
             teams: get_cached_team_options(cx),
         };

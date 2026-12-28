@@ -16,6 +16,9 @@ use tool_runtime::{
 };
 
 mod create_extended;
+mod draft;
+mod draft_extension;
+mod draft_request;
 mod management;
 
 /// provider 会拒绝顶层带组合/兼容关键字的 function-calling schema。
@@ -1103,16 +1106,7 @@ pub(super) fn create_connection(
 }
 
 fn creatable_kinds() -> Vec<&'static str> {
-    vec![
-        "database",
-        "ssh_sftp",
-        "redis",
-        "mongodb",
-        "serial",
-        "port_forwarding",
-        "rdp",
-        "vnc",
-    ]
+    super::CONNECTION_KINDS.to_vec()
 }
 
 fn field_by_name<'a>(fields: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {

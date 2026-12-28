@@ -39,6 +39,7 @@ const guideOrder = [
   "notes",
   "ai-workbench",
   "public-mcp",
+  "server-deployment",
   "extensions",
   "teams-sync-security",
   "settings-shortcuts",
@@ -108,8 +109,8 @@ function guideItems(options: LocaleOptions): DefaultTheme.SidebarItem[] {
     [0, 3],
     [3, 10],
     [10, 16],
-    [16, 20],
-    [20, 23]
+    [16, 21],
+    [21, 24]
   ];
 
   return ranges.map(([start, end], index) => ({

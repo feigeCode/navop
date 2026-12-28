@@ -169,10 +169,21 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
 /// The server never migrates a desktop profile implicitly, in either direction.
 pub fn check_schema(conn: &Connection) -> Result<()> {
     let mut stmt = conn.prepare("SELECT version FROM _migrations")?;
-    let applied = stmt.query_map([], |row| row.get::<_, String>(0))?
+    let applied = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    let latest = MIGRATIONS
+        .iter()
+        .map(|(version, _)| *version)
+        .max()
+        .expect("at least one migration");
+    let has_current_schema = MIGRATIONS.iter().all(|(v, _)| applied.contains(*v));
+    // Upgraded desktop profiles retain historical records that have since been
+    // squashed into the baseline. Only records after our latest migration imply
+    // a newer, incompatible schema.
+    let has_future_schema = applied.iter().any(|version| version.as_str() > latest);
     anyhow::ensure!(
-        applied.len() == MIGRATIONS.len() && MIGRATIONS.iter().all(|(v, _)| applied.contains(*v)),
+        has_current_schema && !has_future_schema,
         "profile schema differs from this Navop version; use a matching server"
     );
     Ok(())
@@ -311,8 +322,12 @@ fn migration_add_column(statement: &str) -> Option<(String, String)> {
         .filter(|line| !line.trim_start().starts_with("--"))
         .flat_map(str::split_whitespace)
         .collect();
-    if !tokens.first().is_some_and(|token| token.eq_ignore_ascii_case("ALTER"))
-        || !tokens.get(1).is_some_and(|token| token.eq_ignore_ascii_case("TABLE"))
+    if !tokens
+        .first()
+        .is_some_and(|token| token.eq_ignore_ascii_case("ALTER"))
+        || !tokens
+            .get(1)
+            .is_some_and(|token| token.eq_ignore_ascii_case("TABLE"))
     {
         return None;
     }
@@ -375,7 +390,7 @@ fn migration_timestamp() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{MIGRATIONS, run_migration, run_migrations};
+    use super::{MIGRATIONS, check_schema, run_migration, run_migrations};
     use rusqlite::{Connection, params};
 
     fn mark_all_migrations_except(conn: &Connection, target_version: &str) {
@@ -395,6 +410,66 @@ mod tests {
             found_target,
             "migration {target_version} must be registered"
         );
+    }
+
+    fn schema_with_current_migrations() -> Connection {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE _migrations (
+                version TEXT PRIMARY KEY,
+                applied_at INTEGER NOT NULL
+            );",
+        )
+        .expect("create migration table");
+        for (version, _) in MIGRATIONS {
+            conn.execute(
+                "INSERT INTO _migrations (version, applied_at) VALUES (?1, 1)",
+                [version],
+            )
+            .expect("mark current migration as applied");
+        }
+        conn
+    }
+
+    #[test]
+    fn schema_check_accepts_current_migrations() {
+        let conn = schema_with_current_migrations();
+        check_schema(&conn).expect("accept the current schema");
+    }
+
+    #[test]
+    fn schema_check_accepts_legacy_migration_records() {
+        let conn = schema_with_current_migrations();
+        for version in ["20241219000001", "20260316000001", "20260608000002"] {
+            conn.execute(
+                "INSERT INTO _migrations (version, applied_at) VALUES (?1, 1)",
+                [version],
+            )
+            .expect("mark legacy migration as applied");
+        }
+        check_schema(&conn).expect("accept legacy records with the current schema");
+    }
+
+    #[test]
+    fn schema_check_rejects_missing_current_migration() {
+        let conn = schema_with_current_migrations();
+        conn.execute(
+            "DELETE FROM _migrations WHERE version = ?1",
+            [MIGRATIONS[0].0],
+        )
+        .expect("remove a current migration");
+        assert!(check_schema(&conn).is_err());
+    }
+
+    #[test]
+    fn schema_check_rejects_future_migration() {
+        let conn = schema_with_current_migrations();
+        conn.execute(
+            "INSERT INTO _migrations (version, applied_at) VALUES ('99991231000001', 1)",
+            [],
+        )
+        .expect("mark future migration as applied");
+        assert!(check_schema(&conn).is_err());
     }
 
     #[test]
@@ -931,7 +1006,9 @@ mod tests {
                 assert!(
                     !statement.eq_ignore_ascii_case("BEGIN")
                         && !statement.eq_ignore_ascii_case("COMMIT")
-                        && !statement.to_ascii_uppercase().starts_with("PRAGMA FOREIGN_KEYS"),
+                        && !statement
+                            .to_ascii_uppercase()
+                            .starts_with("PRAGMA FOREIGN_KEYS"),
                     "migration {version} must leave transaction and foreign-key control to the runner"
                 );
             }
@@ -943,12 +1020,25 @@ mod tests {
             if path.extension().and_then(|value| value.to_str()) != Some("sql") {
                 continue;
             }
-            let name = path.file_name().and_then(|value| value.to_str()).expect("migration name");
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .expect("migration name");
             let version = name.split('_').next().expect("migration version");
-            assert!(files.insert(version.to_string()), "duplicate SQL file version {version}");
-            assert!(registered.contains(version), "unregistered migration {name}");
+            assert!(
+                files.insert(version.to_string()),
+                "duplicate SQL file version {version}"
+            );
+            assert!(
+                registered.contains(version),
+                "unregistered migration {name}"
+            );
         }
-        assert_eq!(files.len(), MIGRATIONS.len(), "registered migration count must match SQL files");
+        assert_eq!(
+            files.len(),
+            MIGRATIONS.len(),
+            "registered migration count must match SQL files"
+        );
     }
 
     #[test]
@@ -979,8 +1069,14 @@ mod tests {
             .expect("read converted rows");
         assert_eq!(
             vec![
-                ("Extension".to_string(), "com.navop.middleware.mqtt".to_string()),
-                ("Extension".to_string(), "com.navop.middleware.rocketmq".to_string()),
+                (
+                    "Extension".to_string(),
+                    "com.navop.middleware.mqtt".to_string()
+                ),
+                (
+                    "Extension".to_string(),
+                    "com.navop.middleware.rocketmq".to_string()
+                ),
             ],
             rows
         );
@@ -989,11 +1085,16 @@ mod tests {
     #[test]
     fn failed_transactional_migration_rolls_back_schema_and_version() {
         let conn = Connection::open_in_memory().expect("open in-memory database");
-        conn.execute_batch("CREATE TABLE _migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)")
-            .expect("create migration table");
+        conn.execute_batch(
+            "CREATE TABLE _migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)",
+        )
+        .expect("create migration table");
         mark_all_migrations_except(&conn, "20260814000001");
 
-        assert!(run_migrations(&conn).is_err(), "missing source table must fail");
+        assert!(
+            run_migrations(&conn).is_err(),
+            "missing source table must fail"
+        );
 
         let tables: i64 = conn
             .query_row(
@@ -1163,7 +1264,10 @@ mod tests {
         .expect("create conflicting workspace rows");
         mark_all_migrations_except(&conn, "20260810000002");
 
-        assert!(run_migrations(&conn).is_err(), "duplicate sibling names must fail");
+        assert!(
+            run_migrations(&conn).is_err(),
+            "duplicate sibling names must fail"
+        );
 
         let foreign_keys: i64 = conn
             .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
