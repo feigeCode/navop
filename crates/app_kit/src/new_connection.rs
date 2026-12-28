@@ -121,7 +121,10 @@ fn open_for_existing(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Some(kind_id) = crate::registry().kind_for_connection(&connection, cx) else {
+    let Some(kind_id) = crate::registry()
+        .kind_for_connection(&connection, cx)
+        .or_else(|| crate::host::extensions_host()?.kind_for_connection(&connection, cx))
+    else {
         window.push_notification(
             Notification::error(format!("不支持的连接类型：{}", connection.connection_type)),
             cx,

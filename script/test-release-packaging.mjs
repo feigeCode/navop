@@ -450,9 +450,15 @@ test("the embedded webview is an opt-in feature on every platform", () => {
   // The extension UI plane is the nsh host. Its GPUI backend also ships a
   // `webview` feature (wry / WebKitGTK), so the same opt-in rule applies: the
   // host must ask for `default-features = false` and list the modules it wants.
+  assert.match(mainCargo, /nsh-host = \[[^\]]*"universal-plugins\/nsh-host"/);
+  assert.match(mainCargo, /nsh-host = \[[^\]]*"json_view\/nsh-native"/);
   assert.match(
     mainCargo,
-    /nsh-host = \[\s*"universal-plugins\/nsh-host",\s*"json_view\/nsh-native"\s*\]\s*nsh-db = \[\s*"nsh-host",\s*"universal-plugins\/nsh-db"\s*\]\s*nsh-terminal = \[\s*"nsh-host",\s*"universal-plugins\/nsh-terminal"\s*\]/,
+    /nsh-db = \[\s*"nsh-host",\s*"universal-plugins\/nsh-db"\s*\]/,
+  );
+  assert.match(
+    mainCargo,
+    /nsh-terminal = \[\s*"nsh-host",\s*"universal-plugins\/nsh-terminal"\s*\]/,
   );
   assert.match(
     universalPluginsCargo,

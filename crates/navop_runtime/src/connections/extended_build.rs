@@ -1,14 +1,77 @@
 use super::input::{
     optional_bool, optional_i64, optional_str, optional_u8, optional_u16, optional_u32,
-    optional_value_str, required_object, required_value_str,
+    optional_u64, optional_value_str, required_object, required_value_str,
 };
 use one_core::storage::{
-    PortForwardingKind, PortForwardingParams, RdpEgfxMode, RdpSettings,
+    FtpParams, PortForwardingKind, PortForwardingParams, RdpEgfxMode, RdpSettings,
     RemoteDesktopBackendPreference, RemoteDesktopParams, RemoteDesktopProtocol, SerialFlowControl,
-    SerialParams, SerialParity, StoredConnection,
+    SerialParams, SerialParity, StoredConnection, TelnetBackspaceCode, TelnetParams,
 };
 use serde_json::Value;
 use tool_runtime::ToolError;
+
+pub(super) fn build_ftp(input: &Value) -> Result<StoredConnection, ToolError> {
+    let values = required_object(input, "values")?;
+    let params = FtpParams {
+        host: required_value_str(values, "host")?.to_string(),
+        port: optional_u16(values, "port").unwrap_or(21),
+        username: optional_value_str(values, "username")
+            .unwrap_or_default()
+            .to_string(),
+        password: optional_value_str(values, "password")
+            .unwrap_or_default()
+            .to_string(),
+        credential_reference: None,
+        prompt_username: optional_bool(values, "prompt_username"),
+        prompt_password: optional_bool(values, "prompt_password"),
+        passive_mode: optional_bool(values, "passive_mode").unwrap_or(true),
+        use_tls: optional_bool(values, "use_tls").unwrap_or(false),
+        connect_timeout: optional_u64(values, "connect_timeout"),
+    };
+    Ok(with_common_fields(
+        StoredConnection::new_ftp(
+            required_value_str(values, "name")?.to_string(),
+            params,
+            optional_i64(input, "workspace_id"),
+        ),
+        input,
+    ))
+}
+
+pub(super) fn build_telnet(input: &Value) -> Result<StoredConnection, ToolError> {
+    let values = required_object(input, "values")?;
+    let backspace_code = match optional_value_str(values, "backspace_code") {
+        None | Some("delete") => TelnetBackspaceCode::Delete,
+        Some("backspace") => TelnetBackspaceCode::Backspace,
+        Some(value) => return unknown_value("telnet backspace code", value),
+    };
+    let login_script = values
+        .get("login_script")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| ToolError::Failed {
+            message: format!("invalid telnet login_script: {error}"),
+        })?
+        .unwrap_or_default();
+    let params = TelnetParams {
+        host: required_value_str(values, "host")?.to_string(),
+        port: optional_u16(values, "port").unwrap_or(23),
+        credential_reference: None,
+        prompt_username: optional_bool(values, "prompt_username"),
+        prompt_password: optional_bool(values, "prompt_password"),
+        backspace_code,
+        login_script,
+    };
+    Ok(with_common_fields(
+        StoredConnection::new_telnet(
+            required_value_str(values, "name")?.to_string(),
+            params,
+            optional_i64(input, "workspace_id"),
+        ),
+        input,
+    ))
+}
 
 pub(super) fn build_serial(input: &Value) -> Result<StoredConnection, ToolError> {
     let values = required_object(input, "values")?;

@@ -36,10 +36,24 @@ use self::selects::{WorkspaceSelectItem, create_workspace_select};
 pub struct RemoteDesktopFormWindowConfig {
     pub protocol: RemoteDesktopProtocol,
     pub editing_connection: Option<StoredConnection>,
+    /// 复制已有连接时提供：仅用于预填，不进入编辑态（保存为新连接）。
+    pub initial_connection: Option<StoredConnection>,
     /// 新建连接向导打开时指定的目标分组：仅新建（非编辑、非复制）时预选，用户仍可修改。
     pub initial_workspace_id: Option<i64>,
     pub workspaces: Vec<Workspace>,
     pub teams: Vec<TeamOption>,
+}
+
+impl RemoteDesktopFormWindowConfig {
+    pub fn is_editing(&self) -> bool {
+        self.editing_connection.is_some()
+    }
+
+    pub fn connection_to_load(&self) -> Option<&StoredConnection> {
+        self.editing_connection
+            .as_ref()
+            .or(self.initial_connection.as_ref())
+    }
 }
 
 pub struct RemoteDesktopFormWindow {
@@ -50,6 +64,8 @@ pub struct RemoteDesktopFormWindow {
     editing_cloud_id: Option<String>,
     editing_last_synced_at: Option<i64>,
     editing_connection: Option<StoredConnection>,
+    /// 预填来源（编辑或复制）：保留 remark / AI 访问等没有表单控件的元数据。
+    loaded_connection: Option<StoredConnection>,
     name_input: Entity<InputState>,
     host_input: Entity<InputState>,
     port_input: Entity<InputState>,
@@ -88,11 +104,10 @@ impl RemoteDesktopFormWindow {
     ) -> Self {
         let initial_workspace_id = config.initial_workspace_id;
         let mut form = Self::empty(config, window, cx);
-        form.load_editing_connection(window, cx);
-        // 新建连接向导带着目标分组打开时预选该分组（编辑连接已由上面回填）。
-        if !form.is_editing
-            && let Some(workspace_id) = initial_workspace_id
-        {
+        let has_loaded_connection = form.loaded_connection.is_some();
+        form.load_connection(window, cx);
+        // 已有连接（编辑或复制）会回填自己的分组；只有完全没有预填时才用新建向导指定的分组。
+        if !has_loaded_connection && let Some(workspace_id) = initial_workspace_id {
             form.select_workspace(workspace_id, window, cx);
         }
         form.focus_handle.focus(window, cx);
@@ -104,11 +119,11 @@ impl RemoteDesktopFormWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let is_editing = config.editing_connection.is_some();
+        let is_editing = config.is_editing();
         let inputs = create_inputs(config.protocol, window, cx);
         let editing_connection = config.editing_connection.clone();
-        let editing_params = config
-            .editing_connection
+        let loaded_connection = config.connection_to_load().cloned();
+        let loaded_params = loaded_connection
             .as_ref()
             .and_then(|connection| connection.to_remote_desktop_params().ok());
         let credential_picker = create_credential_picker(
@@ -117,7 +132,7 @@ impl RemoteDesktopFormWindow {
                 CredentialCapabilities::login(),
             )
             .reference(
-                editing_params
+                loaded_params
                     .as_ref()
                     .and_then(|params| params.credential_reference.clone()),
             ),
@@ -130,7 +145,7 @@ impl RemoteDesktopFormWindow {
                 CredentialCapabilities::login(),
             )
             .reference(
-                editing_params
+                loaded_params
                     .as_ref()
                     .and_then(|params| params.proxy.as_ref())
                     .and_then(|proxy| proxy.credential_reference.clone()),
@@ -161,6 +176,7 @@ impl RemoteDesktopFormWindow {
                 .as_ref()
                 .and_then(|c| c.last_synced_at),
             editing_connection,
+            loaded_connection,
             name_input: inputs.name,
             host_input: inputs.host,
             port_input: inputs.port,
@@ -182,8 +198,7 @@ impl RemoteDesktopFormWindow {
             proxy_enabled: false,
             proxy_type: ProxyType::Socks5,
             sync_enabled: config
-                .editing_connection
-                .as_ref()
+                .connection_to_load()
                 .map(|connection| connection.sync_enabled)
                 .unwrap_or(true),
             connection_test: ConnectionTestState::default(),
@@ -199,8 +214,8 @@ impl RemoteDesktopFormWindow {
         });
     }
 
-    fn load_editing_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(connection) = self.editing_connection.clone() else {
+    fn load_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(connection) = self.loaded_connection.clone() else {
             return;
         };
         self.name_input.update(cx, |state, cx| {
@@ -334,6 +349,7 @@ impl RemoteDesktopFormWindow {
         self.editing_cloud_id = saved.cloud_id.clone();
         self.editing_last_synced_at = saved.last_synced_at;
         self.editing_connection = Some(saved.clone());
+        self.loaded_connection = Some(saved.clone());
         cx.notify();
     }
 
@@ -359,12 +375,21 @@ impl RemoteDesktopFormWindow {
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         connection.team_id = assignment.team_id;
         connection.owner_id = assignment.owner_id;
+        self.apply_preserved_metadata(&mut connection);
         if self.is_editing {
             connection.id = self.editing_id;
             connection.cloud_id = self.editing_cloud_id.clone();
             connection.last_synced_at = self.editing_last_synced_at;
         }
         persist_connection(connection, self.is_editing, cx)
+    }
+
+    fn apply_preserved_metadata(&self, connection: &mut StoredConnection) {
+        if let Some(source) = &self.loaded_connection {
+            connection.ai_access_level = source.ai_access_level;
+            connection.preferred_open_mode = source.preferred_open_mode;
+            connection.remark = source.remark.clone();
+        }
     }
 
     fn request_team_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {

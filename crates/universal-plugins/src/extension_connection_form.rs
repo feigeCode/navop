@@ -21,7 +21,10 @@ use rust_i18n::t;
 use self::{
     fields::{create_input, create_name_input, create_workspace_select, optional_input_text},
     schema::declarative_config,
-    storage::{ExtensionConnectionDraft, build_connection, persist_connection},
+    storage::{
+        ExtensionConnectionDraft, build_connection, initial_form_config, persist_connection,
+        prefill_connection,
+    },
 };
 use crate::universal_plugins::GlobalUniversalPluginService;
 
@@ -30,6 +33,8 @@ use crate::universal_plugins::GlobalUniversalPluginService;
 pub struct ExtensionConnectionFormConfig {
     pub contribution: extension_runtime::RegisteredResourceConnectionContribution,
     pub editing_connection: Option<StoredConnection>,
+    /// 仅用于预填表单的连接（如复制已有连接）：编辑优先于它；它不参与更新判定，保存时始终新建。
+    pub initial_connection: Option<StoredConnection>,
     /// 新建连接向导打开时指定的目标分组：仅新建（非编辑、非复制）时预选，用户仍可修改。
     pub initial_workspace_id: Option<i64>,
     pub workspaces: Vec<Workspace>,
@@ -57,6 +62,8 @@ impl SelectItem for WorkspaceItem {
 pub struct ExtensionConnectionForm {
     pub(super) contribution: extension_runtime::RegisteredResourceConnectionContribution,
     pub(super) editing_connection: Option<StoredConnection>,
+    /// 新建/复制时的初始预填连接，仅供回填与 draft/test 的 secret 保底，绝不参与更新。
+    pub(super) prefill_connection: Option<StoredConnection>,
     pub(super) name: Entity<InputState>,
     /// 当前页签;TabBar 由本表单托管,名称归入首个页签内容。
     pub(super) active_tab: usize,
@@ -76,55 +83,46 @@ impl ExtensionConnectionForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_params = config
-            .editing_connection
-            .as_ref()
-            .and_then(|connection| connection.to_extension_params().ok());
-        let initial_config = initial_params
-            .as_ref()
-            .map(|params| params.config.clone())
+        let prefill = prefill_connection(
+            config.editing_connection.as_ref(),
+            config.initial_connection.as_ref(),
+        );
+        let initial_config = prefill
+            .map(|connection| initial_form_config(connection, config.editing_connection.is_none()))
             .unwrap_or_default();
-        let name_value = config
-            .editing_connection
-            .as_ref()
+        let name_value = prefill
             .map(|connection| connection.name.clone())
             .unwrap_or_else(|| config.contribution.label.clone());
         let name = create_name_input(name_value, window, cx);
         let form_config = declarative_config(&config.contribution.form);
         let fields = cx.new(|cx| DeclarativeForm::new(form_config, &initial_config, window, cx));
-        // 编辑连接回填原分组；纯新建时用新建向导传入的目标分组预选（用户仍可改）。
-        let selected_workspace = match config.editing_connection.as_ref() {
+        // 编辑/预填连接回填原分组；纯新建时用新建向导传入的目标分组预选（用户仍可改）。
+        let selected_workspace = match prefill {
             Some(connection) => connection.workspace_id,
             None => config.initial_workspace_id,
         };
         let workspace = create_workspace_select(&config.workspaces, selected_workspace, window, cx);
         let team = connection_form::team::create_team_select(
             &config.teams,
-            config
-                .editing_connection
-                .as_ref()
-                .and_then(|connection| connection.team_id.as_deref()),
+            prefill.and_then(|connection| connection.team_id.as_deref()),
             window,
             cx,
         );
         let remark = create_input(
-            config
-                .editing_connection
-                .as_ref()
+            prefill
                 .and_then(|connection| connection.remark.clone())
                 .unwrap_or_default(),
             t!("ExtensionConnectionForm.remark_placeholder").to_string(),
             window,
             cx,
         );
-        let sync_enabled = config
-            .editing_connection
-            .as_ref()
+        let sync_enabled = prefill
             .map(|connection| connection.sync_enabled)
             .unwrap_or(true);
         Self {
             contribution: config.contribution,
             editing_connection: config.editing_connection,
+            prefill_connection: config.initial_connection,
             name,
             active_tab: 0,
             fields,
@@ -148,12 +146,13 @@ impl ExtensionConnectionForm {
         ),
         String,
     > {
-        let existing = self
-            .editing_connection
-            .as_ref()
-            .and_then(|connection| connection.to_extension_params().ok())
-            .map(|params| params.secrets)
-            .unwrap_or_default();
+        let existing = prefill_connection(
+            self.editing_connection.as_ref(),
+            self.prefill_connection.as_ref(),
+        )
+        .and_then(|connection| connection.to_extension_params().ok())
+        .map(|params| params.secrets)
+        .unwrap_or_default();
         let cleared = self.fields.read(cx).cleared_secret_ids();
         let preserved = existing
             .keys()
@@ -178,12 +177,13 @@ impl ExtensionConnectionForm {
         let (config, mut secrets) = self.draft(cx)?;
         let visible = self.fields.read(cx).visible_secret_ids(cx);
         let cleared = self.fields.read(cx).cleared_secret_ids();
-        let existing = self
-            .editing_connection
-            .as_ref()
-            .and_then(|connection| connection.to_extension_params().ok())
-            .map(|params| params.secrets)
-            .unwrap_or_default();
+        let existing = prefill_connection(
+            self.editing_connection.as_ref(),
+            self.prefill_connection.as_ref(),
+        )
+        .and_then(|connection| connection.to_extension_params().ok())
+        .map(|params| params.secrets)
+        .unwrap_or_default();
         for (field, value) in existing {
             if visible.contains(&field) && !cleared.contains(&field) {
                 secrets.entry(field).or_insert(value);
@@ -272,6 +272,7 @@ impl ExtensionConnectionForm {
         };
         let mut connection = match build_connection(
             self.editing_connection.as_ref(),
+            self.prefill_connection.as_ref(),
             &self.contribution,
             ExtensionConnectionDraft {
                 name,

@@ -365,12 +365,17 @@ try {
 "shellApp": { "modules": ["resource"] }
 ```
 
-- 可用模块：`resource` / `job` / `event` / `blob` / `runtime` / `log` / `dev` / `app` / `ui` / `terminal` / `db` / `ai`。
+- 可用模块：`resource` / `job` / `event` / `blob` / `runtime` / `log` / `dev` / `app` / `ui` / `connections` / `terminal` / `db` / `ai`。
 - `resource|job|event|blob` 仍要求 `backends` 非空。
-- `app` / `ui` / `terminal` / `db` 是宿主内建能力面（无 provider 依赖），
+- `app` / `ui` / `connections` / `terminal` / `db` 是宿主内建能力面（无 provider 依赖），
   以 nsh 的 `nativeModule("navop")` 暴露（不是 `host.call` 名字）：
   - `app` → `App.open`；
   - `ui` → `Ui.notify`；
+  - `connections` → `Connections.openConnection` / `openConnectionEditor`，分别要求
+    `connections:open` / `connections:editor`；支持所有已保存连接及内置类型草稿，
+    扩展草稿直开返回 `EPHEMERAL_UNSUPPORTED`。编辑器不静默写库；结果只含
+    `accepted` 与公开 `id/name/kind`。secretRef 限 `secret://self/…`、当前扩展和
+    已声明 secret 字段，并要求 `secrets:read:self.*`；
   - `terminal` → `Terminal.{list,read,write,wait}`（写入为高权限动作）；
   - `ai` → 默认由宿主在页面右下角画一枚 AI 浮钮，点开在右侧停靠一条可拖宽的聊天面板；
     `host.post("navop.ai.context")` 上报页面上下文（转给本页面的 AI 面板；只做提示，不授予任何数据权限）。
