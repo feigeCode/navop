@@ -9,6 +9,8 @@ fn entry(path: &str, size: u64, is_dir: bool) -> FileEntry {
         size,
         modified: SystemTime::UNIX_EPOCH,
         is_dir,
+        is_symlink: false,
+        is_symlink_to_dir: false,
         permissions: 0,
         uid: None,
         gid: None,

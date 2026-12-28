@@ -179,9 +179,19 @@ pub struct FileItem {
     pub size: u64,
     pub modified: SystemTime,
     pub is_dir: bool,
+    /// 符号链接且目标为目录：仅用于图标、排序与双击进入等浏览判断。
+    /// 删除/复制/递归传输等写操作仍按 `is_dir`（链接本身）处理。
+    pub is_symlink_to_dir: bool,
     pub permissions: String,
     pub owner: Option<String>,
     pub directory_size: DirectorySizeState,
+}
+
+impl FileItem {
+    /// 浏览语义下是否按目录处理：真实目录，或指向目录的符号链接。
+    pub fn is_browsable_dir(&self) -> bool {
+        self.is_dir || self.is_symlink_to_dir
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -227,7 +237,7 @@ pub(crate) fn format_file_size(size: u64) -> String {
 }
 
 fn size_sort_key(item: &FileItem) -> (u8, u64) {
-    if !item.is_dir {
+    if !item.is_browsable_dir() {
         return (0, item.size);
     }
 
@@ -239,7 +249,7 @@ fn size_sort_key(item: &FileItem) -> (u8, u64) {
 }
 
 fn size_label(item: &FileItem) -> String {
-    if !item.is_dir {
+    if !item.is_browsable_dir() {
         return format_file_size(item.size);
     }
 
@@ -501,7 +511,7 @@ impl FileListPanel {
                     .to_string_lossy()
                     .to_string()
             };
-            item.is_dir && item_path == full_path
+            item.is_browsable_dir() && item_path == full_path
         }) else {
             return false;
         };
@@ -711,8 +721,8 @@ impl FileListPanel {
         let sort_order = self.sort_order;
 
         self.items.sort_by(|a, b| {
-            if a.is_dir != b.is_dir {
-                return if a.is_dir {
+            if a.is_browsable_dir() != b.is_browsable_dir() {
+                return if a.is_browsable_dir() {
                     std::cmp::Ordering::Less
                 } else {
                     std::cmp::Ordering::Greater
@@ -885,7 +895,7 @@ impl FileListPanel {
     ) -> impl IntoElement {
         let name = item.name.clone();
         let display_name = display_file_name(&name);
-        let is_dir = item.is_dir;
+        let is_dir = item.is_browsable_dir();
         let modified = item.modified;
         let directory_size = item.directory_size;
         let size_path = full_path.to_string();
@@ -1988,6 +1998,7 @@ mod tests {
             size,
             modified: UNIX_EPOCH,
             is_dir: false,
+            is_symlink_to_dir: false,
             permissions: String::new(),
             owner: None,
             directory_size: DirectorySizeState::Unknown,
@@ -2000,10 +2011,38 @@ mod tests {
             size: 0,
             modified: UNIX_EPOCH,
             is_dir: true,
+            is_symlink_to_dir: false,
             permissions: String::new(),
             owner: None,
             directory_size: state,
         }
+    }
+
+    fn symlink_to_dir_item() -> FileItem {
+        FileItem {
+            name: "folder-link".to_string(),
+            size: 9,
+            modified: UNIX_EPOCH,
+            is_dir: false,
+            is_symlink_to_dir: true,
+            permissions: String::new(),
+            owner: None,
+            directory_size: DirectorySizeState::Unknown,
+        }
+    }
+
+    #[test]
+    fn symlink_to_dir_is_browsable_as_directory_but_keeps_lstat_dir_flag() {
+        let link = symlink_to_dir_item();
+        assert!(!link.is_dir, "写操作仍应按链接本身处理");
+        assert!(link.is_browsable_dir());
+        assert!(directory_item(DirectorySizeState::Unknown).is_browsable_dir());
+        assert!(!file_item(1).is_browsable_dir());
+        assert_eq!(
+            (2, 0),
+            size_sort_key(&link),
+            "指向目录的符号链接在大小列按目录展示"
+        );
     }
 
     #[test]
@@ -2355,6 +2394,7 @@ impl Render for FileListPanel {
                                     let is_selected = state.selected_indices.contains(&filtered_ix);
                                     let item_name = item.name.clone();
                                     let is_dir = item.is_dir;
+                                    let is_browsable_dir = item.is_browsable_dir();
                                     let full_path = if is_remote {
                                         if current_path.ends_with('/') {
                                             format!("{}{}", current_path, item_name)
@@ -2425,7 +2465,7 @@ impl Render for FileListPanel {
 
                                     let ctx_name = item_name.clone();
                                     let ctx_full_path = full_path.clone();
-                                    let ctx_is_dir = is_dir;
+                                    let ctx_is_dir = is_browsable_dir;
                                     let ctx_drag_source = drag_source;
                                     let ctx_opposite_is_remote = opposite_is_remote;
                                     let ctx_view = view.clone();
@@ -2449,7 +2489,7 @@ impl Render for FileListPanel {
                                             let drop_target = full_path.clone();
                                             move |_this, items: &DraggedFileItems, _window, cx| {
                                                 // 目录行把落点上报给视图，由视图按面板侧别决定是下载、上传还是服务端搬运。
-                                                if !drop_target.is_empty() && is_dir {
+                                                if !drop_target.is_empty() && is_browsable_dir {
                                                     cx.emit(
                                                         FileListPanelEvent::DroppedOnDirectory {
                                                             target_path: drop_target.clone(),
@@ -2491,7 +2531,7 @@ impl Render for FileListPanel {
                                                 cx.emit(FileListPanelEvent::ItemDoubleClicked {
                                                     name: name.clone(),
                                                     full_path: full_path.clone(),
-                                                    is_dir,
+                                                    is_dir: is_browsable_dir,
                                                 });
                                             }
                                         }))

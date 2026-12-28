@@ -38,6 +38,17 @@ pub struct FileEntry {
     pub size: u64,
     pub modified: SystemTime,
     pub is_dir: bool,
+    /// 条目本身是符号链接（lstat 语义）。
+    ///
+    /// 删除、重命名、递归传输等写操作一律按链接本身处理，不能跟随链接
+    /// 误删或改写链接目标。
+    pub is_symlink: bool,
+    /// 符号链接且链接目标是目录（跟随链接后的类型）。
+    ///
+    /// 与 `is_dir` 分开保存：`is_dir` 保持 lstat 语义（链接本身不是目录），
+    /// 文件管理器的图标、排序和双击进入等浏览行为使用
+    /// [`FileEntry::is_browsable_dir`]，避免写操作把链接当真实目录递归。
+    pub is_symlink_to_dir: bool,
     pub permissions: u32,
     pub uid: Option<u32>,
     pub gid: Option<u32>,
@@ -46,6 +57,11 @@ pub struct FileEntry {
 }
 
 impl FileEntry {
+    /// 浏览语义下是否按目录处理：真实目录，或指向目录的符号链接。
+    pub fn is_browsable_dir(&self) -> bool {
+        self.is_dir || self.is_symlink_to_dir
+    }
+
     /// Returns the owner reported by the remote server.
     ///
     /// SFTP v3 servers commonly expose only a numeric UID. When the remote user
@@ -406,6 +422,8 @@ mod tests {
             size: 0,
             modified: SystemTime::UNIX_EPOCH,
             is_dir: false,
+            is_symlink: false,
+            is_symlink_to_dir: false,
             permissions: 0,
             uid,
             gid: None,
