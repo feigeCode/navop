@@ -114,12 +114,32 @@ pub(crate) fn render_current_shortcuts(
         h_flex()
             .gap_1()
             .children(shortcuts.into_iter().filter_map(|shortcut| {
-                Keystroke::parse_with_os(&shortcut, one_core::keybindings::current_os())
-                    .ok()
-                    .map(|keystroke| Kbd::new(keystroke).into_any_element())
+                one_core::keybindings::parse_shortcut_sequence(&shortcut)
+                    .map(|steps| render_shortcut_sequence(&steps, state))
             }))
             .into_any_element(),
     )
+}
+
+fn render_shortcut_sequence(steps: &[Keystroke], cx: &App) -> gpui::AnyElement {
+    let mut children: Vec<gpui::AnyElement> = Vec::with_capacity(steps.len() * 2);
+    for (index, keystroke) in steps.iter().enumerate() {
+        if index > 0 {
+            children.push(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("›")
+                    .into_any_element(),
+            );
+        }
+        children.push(Kbd::new(keystroke.clone()).into_any_element());
+    }
+    h_flex()
+        .gap_1()
+        .items_center()
+        .children(children)
+        .into_any_element()
 }
 
 pub(crate) fn render_capture(
