@@ -1,6 +1,5 @@
 use gpui::{
-    App, Entity, FocusHandle, InteractiveElement, IntoElement, Keystroke, ParentElement, Styled,
-    Window, div,
+    App, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement, Styled, Window, div,
 };
 use gpui_component::{
     ActiveTheme, Sizable, StyledExt,
@@ -219,12 +218,31 @@ fn render_shortcut_values(keys: &[String], cx: &App) -> gpui::AnyElement {
         .gap_1()
         .flex_wrap()
         .justify_end()
-        .children(keys.iter().map(|key| {
-            match Keystroke::parse_with_os(key, one_core::keybindings::current_os()) {
-                Ok(keystroke) => Kbd::new(keystroke).into_any_element(),
-                Err(_) => div().text_sm().child(key.clone()).into_any_element(),
-            }
-        }))
+        .children(keys.iter().map(|key| render_shortcut_sequence(key, cx)))
+        .into_any_element()
+}
+
+fn render_shortcut_sequence(key: &str, cx: &App) -> gpui::AnyElement {
+    let Some(steps) = one_core::keybindings::parse_shortcut_sequence(key) else {
+        return div().text_sm().child(key.to_string()).into_any_element();
+    };
+    let mut children: Vec<gpui::AnyElement> = Vec::with_capacity(steps.len() * 2);
+    for (index, keystroke) in steps.into_iter().enumerate() {
+        if index > 0 {
+            children.push(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("›")
+                    .into_any_element(),
+            );
+        }
+        children.push(Kbd::new(keystroke).into_any_element());
+    }
+    h_flex()
+        .gap_1()
+        .items_center()
+        .children(children)
         .into_any_element()
 }
 

@@ -5419,6 +5419,30 @@ Settings:
       en: Invalid shortcut
       zh-CN: 快捷键不可用
       zh-HK: 快捷鍵不可用
+    add_shortcut:
+      en: Add shortcut
+      zh-CN: 添加快捷键
+      zh-HK: 新增快捷鍵
+    remove_shortcut:
+      en: Remove shortcut
+      zh-CN: 移除快捷键
+      zh-HK: 移除快捷鍵
+    capture_hint:
+      en: Press keys, Enter to confirm, Esc to cancel
+      zh-CN: 按下快捷键，Enter 确认，Esc 取消
+      zh-HK: 按下快捷鍵，Enter 確認，Esc 取消
+    conflict_title:
+      en: Shortcut conflict
+      zh-CN: 快捷键冲突
+      zh-HK: 快捷鍵衝突
+    conflict_message:
+      en: "%{shortcut} is already used by %{actions}. Save anyway?"
+      zh-CN: "快捷键 %{shortcut} 已被 %{actions} 使用，仍然保存吗？"
+      zh-HK: "快捷鍵 %{shortcut} 已被 %{actions} 使用，仍然儲存嗎？"
+    save_anyway:
+      en: Save anyway
+      zh-CN: 仍然保存
+      zh-HK: 仍然儲存
     reset:
       en: Reset
       zh-CN: 重置

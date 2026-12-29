@@ -6,6 +6,9 @@ use crate::settings::AppSettings;
 
 pub type KeyBindingOverrides = HashMap<String, Vec<String>>;
 
+/// 组合键序列最多允许的连续按键数（例如 `ctrl-k v` 为 2 段）。
+pub const MAX_SHORTCUT_SEQUENCE_STEPS: usize = 3;
+
 pub mod action_id {
     pub const WINDOW_TOGGLE_ZOOM: &str = "window.toggle_zoom";
     pub const WINDOW_CLOSE_PANEL: &str = "window.close_panel";
@@ -109,10 +112,7 @@ pub fn shortcuts_for(cx: &App, action_id: &str, defaults: &[&str]) -> Vec<String
 pub fn keystroke_matches_shortcuts(keystroke: &Keystroke, shortcuts: &[String]) -> bool {
     shortcut_spec_from_keystroke(keystroke).is_some_and(|spec| {
         shortcuts.iter().any(|shortcut| {
-            Keystroke::parse_with_os(shortcut, current_os())
-                .ok()
-                .and_then(|shortcut| shortcut_spec_from_keystroke(&shortcut))
-                .is_some_and(|shortcut| shortcut == spec)
+            normalize_shortcut_spec(shortcut).is_some_and(|shortcut| shortcut == spec)
         })
     })
 }
@@ -198,8 +198,95 @@ pub fn resolve_shortcuts(
     shortcuts.clone()
 }
 
-fn is_valid_shortcut(shortcut: &str) -> bool {
-    Keystroke::parse_with_os(shortcut, current_os()).is_ok()
+/// 解析一个快捷键序列：单个键或空格分隔的组合键（如 `ctrl-k v`）。
+pub fn parse_shortcut_sequence(shortcut: &str) -> Option<Vec<Keystroke>> {
+    let tokens: Vec<&str> = shortcut.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > MAX_SHORTCUT_SEQUENCE_STEPS {
+        return None;
+    }
+    let os = current_os();
+    let mut steps = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let keystroke = Keystroke::parse_with_os(token, os).ok()?;
+        shortcut_spec_from_keystroke(&keystroke)?;
+        steps.push(keystroke);
+    }
+    Some(steps)
+}
+
+/// 规范化快捷键文本：统一修饰键顺序，组合键以空格分隔。
+pub fn normalize_shortcut_spec(shortcut: &str) -> Option<String> {
+    let steps = parse_shortcut_sequence(shortcut)?;
+    let normalized = steps
+        .iter()
+        .map(shortcut_spec_from_keystroke)
+        .collect::<Option<Vec<_>>>()?;
+    Some(normalized.join(" "))
+}
+
+/// 单个键与组合键序列都算合法；非法或空文本返回 false。
+pub fn is_valid_shortcut(shortcut: &str) -> bool {
+    normalize_shortcut_spec(shortcut).is_some()
+}
+
+/// 追加一个快捷键并保留已有项；重复项按规范化结果去重。
+pub fn push_shortcut_spec(existing: &[String], candidate: &str) -> Vec<String> {
+    let mut specs = existing.to_vec();
+    let Some(normalized) = normalize_shortcut_spec(candidate) else {
+        return specs;
+    };
+    if !specs
+        .iter()
+        .any(|spec| normalize_shortcut_spec(spec).as_deref() == Some(normalized.as_str()))
+    {
+        specs.push(normalized);
+    }
+    specs
+}
+
+/// 从已有快捷键列表中移除指定项（按规范化结果匹配），保留其余项。
+pub fn remove_shortcut_spec(existing: &[String], candidate: &str) -> Vec<String> {
+    let Some(normalized) = normalize_shortcut_spec(candidate) else {
+        return existing.to_vec();
+    };
+    existing
+        .iter()
+        .filter(|spec| normalize_shortcut_spec(spec).as_deref() != Some(normalized.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// 一个生效的快捷键及其所属作用域，供设置页做冲突检测。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutBinding {
+    pub action_id: String,
+    pub spec: String,
+    pub scope: String,
+}
+
+/// 返回与候选快捷键完全相同（规范化后）且处于同一作用域的其他动作 ID。
+/// 不同上下文的同名快捷键互不冲突，例如终端 `ctrl-c` 与全局快捷键。
+pub fn shortcut_conflicts(
+    candidate_action_id: &str,
+    candidate_spec: &str,
+    candidate_scope: &str,
+    bindings: &[ShortcutBinding],
+) -> Vec<String> {
+    let Some(candidate) = normalize_shortcut_spec(candidate_spec) else {
+        return Vec::new();
+    };
+    let mut conflicts = Vec::new();
+    for binding in bindings {
+        if binding.action_id == candidate_action_id || binding.scope != candidate_scope {
+            continue;
+        }
+        if normalize_shortcut_spec(&binding.spec).as_deref() == Some(candidate.as_str())
+            && !conflicts.contains(&binding.action_id)
+        {
+            conflicts.push(binding.action_id.clone());
+        }
+    }
+    conflicts
 }
 
 /// 编译目标对应的 gpui `OperatingSystem`（gpui-fast v0.1.12 起动态解析键位需要）。
@@ -448,6 +535,83 @@ mod tests {
             None,
             shortcut_spec_from_keystroke(&Keystroke::parse("ctrl").expect("parse modifier"))
         );
+    }
+
+    #[test]
+    fn shortcut_sequences_accept_accumulated_chords_and_reject_too_many_steps() {
+        assert!(super::is_valid_shortcut("ctrl-k v"));
+        assert_eq!(
+            Some("ctrl-alt-k v".to_string()),
+            super::normalize_shortcut_spec("alt-ctrl-k v")
+        );
+        assert!(!super::is_valid_shortcut(""));
+        assert!(!super::is_valid_shortcut("ctrl-k ctrl-b ctrl-c ctrl-d"));
+        assert!(!super::is_valid_shortcut("ctrl"));
+        assert!(!super::is_valid_shortcut("cmd-not-a-real-key"));
+    }
+
+    #[test]
+    fn resolve_shortcuts_keeps_chord_override() {
+        let overrides = HashMap::from([("app.quit".to_string(), vec!["ctrl-k v".to_string()])]);
+        assert_eq!(
+            vec!["ctrl-k v".to_string()],
+            resolve_shortcuts(&overrides, "app.quit", &["cmd-q"])
+        );
+    }
+
+    #[test]
+    fn shortcut_list_append_and_remove_preserve_other_bindings() {
+        let existing = vec!["ctrl-f4".to_string(), "alt-shift-w".to_string()];
+
+        let added = super::push_shortcut_spec(&existing, "alt-ctrl-w");
+        assert_eq!(
+            vec!["ctrl-f4", "alt-shift-w", "ctrl-alt-w"],
+            added.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(added, super::push_shortcut_spec(&added, "ctrl-alt-w"));
+        assert_eq!(
+            vec!["ctrl-f4"],
+            super::remove_shortcut_spec(&existing, "alt-shift-w")
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn shortcut_conflicts_only_match_same_scope_and_other_actions() {
+        let bindings = vec![
+            super::ShortcutBinding {
+                action_id: "app.a".into(),
+                spec: "ctrl-k v".into(),
+                scope: "global".into(),
+            },
+            super::ShortcutBinding {
+                action_id: "app.b".into(),
+                spec: "alt-ctrl-k v".into(),
+                scope: "global".into(),
+            },
+            super::ShortcutBinding {
+                action_id: "terminal.x".into(),
+                spec: "ctrl-k v".into(),
+                scope: "terminal".into(),
+            },
+        ];
+
+        assert_eq!(
+            vec!["app.a".to_string()],
+            super::shortcut_conflicts("app.c", "ctrl-k v", "global", &bindings)
+        );
+        assert!(super::shortcut_conflicts("app.a", "ctrl-k v", "global", &bindings).is_empty());
+        assert_eq!(
+            vec!["app.b".to_string()],
+            super::shortcut_conflicts("app.c", "ctrl-alt-k v", "global", &bindings)
+        );
+        assert_eq!(
+            vec!["terminal.x".to_string()],
+            super::shortcut_conflicts("app.c", "ctrl-k v", "terminal", &bindings)
+        );
+        assert!(super::shortcut_conflicts("app.c", "ctrl-k v", "other", &bindings).is_empty());
     }
 
     #[test]
