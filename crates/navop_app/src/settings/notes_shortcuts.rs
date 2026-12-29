@@ -14,7 +14,8 @@ use one_core::settings::AppSettings;
 use rust_i18n::t;
 
 use super::notes_shortcut_capture::{
-    NotesShortcutCapture, NotesShortcutCaptureState, clear_capture, clear_shortcut, reset_shortcut,
+    NotesShortcutCapture, NotesShortcutCaptureState, clear_capture, clear_shortcut,
+    remove_shortcut, reset_shortcut,
 };
 use super::notes_shortcut_labels::command_label;
 
@@ -97,20 +98,23 @@ fn render_editor(
 ) -> gpui::AnyElement {
     let editing = state.read(cx).active_command_id.as_deref() == Some(&row.command_id);
     if editing {
-        return render_capture(row.command_id.clone(), state, cx);
+        return render_capture(row, state, cx);
     }
     render_current_shortcut(row, state, cx)
 }
 
 fn render_capture(
-    command_id: String,
+    row: &NotesShortcutRow,
     state: Entity<NotesShortcutCaptureState>,
     cx: &mut App,
 ) -> gpui::AnyElement {
     let invalid = state.read(cx).invalid_capture;
+    let pending_steps = state.read(cx).pending_steps.clone();
     let focus_handle = state.read(cx).focus_handle.clone();
-    h_flex()
+    let command_id = row.command_id.clone();
+    v_flex()
         .gap_2()
+        .items_end()
         .track_focus(&focus_handle)
         .on_key_down({
             let capture = NotesShortcutCapture::new(command_id, state.clone());
@@ -118,21 +122,84 @@ fn render_capture(
                 capture.handle(event, window, cx);
             }
         })
+        .child(render_removable_shortcut_values(row, &state, cx))
         .child(
-            div()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .border_1()
-                .border_color(if invalid {
-                    cx.theme().danger
-                } else {
-                    cx.theme().border
-                })
-                .text_sm()
-                .child(capture_label(invalid)),
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(render_capture_box(&pending_steps, invalid, cx))
+                .child(cancel_capture_button(state)),
         )
-        .child(cancel_capture_button(state))
+        .into_any_element()
+}
+
+fn render_removable_shortcut_values(
+    row: &NotesShortcutRow,
+    state: &Entity<NotesShortcutCaptureState>,
+    cx: &App,
+) -> gpui::AnyElement {
+    let command_id = row.command_id.clone();
+    h_flex()
+        .gap_1()
+        .flex_wrap()
+        .justify_end()
+        .children(
+            row.current_keys
+                .iter()
+                .filter(|key| !key.trim().is_empty())
+                .enumerate()
+                .map(|(index, key)| {
+                    let spec = key.clone();
+                    let command_id = command_id.clone();
+                    let focus_handle = state.read(cx).focus_handle.clone();
+                    h_flex()
+                        .gap_0p5()
+                        .items_center()
+                        .child(render_shortcut_sequence(key, cx))
+                        .child(
+                            Button::new(format!("notes-shortcut-remove-{command_id}-{index}"))
+                                .icon(IconName::Delete)
+                                .ghost()
+                                .xsmall()
+                                .tooltip(t!("Settings.Shortcuts.remove_shortcut").to_string())
+                                .on_click(move |_, window, cx| {
+                                    remove_shortcut(&command_id, &spec, cx);
+                                    focus_handle.focus(window, cx);
+                                }),
+                        )
+                        .into_any_element()
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_capture_box(pending_steps: &[String], invalid: bool, cx: &App) -> gpui::AnyElement {
+    let border_color = if invalid {
+        cx.theme().danger
+    } else {
+        cx.theme().border
+    };
+    let content = if pending_steps.is_empty() {
+        div()
+            .text_sm()
+            .text_color(if invalid {
+                cx.theme().danger
+            } else {
+                cx.theme().muted_foreground
+            })
+            .child(capture_label(invalid))
+            .into_any_element()
+    } else {
+        render_shortcut_sequence(&pending_steps.join(" "), cx)
+    };
+    div()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(border_color)
+        .text_sm()
+        .child(content)
         .into_any_element()
 }
 
@@ -250,6 +317,6 @@ fn capture_label(invalid: bool) -> String {
     if invalid {
         t!("Settings.Shortcuts.invalid_hotkey").to_string()
     } else {
-        t!("Settings.Shortcuts.press_shortcut").to_string()
+        t!("Settings.Shortcuts.capture_hint").to_string()
     }
 }
