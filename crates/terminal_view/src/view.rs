@@ -99,11 +99,11 @@ use history_prompt_rules::{
 use mouse_input::{
     encode_mouse_modifiers, is_link_click, mouse_button_code, mouse_button_report,
     mouse_motion_button_and_modifiers, mouse_motion_report, mouse_reporting_enabled,
-    mouse_wheel_report, sgr_mouse_mode_enabled, should_defer_inline_history_prompt_input_to_text_system,
-    should_defer_sgr_left_press, should_extend_selection_on_shift_click,
-    should_report_mouse_motion, should_scroll_to_bottom_on_user_input,
-    should_start_selection_from_pending_sgr_press, take_whole_scroll_lines,
-    terminal_selection_autoscroll_delta_rows,
+    mouse_wheel_report, sgr_mouse_mode_enabled,
+    should_defer_inline_history_prompt_input_to_text_system, should_defer_sgr_left_press,
+    should_extend_selection_on_shift_click, should_report_mouse_motion,
+    should_scroll_to_bottom_on_user_input, should_start_selection_from_pending_sgr_press,
+    take_whole_scroll_lines, terminal_selection_autoscroll_delta_rows,
 };
 #[cfg(test)]
 use mouse_input::{sgr_mouse_button_report, sgr_mouse_wheel_report};
