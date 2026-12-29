@@ -24,6 +24,12 @@ impl ConnectionOpenMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionOpenSource {
+    Mcp,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionEditorMode {
     New,
     Edit,
@@ -44,6 +50,7 @@ impl ConnectionEditorMode {
 pub struct OpenConnectionRequest {
     pub target: ConnectionTarget,
     pub mode: ConnectionOpenMode,
+    pub source: ConnectionOpenSource,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,7 +67,16 @@ pub fn parse_connection_open_request(input: &Value) -> Result<OpenConnectionRequ
         Some("background") => ConnectionOpenMode::Background,
         Some(_) => return Err(invalid("mode must be `activate` or `background`")),
     };
-    Ok(OpenConnectionRequest { target, mode })
+    let source = match optional_string(input, "source")?.as_deref() {
+        None | Some("mcp") => ConnectionOpenSource::Mcp,
+        Some("manual") => ConnectionOpenSource::Manual,
+        Some(_) => return Err(invalid("source must be `mcp` or `manual`")),
+    };
+    Ok(OpenConnectionRequest {
+        target,
+        mode,
+        source,
+    })
 }
 
 pub fn parse_connection_editor_request(

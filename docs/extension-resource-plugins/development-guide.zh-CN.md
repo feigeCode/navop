@@ -352,6 +352,18 @@ Native composite 当前要求包内只有一个 `runtime.ipc`。打包 Windows �
 - `icon`
 - `shellViewId`
 - `terminal`（见 2.3；与 `runtimeId` / `resourceType` / `shellViewId` 互斥）
+- `summary`（可选）：首页卡片与预览的摘要模板，使用 `{{字段ID}}` 引用公开表单字段；`fallback` 为主模板任一引用值为空时的备用模板
+
+`summary` 示例：
+
+```json
+{
+  "template": "{{ssh_host}}:{{ssh_port}}",
+  "fallback": "{{url}}"
+}
+```
+
+模板只能引用公开标量字段，不能引用 Password、Auth 或 Icon 等凭据/复合字段。摘要内容由扩展决定，宿主只负责展开公开值，不读取 secret。表单中声明 `id = "remark"` 的独立页签时，宿主只在该页签展示备注输入；未声明该页签的既有表单布局不变。
 
 `id` 和字段 ID 不能包含 `:`、`/`、`\`。以下字段 ID 由宿主保留：
 
@@ -376,7 +388,7 @@ team_id
 | `Select` | string | 必须提供唯一的 options |
 | `Checkbox` | boolean | 默认值必须为 `true` 或 `false` |
 | `FilePath` | string | 本地文件路径；宿主提供文本输入 + 浏览按钮 |
-| `Auth` | object | 用户名 + 密码 + 钥匙串引用复合组件；选中钥匙串引用后隐藏手动账号密码。手动模式产出 `config[id] = {"username": "..."}` 且密码进入 secrets（键 `{id}.password`）；引用模式产出 `config[id] = {"credential_reference": {...}}`。打开/测试连接时宿主会把引用解析为运行时明文（与数据库 driver.json 同一凭据解析机制），解析结果不落盘 |
+| `Auth` | object | 用户名 + 密码 + 钥匙串引用复合组件；选中钥匙串引用后隐藏手动账号密码。手动模式产出 `config[id] = {"username": "..."}` 且密码进入 secrets（键 `{id}.password`）；引用模式产出 `config[id] = {"credential_reference": {...}}`。打开/测试连接时宿主会把引用解析为运行时明文（与数据库 driver.json 同一凭据解析机制），解析结果不落盘；打开已保存连接还会下发 `credential_refs["{id}.password"]`，供 provider 生成连接草稿 |
 | `Icon` | object | 连接图标选择器，与 SSH 连接一致：自动 / 内置图标平铺 / 本地图片。选择内置图标产出 `config[id] = {"icon": "<ID>"}`，本地图片产出 `config[id] = {"file": "<绝对路径>"}`（路径优先）；保持「自动」时不写该键，宿主回退到连接声明的 `icon` |
 
 规则：

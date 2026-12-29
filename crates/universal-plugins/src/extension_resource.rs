@@ -5,6 +5,8 @@ use extension_protocol::resource::{ResourceCloseParams, ResourceOpenParams, Reso
 
 use crate::universal_plugins::UniversalPluginService;
 
+mod shared_auth;
+
 /// 已保存扩展连接的 resource/open 启动参数。
 /// 只携带 credential 引用，不携带明文 secret。
 ///
@@ -50,6 +52,15 @@ impl ExtensionResourceLaunch {
             resource_type: contribution.resource_type.clone(),
             config: serde_json::Value::Object(config),
         })
+    }
+
+    #[cfg_attr(not(feature = "nsh-host"), allow(dead_code))]
+    pub(crate) fn add_shared_auth_refs(
+        &mut self,
+        connection: &one_core::storage::StoredConnection,
+        contribution: &extension_runtime::RegisteredResourceConnectionContribution,
+    ) -> Result<()> {
+        shared_auth::add_refs(&mut self.config, connection, contribution)
     }
 
     #[cfg_attr(not(feature = "nsh-host"), allow(dead_code))]
@@ -231,6 +242,7 @@ mod tests {
             route: Some("explorer".into()),
             terminal: None,
             form: Default::default(),
+            summary: None,
         }
     }
 

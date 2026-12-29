@@ -26,8 +26,9 @@ mod request;
 use extension::move_extension_secrets;
 
 pub use request::{
-    ConnectionEditorMode, ConnectionOpenMode, ConnectionTarget, OpenConnectionEditorRequest,
-    OpenConnectionRequest, parse_connection_editor_request, parse_connection_open_request,
+    ConnectionEditorMode, ConnectionOpenMode, ConnectionOpenSource, ConnectionTarget,
+    OpenConnectionEditorRequest, OpenConnectionRequest, parse_connection_editor_request,
+    parse_connection_open_request,
 };
 
 fn invalid(message: impl Into<String>) -> String {

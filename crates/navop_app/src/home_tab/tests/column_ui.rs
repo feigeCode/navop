@@ -130,16 +130,22 @@ fn preview_never_exposes_credentialed_mongodb_connection_string() {
         },
         None,
     );
-    assert_eq!(Some("MongoDB"), safe_preview_info(&connection).as_deref());
+    assert_eq!(
+        Some("MongoDB"),
+        safe_preview_info(&connection, None).as_deref()
+    );
     assert!(
-        !safe_preview_info(&connection)
+        !safe_preview_info(&connection, None)
             .unwrap()
             .contains("super-secret")
     );
     let mut params = connection.to_mongodb_params().unwrap();
     params.host = "mongodb://admin:super-secret@mongo.test".to_string();
     let connection = StoredConnection::new_mongodb("MongoDB".to_string(), params, None);
-    assert_eq!(Some("MongoDB"), safe_preview_info(&connection).as_deref());
+    assert_eq!(
+        Some("MongoDB"),
+        safe_preview_info(&connection, None).as_deref()
+    );
 }
 
 #[test]
@@ -177,7 +183,7 @@ fn preview_remark_is_optional_and_trimmed_empty_values_are_hidden() {
     }
     assert_eq!(
         Some("mongo.test:27017"),
-        safe_preview_info(&connection).as_deref()
+        safe_preview_info(&connection, None).as_deref()
     );
 }
 

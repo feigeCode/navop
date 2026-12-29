@@ -51,6 +51,7 @@ fn validate_resource_connection(
     if !ids.insert(connection_id.to_string()) {
         return invalid_connection(format!("duplicate connection id `{connection_id}`"));
     }
+    validate_connection_summary(connection)?;
     if let Some(terminal) = &connection.terminal {
         // 终端型连接由宿主直接起本地进程:没有提供者进程,也不经过工作台 / shell 视图。
         validate_terminal_connection(connection, terminal)?;
@@ -115,6 +116,53 @@ fn validate_resource_connection(
 
 fn invalid_connection_identifier(value: &str) -> bool {
     value.contains([':', '/', '\\'])
+}
+
+fn validate_connection_summary(
+    connection: &crate::extension::manifest::ResourceConnectionContrib,
+) -> Result<(), ExtensionRuntimeError> {
+    use crate::extension::manifest::{ResourceConnectionFieldType, contributes::summary_fields};
+    let Some(summary) = &connection.summary else {
+        return Ok(());
+    };
+    let fields: Vec<_> = connection
+        .form
+        .tabs
+        .iter()
+        .flat_map(|tab| &tab.fields)
+        .collect();
+    for template in [Some(summary.template.as_str()), summary.fallback.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if template.trim().is_empty() {
+            return invalid_connection("connection summary template must not be empty");
+        }
+        let referenced = match summary_fields(template) {
+            Ok(fields) => fields,
+            Err(error) => return invalid_connection(error),
+        };
+        for name in referenced {
+            let Some(field) = fields.iter().find(|field| field.id == name) else {
+                return invalid_connection(format!(
+                    "connection summary references unknown field `{name}`"
+                ));
+            };
+            if field.secret
+                || matches!(
+                    field.field_type,
+                    ResourceConnectionFieldType::Password
+                        | ResourceConnectionFieldType::Auth
+                        | ResourceConnectionFieldType::Icon
+                )
+            {
+                return invalid_connection(format!(
+                    "connection summary must not reference credential field `{name}`"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 终端型连接的注册期校验:
@@ -548,6 +596,7 @@ impl ExtensionRuntimeCatalog {
                     route: connection.route.clone(),
                     terminal: connection.terminal.clone(),
                     form: connection.form.clone(),
+                    summary: connection.summary.clone(),
                 },
             );
         }

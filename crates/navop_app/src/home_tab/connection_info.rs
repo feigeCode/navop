@@ -1,6 +1,9 @@
 use super::*;
 
-pub(super) fn card_connection_info(conn: &StoredConnection) -> Option<String> {
+pub(super) fn card_connection_info(
+    conn: &StoredConnection,
+    catalog: Option<&extension_runtime::ExtensionRuntimeCatalog>,
+) -> Option<String> {
     if cfg!(feature = "screenshot-safe") {
         return crate::screenshot_safe::connection_info(conn.connection_type, conn.id);
     }
@@ -27,10 +30,20 @@ pub(super) fn card_connection_info(conn: &StoredConnection) -> Option<String> {
             .to_port_forwarding_params()
             .ok()
             .map(|params| port_forwarding_connection_info(&params)),
-        ConnectionType::Extension => conn
-            .to_extension_params()
-            .ok()
-            .map(|params| format!("{} / {}", params.extension_id, params.contribution_id)),
+        ConnectionType::Extension => conn.to_extension_params().ok().and_then(|params| {
+            let contribution = catalog.and_then(|catalog| {
+                catalog.resource_connection(&params.extension_id, &params.contribution_id)
+            });
+            contribution
+                .and_then(|contribution| contribution.summary.as_ref())
+                .and_then(|summary| summary.render(&params.config))
+                .or_else(|| {
+                    Some(format!(
+                        "{} / {}",
+                        params.extension_id, params.contribution_id
+                    ))
+                })
+        }),
         _ => None,
     }
 }
@@ -161,4 +174,121 @@ pub(super) fn generate_duplicate_name(
     }
 
     base_name
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use one_core::storage::{SshAuthMethod, SshParams};
+
+    fn extension_catalog() -> extension_runtime::ExtensionRuntimeCatalog {
+        let manifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "id": "com.navop.jumpserver",
+            "name": "JumpServer",
+            "version": "0.1.0",
+            "engines": {"onetcli": ">=0.1.0"},
+            "permissions": ["shell:exec", "spawn:./bin/provider"],
+            "runtime": {"ipc": [{"id": "main", "entry": {"command": "./bin/provider"}}]},
+            "contributes": {"connections": [{
+                "id": "jumpserver",
+                "label": "JumpServer",
+                "runtimeId": "main",
+                "resourceType": "jumpserver",
+                "form": {"tabs": [{
+                    "id": "general",
+                    "label": "General",
+                    "fields": [
+                        {"id": "ssh_host", "label": "Koko", "fieldType": "Text"},
+                        {"id": "ssh_port", "label": "Port", "fieldType": "Number"},
+                        {"id": "url", "label": "URL", "fieldType": "Text"}
+                    ]
+                }]},
+                "summary": {"template": "{{ssh_host}}:{{ssh_port}}", "fallback": "{{url}}"}
+            }]}
+        }))
+        .expect("extension manifest");
+        extension_runtime::ExtensionRuntimeCatalog::from_manifests(vec![manifest])
+            .expect("extension catalog")
+    }
+
+    fn extension_connection(config: serde_json::Value) -> StoredConnection {
+        let params = one_core::storage::ExtensionConnectionParams::new(
+            "com.navop.jumpserver",
+            "jumpserver",
+            config.as_object().cloned().expect("config object"),
+            Default::default(),
+        )
+        .expect("extension params");
+        StoredConnection::new_extension("jms".to_string(), params, None)
+    }
+
+    fn ssh_connection() -> StoredConnection {
+        let params = SshParams {
+            host: "10.2.0.8".to_string(),
+            port: 22,
+            username: "root".to_string(),
+            auth_method: SshAuthMethod::Agent { endpoint: None },
+            otp: None,
+            remote_file: None,
+            sftp_account: None,
+            sftp_default_directory: None,
+            disabled_jump_server: None,
+            credential_reference: None,
+            prompt_username: None,
+            prompt_password: None,
+            keyboard_interactive: None,
+            terminal_encoding: Default::default(),
+            terminal_type: Default::default(),
+            connect_timeout: None,
+            keepalive_interval: None,
+            keepalive_max: None,
+            default_directory: None,
+            init_script: None,
+            disable_shell_integration: None,
+            isolate_session: None,
+            jump_server: None,
+            proxy: None,
+            os_id: None,
+            icon: None,
+            icon_file_path: None,
+            x11_forwarding: None,
+            allow_legacy_algorithms: None,
+            forward_agent: None,
+            agent_forward_key: None,
+            account_expect: Default::default(),
+            proxy_command: None,
+        };
+        StoredConnection::new_ssh("production".to_string(), params, None)
+    }
+
+    #[test]
+    fn extension_card_summary_uses_manifest_template() {
+        let catalog = extension_catalog();
+        let connection = extension_connection(serde_json::json!({
+            "ssh_host": "koko.example.com",
+            "ssh_port": 2222
+        }));
+        assert_eq!(
+            card_connection_info(&connection, Some(&catalog)).as_deref(),
+            Some("koko.example.com:2222")
+        );
+
+        let fallback = extension_connection(serde_json::json!({
+            "url": "https://jms.example.com",
+            "ssh_port": 2222
+        }));
+        assert_eq!(
+            card_connection_info(&fallback, Some(&catalog)).as_deref(),
+            Some("https://jms.example.com")
+        );
+    }
+
+    #[test]
+    fn ssh_card_summary_keeps_direct_target_without_active_jump_server() {
+        assert_eq!(
+            card_connection_info(&ssh_connection(), None).as_deref(),
+            Some("root@10.2.0.8:22")
+        );
+    }
 }

@@ -99,6 +99,38 @@ impl ConnectionRepository {
         })
     }
 
+    /// Resolves a connection-scoped secret ref backed by an Auth password-book reference.
+    /// The caller has already verified that the extension owns `params`.
+    pub(crate) fn resolve_shared_extension_secret(
+        &self,
+        params: &ExtensionConnectionParams,
+        field_id: &str,
+    ) -> Result<String> {
+        let (field, suffix) = field_id
+            .rsplit_once('.')
+            .ok_or_else(|| anyhow!("extension shared secret must be an Auth password"))?;
+        anyhow::ensure!(
+            !field.is_empty() && suffix == "password",
+            "extension shared secret must be an Auth password"
+        );
+        let reference = params
+            .config
+            .get(field)
+            .and_then(Value::as_object)
+            .and_then(|auth| auth.get("credential_reference"))
+            .cloned()
+            .ok_or_else(|| anyhow!("extension Auth credential reference was not found"))?;
+        let reference: CredentialReference = serde_json::from_value(reference)?;
+        anyhow::ensure!(
+            reference.password,
+            "extension Auth credential reference does not include the password"
+        );
+        let (_, password) = self.fetch_referenced_credential(&reference)?;
+        password
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow!("referenced credential password was not found"))
+    }
+
     fn resolve_extension_tunnel(&self, connection: StoredConnection) -> Result<StoredConnection> {
         let params = connection.to_extension_params()?;
         let mut config = params.config;

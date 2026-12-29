@@ -1,5 +1,5 @@
-use anyhow::Result;
 use crate::storage::traits::SharedString;
+use anyhow::Result;
 #[cfg(feature = "desktop")]
 use gpui::App;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -7,17 +7,20 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use crate::crypto;
 use crate::storage::connection::SqliteConnection;
 use crate::storage::credential_vault::CredentialRepository;
-use crate::storage::manager::now;
 #[cfg(feature = "desktop")]
 use crate::storage::manager::GlobalStorageState;
+use crate::storage::manager::now;
 use crate::storage::models::{ExtensionConnectionParams, has_connection_decrypt_failure};
 #[cfg(feature = "desktop")]
 use crate::storage::quick_command::QuickCommandRepository;
 use crate::storage::row_mapping::FromSqliteRow;
-#[cfg(feature = "desktop")]
-use crate::storage::{SftpFavoritePathRepository, SqlExecutionHistoryRepository, TeamKeyCacheRepository, TeamMembershipCacheRepository, TerminalCommandHistoryRepository};
 use crate::storage::traits::Repository;
 use crate::storage::{ConnectionType, PreferredOpenMode, StoredConnection, Workspace};
+#[cfg(feature = "desktop")]
+use crate::storage::{
+    SftpFavoritePathRepository, SqlExecutionHistoryRepository, TeamKeyCacheRepository,
+    TeamMembershipCacheRepository, TerminalCommandHistoryRepository,
+};
 
 /// `preferred_open_mode` 列的序列化形态（与云同步 JSON 保持一致）。
 fn serialize_preferred_open_mode(mode: Option<PreferredOpenMode>) -> Result<Option<String>> {
@@ -262,6 +265,7 @@ impl ConnectionRepository {
         })
     }
 
+    /// Resolves local secrets and shared Auth passwords through a connection-scoped reference.
     pub fn resolve_extension_secret(&self, extension_id: &str, reference: &str) -> Result<Vec<u8>> {
         let (connection_id, field_id) = reference
             .split_once(':')
@@ -288,10 +292,24 @@ impl ConnectionRepository {
             params.extension_id == extension_id,
             "extension does not own this connection"
         );
-        let encrypted = params
-            .secrets
-            .get(field_id)
-            .ok_or_else(|| anyhow::anyhow!("extension connection secret was not found"))?;
+        let shared_auth_selected = field_id.rsplit_once('.').is_some_and(|(field, suffix)| {
+            suffix == "password"
+                && params
+                    .config
+                    .get(field)
+                    .and_then(serde_json::Value::as_object)
+                    .is_some_and(|auth| auth.contains_key("credential_reference"))
+        });
+        if shared_auth_selected {
+            return self
+                .resolve_shared_extension_secret(&params, field_id)
+                .map(String::into_bytes);
+        }
+        let Some(encrypted) = params.secrets.get(field_id) else {
+            return self
+                .resolve_shared_extension_secret(&params, field_id)
+                .map(String::into_bytes);
+        };
         anyhow::ensure!(
             crypto::has_master_key() && crypto::is_encrypted(encrypted),
             "extension connection secret cannot be decrypted safely"

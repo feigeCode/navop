@@ -1,3 +1,4 @@
+mod extension_secret_tests;
 mod models_tests;
 mod protected_delete_edge_tests;
 mod protected_delete_tests;

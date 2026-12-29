@@ -54,7 +54,7 @@ impl ConnectionHost for NavopConnectionHost {
         require_terminal_process_permission(&connection, &request.caller, cx)?;
         ensure_open_supported(&connection, cx)?;
         let info = public_info(&connection);
-        open_connection(&connection, request.mode, &request.caller, cx)?;
+        open_connection(&connection, request.mode, request.source, cx)?;
         Ok(ConnectionHostResult {
             accepted: true,
             connection: info,
@@ -184,7 +184,7 @@ fn ensure_open_supported(connection: &StoredConnection, _cx: &App) -> Result<(),
 fn open_connection(
     connection: &StoredConnection,
     mode: ConnectionHostOpenMode,
-    caller: &ConnectionHostCaller,
+    source: TabSource,
     cx: &mut App,
 ) -> Result<(), String> {
     let window = resolve_navop_window(cx)
@@ -199,7 +199,6 @@ fn open_connection(
         ConnectionHostOpenMode::Activate => TabOpenMode::Activate,
         ConnectionHostOpenMode::Background => TabOpenMode::Background,
     };
-    let source = TabSource::public_mcp(format!("extension:{}", caller.extension_id));
     window
         .update(cx, |_, window, cx| {
             if open_mode == TabOpenMode::Activate && window.has_active_dialog(cx) {
