@@ -6,8 +6,8 @@ set -euo pipefail
 #   FORCE_RETAG=true script/release-tag.sh v1.2.3   # 覆盖同名 tag
 #
 # 前置条件（缺一不可）：
-#   1. 版本 bump（crates/navop_app + apps/navop + apps/navop-shell + apps/navop-data 四个
-#      Cargo.toml + Cargo.lock）已随发布 PR 合入 main，即四个 manifest 的
+#   1. 版本 bump（crates/navop_app + apps/navop + apps/navop-shell + apps/navop-data +
+#      apps/navop-server 五个 Cargo.toml + Cargo.lock）已随发布 PR 合入 main，即五个 manifest 的
 #      版本均已等于 tag（统一版本：一个 tag 同发三个产品）；
 #   2. CHANGELOG.md 已包含该 tag 的双语条目并已提交；
 #   3. 当前在 main 分支且工作区干净。
@@ -25,7 +25,7 @@ cd "${REPO_ROOT}"
 TAG="${1:-}"
 REMOTE="${REMOTE:-origin}"
 FORCE_RETAG="${FORCE_RETAG:-false}"
-# 统一版本：一个 tag 同发全量与两个独立产品，四个 manifest 全部校验。
+# 统一版本：一个 tag 同发全量与两个独立产品，五个 manifest 全部校验。
 RELEASE_MANIFESTS=(
   "${REPO_ROOT}/crates/navop_app/Cargo.toml"
   "${REPO_ROOT}/apps/navop/Cargo.toml"
@@ -49,6 +49,18 @@ echo "准备发布：tag=${TAG} remote=${REMOTE}"
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 if [[ "${BRANCH}" != "main" ]]; then
   echo "错误：发布 tag 必须打在 main 上（当前：${BRANCH}）。" >&2
+  exit 1
+fi
+
+echo "校验本地 main 已同步 ${REMOTE}/main ..."
+if ! git fetch --quiet "${REMOTE}" main; then
+  echo "错误：无法获取 ${REMOTE}/main，请检查远端配置与网络后重试。" >&2
+  exit 1
+fi
+local_main="$(git rev-parse HEAD)"
+remote_main="$(git rev-parse FETCH_HEAD)"
+if [[ "${local_main}" != "${remote_main}" ]]; then
+  echo "错误：本地 main (${local_main:0:9}) 与 ${REMOTE}/main (${remote_main:0:9}) 不一致，请先同步 main 后再打 tag。" >&2
   exit 1
 fi
 
@@ -88,7 +100,7 @@ if [[ "${status}" -ne 0 ]]; then
   echo "请先把版本 bump 放进 dev -> main 的发布 PR 并合入，再运行本脚本。" >&2
   exit 1
 fi
-echo "四个 manifest 版本已匹配：${RELEASE_VERSION}（navop / navop-shell / navop-data）"
+echo "五个 manifest 版本已匹配：${RELEASE_VERSION}（navop / navop-shell / navop-data / navop-server）"
 
 if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
   if [[ "${FORCE_RETAG}" == "true" ]]; then

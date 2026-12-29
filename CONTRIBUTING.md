@@ -95,7 +95,7 @@ Use `samply record` command to start rust development, and do some operations in
 
 When we are ready to release a new version, follow `.github/RELEASE.md`. In short:
 
-1. Bump the application version (`crates/navop_app/Cargo.toml` and `Cargo.lock`) to `x.y.z` and add the bilingual `CHANGELOG.md` entry.
+1. Bump the application version in all five manifests (`crates/navop_app/Cargo.toml`, `apps/navop/Cargo.toml`, `apps/navop-shell/Cargo.toml`, `apps/navop-data/Cargo.toml`, `apps/navop-server/Cargo.toml`) and `Cargo.lock` to `x.y.z` and add the bilingual `CHANGELOG.md` entry.
 2. Land both in `main` through a `dev` → `main` pull request. `main` is protected, so the version change cannot be pushed directly.
 3. After the pull request is merged and CI is green, tag the release from `main`:
 
@@ -105,3 +105,5 @@ When we are ready to release a new version, follow `.github/RELEASE.md`. In shor
 
    The script refuses to run unless `crates/navop_app/Cargo.toml` already equals the tag and the changelog entry is valid, then creates and pushes the tag.
 4. GitHub Actions builds and publishes the release from the pushed tag.
+
+Beta releases (`vx.y.z-beta.N`) follow the same main-only flow: land the beta version bump and bilingual changelog entry through a `dev` → `main` release pull request, then from a clean, up-to-date `main` run `script/beta-release.sh` (or `script/release-tag.sh vx.y.z-beta.N`). Never create a beta release tag on `dev`; the release trigger and publish workflows reject tags that are not reachable from `main`.
