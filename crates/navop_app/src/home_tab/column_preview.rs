@@ -77,7 +77,8 @@ impl HomePage {
                 }),
         );
         panel = panel.child(heading);
-        if let Some(info) = safe_preview_info(connection) {
+        let catalog = extension_runtime::global_catalog(cx);
+        if let Some(info) = safe_preview_info(connection, catalog.as_deref()) {
             let info_tooltip = info.clone();
             panel = panel.child(
                 div()
@@ -127,9 +128,12 @@ impl HomePage {
     }
 }
 
-pub(crate) fn safe_preview_info(connection: &StoredConnection) -> Option<String> {
+pub(crate) fn safe_preview_info(
+    connection: &StoredConnection,
+    catalog: Option<&extension_runtime::ExtensionRuntimeCatalog>,
+) -> Option<String> {
     if cfg!(feature = "screenshot-safe") {
-        return card_connection_info(connection);
+        return card_connection_info(connection, catalog);
     }
     if connection.connection_type == ConnectionType::MongoDB {
         let params = connection.to_mongodb_params().ok()?;
@@ -144,7 +148,7 @@ pub(crate) fn safe_preview_info(connection: &StoredConnection) -> Option<String>
             },
         );
     }
-    card_connection_info(connection)
+    card_connection_info(connection, catalog)
 }
 
 pub(crate) fn safe_preview_remark(connection: &StoredConnection) -> Option<&str> {

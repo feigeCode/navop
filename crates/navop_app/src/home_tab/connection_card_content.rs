@@ -10,7 +10,8 @@ impl HomePage {
     ) -> AnyElement {
         let display_name = connection_display_name(conn);
         let name_tooltip: SharedString = display_name.clone().into();
-        let connection_info = card_connection_info(conn);
+        let catalog = extension_runtime::global_catalog(cx);
+        let connection_info = card_connection_info(conn, catalog.as_deref());
 
         h_flex()
             .items_center()

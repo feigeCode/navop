@@ -651,6 +651,53 @@ fn runtime_catalog_rejects_unknown_visibility_field() {
     );
 }
 
+#[test]
+fn runtime_catalog_accepts_connection_summary_template() {
+    let mut manifest = shell_manifest();
+    let mut connection = resource_connection();
+    connection.route = None;
+    connection.summary = Some(
+        serde_json::from_value(serde_json::json!({"template": "{{url}}"}))
+            .expect("summary declaration"),
+    );
+    manifest.contributes.connections.push(connection);
+
+    let catalog = ExtensionRuntimeCatalog::from_manifests(vec![manifest]).expect("summary");
+    let connection = catalog
+        .resource_connection("com.example.tools", "search")
+        .unwrap();
+    let summary = connection.summary.as_ref().expect("registered summary");
+    assert_eq!(
+        summary
+            .render(&serde_json::Map::from_iter([(
+                "url".into(),
+                serde_json::Value::String("https://search.example.com".into()),
+            )]))
+            .as_deref(),
+        Some("https://search.example.com")
+    );
+}
+
+#[test]
+fn runtime_catalog_rejects_connection_summary_with_unknown_or_credential_field() {
+    for (template, expected) in [
+        ("{{missing}}", "unknown field `missing`"),
+        ("{{api_key}}", "credential field `api_key`"),
+    ] {
+        let mut manifest = shell_manifest();
+        let mut connection = resource_connection();
+        connection.route = None;
+        connection.summary = Some(
+            serde_json::from_value(serde_json::json!({"template": template}))
+                .expect("summary declaration"),
+        );
+        manifest.contributes.connections.push(connection);
+
+        let error = ExtensionRuntimeCatalog::from_manifests(vec![manifest]).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
 fn terminal_connection() -> ResourceConnectionContrib {
     ResourceConnectionContrib {
         id: "tsh".into(),
@@ -690,6 +737,7 @@ fn terminal_connection() -> ResourceConnectionContrib {
                     .collect(),
             }],
         },
+        summary: None,
     }
 }
 
@@ -735,6 +783,7 @@ fn resource_connection() -> ResourceConnectionContrib {
                 ],
             }],
         },
+        summary: None,
     }
 }
 

@@ -804,6 +804,11 @@ fn preferred_open_mode_from_form(open_dual_pane_by_default: bool) -> Option<Pref
     open_dual_pane_by_default.then_some(PreferredOpenMode::DualPane)
 }
 
+/// 备注按当前输入全量写回；空内容或纯空白必须真正清除旧值。
+fn apply_connection_remark(connection: &mut StoredConnection, remark: String) {
+    connection.remark = (!remark.trim().is_empty()).then_some(remark);
+}
+
 /// 将跳板机配置回填到表单输入框；`enabled` 输出该配置是否处于启用状态。
 #[allow(clippy::too_many_arguments)]
 fn load_jump_server_into_form(
@@ -2095,7 +2100,14 @@ impl SshFormWindow {
         // - 堡垒机直连：基础信息即堡垒机登录信息，资产/账号来自专用两栏；
         // - 直连：不生效，但把「跳板机」页已填内容留在 disabled_jump_server 里以便下次恢复。
         let (jump_server, disabled_jump_server) = match self.connection_mode {
-            ConnectionMode::Jump => (self.collect_jump_server_config(cx), None),
+            ConnectionMode::Jump => {
+                let jump = self.collect_jump_server_config(cx);
+                if jump.is_none() {
+                    // 启用跳板机后配置不完整必须阻止保存，不能悄悄落成直连。
+                    return None;
+                }
+                (jump, None)
+            }
             ConnectionMode::Direct => (None, self.collect_jump_server_config(cx)),
             ConnectionMode::BastionDirect => (
                 self.build_bastion_direct_jump_config(
@@ -2842,11 +2854,9 @@ impl SshFormWindow {
             conn.last_synced_at = self.editing_last_synced_at;
         }
 
-        // 保存备注
+        // 备注全量写回，支持用户清空已有备注。
         let remark = self.remark_input.read(cx).text().to_string();
-        if !remark.is_empty() {
-            conn.remark = Some(remark);
-        }
+        apply_connection_remark(&mut conn, remark);
 
         let storage = cx
             .global::<one_core::storage::GlobalStorageState>()
@@ -7133,6 +7143,45 @@ mod tests {
             form.read_with(cx, |form, cx| form.build_ssh_params(cx))
                 .is_none(),
             "缺资产/账号的堡垒机直连不应通过保存校验"
+        );
+    }
+
+    #[test]
+    fn connection_remark_update_preserves_text_and_clears_blank_values() {
+        let mut connection = StoredConnection::new_ssh("remark".to_string(), sample_params(), None);
+        super::apply_connection_remark(&mut connection, "  keep this note  ".to_string());
+        assert_eq!(connection.remark.as_deref(), Some("  keep this note  "));
+        super::apply_connection_remark(&mut connection, "  \n\t ".to_string());
+        assert_eq!(connection.remark, None);
+    }
+
+    #[gpui::test]
+    fn ssh_jump_mode_rejects_incomplete_jump_configuration(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            let mut form = super::SshFormWindow::new(
+                super::SshFormWindowConfig {
+                    initial_workspace_id: None,
+                    editing_connection: None,
+                    initial_connection: None,
+                    on_saved: None,
+                    workspaces: Vec::new(),
+                    teams: Vec::new(),
+                },
+                window,
+                cx,
+            );
+            form.connection_mode = super::ConnectionMode::Jump;
+            form
+        });
+
+        assert!(
+            form.read_with(cx, |form, cx| form.build_ssh_params(cx))
+                .is_none(),
+            "启用跳板机但配置不完整时不能静默降级为直连"
         );
     }
 }

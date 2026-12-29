@@ -8,9 +8,10 @@ use app_kit::{
     ConnectionHostOpenMode, ConnectionHostOpenRequest,
 };
 use navop_runtime::connections::{
-    ConnectionEditorMode, ConnectionOpenMode, ConnectionTarget, parse_connection_editor_request,
-    parse_connection_open_request,
+    ConnectionEditorMode, ConnectionOpenMode, ConnectionOpenSource, ConnectionTarget,
+    parse_connection_editor_request, parse_connection_open_request,
 };
+use one_core::tab_source::TabSource;
 use serde_json::Value;
 
 use super::SurfaceApi;
@@ -27,11 +28,13 @@ impl Connections {
         let request = parse_connection_open_request(&opts)?;
         ensure_ephemeral_open_supported(&request.target)?;
         let caller = caller(&api);
+        let source = open_tab_source(request.source, &caller);
         let (connection_id, connection) = split_target(request.target);
         let host_request = ConnectionHostOpenRequest {
             caller,
             connection_id,
             connection,
+            source,
             mode: match request.mode {
                 ConnectionOpenMode::Activate => ConnectionHostOpenMode::Activate,
                 ConnectionOpenMode::Background => ConnectionHostOpenMode::Background,
@@ -85,6 +88,15 @@ fn caller(api: &SurfaceApi) -> ConnectionHostCaller {
     }
 }
 
+fn open_tab_source(source: ConnectionOpenSource, caller: &ConnectionHostCaller) -> TabSource {
+    match source {
+        ConnectionOpenSource::Mcp => {
+            TabSource::public_mcp(format!("extension:{}", caller.extension_id))
+        }
+        ConnectionOpenSource::Manual => TabSource::Manual,
+    }
+}
+
 fn require_permission(permissions: &[String], permission: &str) -> Result<(), String> {
     if permissions.iter().any(|declared| declared == permission) {
         Ok(())
@@ -127,6 +139,23 @@ mod tests {
         let error =
             require_permission(&["connections:open".into()], "connections:editor").unwrap_err();
         assert!(error.starts_with("PERMISSION_DENIED"), "{error}");
+    }
+
+    #[test]
+    fn open_source_selects_manual_or_host_owned_mcp() {
+        let caller = ConnectionHostCaller {
+            extension_id: "com.example.caller".into(),
+            permissions: vec!["connections:open".into()],
+        };
+
+        assert_eq!(
+            TabSource::Manual,
+            open_tab_source(ConnectionOpenSource::Manual, &caller)
+        );
+        assert_eq!(
+            TabSource::public_mcp("extension:com.example.caller"),
+            open_tab_source(ConnectionOpenSource::Mcp, &caller)
+        );
     }
 
     #[test]

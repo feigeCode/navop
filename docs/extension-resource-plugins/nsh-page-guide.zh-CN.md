@@ -311,8 +311,8 @@ type ConnectionKind = "database" | "ssh_sftp" | "ftp" | "redis" | "mongodb" |
   "serial" | "telnet" | "port_forwarding" | "rdp" | "vnc" | "extension";
 type ConnectionDraft = { kind: ConnectionKind; values: Record<string, unknown> };
 type OpenConnectionOptions =
-  | { connectionId: string; connection?: never; mode?: "activate" | "background" }
-  | { connectionId?: never; connection: ConnectionDraft; mode?: "activate" | "background" };
+  | { connectionId: string; connection?: never; mode?: "activate" | "background"; source?: "mcp" | "manual" }
+  | { connectionId?: never; connection: ConnectionDraft; mode?: "activate" | "background"; source?: "mcp" | "manual" };
 type OpenEditorOptions =
   | { connectionId: string; connection?: never; editorMode?: "edit" | "duplicate"; workspaceId?: number }
   | { connectionId?: never; connection: ConnectionDraft; editorMode?: "new"; workspaceId?: number };
@@ -330,6 +330,7 @@ const { Connections } = nativeModule<{
 }>("navop");
 
 await Connections.openConnection({ connectionId: "42", mode: "activate" });
+await Connections.openConnection({ connectionId: "42", source: "manual" });
 await Connections.openConnectionEditor({
   connection: {
     kind: "ssh_sftp",
@@ -347,9 +348,11 @@ await Connections.openConnectionEditor({
 
 - `connectionId` 与 `connection` 必须且只能提供一个；草稿不保存、不参与云同步。
 - `openConnection` 的 `accepted: true` 只表示宿主已受理，不代表远端已连接成功。
+- `source` 控制新页签的来源：`mcp` 为默认值并保持现有 MCP 分组与标记；`manual` 按手动打开处理，不显示 MCP 来源。来源身份由宿主生成，不接受自定义客户端名。
 - `openConnectionEditor` 只打开表单；新建/复制保存后始终产生新连接。
 - 未保存的 `extension` 草稿不能直接打开，会返回 `EPHEMERAL_UNSUPPORTED`；先走编辑器保存。
 - 敏感字段可传本次调用的明文，或写成 `{ "secretRef": "secret://self/<connectionId>:<field>" }`。
+  Auth 字段选择共享密码簿时，使用 `secret://self/<connectionId>:<field>.password`；宿主只解析该连接已保存的引用，并校验扩展归属与密码字段开关，插件不能传入任意密码簿 ID。
   后者还需要 `secrets:read:self.*`，只能用于该 kind/contribution 声明为 secret 的字段，
   不能读取其他扩展或任意全局凭据。扩展字段既可写在声明的 `config` 输入位置，也可写在
   `values.secrets.<field>`；宿主最终都会把它们放入专用 `secrets` 区域（保存时加密），

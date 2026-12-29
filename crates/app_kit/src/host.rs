@@ -45,6 +45,7 @@ pub struct ConnectionHostOpenRequest {
     pub connection_id: Option<String>,
     pub connection: Option<Value>,
     pub mode: ConnectionHostOpenMode,
+    pub source: TabSource,
 }
 
 #[derive(Debug, Clone)]

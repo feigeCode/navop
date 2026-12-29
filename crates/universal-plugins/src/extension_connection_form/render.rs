@@ -59,6 +59,12 @@ impl ExtensionConnectionForm {
         });
 
         let tabs = &self.contribution.form.tabs;
+        let has_remark_tab = tabs.iter().any(|tab| tab.id == "remark");
+        let on_remark_tab = tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.id == "remark");
+        let show_remark = on_remark_tab
+            || (!has_remark_tab && connection_form::team::connection_sync_controls_visible_in(cx));
         let mut content = v_flex().gap_4();
         if tabs.len() > 1 {
             content = content.child(self.render_tab_bar(cx));
@@ -111,23 +117,25 @@ impl ExtensionConnectionForm {
                         ),
                 )
             })
-            .when(
-                connection_form::team::connection_sync_controls_visible_in(cx),
-                |this| {
-                    this.child(
-                        v_form()
-                            .layout(Axis::Horizontal)
-                            .columns(1)
-                            .label_width(px(120.))
-                            .child(
-                                field()
-                                    .label(t!("ConnectionForm.remark").to_string())
-                                    .items_center()
-                                    .child(Input::new(&self.remark).w_full()),
-                            ),
-                    )
-                },
-            )
+            .when(show_remark, |this| {
+                this.child(
+                    div()
+                        .id("extension-connection-remark-row")
+                        .debug_selector(|| "extension-connection-remark-row".to_string())
+                        .child(
+                            v_form()
+                                .layout(Axis::Horizontal)
+                                .columns(1)
+                                .label_width(px(120.))
+                                .child(
+                                    field()
+                                        .label(t!("ConnectionForm.remark").to_string())
+                                        .items_center()
+                                        .child(Input::new(&self.remark).w_full()),
+                                ),
+                        ),
+                )
+            })
             .child(
                 v_form()
                     .layout(Axis::Horizontal)
@@ -311,6 +319,7 @@ mod tests {
                     },
                 ],
             },
+            summary: None,
         }
     }
 
@@ -349,5 +358,38 @@ mod tests {
             tab_bar.bottom() <= name.top(),
             "页签必须位于名称之上: tab_bar={tab_bar:?} name={name:?}"
         );
+    }
+
+    #[gpui::test]
+    fn remark_is_only_rendered_on_the_declared_remark_tab(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            let mut contribution = two_tab_contribution();
+            contribution.form.tabs[1].id = "remark".to_string();
+            contribution.form.tabs[1].label = "备注".to_string();
+            ExtensionConnectionForm::new(
+                ExtensionConnectionFormConfig {
+                    initial_workspace_id: None,
+                    contribution,
+                    editing_connection: None,
+                    initial_connection: None,
+                    workspaces: Vec::new(),
+                    teams: Vec::new(),
+                },
+                window,
+                cx,
+            )
+        });
+        let cx: &mut VisualTestContext = cx;
+
+        assert!(cx.debug_bounds("extension-connection-remark-row").is_none());
+        form.update(cx, |form, cx| {
+            form.active_tab = 1;
+            cx.notify();
+        });
+        assert!(cx.debug_bounds("extension-connection-remark-row").is_some());
     }
 }

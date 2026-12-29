@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
-use crate::extension::manifest::{ResourceConnectionForm, ResourceConnectionTerminal};
+use crate::extension::manifest::{
+    ResourceConnectionForm, ResourceConnectionSummary, ResourceConnectionTerminal,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredResourceConnectionContribution {
@@ -18,4 +20,5 @@ pub struct RegisteredResourceConnectionContribution {
     /// 终端型连接的启动声明;`Some` 时连接不经过提供者进程,由宿主直接开终端。
     pub terminal: Option<ResourceConnectionTerminal>,
     pub form: ResourceConnectionForm,
+    pub summary: Option<ResourceConnectionSummary>,
 }

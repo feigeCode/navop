@@ -1,6 +1,6 @@
 use super::super::{
-    ConnectionEditorMode, ConnectionOpenMode, ConnectionTarget, parse_connection_editor_request,
-    parse_connection_open_request,
+    ConnectionEditorMode, ConnectionOpenMode, ConnectionOpenSource, ConnectionTarget,
+    parse_connection_editor_request, parse_connection_open_request,
 };
 use serde_json::{Value, json};
 
@@ -27,6 +27,33 @@ fn open_request_requires_exactly_one_connection_source() {
     .unwrap();
     assert_eq!(ConnectionTarget::Saved("42".into()), parsed.target);
     assert_eq!(ConnectionOpenMode::Background, parsed.mode);
+    assert_eq!(ConnectionOpenSource::Mcp, parsed.source);
+}
+
+#[test]
+fn open_request_controls_and_validates_tab_source() {
+    let manual = parse_connection_open_request(&json!({
+        "connectionId": "42",
+        "source": "manual"
+    }))
+    .unwrap();
+    assert_eq!(ConnectionOpenSource::Manual, manual.source);
+
+    let mcp = parse_connection_open_request(&json!({
+        "connectionId": "42",
+        "source": "mcp"
+    }))
+    .unwrap();
+    assert_eq!(ConnectionOpenSource::Mcp, mcp.source);
+
+    for source in [json!("agent"), json!(true)] {
+        let error = parse_connection_open_request(&json!({
+            "connectionId": "42",
+            "source": source
+        }))
+        .unwrap_err();
+        assert!(error.starts_with("INVALID_ARGUMENT"), "{error}");
+    }
 }
 
 #[test]

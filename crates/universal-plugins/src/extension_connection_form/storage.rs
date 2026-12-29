@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use extension_runtime::extension::manifest::ResourceConnectionFieldType;
 use one_core::{
     connection_notifier::ConnectionDataEvent,
     storage::{
@@ -75,10 +76,18 @@ pub(super) fn build_connection(
         .and_then(|connection| connection.to_extension_params().ok())
         .map(|params| params.secrets)
         .unwrap_or_default();
+    let shared_auth_secrets = shared_auth_secret_ids(&draft.config, contribution);
     secrets.retain(|field, _| {
-        draft.visible_secrets.contains(field) && !draft.cleared_secrets.contains(field)
+        !shared_auth_secrets.contains(field)
+            && draft.visible_secrets.contains(field)
+            && !draft.cleared_secrets.contains(field)
     });
-    secrets.extend(draft.secret_updates);
+    secrets.extend(
+        draft
+            .secret_updates
+            .into_iter()
+            .filter(|(field, _)| !shared_auth_secrets.contains(field)),
+    );
     let params = ExtensionConnectionParams::new(
         contribution.extension_id.clone(),
         contribution.id.clone(),
@@ -94,6 +103,26 @@ pub(super) fn build_connection(
     connection.remark = draft.remark;
     connection.sync_enabled = draft.sync_enabled;
     Ok(connection)
+}
+
+fn shared_auth_secret_ids(
+    config: &serde_json::Map<String, serde_json::Value>,
+    contribution: &extension_runtime::RegisteredResourceConnectionContribution,
+) -> HashSet<String> {
+    contribution
+        .form
+        .tabs
+        .iter()
+        .flat_map(|tab| &tab.fields)
+        .filter(|field| field.field_type == ResourceConnectionFieldType::Auth)
+        .filter(|field| {
+            config
+                .get(&field.id)
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|auth| auth.contains_key("credential_reference"))
+        })
+        .map(|field| format!("{}.password", field.id))
+        .collect()
 }
 
 fn copy_metadata(existing: &StoredConnection, connection: &mut StoredConnection) {
@@ -202,6 +231,60 @@ mod tests {
                 secret_updates: HashMap::new(),
                 visible_secrets: HashSet::from(["api_key".into()]),
                 cleared_secrets: HashSet::from(["api_key".into()]),
+                workspace_id: None,
+                team_id: None,
+                owner_id: None,
+                remark: None,
+                sync_enabled: true,
+            },
+        )
+        .unwrap();
+
+        assert!(connection.to_extension_params().unwrap().secrets.is_empty());
+    }
+
+    #[test]
+    fn shared_auth_reference_removes_stale_local_password() {
+        let params = ExtensionConnectionParams::new(
+            "com.example.search",
+            "search",
+            serde_json::Map::new(),
+            BTreeMap::from([("auth.password".into(), "stale-local-password".into())]),
+        )
+        .unwrap();
+        let existing = StoredConnection::new_extension("Search".into(), params, None);
+        let mut contribution = contribution();
+        contribution.form = serde_json::from_value(serde_json::json!({
+            "tabs": [{
+                "id": "general",
+                "label": "General",
+                "fields": [{"id": "auth", "label": "Auth", "fieldType": "Auth"}]
+            }]
+        }))
+        .unwrap();
+
+        let connection = build_connection(
+            Some(&existing),
+            None,
+            &contribution,
+            ExtensionConnectionDraft {
+                name: "Search".into(),
+                config: serde_json::Map::from_iter([(
+                    "auth".into(),
+                    serde_json::json!({
+                        "credential_reference": {
+                            "credential_id": 42,
+                            "username": true,
+                            "password": true
+                        }
+                    }),
+                )]),
+                secret_updates: HashMap::from([(
+                    "auth.password".into(),
+                    "stale-updated-password".into(),
+                )]),
+                visible_secrets: HashSet::from(["auth.password".into()]),
+                cleared_secrets: HashSet::new(),
                 workspace_id: None,
                 team_id: None,
                 owner_id: None,
@@ -375,6 +458,7 @@ mod tests {
             route: None,
             terminal: None,
             form: ResourceConnectionForm::default(),
+            summary: None,
         }
     }
 }

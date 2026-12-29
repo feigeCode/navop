@@ -375,7 +375,8 @@ try {
     `connections:open` / `connections:editor`；支持所有已保存连接及内置类型草稿，
     扩展草稿直开返回 `EPHEMERAL_UNSUPPORTED`。编辑器不静默写库；结果只含
     `accepted` 与公开 `id/name/kind`。secretRef 限 `secret://self/…`、当前扩展和
-    已声明 secret 字段，并要求 `secrets:read:self.*`；
+    已声明 secret 字段，并要求 `secrets:read:self.*`；Auth 共享密码簿通过当前连接的
+    `secret://self/<connectionId>:<field>.password` 解析，不接受插件自报全局凭据 ID；
   - `terminal` → `Terminal.{list,read,write,wait}`（写入为高权限动作）；
   - `ai` → 默认由宿主在页面右下角画一枚 AI 浮钮，点开在右侧停靠一条可拖宽的聊天面板；
     `host.post("navop.ai.context")` 上报页面上下文（转给本页面的 AI 面板；只做提示，不授予任何数据权限）。

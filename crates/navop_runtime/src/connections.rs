@@ -23,8 +23,8 @@ use tool_runtime::{
 };
 
 pub use draft::{
-    CONNECTION_KINDS, ConnectionEditorMode, ConnectionOpenMode, ConnectionTarget,
-    OpenConnectionEditorRequest, OpenConnectionRequest, build_connection_draft,
+    CONNECTION_KINDS, ConnectionEditorMode, ConnectionOpenMode, ConnectionOpenSource,
+    ConnectionTarget, OpenConnectionEditorRequest, OpenConnectionRequest, build_connection_draft,
     parse_connection_editor_request, parse_connection_open_request, public_connection_json,
     public_connection_kind, resolve_draft_secret_refs,
 };

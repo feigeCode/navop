@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +26,61 @@ pub struct ResourceConnectionContrib {
     pub terminal: Option<ResourceConnectionTerminal>,
     #[serde(default)]
     pub form: ResourceConnectionForm,
+    /// 首页连接卡片与预览的摘要；内容由扩展声明，宿主只负责展开公开表单字段。
+    #[serde(default)]
+    pub summary: Option<ResourceConnectionSummary>,
+}
+
+/// 连接摘要模板。`{{fieldId}}` 只能引用表单中的公开标量字段。
+/// 主模板任一引用值为空时尝试 `fallback`，避免可选字段造成半截摘要。
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceConnectionSummary {
+    pub template: String,
+    #[serde(default)]
+    pub fallback: Option<String>,
+}
+
+impl ResourceConnectionSummary {
+    pub fn render(&self, values: &Map<String, Value>) -> Option<String> {
+        expand_summary_template(&self.template, values).or_else(|| {
+            self.fallback
+                .as_deref()
+                .and_then(|template| expand_summary_template(template, values))
+        })
+    }
+}
+
+pub(crate) fn summary_fields(template: &str) -> Result<Vec<String>, String> {
+    super::terminal_launch::template_fields(template).map_err(|error| error.to_string())
+}
+
+fn expand_summary_template(template: &str, values: &Map<String, Value>) -> Option<String> {
+    let fields = super::terminal_launch::template_fields(template).ok()?;
+    let mut rendered = template.to_string();
+    for field in fields {
+        let value = summary_value(values.get(&field))?;
+        if value.is_empty() {
+            return None;
+        }
+        rendered = rendered.replace(&format!("{{{{{field}}}}}"), &value);
+    }
+    let rendered = rendered.trim().to_string();
+    (!rendered.is_empty()).then_some(rendered)
+}
+
+fn summary_value(value: Option<&Value>) -> Option<String> {
+    let text = match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(Value::Number(number)) => number.to_string(),
+        Some(Value::Bool(flag)) => flag.to_string(),
+        Some(_) => return None,
+    };
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(text)
 }
 
 /// 终端型连接的启动声明。
@@ -119,4 +175,49 @@ pub struct ResourceConnectionSelectOption {
 pub struct ResourceConnectionVisibilityRule {
     pub field: String,
     pub equals: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ResourceConnectionSummary;
+    use serde_json::{Map, Value, json};
+
+    #[test]
+    fn summary_template_renders_public_values_and_uses_fallback() {
+        let summary = ResourceConnectionSummary {
+            template: "{{ssh_host}}:{{ssh_port}}".into(),
+            fallback: Some("{{url}}".into()),
+        };
+        let values = Map::from_iter([
+            ("ssh_host".into(), Value::String("koko.example.com".into())),
+            ("ssh_port".into(), json!(2222)),
+        ]);
+        assert_eq!(
+            summary.render(&values).as_deref(),
+            Some("koko.example.com:2222")
+        );
+
+        let fallback = Map::from_iter([
+            (
+                "url".into(),
+                Value::String("https://jms.example.com".into()),
+            ),
+            ("ssh_port".into(), json!(2222)),
+        ]);
+        assert_eq!(
+            summary.render(&fallback).as_deref(),
+            Some("https://jms.example.com")
+        );
+    }
+
+    #[test]
+    fn summary_template_rejects_control_characters_and_empty_results() {
+        let summary = ResourceConnectionSummary {
+            template: "{{name}}".into(),
+            fallback: None,
+        };
+        assert_eq!(summary.render(&Map::new()), None);
+        let values = Map::from_iter([("name".into(), Value::String("a\nb".into()))]);
+        assert_eq!(summary.render(&values), None);
+    }
 }

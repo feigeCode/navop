@@ -68,6 +68,7 @@ mod tests {
             route: None,
             terminal: None,
             form: Default::default(),
+            summary: None,
         }
     }
 

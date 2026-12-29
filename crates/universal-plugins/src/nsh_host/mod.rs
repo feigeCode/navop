@@ -341,9 +341,14 @@ impl NshHost {
             .ok_or_else(|| anyhow::anyhow!("扩展连接声明的 shell app 不存在"))?;
         let route = contribution.route.clone();
         // 凭据在内存里还原成明文随 open 载荷送到 provider；解析副本不落盘。
+        let stored_connection = connection.clone();
         let connection =
             crate::universal_plugins::resolve_extension_connection_for_runtime(connection, cx)?;
-        let launch = connection::NshConnectionLaunch::new(&connection, &contribution, &app)?;
+        let mut launch = connection::NshConnectionLaunch::new(&connection, &contribution, &app)?;
+        // 运行时解析会移除 credential_reference，opaque ref 必须从原连接生成。
+        launch
+            .resource
+            .add_shared_auth_refs(&stored_connection, &contribution)?;
         let host = self.clone();
         let extension_id = contribution.extension_id.clone();
         let title: gpui::SharedString = connection.name.clone().into();
