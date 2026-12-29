@@ -153,7 +153,82 @@ fn sgr_mouse_mode_enabled_requires_sgr_and_mouse_reporting() {
 }
 
 #[test]
-fn should_defer_sgr_left_press_only_for_plain_left_mouse_in_sgr_mode() {
+fn sgr_mouse_motion_report_encodes_drag_and_hover() {
+    let drag_mode = TermMode::SGR_MOUSE | TermMode::MOUSE_DRAG;
+    assert_eq!(
+        mouse_motion_report(0, 4, 2, drag_mode),
+        Some(b"\x1b[<32;5;3M".to_vec())
+    );
+    assert_eq!(
+        mouse_motion_report(1 | 16, 0, 0, drag_mode),
+        Some(b"\x1b[<49;1;1M".to_vec())
+    );
+    let any_mode = TermMode::SGR_MOUSE | TermMode::MOUSE_MOTION;
+    assert_eq!(
+        mouse_motion_report(3, 1, 1, any_mode),
+        Some(b"\x1b[<35;2;2M".to_vec())
+    );
+}
+
+#[test]
+fn mouse_motion_report_respects_tracking_mode() {
+    let click_only = TermMode::SGR_MOUSE | TermMode::MOUSE_REPORT_CLICK;
+    assert_eq!(mouse_motion_report(0, 0, 0, click_only), None);
+    assert_eq!(mouse_motion_report(3, 0, 0, click_only), None);
+
+    let drag_only = TermMode::SGR_MOUSE | TermMode::MOUSE_DRAG;
+    assert_eq!(mouse_motion_report(3, 0, 0, drag_only), None);
+
+    let legacy_drag = TermMode::MOUSE_DRAG;
+    assert_eq!(
+        mouse_motion_report(0, 4, 2, legacy_drag),
+        Some(b"\x1b[M@%#".to_vec())
+    );
+    let legacy_utf8 = TermMode::MOUSE_DRAG | TermMode::UTF8_MOUSE;
+    assert_eq!(
+        mouse_motion_report(0, 223, 2, legacy_utf8),
+        Some(b"\x1b[M@\xc4\x80#".to_vec())
+    );
+}
+
+#[test]
+fn should_report_mouse_motion_requires_tracking_and_leaves_shift_for_selection() {
+    let none = Modifiers::default();
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let drag_mode = TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE;
+    let any_mode = TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE;
+    let click_only = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+
+    assert!(should_report_mouse_motion(
+        Some(MouseButton::Left),
+        none,
+        drag_mode
+    ));
+    assert!(should_report_mouse_motion(
+        Some(MouseButton::Left),
+        none,
+        any_mode
+    ));
+    assert!(!should_report_mouse_motion(
+        Some(MouseButton::Left),
+        shift,
+        drag_mode
+    ));
+    assert!(!should_report_mouse_motion(
+        Some(MouseButton::Left),
+        none,
+        click_only
+    ));
+    assert!(should_report_mouse_motion(None, none, any_mode));
+    assert!(!should_report_mouse_motion(None, none, drag_mode));
+    assert!(!should_report_mouse_motion(None, shift, any_mode));
+}
+
+#[test]
+fn should_defer_sgr_left_press_only_for_plain_left_mouse_in_click_only_sgr_mode() {
     let mode = TermMode::SGR_MOUSE | TermMode::MOUSE_REPORT_CLICK;
     let none = Modifiers::default();
     let shift = Modifiers {
@@ -191,6 +266,16 @@ fn should_defer_sgr_left_press_only_for_plain_left_mouse_in_sgr_mode() {
         MouseButton::Left,
         none,
         TermMode::default()
+    ));
+    assert!(!should_defer_sgr_left_press(
+        MouseButton::Left,
+        none,
+        TermMode::SGR_MOUSE | TermMode::MOUSE_DRAG
+    ));
+    assert!(!should_defer_sgr_left_press(
+        MouseButton::Left,
+        none,
+        TermMode::SGR_MOUSE | TermMode::MOUSE_MOTION
     ));
 }
 

@@ -186,6 +186,38 @@ impl TerminalView {
         self.write_mouse_button_report(button, position, modifiers, pressed, cx)
     }
 
+    /// 鼠标报告模式下把按键拖动（1002/1003）或 1003 悬停移动回报给 PTY。
+    /// 返回 true 表示本次移动由 TUI 消费，调用方不再做本地选区/悬停。
+    pub(super) fn try_report_mouse_motion(
+        &mut self,
+        pressed_button: Option<MouseButton>,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.accepts_live_terminal_input(cx) {
+            return false;
+        }
+        let mode = self.live_term_mode(cx);
+        if !should_report_mouse_motion(pressed_button, modifiers, mode) {
+            return false;
+        }
+        let Some(encoded) = mouse_motion_button_and_modifiers(pressed_button, modifiers) else {
+            return false;
+        };
+        let point = self.pixel_to_point(position, self.terminal_bounds, cx);
+        let cell = (point.column.0, point.line.0 as usize);
+        if self.mouse_state.last_reported_mouse_motion == Some((encoded, cell.0, cell.1)) {
+            return true;
+        }
+        let Some(report) = mouse_motion_report(encoded, cell.0, cell.1, mode) else {
+            return false;
+        };
+        self.mouse_state.last_reported_mouse_motion = Some((encoded, cell.0, cell.1));
+        self.write_to_pty(report, cx);
+        true
+    }
+
     pub(super) fn write_mouse_button_report(
         &mut self,
         button: MouseButton,
@@ -212,6 +244,7 @@ impl TerminalView {
         ) else {
             return false;
         };
+        self.mouse_state.last_reported_mouse_motion = None;
         self.write_to_pty(report, cx);
         true
     }
