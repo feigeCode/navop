@@ -59,7 +59,6 @@ Thumbs.db
 
 # Local-only scripts
 /supabase.sql
-/dev-docker.sh
 
 # AI Coding 生成的提交文档
 commit-info.md
