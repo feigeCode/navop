@@ -1,0 +1,102 @@
+# Navop Linux 开发环境。
+#
+# 基础镜像与系统软件包：
+#   - Docker Hub 基础镜像走 dongyubin/DockerHub 列表中的加速源；
+#   - Ubuntu 软件源与 crates.io 走南京大学（NJU）镜像。
+#
+# 用法见本机未跟踪的 dev-docker.sh；也可以直接：
+#   docker build --network host -f Dockerfile.dev \
+#     --build-arg HTTP_PROXY=http://127.0.0.1:7897 \
+#     --build-arg HTTPS_PROXY=http://127.0.0.1:7897 \
+#     -t navop-dev:local .
+#
+# 说明：Rust 1.100.0 目前不在 NJU rustup 镜像里（镜像只同步了
+# stable/beta/nightly 通道），因此 rustup-init 用 NJU，工具链从官方源经代理拉取。
+
+ARG BASE_REGISTRY=docker.1panel.live
+FROM ${BASE_REGISTRY}/library/ubuntu:24.04
+
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+ARG NO_PROXY
+ARG http_proxy
+ARG https_proxy
+ARG no_proxy
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    RUSTUP_HOME=/home/ubuntu/.rustup \
+    CARGO_HOME=/home/ubuntu/.cargo \
+    PATH=/home/ubuntu/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# 使用 NJU 镜像替换 Ubuntu 默认源。
+RUN rm -rf /etc/apt/sources.list /etc/apt/sources.list.d/* \
+    && printf '%s\n' \
+        'deb http://mirrors.nju.edu.cn/ubuntu/ noble main restricted universe multiverse' \
+        'deb http://mirrors.nju.edu.cn/ubuntu/ noble-updates main restricted universe multiverse' \
+        'deb http://mirrors.nju.edu.cn/ubuntu/ noble-backports main restricted universe multiverse' \
+        'deb http://mirrors.nju.edu.cn/ubuntu/ noble-security main restricted universe multiverse' \
+        > /etc/apt/sources.list
+
+# 系统依赖：与 script/install-linux.sh、CI 以及本地测试辅助保持一致；
+# 另外装入 Xvfb/VNC/Mesa 软件渲染与中文字体，方便在容器里验证 GUI。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl git unzip xz-utils file \
+        build-essential gcc g++ clang cmake pkg-config \
+        libudev-dev libfontconfig-dev libwayland-dev \
+        libwebkit2gtk-4.1-dev libxkbcommon-x11-dev libx11-xcb-dev \
+        libssl-dev libzstd-dev \
+        vulkan-validationlayers libvulkan1 \
+        lrzsz redis-server python3-venv python3-pip nodejs npm \
+        xvfb x11vnc x11-utils mesa-vulkan-drivers vulkan-tools fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+
+# 共享镜像内的 dev 用户与宿主机 uid/gid 1000 对齐（ubuntu:24.04 自带 ubuntu 用户）。
+RUN mkdir -p /home/ubuntu/.cargo /home/ubuntu/.rustup /workspace \
+    && chown -R ubuntu:ubuntu /home/ubuntu/.cargo /home/ubuntu/.rustup /workspace
+
+# crates.io 走 NJU 稀疏索引镜像。
+RUN printf '%s\n' \
+        '[source.crates-io]' \
+        'replace-with = "nju"' \
+        '' \
+        '[source.nju]' \
+        'registry = "sparse+https://mirrors.nju.edu.cn/crates.io-index/"' \
+        > /home/ubuntu/.cargo/config.toml
+
+USER ubuntu
+WORKDIR /workspace
+
+# rustup-init 走 NJU 镜像；Rust 版本与 CI 保持一致（1.100.0）。
+RUN curl -fsSL https://mirrors.nju.edu.cn/rustup/rustup/dist/x86_64-unknown-linux-gnu/rustup-init -o /tmp/rustup-init \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --no-modify-path --profile minimal \
+        --default-toolchain 1.100.0 --component rustfmt \
+    && rm -f /tmp/rustup-init \
+    && rustc --version && cargo --version
+
+# 扩展契约测试需要的 wasm-tools（版本与 CI 一致）；通过 NJU crates 镜像编译安装。
+RUN cargo install wasm-tools --locked --version 1.251.0 \
+    && wasm-tools --version
+
+# 入口脚本：根据运行时的代理环境变量配置 git 代理与工作区信任目录。
+USER root
+RUN printf '%s\n' \
+        '#!/usr/bin/env bash' \
+        'set -euo pipefail' \
+        'proxy="${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}"' \
+        'if [ -n "$proxy" ]; then' \
+        '    git config --global http.proxy "$proxy"' \
+        '    git config --global https.proxy "$proxy"' \
+        'fi' \
+        'git config --global --add safe.directory /workspace 2>/dev/null || true' \
+        'exec "$@"' \
+        > /usr/local/bin/navop-dev-entrypoint \
+    && chmod 0755 /usr/local/bin/navop-dev-entrypoint
+
+USER ubuntu
+
+ENTRYPOINT ["/usr/local/bin/navop-dev-entrypoint"]
+CMD ["bash"]
