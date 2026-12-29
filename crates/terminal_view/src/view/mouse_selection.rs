@@ -116,6 +116,17 @@ impl TerminalView {
             return;
         }
 
+        if !self.mouse_state.selecting
+            && self.try_report_mouse_motion(
+                event.pressed_button,
+                event.position,
+                event.modifiers,
+                cx,
+            )
+        {
+            return;
+        }
+
         if !event.dragging() {
             self.mouse_state.pending_sgr_left_press = None;
             self.finish_mouse_selection(cx);
@@ -221,6 +232,7 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mouse_state.last_reported_mouse_motion = None;
         if self.mouse_state.block_selecting && event.button == MouseButton::Left {
             let point = self.pixel_to_point(event.position, self.terminal_bounds, cx);
             if let Some(selection) = &mut self.block_selection {
@@ -295,6 +307,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mouse_state.last_reported_mouse_motion = None;
         if event.button != MouseButton::Left {
             return;
         }

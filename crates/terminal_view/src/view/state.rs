@@ -203,6 +203,8 @@ pub(super) struct MouseState {
     pub(super) pending_sgr_left_press: Option<PendingSgrMousePress>,
     /// 鼠标报告模式下这次按下已经用来打开链接：松开时不再向 TUI 补发 release。
     pub(super) link_press_consumed: bool,
+    /// 最后一次上报的鼠标移动（按键与修饰键编码、列、行），拖动期间按单元格去重。
+    pub(super) last_reported_mouse_motion: Option<(u8, usize, usize)>,
     pub(super) last_click_point: Option<AlacPoint>,
     pub(super) click_count: u32,
     pub(super) last_click_time: Option<std::time::Instant>,

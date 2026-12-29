@@ -9,6 +9,7 @@ impl TerminalView {
     ) {
         let accepts_live_input = self.accepts_live_terminal_input(cx);
         self.mouse_state.link_press_consumed = false;
+        self.mouse_state.last_reported_mouse_motion = None;
         if !self.has_blocking_auth_prompt(cx) {
             window.focus(&self.focus_handle, cx);
         }
