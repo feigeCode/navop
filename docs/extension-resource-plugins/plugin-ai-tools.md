@@ -199,6 +199,7 @@ ExtensionTool::execute
 | `risk` | enum | 是 | — | `read` / `low` / `medium` / `high` / `critical` |
 | `annotations` | object | 否 | `{}` | `readOnly` / `destructive` / `idempotent` / `openWorld` / `supportsParallel`，均为 bool |
 | `connection` | bool | 否 | `false` | 是否需要扩展连接；true 时从 AI 会话的目标资源取 |
+| `resultAction` | enum | 否 | `"return"` | `return` 只返回 JSON；`openConnection` 把 Provider 返回的通用连接草稿直接打开为原生会话，不写入仓库 |
 | `timeoutMs` | number | 否 | `30000` | 1000–300000 |
 | `maxResultBytes` | number | 否 | `131072` | 4096–1048576，超过截断 |
 
@@ -336,6 +337,10 @@ LLM 输出 tool_call
    `open()` 拿到 `OpenedExtensionResource`，再 `invoke`。
 
 这样"AI 会话 scope 里当前连接"就是工具的默认目标；用户换连接 = 换 scope（侧栏用 `set_resource_context` 刷新，见 §9.2）。
+
+内置 Agent 与 Public MCP 也接受显式 `connection`（保存连接的 id 或名称）：显式参数优先于会话资源，用于“已保存连接中找不到目标主机，需要先指定扩展服务再搜索”的回退路径。Agent 工具 schema 中该参数可选，MCP 中必填。连接级 AI 访问策略在 Provider 打开前再次执行；只读服务只允许只读工具。
+
+`resultAction = "openConnection"` 时要求 `connection = true`、`connections:open` 与 `secrets:read:self.*` 权限，且不能声明 `risk=read` 或 `readOnly=true`。Provider 仍只返回普通连接草稿；宿主使用当前扩展身份解析草稿中的 `secret://self/<connectionId>:<field>`，在内存中构造连接并交给原生 `ConnectionSessionOpener`，不写入仓库。打开来源沿用真实 Agent / Public MCP 调用身份，不经过 nsh 页面，也不退化成手动来源。
 
 ### 8.3 参数校验
 
@@ -558,14 +563,23 @@ pub struct ToolExposureSettings {
     pub mcp: ToolExposureToolsetSettings,
     pub agent: ToolExposureToolsetSettings,
     #[serde(default)]
-    pub disabled_extension_tools: BTreeSet<String>, // 新增：按扩展禁用
+    pub disabled_tools: BTreeSet<String>, // 内置/领域工具按 canonical tool id 禁用
+    #[serde(default)]
+    pub disabled_extension_tools: BTreeSet<String>, // 按扩展或单个工具禁用
 }
 ```
 
 - `agent.extensions` 与 `mcp.extensions` 分开：宿主内 AI 与外部 MCP 是两种暴露面。
 - 默认全关 + 安装时不自动打开；用户第一次在设置里打开时弹一次说明（"扩展将可以把能力交给 AI"）。
+- 旧的粗粒度工具开关不再重复展示。详细工具卡片的勾选会同步对应模块开关；取消一个模块的全部工具即关闭该模块，重新勾选任意工具会重新启用。
+- 扩展仍保持默认不向 AI 暴露，但不再单独显示一个冗余总开关。首次勾选扩展或其工具时自动开启该暴露面，取消全部扩展工具后自动关闭。
+- `disabled_extension_tools` 同时支持两种键：仅扩展 id 表示禁用该扩展全部工具；`extension_id/tool_id` 表示只禁用对应工具。旧配置无需迁移。
 - 设置页：`crates/navop_app/src/settings/tool_exposure_settings.rs` 增加「扩展」分组：
-  总开关 + 每个已声明工具的扩展一行（标题、工具数、开关）；catalog 变化时刷新。
+  每个已声明工具的扩展卡片显示标题、工具数和开关，catalog 变化时刷新。
+- 每个扩展卡片继续展开其全部工具，显示启用数量并允许逐工具勾选；Agent 与 Public MCP 共用细粒度选择，两个总开关仍分别控制。
+- 内置、领域和 Docker 工具也使用同一界面：设置页临时以全模块开启方式读取真实 `ToolRegistry`，按 canonical tool id 的模块归属生成卡片；单项禁用存入 `disabled_tools`，运行时统一通过 `ToolRegistry::retain` 过滤。新增工具只要注册进 registry 就自动出现，不需要修改设置代码。
+- 内置工具详情显示 Tool ID、origin、mode、权限、适配器、aliases、target、annotations 和输入/输出 JSON Schema；扩展详情显示 Provider 元数据。两者共用选择、搜索、重置与详情交互。
+- 点击工具标题展开详情：公开工具名、说明、Provider 方法、runtime、连接要求、resultAction、超时/结果上限、annotations 和输入 JSON Schema。详情只读，不展示连接参数或 secret。
 
 ### 10.2 数据
 
@@ -588,7 +602,7 @@ pub struct ToolExposureSettings {
 补充：
 
 - 工具**不能**访问宿主内部 API（文件系统、shell、设置），只能走自己扩展的 provider 方法。
-- 工具**不能**打开新的宿主 tab 或发通知（除非扩展已声明 `dev` 模块等既有能力，但这些不通过工具暴露）。
+- 声明 `resultAction: openConnection` 的工具可请求宿主打开原生连接会话。宿主校验声明权限及返回的连接草稿。
 - 审批卡必须显示：扩展标题、工具标题、risk、参数 JSON（截断）。
 
 ## 12. 分期与验收

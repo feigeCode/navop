@@ -195,7 +195,7 @@ fn spawn_start(cx: &mut App, config: PublicMcpStartConfig) {
         set_error(cx, "MCP host identity is not configured".to_string());
         return;
     };
-    let Some(registry) = build_registry(cx, &config.toolsets) else {
+    let Some(registry) = build_registry(cx, &config) else {
         set_error(cx, "no MCP toolsets registered".to_string());
         return;
     };
@@ -426,12 +426,12 @@ fn set_error(cx: &mut App, message: String) {
 
 fn build_registry(
     cx: &App,
-    toolsets: &ToolExposureToolsetSettings,
+    config: &PublicMcpStartConfig,
 ) -> Option<PublicMcpToolRegistry> {
     let mut providers = Vec::new();
     if let Ok(entries) = registrations().lock() {
         for entry in entries.iter() {
-            if toolset_enabled(entry.toolset, toolsets) {
+            if toolset_enabled(entry.toolset, &config.toolsets) {
                 providers.extend((entry.factory)(cx));
             }
         }
@@ -439,7 +439,9 @@ fn build_registry(
     if providers.is_empty() {
         return None;
     }
-    let registry = PublicMcpToolRegistry::try_new(providers).ok()?;
+    let registry = PublicMcpToolRegistry::try_new(providers)
+        .ok()?
+        .with_disabled_tools(config.disabled_tools.clone());
     tracing::info!(
         tools = registry.tools().len(),
         "public MCP tool registry assembled"

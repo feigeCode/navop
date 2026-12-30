@@ -158,7 +158,10 @@ pub(crate) fn launch_open_params(
     contribution: &extension_runtime::RegisteredResourceConnectionContribution,
 ) -> ResourceOpenParams {
     ExtensionResourceLaunch::new(connection, contribution)
-        .map(|launch| launch.open_params())
+        .and_then(|mut launch| {
+            launch.add_shared_auth_refs(connection, contribution)?;
+            Ok(launch.open_params())
+        })
         .unwrap_or(ResourceOpenParams {
             resource_type: contribution.resource_type.clone(),
             config: serde_json::Value::Object(Default::default()),
@@ -265,6 +268,44 @@ mod tests {
         );
         assert!(!launch.config.to_string().contains("secret-value"));
         assert_eq!(42, launch.connection_id());
+    }
+
+    #[test]
+    fn launch_open_params_adds_shared_auth_refs_for_ai_tools() {
+        let params = ExtensionConnectionParams::new(
+            "com.example.search",
+            "search",
+            serde_json::Map::from_iter([(
+                "auth".into(),
+                serde_json::json!({
+                    "credential_reference": {
+                        "credential_id": 7,
+                        "username": true,
+                        "password": true
+                    }
+                }),
+            )]),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let mut connection = StoredConnection::new_extension("Search".into(), params, None);
+        connection.id = Some(42);
+        let mut contribution = contribution();
+        contribution.form = serde_json::from_value(serde_json::json!({
+            "tabs": [{
+                "id": "general",
+                "label": "General",
+                "fields": [{"id": "auth", "label": "Auth", "fieldType": "Auth"}]
+            }]
+        }))
+        .unwrap();
+
+        let params = launch_open_params(&connection, &contribution);
+
+        assert_eq!(
+            Some("secret://self/42:auth.password"),
+            params.config["credential_refs"]["auth.password"].as_str()
+        );
     }
 
     #[test]

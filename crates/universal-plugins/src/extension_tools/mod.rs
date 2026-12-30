@@ -4,23 +4,53 @@
 //! 一个扩展工具在 agent 对话里以 `ext_<ns>__<tool_id>` 暴露，执行时
 //! 走 provider 的 resource/open + resource/invoke，与扩展页面同一通道。
 
-pub(crate) mod handler;
 pub(crate) mod connections;
 pub mod env;
 mod error;
+pub(crate) mod handler;
+mod mcp;
 mod result_decode;
 mod tool;
 
 pub use connections::{ConnectionSource, ConnectionStore, RepositoryConnectionSource};
 pub use error::{ExtensionToolErrorCode, PROVIDER_ERROR_MAX_CHARS};
+pub use mcp::extension_mcp_tool_source;
 pub use tool::{ExtensionTool, public_tool_name};
-pub use handler::extension_mcp_tool_registry;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use agent_runtime::tools::{ToolNameAllocator, ToolRegistry};
 use extension_runtime::RegisteredToolContribution;
+use gpui::{App, Global};
+use serde_json::Value;
+use tool_runtime::{ToolCallContext, ToolFuture};
+
+/// 产品装配层实现：把扩展返回的连接草稿安全地转成原生会话。
+pub trait ExtensionConnectionDraftOpener: Send + Sync + 'static {
+    fn open_draft(&self, extension_id: String, draft: Value, call: ToolCallContext) -> ToolFuture;
+}
+
+#[derive(Clone)]
+struct GlobalExtensionConnectionSessionOpener {
+    opener: Arc<dyn ExtensionConnectionDraftOpener>,
+}
+
+impl Global for GlobalExtensionConnectionSessionOpener {}
+
+/// 注册 AI 打开扩展连接草稿时使用的原生会话执行器。
+pub fn set_connection_session_opener(
+    cx: &mut App,
+    opener: Arc<dyn ExtensionConnectionDraftOpener>,
+) {
+    cx.set_global(GlobalExtensionConnectionSessionOpener { opener });
+}
+
+/// 产品装配层注册的会话执行器；独立 headless 环境可以没有。
+pub fn connection_session_opener(cx: &App) -> Option<Arc<dyn ExtensionConnectionDraftOpener>> {
+    cx.try_global::<GlobalExtensionConnectionSessionOpener>()
+        .map(|global| global.opener.clone())
+}
 
 use crate::universal_plugins::UniversalPluginService;
 
@@ -73,6 +103,7 @@ pub fn build_extension_tool_registry(
     service: &UniversalPluginService,
     connections: Option<ConnectionStore>,
     disabled_extensions: &BTreeSet<String>,
+    session_opener: Option<Arc<dyn ExtensionConnectionDraftOpener>>,
 ) -> ExtensionToolRegistrySnapshot {
     let catalog = service.catalog_snapshot();
     let mut allocator = ToolNameAllocator::default();
@@ -81,7 +112,11 @@ pub fn build_extension_tool_registry(
 
     for contribution in catalog.tools() {
         let contribution: RegisteredToolContribution = contribution.clone();
-        if disabled_extensions.contains(&contribution.extension_id) {
+        if one_core::settings::extension_tool_disabled(
+            disabled_extensions,
+            &contribution.extension_id,
+            &contribution.id,
+        ) {
             continue;
         }
         // 声明了工具但没有 shellApp 的扩展在安装期就会被拒；这里防御性跳过。
@@ -106,6 +141,7 @@ pub fn build_extension_tool_registry(
             connections.clone(),
             contribution,
             public_name,
+            session_opener.clone(),
         );
         registry.register(Arc::new(extension_tool));
         index.entries.push(entry);

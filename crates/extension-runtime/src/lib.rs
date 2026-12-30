@@ -33,7 +33,7 @@ pub mod remote_desktop_provider_install;
 mod types;
 
 pub use catalog::ExtensionRuntimeCatalog;
-pub use extension::manifest::{ToolAnnotations, ToolContrib, ToolRisk};
+pub use extension::manifest::{ToolAnnotations, ToolContrib, ToolResultAction, ToolRisk};
 pub use extension::{init, manifest::set_current_host_version};
 pub use extension_view_host::MainExtensionViewHost;
 #[cfg(feature = "wasm-components")]

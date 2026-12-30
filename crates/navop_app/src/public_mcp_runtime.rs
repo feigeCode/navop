@@ -13,6 +13,8 @@ mod tool_registry;
 mod agent_db_registry_tests;
 #[cfg(test)]
 mod extension_tools_tests;
+#[cfg(test)]
+pub(crate) use tool_registry::tests_helpers;
 
 pub use config::{PublicMcpEnvOverride, PublicMcpStartConfig};
 pub use session::{mcp_server_enabled, set_mcp_server_enabled, set_mcp_server_mode};
@@ -21,7 +23,7 @@ pub use status::PublicMcpRuntimeStatus;
 use agent_runtime::ToolExecutionMode;
 use gpui::{App, AsyncApp, Global, Subscription};
 use one_core::gpui_tokio::Tokio;
-use one_core::settings::{AppSettings, McpPermissionMode};
+use one_core::settings::{AppSettings, McpPermissionMode, ToolExposureToolsetSettings};
 use public_mcp::approval::PublicMcpApprovalManager;
 use public_mcp::discovery::{
     legacy_public_mcp_discovery_path, public_mcp_discovery_path, read_discovery, remove_discovery,
@@ -71,6 +73,24 @@ pub fn init(cx: &mut App) {
     reconcile_runtime(cx);
 }
 
+/// 设置页的完整内置/领域工具目录：忽略用户模块开关，只枚举注册能力。
+/// 扩展工具仍由 runtime catalog 单独枚举，避免把两种权限模型混成一份配置。
+pub(crate) fn registered_builtin_tool_catalog(
+    cx: &mut App,
+    agent: bool,
+) -> anyhow::Result<Vec<tool_runtime::RuntimeToolDescriptor>> {
+    let toolsets = ToolExposureToolsetSettings::all_enabled_for_catalog();
+    let mut descriptors = Vec::new();
+    if agent {
+        tool_registry::build_agent_tool_registry_with_catalog(cx, &toolsets, &mut descriptors)?;
+    } else {
+        tool_registry::build_tool_registry_with_catalog(cx, &toolsets, &mut descriptors)?;
+    }
+    descriptors.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
+    descriptors.dedup_by(|left, right| left.id == right.id);
+    Ok(descriptors)
+}
+
 /// 注册内置 Agent 的工具面：工具注册表 provider、ACP 工具模式 provider、内置函数。
 ///
 /// 三产品共用内置 Agent，但只有全量产品会启动 `public_mcp_runtime` 的 MCP 服务器。
@@ -78,6 +98,12 @@ pub fn init(cx: &mut App) {
 /// `session_enabled` 会因此退化为临时会话），所以独立产品也要调用，
 /// 否则内置 Agent 拿到的是一张空工具表。
 pub fn init_agent_tools(cx: &mut App) {
+    if let Some(opener) = connection_sessions::extension_connection_draft_opener(
+        cx,
+        one_core::tab_container::TabOpenMode::Background,
+    ) {
+        universal_plugins::extension_tools::set_connection_session_opener(cx, opener);
+    }
     ai_chat_view::set_plan_tool_registry_provider(cx, agent_runtime_tool_registry);
     ai_chat_view::set_acp_tool_mode_provider(
         cx,
@@ -201,8 +227,9 @@ pub fn agent_runtime_tool_registry(cx: &mut App) -> anyhow::Result<agent_runtime
     #[cfg(feature = "database")]
     if agent_database_enabled {
         if let Some(repo) = connection_repository(cx) {
-            let runtime_db_registry = navop_runtime::database_tools::database_tool_registry(repo)
-                .with_optional_access_guard(access_guard::connection_ai_access_guard(cx));
+            let runtime_db_registry =
+                retain_enabled_builtin_tools(cx, navop_runtime::database_tools::database_tool_registry(repo))
+                    .with_optional_access_guard(access_guard::connection_ai_access_guard(cx));
             let runtime_agent_db_registry = agent_runtime::tools::tool_runtime_agent_tool_registry(
                 runtime_db_registry,
                 tool_runtime::ToolAdapter::FunctionCalling,
@@ -257,6 +284,7 @@ fn register_extension_tools(
         &service.service(),
         connections,
         &disabled,
+        universal_plugins::extension_tools::connection_session_opener(cx),
     );
     if snapshot.index.is_empty() {
         tracing::debug!("Agent extension tools enabled but no tools registered");
@@ -274,8 +302,9 @@ fn register_runtime_redis_tools(
         tracing::warn!("Agent Redis runtime tools enabled without ConnectionRepository");
         return Ok(());
     };
-    let runtime_redis_registry = navop_runtime::redis_tools::redis_tool_registry(repo)
-        .with_optional_access_guard(access_guard::connection_ai_access_guard(cx));
+    let runtime_redis_registry =
+        retain_enabled_builtin_tools(cx, navop_runtime::redis_tools::redis_tool_registry(repo))
+            .with_optional_access_guard(access_guard::connection_ai_access_guard(cx));
     let runtime_agent_redis_registry = agent_runtime::tools::tool_runtime_agent_tool_registry(
         runtime_redis_registry,
         tool_runtime::ToolAdapter::FunctionCalling,
@@ -290,8 +319,9 @@ fn register_runtime_sftp_tools(
     repo: std::sync::Arc<one_core::storage::ConnectionRepository>,
     agent_registry: &mut agent_runtime::ToolRegistry,
 ) -> anyhow::Result<()> {
-    let runtime_sftp_registry = navop_runtime::sftp_tools::sftp_tool_registry(repo)
-        .with_optional_access_guard(access_guard::connection_ai_access_guard(cx));
+    let runtime_sftp_registry =
+        retain_enabled_builtin_tools(cx, navop_runtime::sftp_tools::sftp_tool_registry(repo))
+            .with_optional_access_guard(access_guard::connection_ai_access_guard(cx));
     let runtime_agent_sftp_registry = agent_runtime::tools::tool_runtime_agent_tool_registry(
         runtime_sftp_registry,
         tool_runtime::ToolAdapter::FunctionCalling,
@@ -306,6 +336,17 @@ fn connection_repository(
     cx.try_global::<one_core::storage::GlobalStorageState>()?
         .storage
         .get::<one_core::storage::ConnectionRepository>()
+}
+
+pub(super) fn retain_enabled_builtin_tools(
+    cx: &App,
+    registry: tool_runtime::ToolRegistry,
+) -> tool_runtime::ToolRegistry {
+    let disabled = cx
+        .try_global::<AppSettings>()
+        .map(|settings| settings.tool_exposure.disabled_tools.clone())
+        .unwrap_or_default();
+    registry.retain(|descriptor| !disabled.contains(descriptor.id.as_str()))
 }
 
 fn reconcile_runtime(cx: &mut App) {

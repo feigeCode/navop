@@ -13,7 +13,7 @@ mod panels;
 pub use panels::{PanelContrib, PanelPlacement};
 #[path = "contributes/tools.rs"]
 mod tools;
-pub use tools::{ToolAnnotations, ToolContrib, ToolRisk};
+pub use tools::{ToolAnnotations, ToolContrib, ToolResultAction, ToolRisk};
 #[path = "contributes/connection.rs"]
 mod connection;
 #[path = "contributes/terminal_launch.rs"]

@@ -655,6 +655,7 @@ pub struct SettingsPanel {
     /// 首次渲染时按 `initial_page` 创建。
     settings_state: Option<Entity<SettingsState>>,
     _app_settings_subscription: Option<gpui::Subscription>,
+    _extension_catalog_subscription: gpui::Subscription,
     categories: Entity<SettingsCategories>,
     pages: Vec<SettingPage>,
     pages_dirty: bool,
@@ -719,6 +720,12 @@ impl SettingsPanel {
             _update_check_subscription,
             settings_state: None,
             _app_settings_subscription: None,
+            _extension_catalog_subscription: cx.observe_global::<
+                extension_runtime::GlobalExtensionRuntimeCatalog,
+            >(|this, cx| {
+                this.pages_dirty = true;
+                cx.notify();
+            }),
             categories,
             pages: Vec::new(),
             pages_dirty: true,
@@ -1350,7 +1357,7 @@ impl SettingsPanel {
                 .resettable(true)
                 .groups(vec![
                     agent_setting_group(&default_settings.ai_chat),
-                    agent_tool_exposure_setting_group(&default_settings.tool_exposure),
+                    agent_tool_exposure_setting_group(&default_settings.tool_exposure, cx),
                 ])
                 .group(
                     SettingGroup::new()
@@ -1373,7 +1380,7 @@ impl SettingsPanel {
             SettingPage::new(t!("Settings.Mcp.title"))
                 .resettable(true)
                 .groups(vec![
-                    mcp_tool_exposure_setting_group(&default_settings.tool_exposure),
+                    mcp_tool_exposure_setting_group(&default_settings.tool_exposure, cx),
                     mcp_setting_group(&default_settings.mcp),
                 ]),
         );

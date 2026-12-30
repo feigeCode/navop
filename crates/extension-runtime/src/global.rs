@@ -6,6 +6,7 @@ use std::sync::{
 #[cfg(feature = "wasm-components")]
 use futures::FutureExt;
 use gpui::BorrowAppContext;
+use tokio::sync::watch;
 
 use super::catalog::ExtensionRuntimeCatalog;
 use crate::extension::manifest::Manifest;
@@ -42,6 +43,7 @@ pub struct DevelopmentCatalogReport {
 pub struct GlobalExtensionRuntimeCatalog {
     catalog: Arc<RwLock<Option<Arc<ExtensionRuntimeCatalog>>>>,
     revision: Arc<AtomicU64>,
+    changes: Arc<watch::Sender<()>>,
     /// Session-only contributions, retained when installed extensions refresh.
     development_manifests: Vec<Manifest>,
 }
@@ -108,6 +110,8 @@ impl GlobalExtensionRuntimeCatalog {
         if let Ok(mut guard) = self.catalog.write() {
             *guard = Some(catalog);
             self.revision.fetch_add(1, Ordering::Release);
+            drop(guard);
+            self.changes.send_replace(());
         }
     }
 
@@ -115,11 +119,17 @@ impl GlobalExtensionRuntimeCatalog {
         if let Ok(mut guard) = self.catalog.write() {
             *guard = None;
             self.revision.fetch_add(1, Ordering::Release);
+            drop(guard);
+            self.changes.send_replace(());
         }
     }
 
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
     }
 }
 

@@ -16,11 +16,57 @@ use super::error::invalid_arguments;
 /// 参数序列化后的大小上限。
 pub const MAX_ARGUMENT_BYTES: usize = 64 * 1024;
 
+/// 为连接型工具补充宿主解析的 `connection` 参数，不交给 manifest 作者重复声明。
+pub fn with_connection_parameter(schema: &Value, connection_required: bool) -> Value {
+    let mut cloned = schema.clone();
+    let Some(object) = cloned.as_object_mut() else {
+        return cloned;
+    };
+    let properties = object
+        .entry("properties")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(props) = properties.as_object_mut() {
+        props.insert(
+            "connection".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "description": "保存的扩展连接 id 或名称；当前会话没有目标连接时必填",
+            }),
+        );
+    }
+    if connection_required {
+        let required = object
+            .entry("required")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(list) = required.as_array_mut()
+            && !list.iter().any(|item| item == "connection")
+        {
+            list.push(Value::String("connection".into()));
+        }
+    }
+    cloned
+}
+
+/// 宿主在解析目标后移除注入的 `connection`，保持 Provider 原有参数契约。
+pub fn without_host_connection_argument(arguments: &Value, connection_tool: bool) -> Value {
+    if !connection_tool {
+        return arguments.clone();
+    }
+    let mut cloned = arguments.clone();
+    if let Some(object) = cloned.as_object_mut() {
+        object.remove("connection");
+    }
+    cloned
+}
+
 /// 按受限 schema 校验并清洗参数。
 ///
 /// 返回只保留已声明字段的参数对象；schema 必须是安装期校验过的
 /// `{"type":"object", ...}` 形态（这里不重复做结构校验，防御性兜底）。
-pub fn validate_arguments(schema: &Value, arguments: &Value) -> Result<Value, agent_runtime::ToolError> {
+pub fn validate_arguments(
+    schema: &Value,
+    arguments: &Value,
+) -> Result<Value, agent_runtime::ToolError> {
     let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
         // 没有属性声明：接受任意对象，原样返回。
         return Ok(arguments.clone());
@@ -34,11 +80,7 @@ pub fn validate_arguments(schema: &Value, arguments: &Value) -> Result<Value, ag
     let required: Vec<&str> = schema
         .get("required")
         .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-        })
+        .map(|list| list.iter().filter_map(Value::as_str).collect::<Vec<_>>())
         .unwrap_or_default();
 
     let mut cleaned = Map::new();
@@ -64,9 +106,8 @@ pub fn validate_arguments(schema: &Value, arguments: &Value) -> Result<Value, ag
     }
 
     let cleaned = Value::Object(cleaned);
-    let size = serde_json::to_vec(&cleaned).map_err(|err| {
-        invalid_arguments(format!("参数序列化失败：{err}"))
-    })?;
+    let size = serde_json::to_vec(&cleaned)
+        .map_err(|err| invalid_arguments(format!("参数序列化失败：{err}")))?;
     if size.len() > MAX_ARGUMENT_BYTES {
         return Err(invalid_arguments(format!(
             "参数序列化后 {} 字节，超过上限 {} 字节",
@@ -102,12 +143,11 @@ fn validate_property(
     }
     if let Some(allowed) = spec.get("enum").and_then(Value::as_array) {
         let value_text = value.to_string();
-        let ok = allowed.iter().any(|candidate| {
-            candidate == value || candidate.to_string() == value_text
-        });
+        let ok = allowed
+            .iter()
+            .any(|candidate| candidate == value || candidate.to_string() == value_text);
         if !ok {
-            let allowed_text: Vec<String> =
-                allowed.iter().map(|c| c.to_string()).collect();
+            let allowed_text: Vec<String> = allowed.iter().map(|c| c.to_string()).collect();
             return Err(invalid_arguments(format!(
                 "参数 `{name}` 的取值 {value_text} 不在枚举 {} 里",
                 allowed_text.join("/")
@@ -156,6 +196,30 @@ mod tests {
     }
 
     #[test]
+    fn connection_parameter_can_be_required_without_existing_required_list() {
+        let schema = json!({ "type": "object", "properties": {} });
+        let optional = with_connection_parameter(&schema, false);
+        assert!(optional["properties"]["connection"].is_object());
+        assert!(optional.get("required").is_none());
+
+        let required = with_connection_parameter(&schema, true);
+        assert_eq!(required["required"], json!(["connection"]));
+        let cleaned = without_host_connection_argument(&required, true);
+        assert!(cleaned["properties"].is_object());
+        assert!(
+            without_host_connection_argument(
+                &json!({"connection": "JumpServer", "search": "web"}),
+                true
+            )["search"]
+                .is_string()
+        );
+        assert_eq!(
+            without_host_connection_argument(&json!({"connection": "business-value"}), false)["connection"],
+            "business-value"
+        );
+    }
+
+    #[test]
     fn accepts_valid_arguments_and_drops_unknown_fields() {
         let args = json!({ "name": "web", "count": 3, "extra": "ignored" });
         let cleaned = validate_arguments(&schema(), &args).unwrap();
@@ -186,22 +250,21 @@ mod tests {
 
     #[test]
     fn integer_rejects_fractional() {
-        let err = validate_arguments(&schema(), &json!({ "name": "x", "count": 1.5 }))
-            .unwrap_err();
+        let err = validate_arguments(&schema(), &json!({ "name": "x", "count": 1.5 })).unwrap_err();
         assert!(err.to_string().contains("integer"));
     }
 
     #[test]
     fn enum_value_outside_allowed_is_rejected() {
-        let err = validate_arguments(&schema(), &json!({ "name": "x", "mode": "medium" }))
-            .unwrap_err();
+        let err =
+            validate_arguments(&schema(), &json!({ "name": "x", "mode": "medium" })).unwrap_err();
         assert!(err.to_string().contains("fast"), "{}", err);
     }
 
     #[test]
     fn array_items_are_checked() {
-        let err = validate_arguments(&schema(), &json!({ "name": "x", "tags": ["a", 2] }))
-            .unwrap_err();
+        let err =
+            validate_arguments(&schema(), &json!({ "name": "x", "tags": ["a", 2] })).unwrap_err();
         assert!(err.to_string().contains("`tags`"), "{}", err);
     }
 

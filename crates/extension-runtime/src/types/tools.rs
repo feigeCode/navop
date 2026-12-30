@@ -1,4 +1,4 @@
-use crate::extension::manifest::{ToolAnnotations, ToolRisk};
+use crate::extension::manifest::{ToolAnnotations, ToolResultAction, ToolRisk};
 
 /// 一个已注册的扩展工具（`contributes.tools[]`）。
 ///
@@ -18,6 +18,7 @@ pub struct RegisteredToolContribution {
     pub risk: ToolRisk,
     pub annotations: ToolAnnotations,
     pub connection: bool,
+    pub result_action: ToolResultAction,
     pub timeout_ms: u64,
     pub max_result_bytes: u64,
 }

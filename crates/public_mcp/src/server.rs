@@ -8,7 +8,7 @@ use std::sync::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 pub struct LoopbackMcpServer {
     bind_addr: SocketAddr,
@@ -98,7 +98,11 @@ impl Drop for ClientCountGuard {
 ///
 /// 暴露为 pub 主要是为了让协议层测试可以用 `tokio::io::duplex` 驱动,
 /// 避免依赖真实 loopback TCP 绑定(在受限/CI 环境里 bind 可能被拒绝)。
-pub async fn serve_on_stream<S>(mut stream: S, protocol: PublicMcpServer, token: &str) -> Result<()>
+pub async fn serve_on_stream<S>(
+    mut stream: S,
+    mut protocol: PublicMcpServer,
+    token: &str,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -108,7 +112,22 @@ where
         return Ok(());
     }
 
+    let (initialized, subscriptions) = protocol.prepare_tool_notifications();
     let running_service = protocol.serve(stream).await?;
+    // Dropping this set ends all subscriptions when the connection closes.
+    let mut notifications = JoinSet::new();
+    for mut changes in subscriptions {
+        let initialized = initialized.clone();
+        let peer = running_service.peer().clone();
+        notifications.spawn(async move {
+            initialized.cancelled().await;
+            while changes.changed().await.is_ok() {
+                if peer.notify_tool_list_changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
     running_service.waiting().await?;
     Ok(())
 }

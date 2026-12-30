@@ -72,6 +72,28 @@ fn validate_tool(
     if tool.connection {
         validate_connection_target(manifest, tool, backend_runtime, &field)?;
     }
+    if tool.result_action == super::ToolResultAction::OpenConnection {
+        if !tool.connection {
+            return Err(error(
+                field("resultAction"),
+                "openConnection 要求 connection=true，才能解析服务连接中的 secretRef",
+            ));
+        }
+        for permission in ["connections:open", "secrets:read:self.*"] {
+            if !manifest.permissions.iter().any(|item| item == permission) {
+                return Err(error(
+                    field("resultAction"),
+                    format!("openConnection 需要声明 `{permission}` 权限"),
+                ));
+            }
+        }
+        if tool.risk == super::ToolRisk::Read || tool.annotations.read_only {
+            return Err(error(
+                field("resultAction"),
+                "openConnection 会创建会话，不能使用 read 风险或 readOnly=true",
+            ));
+        }
+    }
     validate_input_schema(&tool.input_schema, &field)?;
     if !(1000..=300_000).contains(&tool.timeout_ms) {
         return Err(error(
@@ -190,12 +212,15 @@ fn validate_property(
     required: &HashSet<&str>,
     field: &dyn Fn(&str) -> String,
 ) -> Result<(), ToolsValidationError> {
-    let prop_field = |key: &str| format!("{}/properties/{}", field("inputSchema"), format_key(name, key));
+    let prop_field = |key: &str| {
+        format!(
+            "{}/properties/{}",
+            field("inputSchema"),
+            format_key(name, key)
+        )
+    };
     if !prop.is_object() {
-        return Err(error(
-            prop_field(""),
-            format!("属性 `{name}` 必须是对象"),
-        ));
+        return Err(error(prop_field(""), format!("属性 `{name}` 必须是对象")));
     }
     let obj = prop.as_object().expect("checked above");
     for key in obj.keys() {
@@ -254,7 +279,11 @@ fn validate_property(
                         format!("属性 `{name}` 的 items.type 只能是 string/number/integer/boolean"),
                     ));
                 }
-                for key in items.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
+                for key in items
+                    .as_object()
+                    .map(|o| o.keys().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default()
+                {
                     if !matches!(key.as_str(), "type" | "description") {
                         return Err(error(
                             prop_field("items"),
@@ -279,7 +308,9 @@ fn format_key(name: &str, key: &str) -> String {
 fn is_valid_tool_id(id: &str) -> bool {
     id.len() <= 64
         && !id.is_empty()
-        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-_".contains(&b))
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-_".contains(&b))
         && !id.starts_with(['.', '-', '_'])
         && !id.ends_with(['.', '-', '_'])
 }
@@ -297,7 +328,8 @@ pub(crate) struct ToolsValidationError {
 }
 
 #[cfg(test)]
-mod tests {    use serde_json::json;
+mod tests {
+    use serde_json::json;
 
     use super::*;
 
@@ -381,7 +413,10 @@ mod tests {    use serde_json::json;
 
     #[test]
     fn duplicate_tool_ids_are_rejected() {
-        let manifest = manifest_with(json!([valid_tool(), valid_tool()]), non_terminal_connection());
+        let manifest = manifest_with(
+            json!([valid_tool(), valid_tool()]),
+            non_terminal_connection(),
+        );
         let error = validate_error(&manifest);
         assert_eq!("/contributes/tools/containers.list/id", error.field);
         assert!(error.reason.contains("重复"), "{}", error.reason);
@@ -457,6 +492,47 @@ mod tests {    use serde_json::json;
         let manifest = manifest_with(json!([tool]), terminal);
         let error = validate_error(&manifest);
         assert_eq!("/contributes/tools/containers.list/connection", error.field);
+    }
+
+    #[test]
+    fn open_connection_action_validates_permissions_and_side_effects() {
+        let mut tool = valid_tool();
+        tool["resultAction"] = json!("openConnection");
+        tool["risk"] = json!("low");
+        tool["annotations"] = json!({ "readOnly": false });
+        let mut manifest = manifest_with(json!([tool]), non_terminal_connection());
+        manifest.permissions.push("connections:open".into());
+        manifest.permissions.push("secrets:read:self.*".into());
+        validate_tools(&manifest).expect("完整的 openConnection 声明应通过");
+
+        manifest.permissions.pop();
+        let error = validate_error(&manifest);
+        assert_eq!(
+            error.field,
+            "/contributes/tools/containers.list/resultAction"
+        );
+        assert!(
+            error.reason.contains("secrets:read:self.*"),
+            "{}",
+            error.reason
+        );
+    }
+
+    #[test]
+    fn open_connection_action_cannot_be_read_only() {
+        let mut tool = valid_tool();
+        tool["resultAction"] = json!("openConnection");
+        tool["annotations"] = json!({ "readOnly": true });
+        let mut manifest = manifest_with(json!([tool]), non_terminal_connection());
+        manifest.permissions.push("connections:open".into());
+        manifest.permissions.push("secrets:read:self.*".into());
+
+        let error = validate_error(&manifest);
+        assert_eq!(
+            error.field,
+            "/contributes/tools/containers.list/resultAction"
+        );
+        assert!(error.reason.contains("readOnly"), "{}", error.reason);
     }
 
     #[test]

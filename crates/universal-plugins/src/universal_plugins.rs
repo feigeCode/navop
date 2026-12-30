@@ -347,6 +347,10 @@ impl UniversalPluginService {
         catalog.unwrap_or_else(|| Arc::new(ExtensionRuntimeCatalog::empty()))
     }
 
+    pub(crate) fn catalog_source(&self) -> &GlobalExtensionRuntimeCatalog {
+        &self.catalog_source
+    }
+
     /// Gracefully stops active runtimes and then stops the monitor task.
     pub(crate) async fn shutdown(&self) {
         let _shutdown_guard = self.shutdown_lock.lock().await;

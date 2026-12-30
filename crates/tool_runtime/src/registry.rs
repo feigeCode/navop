@@ -163,6 +163,21 @@ impl ToolRegistry {
         Self::try_new(handlers)
     }
 
+    /// 按注册描述过滤工具，保留访问策略。设置页的单工具选择使用同一入口，
+    /// 内置工具、领域工具和扩展工具都无需各自实现一套禁用逻辑。
+    pub fn retain(self, mut keep: impl FnMut(&RuntimeToolDescriptor) -> bool) -> Self {
+        let handlers = self
+            .handlers
+            .iter()
+            .filter(|handler| keep(&handler.runtime_descriptor()))
+            .cloned()
+            .collect();
+        Self {
+            handlers: Arc::new(handlers),
+            access_guard: self.access_guard,
+        }
+    }
+
     pub fn list(&self, adapter: ToolAdapter) -> Vec<ToolDescriptor> {
         self.handlers
             .iter()

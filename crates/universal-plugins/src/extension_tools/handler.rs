@@ -1,7 +1,7 @@
 //! 扩展工具的 Public MCP 适配（plugin-ai-tools.md §11，里程碑 M3）。
 //!
 //! 把 `contributes.tools` 条目包成 [`tool_runtime::ToolHandler`]，经
-//! `mcp_host::runtime_provider` 进入 Public MCP 的 tools/list 与 tools/call。
+//! 经工具运行时适配后进入 Public MCP 的 tools/list 与 tools/call。
 //! 执行链与 Agent 侧（[`crate::extension_tools::tool::ExtensionTool`]）完全
 //! 同源：参数校验 → provider 租约 → resource/open → invoke → 解码截断。
 //!
@@ -10,17 +10,18 @@
 //! `input.connection`（保存连接的 id 或名字）解析。
 
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 use tool_runtime::{
     ToolAnnotations, ToolContext, ToolDescriptor, ToolHandler, ToolOrigin, ToolResult,
     descriptor::{RiskLevel as RuntimeRiskLevel, ToolAdapter, ToolMode},
-    registry::ToolRegistry,
 };
 
 use agent_runtime::ToolError;
 use extension_host::CancellationToken as HostCancellationToken;
 use extension_runtime::{RegisteredShellAppContribution, RegisteredToolContribution};
 
+use crate::extension_tools::ExtensionConnectionDraftOpener;
 use crate::extension_tools::connections::ConnectionStore;
 use crate::extension_tools::error::{ExtensionToolErrorCode, execution_error};
 use crate::extension_tools::result_decode::{self, TruncatedValue};
@@ -35,6 +36,7 @@ pub struct ExtensionToolHandler {
     contribution: RegisteredToolContribution,
     /// MCP 对外 id：与 Agent 侧公开名一致（`ext_<ns>_<tool_id>`）。
     tool_id: String,
+    session_opener: Option<Arc<dyn ExtensionConnectionDraftOpener>>,
 }
 
 impl ExtensionToolHandler {
@@ -44,6 +46,7 @@ impl ExtensionToolHandler {
         app: RegisteredShellAppContribution,
         contribution: RegisteredToolContribution,
         tool_id: String,
+        session_opener: Option<Arc<dyn ExtensionConnectionDraftOpener>>,
     ) -> Self {
         Self {
             service,
@@ -51,27 +54,9 @@ impl ExtensionToolHandler {
             app,
             contribution,
             tool_id,
+            session_opener,
         }
     }
-}
-
-/// 按 id（数字字符串）或名称查找保存的连接。
-fn find_stored_connection(
-    store: &ConnectionStore,
-    reference: &str,
-) -> Result<one_core::storage::StoredConnection, ToolError> {
-    // 先按 id 试，再按名字。
-    if let Ok(id) = reference.parse::<i64>() {
-        if let Some(found) = store.load(id) {
-            return Ok(found);
-        }
-    }
-    store.find_by_name(reference).ok_or_else(|| {
-        execution_error(
-            ExtensionToolErrorCode::MissingConnection,
-            format!("找不到连接：{reference}"),
-        )
-    })
 }
 
 impl ToolHandler for ExtensionToolHandler {
@@ -81,12 +66,19 @@ impl ToolHandler for ExtensionToolHandler {
             "{}（扩展「{}」·{}）。{}",
             self.contribution.title,
             self.app.title,
-            if annotations.read_only { "只读" } else { "可能修改数据" },
+            if annotations.read_only {
+                "只读"
+            } else {
+                "可能修改数据"
+            },
             self.contribution.description,
         );
         // 连接型工具补 connection 参数（受限 schema 子集里没有它）。
         let input_schema = if self.contribution.connection {
-            add_connection_parameter(&self.contribution.input_schema)
+            crate::extension_tools::env::with_connection_parameter(
+                &self.contribution.input_schema,
+                true,
+            )
         } else {
             self.contribution.input_schema.clone()
         };
@@ -120,11 +112,13 @@ impl ToolHandler for ExtensionToolHandler {
             service: self.service.clone(),
             connections: self.connections.clone(),
             contribution: self.contribution.clone(),
+            session_opener: self.session_opener.clone(),
         };
+        let call = context.call.clone();
         let cancellation = context.cancellation;
         Box::pin(async move {
             let value = handler
-                .execute_with(input, cancellation)
+                .execute_with(input, call, cancellation)
                 .await
                 .map_err(tool_error)?;
             let TruncatedValue { value, truncated } = result_decode::truncate_result(
@@ -145,18 +139,35 @@ struct ExtensionToolCall {
     service: UniversalPluginService,
     connections: Option<ConnectionStore>,
     contribution: RegisteredToolContribution,
+    session_opener: Option<Arc<dyn ExtensionConnectionDraftOpener>>,
 }
 
 impl ExtensionToolCall {
     async fn execute_with(
         &self,
         input: Value,
+        call: tool_runtime::ToolCallContext,
         cancellation: tokio_util::sync::CancellationToken,
     ) -> Result<Value, ToolError> {
         // 与 ExtensionToolHandler::execute 同链；这里直接复用静态执行器。
         let contribution = &self.contribution;
+        if !self.service.catalog_source().get().is_some_and(|catalog| {
+            catalog.tool(&contribution.extension_id, &contribution.id) == Some(contribution)
+        }) {
+            return Err(execution_error(
+                ExtensionToolErrorCode::ExtensionUnavailable,
+                "扩展工具已更新或移除，请刷新工具列表后重试",
+            ));
+        }
         let arguments = crate::extension_tools::env::validate_arguments(
-            &contribution.input_schema,
+            &if contribution.connection {
+                crate::extension_tools::env::with_connection_parameter(
+                    &contribution.input_schema,
+                    true,
+                )
+            } else {
+                contribution.input_schema.clone()
+            },
             &input,
         )?;
         let connection = if contribution.connection {
@@ -174,6 +185,10 @@ impl ExtensionToolCall {
         } else {
             None
         };
+        let arguments = crate::extension_tools::env::without_host_connection_argument(
+            &arguments,
+            contribution.connection,
+        );
         let timeout = std::time::Duration::from_millis(contribution.timeout_ms.min(300_000));
         let cancel = bridge_cancel(&cancellation);
         let result = tokio::time::timeout(
@@ -184,6 +199,10 @@ impl ExtensionToolCall {
                 contribution,
                 connection,
                 arguments,
+                crate::extension_tools::tool::ExecutionHooks {
+                    session_opener: self.session_opener.clone(),
+                    call,
+                },
                 &cancel,
             ),
         )
@@ -209,36 +228,11 @@ impl ExtensionToolCall {
         &self,
         reference: &str,
     ) -> Result<crate::extension_tools::tool::ResolvedConnection, ToolError> {
-        let Some(store) = self.connections.as_ref() else {
-            return Err(execution_error(
-                ExtensionToolErrorCode::MissingConnection,
-                "宿主没有提供连接仓库，无法解析连接",
-            ));
-        };
-        let stored = find_stored_connection(store, reference)?;
-        let params = stored.to_extension_params().map_err(|error| {
-            execution_error(
-                ExtensionToolErrorCode::WrongConnection,
-                format!("连接不是扩展连接：{error}"),
-            )
-        })?;
-        if params.extension_id != self.contribution.extension_id {
-            return Err(execution_error(
-                ExtensionToolErrorCode::WrongConnection,
-                format!(
-                    "工具属于扩展 `{}`，连接属于扩展 `{}`",
-                    self.contribution.extension_id, params.extension_id
-                ),
-            ));
-        }
-        Ok(crate::extension_tools::tool::ResolvedConnection {
-            connection_id: stored
-                .id
-                .as_ref()
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
-            contribution_id: params.contribution_id,
-        })
+        crate::extension_tools::tool::resolve_connection_reference(
+            self.connections.as_ref(),
+            &self.contribution,
+            reference,
+        )
     }
 }
 
@@ -271,68 +265,4 @@ fn risk_to_runtime(risk: extension_runtime::ToolRisk) -> RuntimeRiskLevel {
         extension_runtime::ToolRisk::High => RuntimeRiskLevel::High,
         extension_runtime::ToolRisk::Critical => RuntimeRiskLevel::Critical,
     }
-}
-
-/// 给受限 schema 补 `connection` 字符串参数（connected 工具在 MCP 面
-/// 没有资源引用，必须显式传连接）。
-fn add_connection_parameter(schema: &Value) -> Value {
-    let mut cloned = schema.clone();
-    let Some(object) = cloned.as_object_mut() else {
-        return cloned;
-    };
-    let properties = object
-        .entry("properties")
-        .or_insert_with(|| json!({}));
-    if let Some(props) = properties.as_object_mut() {
-        props.insert(
-            "connection".to_string(),
-            json!({
-                "type": "string",
-                "description": "保存的扩展连接 id 或名称",
-            }),
-        );
-    }
-    if let Some(required) = object.get_mut("required") {
-        if let Some(list) = required.as_array_mut() {
-            if !list.iter().any(|item| item == "connection") {
-                list.push(json!("connection"));
-            }
-        }
-    }
-    cloned
-}
-
-/// 组装扩展工具的 MCP registry（toolset 工厂用）。
-pub fn extension_mcp_tool_registry(
-    service: &UniversalPluginService,
-    connections: Option<ConnectionStore>,
-    disabled_extensions: &std::collections::BTreeSet<String>,
-) -> ToolRegistry {
-    let catalog = service.catalog_snapshot();
-    let mut handlers: Vec<std::sync::Arc<dyn ToolHandler>> = Vec::new();
-    for contribution in catalog.tools() {
-        if disabled_extensions.contains(&contribution.extension_id) {
-            continue;
-        }
-        let Some(app) = catalog.shell_app(&contribution.extension_id) else {
-            tracing::warn!(
-                extension = %contribution.extension_id,
-                tool = %contribution.id,
-                "扩展工具没有 shellApp，跳过 MCP 暴露"
-            );
-            continue;
-        };
-        let tool_id =
-            crate::extension_tools::public_tool_name(&contribution.extension_id, &contribution.id)
-                .as_str()
-                .to_string();
-        handlers.push(std::sync::Arc::new(ExtensionToolHandler::new(
-            service.clone(),
-            connections.clone(),
-            app.clone(),
-            contribution.clone(),
-            tool_id,
-        )));
-    }
-    ToolRegistry::new(handlers)
 }

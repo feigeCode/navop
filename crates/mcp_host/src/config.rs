@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use one_core::settings::{
     AppSettings, McpPermissionMode, McpServerMode, ToolExposureToolsetSettings,
 };
@@ -11,6 +13,10 @@ pub struct PublicMcpStartConfig {
     pub permission_mode: PermissionMode,
     pub permission_profile: &'static str,
     pub toolsets: ToolExposureToolsetSettings,
+    /// 扩展/单工具选择变化也必须重建 MCP registry。
+    pub disabled_extension_tools: BTreeSet<String>,
+    /// 内置/领域单工具选择变化也必须重建 registry。
+    pub disabled_tools: BTreeSet<String>,
 }
 
 impl PublicMcpStartConfig {
@@ -38,11 +44,17 @@ impl PublicMcpStartConfig {
             permission_mode,
             permission_profile: permission_profile_id(permission_mode),
             toolsets: settings.tool_exposure.mcp.clone(),
+            disabled_extension_tools: settings.tool_exposure.disabled_extension_tools.clone(),
+            disabled_tools: settings.tool_exposure.disabled_tools.clone(),
         }
     }
 
     pub fn requires_runtime_restart(&self, next: &Self) -> bool {
-        self.enabled != next.enabled || self.mode != next.mode || self.toolsets != next.toolsets
+        self.enabled != next.enabled
+            || self.mode != next.mode
+            || self.toolsets != next.toolsets
+            || self.disabled_extension_tools != next.disabled_extension_tools
+            || self.disabled_tools != next.disabled_tools
     }
 }
 
@@ -238,6 +250,20 @@ mod tests {
         );
         let mut next = current.clone();
         next.toolsets.terminal = !next.toolsets.terminal;
+
+        assert!(current.requires_runtime_restart(&next));
+    }
+
+    #[test]
+    fn individual_extension_tool_change_requires_runtime_restart() {
+        let current = PublicMcpStartConfig::from_settings_and_env(
+            &settings(),
+            PublicMcpEnvOverride::default(),
+        );
+        let mut next = current.clone();
+        next.disabled_extension_tools
+            .insert("com.navop.jumpserver/assets.search".into());
+        next.disabled_tools.insert("ssh.exec".into());
 
         assert!(current.requires_runtime_restart(&next));
     }
