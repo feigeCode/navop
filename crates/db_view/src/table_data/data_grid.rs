@@ -2181,7 +2181,7 @@ impl DataGrid {
         let database_name = self.config.database_name.clone();
         let schema_name = self.config.schema_name.clone();
         let table_name = self.config.table_name.clone();
-        let table = self.table.clone();
+        let table = self.table.downgrade();
         let table_info = self.table_data_info.clone();
         let data_generation = self.data_generation.clone();
         let expected_generation = data_generation.load(Ordering::Acquire);
@@ -2202,6 +2202,9 @@ impl DataGrid {
                         return;
                     }
 
+                    let Some(table) = table.upgrade() else {
+                        return;
+                    };
                     let reconcile_result = table.update(cx, |state, cx| {
                         let result = state
                             .delegate_mut()
@@ -2273,7 +2276,7 @@ impl DataGrid {
         let connection_id = self.config.connection_id.clone();
         let database_name = self.config.database_name.clone();
         let schema_name = self.config.schema_name.clone();
-        let table = self.table.clone();
+        let table = self.table.downgrade();
         let data_generation = self.data_generation.clone();
         let expected_generation = data_generation.load(Ordering::Acquire);
 
@@ -2297,6 +2300,9 @@ impl DataGrid {
                 if !data_generation_is_current(&data_generation, expected_generation) {
                     return;
                 }
+                let Some(table) = table.upgrade() else {
+                    return;
+                };
                 table.update(cx, |state, cx| {
                     state.delegate_mut().set_column_comments(&comments);
                     state.refresh(cx);
