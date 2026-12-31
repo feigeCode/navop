@@ -59,6 +59,7 @@ Skip `init`. Use a consistent backup of a matching Navop version, including the 
 DIR/config/one-hub.db
 DIR/config/server.toml                         optional
 DIR/config/extensions/database_drivers/<id>/driver.json
+DIR/config/extensions/composite/<id>/extension.json
 DIR/state/key_verification
 DIR/state/public-mcp.json                     serve mode only
 ```
@@ -79,6 +80,12 @@ navop-server driver doctor --probe dm
 `install` stages the archive outside the registry, validates the single `driver.json` and its executable, and publishes by rename. It never runs the driver or replaces an installed ID. The manifest belongs at the archive root or inside one wrapper directory; use a packaged relative executable such as `./driver`. Links and special files are rejected. Limits: 512 MiB compressed, 1 GiB expanded, 8192 entries. `--sha256` is optional and does not establish publisher identity. Restart after installation.
 
 `doctor` checks installed database manifests, duplicate IDs, version requirements and executable paths without running drivers. **`--probe ID` executes the selected driver** to verify IPC initialization and shutdown without opening a database. To test an actual database, import a connection with `database_type: "External:dm"` and run `connections test --target NAME` with the appropriate permission. Driver management does not require the master key.
+
+## Composite extension AI tools
+
+The server loads `contributes.tools` from composite extensions under `config/extensions/composite`, starts their native IPC providers lazily on the first tool call, and applies the same connection permissions, concurrency limits, timeouts and output limits as built-in tools. Desktop UI actions such as opening a connection draft are unavailable; tools returning ordinary JSON results work headlessly.
+
+The extension catalog is watched after startup. Installing, changing or removing an extension stops affected running providers, rebuilds the tool registry without restarting the server and sends `notifications/tools/list_changed` on active stdio and Streamable HTTP sessions. The next call starts the updated provider. Streamable HTTP clients receive these notifications on the standard standalone SSE stream. Set `[tools] extensions = false` to disable extension loading and the watcher.
 
 ## Docker (Linux)
 
@@ -140,6 +147,7 @@ database = true
 redis = true
 sftp = true
 ssh = false
+extensions = true
 
 [permissions]
 mode = "read_only"
@@ -151,13 +159,14 @@ max_output_bytes = 1048576
 max_concurrent_requests = 8
 ```
 
-`read_only` uses the existing safe tool policy. `allowlist` adds only the specified write-capable tools, e.g. `allow = ["connections.test", "redis.set"]`. `full` permits all registered operations subject to connection-level AI permissions and file restrictions. No interactive approval is attempted. Restart to reload configuration. Use least-privileged database accounts: SQL classification is not a database authorization boundary.
+`read_only` uses the existing safe tool policy. `allowlist` adds only the specified write-capable tools, e.g. `allow = ["connections.test", "redis.set"]`. `full` permits all registered operations subject to connection-level AI permissions and file restrictions. No interactive approval is attempted. Restart to reload `server.toml`; composite extension changes are hot-reloaded instead. Use least-privileged database accounts: SQL classification is not a database authorization boundary.
 
 - `connections.list`, `connections.show`, `connections.test`, `connections.list_sessions`. Connection tests open a network session and need write-capable permission, including for `navop-server connections test --target sample`. SSH/SFTP tests open the SFTP subsystem. Desktop session and connection editing tools are not registered.
 - `db.schema`, `db.tables`, `db.describe_table`, `db.sample_rows`, `db.query`, `db.exec`. Supply SQL inline; server-side SQL file arguments are disabled.
 - `redis.keys`, `redis.get`, `redis.set`, `redis.command`. Generic commands are classified as mutating. The current Redis provider supports standalone connections without SSH tunnels.
 - `sftp.list`, `sftp.stat`, `sftp.read`, `sftp.write`, `sftp.upload`, `sftp.download`. Both transfers require write permission and an existing absolute `transfer_dir`. Use absolute local file paths directly under the canonical staging directory; no directories or symlinks. Keep this directory isolated from other writers and secrets.
 - `ssh.exec` requires both `tools.ssh = true` and explicit write permission. It uses a foreground channel without PTY, closes stdin and returns stdout, stderr and exit status. Use a verified host key in the service account's known_hosts. Interactive prompts, local ProxyCommand, agent forwarding, terminal state and background jobs are not supported.
+- Composite extension tools use their manifest annotations and `resultAction`. Read-only tools work in `read_only` mode; write-capable tools require `allowlist` or `full` permission, and connection-level AI access is enforced again by the extension handler.
 
 Timeouts and cancellation stop waiting; they do not guarantee rollback or termination of a remote operation. The response limit applies to serialized MCP tool results, not to the size of a staged file.
 
@@ -167,6 +176,7 @@ Timeouts and cancellation stop waiting; they do not guarantee rollback or termin
 cargo build --locked -p navop-server
 python3 -B apps/navop-server/tests/smoke.py target/debug/navop-server
 python3 -B apps/navop-server/tests/drivers.py target/debug/navop-server
+python3 -B apps/navop-server/tests/extensions.py target/debug/navop-server
 # Requires redis-server on PATH and Python with asyncssh installed:
 uv run --no-project --python 3.12 --with asyncssh==2.24.2 python -B apps/navop-server/tests/services.py target/debug/navop-server
 # On Linux, with a built image:

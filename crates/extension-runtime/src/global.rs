@@ -5,6 +5,7 @@ use std::sync::{
 
 #[cfg(feature = "wasm-components")]
 use futures::FutureExt;
+#[cfg(feature = "desktop")]
 use gpui::BorrowAppContext;
 use tokio::sync::watch;
 
@@ -12,15 +13,18 @@ use super::catalog::ExtensionRuntimeCatalog;
 use crate::extension::manifest::Manifest;
 
 /// 应用层在 catalog 发布后刷新依赖扩展列表的动态快捷键。
+#[cfg(feature = "desktop")]
 static EXTENSION_CATALOG_REFRESH_LISTENER: std::sync::OnceLock<fn(&mut gpui::App)> =
     std::sync::OnceLock::new();
 
+#[cfg(feature = "desktop")]
 pub fn set_extension_catalog_refresh_listener(listener: fn(&mut gpui::App)) {
     if EXTENSION_CATALOG_REFRESH_LISTENER.set(listener).is_err() {
         debug_assert!(false, "扩展 catalog 刷新监听器只能注册一次");
     }
 }
 
+#[cfg(feature = "desktop")]
 pub fn notify_extension_catalog_refreshed(cx: &mut gpui::App) {
     if let Some(listener) = EXTENSION_CATALOG_REFRESH_LISTENER.get() {
         listener(cx);
@@ -48,6 +52,7 @@ pub struct GlobalExtensionRuntimeCatalog {
     development_manifests: Vec<Manifest>,
 }
 
+#[cfg(feature = "desktop")]
 impl gpui::Global for GlobalExtensionRuntimeCatalog {}
 
 impl GlobalExtensionRuntimeCatalog {
@@ -64,8 +69,17 @@ impl GlobalExtensionRuntimeCatalog {
         Ok(report)
     }
 
-    fn refresh(&self) -> anyhow::Result<()> {
-        let installed = load_installed_manifests()?;
+    pub fn refresh(&self) -> anyhow::Result<()> {
+        self.refresh_installed(load_installed_manifests()?)
+    }
+
+    /// Reloads installed composite extensions from an explicit profile directory.
+    pub fn refresh_composite_root(&self, root: &std::path::Path) -> anyhow::Result<()> {
+        let installed = crate::registration::load_installed_composite_manifests(root)?;
+        self.refresh_installed(installed)
+    }
+
+    fn refresh_installed(&self, installed: Vec<Manifest>) -> anyhow::Result<()> {
         let (catalog, _, report) =
             build_catalog_with_development(installed, &self.development_manifests)?;
         for failure in report.failures {
@@ -193,11 +207,13 @@ fn build_catalog_with_development(
 }
 
 /// 读取当前全局 runtime catalog(未初始化时 None)。
+#[cfg(feature = "desktop")]
 pub fn global_catalog(cx: &gpui::App) -> Option<Arc<ExtensionRuntimeCatalog>> {
     cx.try_global::<GlobalExtensionRuntimeCatalog>()
         .and_then(|global| global.get())
 }
 
+#[cfg(feature = "desktop")]
 pub fn refresh_global_runtime_catalog(cx: &mut gpui::App) {
     cx.update_default_global::<GlobalExtensionRuntimeCatalog, _>(|global, _| {
         if let Err(err) = global.refresh() {

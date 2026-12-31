@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use agent_runtime::tools::{ToolNameAllocator, ToolRegistry};
 use extension_runtime::RegisteredToolContribution;
+#[cfg(feature = "desktop")]
 use gpui::{App, Global};
 use serde_json::Value;
 use tool_runtime::{ToolCallContext, ToolFuture};
@@ -31,14 +32,17 @@ pub trait ExtensionConnectionDraftOpener: Send + Sync + 'static {
     fn open_draft(&self, extension_id: String, draft: Value, call: ToolCallContext) -> ToolFuture;
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Clone)]
 struct GlobalExtensionConnectionSessionOpener {
     opener: Arc<dyn ExtensionConnectionDraftOpener>,
 }
 
+#[cfg(feature = "desktop")]
 impl Global for GlobalExtensionConnectionSessionOpener {}
 
 /// 注册 AI 打开扩展连接草稿时使用的原生会话执行器。
+#[cfg(feature = "desktop")]
 pub fn set_connection_session_opener(
     cx: &mut App,
     opener: Arc<dyn ExtensionConnectionDraftOpener>,
@@ -47,6 +51,7 @@ pub fn set_connection_session_opener(
 }
 
 /// 产品装配层注册的会话执行器；独立 headless 环境可以没有。
+#[cfg(feature = "desktop")]
 pub fn connection_session_opener(cx: &App) -> Option<Arc<dyn ExtensionConnectionDraftOpener>> {
     cx.try_global::<GlobalExtensionConnectionSessionOpener>()
         .map(|global| global.opener.clone())
@@ -112,7 +117,7 @@ pub fn build_extension_tool_registry(
 
     for contribution in catalog.tools() {
         let contribution: RegisteredToolContribution = contribution.clone();
-        if one_core::settings::extension_tool_disabled(
+        if one_core::tool_exposure::extension_tool_disabled(
             disabled_extensions,
             &contribution.extension_id,
             &contribution.id,

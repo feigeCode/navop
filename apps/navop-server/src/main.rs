@@ -1,6 +1,7 @@
 mod cli;
 mod config;
 mod drivers;
+mod extensions;
 mod host;
 mod http;
 mod profile;
@@ -41,6 +42,7 @@ async fn main() -> Result<()> {
     let paths = app_paths::initialize_app_paths(&overrides, &app_paths::process_context()?)?;
     db::ensure_rustls_crypto_provider();
     db::ipc::set_host_version(env!("CARGO_PKG_VERSION"))?;
+    extension_runtime::set_current_host_version(env!("CARGO_PKG_VERSION"))?;
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     let result = run(&args, paths).await;
     one_core::crypto::lock_runtime();
@@ -139,21 +141,39 @@ async fn run(args: &[&str], paths: &app_paths::AppPaths) -> Result<()> {
     let config = Arc::new(Config::load(paths.config_dir())?);
     let mode = config.permission_mode();
     let repo = Arc::new(storage::ConnectionRepository::new(profile::open()?));
-    let registry = host::registry(repo, config)?;
-    match args {
-        ["mcp", "--stdio"] => transport::stdio(registry, mode).await,
-        ["mcp-http", rest @ ..] => {
-            let (bind, token_file) = parse_http_args(rest)?;
-            let token = std::fs::read_to_string(&token_file)?;
-            ensure_token(&token)?;
-            http::serve(
-                public_mcp::protocol::PublicMcpServer::with_tool_registry(registry, mode),
-                socket_addr(bind, rest)?,
-                token.trim().to_string(),
-            )
-            .await
+    let mut extensions = if config.tools.extensions {
+        Some(extensions::ExtensionRuntime::start(
+            repo.clone(),
+            paths.config_dir(),
+        )?)
+    } else {
+        None
+    };
+    let source = extensions
+        .as_ref()
+        .map(extensions::ExtensionRuntime::tool_source);
+    let result = async {
+        let registry = host::registry(repo, config, source)?;
+        match args {
+            ["mcp", "--stdio"] => transport::stdio(registry, mode).await,
+            ["mcp-http", rest @ ..] => {
+                let (bind, token_file) = parse_http_args(rest)?;
+                let token = std::fs::read_to_string(&token_file)?;
+                ensure_token(&token)?;
+                http::serve(
+                    public_mcp::protocol::PublicMcpServer::with_tool_registry(registry, mode),
+                    socket_addr(bind, rest)?,
+                    token.trim().to_string(),
+                )
+                .await
+            }
+            ["serve"] => transport::serve(registry, mode, paths).await,
+            _ => cli::invoke(registry, mode, args).await,
         }
-        ["serve"] => transport::serve(registry, mode, paths).await,
-        _ => cli::invoke(registry, mode, args).await,
     }
+    .await;
+    if let Some(extensions) = &mut extensions {
+        extensions.shutdown().await;
+    }
+    result
 }

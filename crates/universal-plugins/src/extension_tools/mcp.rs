@@ -46,7 +46,7 @@ fn extension_mcp_tool_registry(
 ) -> ToolRegistry {
     let mut handlers = BTreeMap::<String, Option<Arc<dyn ToolHandler>>>::new();
     for contribution in catalog.tools() {
-        if one_core::settings::extension_tool_disabled(
+        if one_core::tool_exposure::extension_tool_disabled(
             disabled_extensions,
             &contribution.extension_id,
             &contribution.id,

@@ -8,8 +8,8 @@ use one_core::storage::{
     ConnectionRepository, ConnectionType, DatabaseType, StoredConnection, traits::Repository,
 };
 use public_mcp::tools::{
-    PublicMcpToolContext, PublicMcpToolFuture, PublicMcpToolProvider, PublicMcpToolRegistry,
-    ToolRuntimeMcpProvider,
+    DynamicToolRuntimeMcpProvider, PublicMcpToolContext, PublicMcpToolFuture,
+    PublicMcpToolProvider, PublicMcpToolRegistry, ToolRuntimeMcpProvider,
 };
 use rmcp::{
     ErrorData as McpError,
@@ -17,16 +17,22 @@ use rmcp::{
 };
 use serde_json::Value;
 use std::{path::Path, sync::Arc, time::Duration};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use tool_runtime::{
     AiAccessLevel, ResourceCapability as Cap, ResourceKind as Kind, ResourcePool, ResourceRef,
     RuntimeToolDescriptor, ToolAccessGuard, ToolError, ToolRegistry,
 };
 
+pub struct ExtensionToolSource {
+    pub registry: Box<dyn Fn() -> ToolRegistry + Send + Sync>,
+    pub changes: watch::Receiver<()>,
+}
+
 pub fn registry(
     repo: Arc<ConnectionRepository>,
     config: Arc<Config>,
+    extensions: Option<ExtensionToolSource>,
 ) -> Result<PublicMcpToolRegistry> {
     let ssh = config
         .tools
@@ -61,19 +67,28 @@ pub fn registry(
         config: config.clone(),
         ssh: ssh.clone(),
     });
-    let tools = ToolRegistry::merge(tools)?.with_access_guard(guard);
+    let tools = ToolRegistry::merge(tools)?.with_access_guard(guard.clone());
     let pool_config = config.clone();
     let provider =
         ToolRuntimeMcpProvider::new(tools).with_resource_pool_provider(Arc::new(move || {
             // None disables target validation in the adapter. A failed lookup must yield an empty pool.
             Some(pool(&repo, &pool_config).unwrap_or_default())
         }));
-    let bounded = Bounded {
+    let slots = Arc::new(Semaphore::new(config.limits.max_concurrent_requests));
+    let mut providers: Vec<Arc<dyn PublicMcpToolProvider>> = vec![Arc::new(Bounded::new(
         provider,
-        slots: Arc::new(Semaphore::new(config.limits.max_concurrent_requests)),
-        config,
-    };
-    Ok(PublicMcpToolRegistry::try_new(vec![Arc::new(bounded)])?)
+        slots.clone(),
+        config.clone(),
+    ))];
+    if let Some(source) = extensions {
+        let registry = source.registry;
+        let dynamic = DynamicToolRuntimeMcpProvider::new(
+            move || registry().with_access_guard(guard.clone()),
+            source.changes,
+        );
+        providers.push(Arc::new(Bounded::new(dynamic, slots, config)));
+    }
+    Ok(PublicMcpToolRegistry::try_new(providers)?)
 }
 
 fn pool(repo: &ConnectionRepository, config: &Config) -> Result<ResourcePool> {
@@ -166,6 +181,14 @@ impl ToolAccessGuard for Guard {
         let denied = || ToolError::Failed {
             message: "permission denied by server or connection policy".into(),
         };
+        if name.starts_with("ext_") {
+            // Extension connection permissions are checked again by the extension handler.
+            return if tool.annotations.read_only || self.config.writable(name) {
+                Ok(())
+            } else {
+                Err(denied())
+            };
+        }
         let field = if name.starts_with("mongo.") {
             "connection_id"
         } else {
@@ -215,14 +238,44 @@ fn transfer_allowed(root: &Path, path: &Path, download: bool) -> bool {
 }
 
 struct Bounded {
-    provider: ToolRuntimeMcpProvider,
+    provider: Arc<dyn PublicMcpToolProvider>,
     slots: Arc<Semaphore>,
     config: Arc<Config>,
+}
+
+impl Bounded {
+    fn new(
+        provider: impl PublicMcpToolProvider,
+        slots: Arc<Semaphore>,
+        config: Arc<Config>,
+    ) -> Self {
+        Self {
+            provider: Arc::new(provider),
+            slots,
+            config,
+        }
+    }
 }
 
 impl PublicMcpToolProvider for Bounded {
     fn tools(&self) -> Vec<Tool> {
         self.provider.tools()
+    }
+
+    fn subscribe_tool_changes(&self) -> Option<watch::Receiver<()>> {
+        self.provider.subscribe_tool_changes()
+    }
+
+    fn snapshot(&self) -> Option<Arc<dyn PublicMcpToolProvider>> {
+        let provider = self
+            .provider
+            .snapshot()
+            .unwrap_or_else(|| self.provider.clone());
+        Some(Arc::new(Self {
+            provider,
+            slots: self.slots.clone(),
+            config: self.config.clone(),
+        }))
     }
 
     fn call_tool(
@@ -241,18 +294,16 @@ impl PublicMcpToolProvider for Bounded {
         context: PublicMcpToolContext,
         cancel: CancellationToken,
     ) -> Option<PublicMcpToolFuture> {
+        let child = cancel.child_token();
+        let future =
+            self.provider
+                .call_tool_with_cancellation(name, args, context, child.clone())?;
         let permit = self.slots.clone().try_acquire_owned();
-        let provider = self.provider.clone();
-        let name = name.to_owned();
         let config = self.config.clone();
         Some(Box::pin(async move {
             let _permit = permit.map_err(|_| McpError::internal_error("server busy", None))?;
             let timeout = Duration::from_secs(config.limits.timeout_seconds);
-            let child = cancel.child_token();
             let _cancel_guard = child.clone().drop_guard();
-            let future = provider
-                .call_tool_with_cancellation(&name, args, context, child)
-                .ok_or_else(|| McpError::invalid_params("unknown tool", None))?;
             let result = tokio::select! {
                 _ = cancel.cancelled() => return Err(McpError::internal_error("cancelled", None)),
                 result = tokio::time::timeout(timeout, future) => result.map_err(|_| McpError::internal_error("tool timeout", None))??,

@@ -66,7 +66,7 @@ impl ToolHandler for ExtensionToolHandler {
             "{}（扩展「{}」·{}）。{}",
             self.contribution.title,
             self.app.title,
-            if annotations.read_only {
+            if self.contribution.is_read_only() {
                 "只读"
             } else {
                 "可能修改数据"
@@ -93,7 +93,7 @@ impl ToolHandler for ExtensionToolHandler {
             adapters: vec![ToolAdapter::Mcp, ToolAdapter::FunctionCalling],
             annotations: ToolAnnotations {
                 title: self.contribution.title.clone(),
-                read_only: annotations.read_only,
+                read_only: self.contribution.is_read_only(),
                 destructive: annotations.destructive,
                 idempotent: annotations.idempotent,
                 open_world: annotations.open_world,

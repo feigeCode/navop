@@ -112,7 +112,7 @@ impl AgentTool for ExtensionTool {
             description: spec_description(
                 &self.contribution.title,
                 &self.contribution.extension_id,
-                self.contribution.annotations.read_only,
+                self.contribution.is_read_only(),
                 &self.contribution.description,
             ),
             parameters,
@@ -362,7 +362,7 @@ fn ensure_connection_access(
     contribution: &RegisteredToolContribution,
 ) -> Result<(), ToolError> {
     let mut annotations = tool_runtime::ToolAnnotations::read_only(&contribution.title);
-    annotations.read_only = contribution.annotations.read_only;
+    annotations.read_only = contribution.is_read_only();
     if connection.ai_access_level.permits(&annotations) {
         return Ok(());
     }

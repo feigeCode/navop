@@ -22,7 +22,7 @@ use std::{
     },
 };
 use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
+use tokio::time::Duration;
 
 const SERVER_NAME: &str = "navop-public-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -32,7 +32,6 @@ pub struct PublicMcpServer {
     tool_registry: PublicMcpToolRegistry,
     permission_mode: SharedPermissionMode,
     approval_manager: PublicMcpApprovalManager,
-    initialized: Option<CancellationToken>,
 }
 
 #[derive(Clone)]
@@ -111,19 +110,7 @@ impl PublicMcpServer {
             tool_registry,
             permission_mode,
             approval_manager,
-            initialized: None,
         }
-    }
-
-    pub(crate) fn prepare_tool_notifications(
-        &mut self,
-    ) -> (CancellationToken, Vec<watch::Receiver<()>>) {
-        let initialized = CancellationToken::new();
-        self.initialized = Some(initialized.clone());
-        (
-            initialized,
-            self.tool_registry.tool_change_subscriptions().collect(),
-        )
     }
 }
 
@@ -150,10 +137,10 @@ impl ServerHandler for PublicMcpServer {
 
     fn on_initialized(
         &self,
-        _context: NotificationContext<RoleServer>,
+        context: NotificationContext<RoleServer>,
     ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
-        if let Some(initialized) = &self.initialized {
-            initialized.cancel();
+        for changes in self.tool_registry.tool_change_subscriptions() {
+            spawn_tool_list_changed_forwarder(changes, context.peer.clone());
         }
         future::ready(())
     }
@@ -205,6 +192,35 @@ impl ServerHandler for PublicMcpServer {
                 .await
         }
     }
+}
+
+fn spawn_tool_list_changed_forwarder(
+    mut changes: watch::Receiver<()>,
+    peer: rmcp::service::Peer<RoleServer>,
+) {
+    tokio::spawn(async move {
+        // NotificationContext does not expose the connection cancellation token.
+        // Poll the transport as a fallback so an idle closed HTTP/stdio session
+        // does not leave its watcher alive for the lifetime of the catalog.
+        let mut closed = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = closed.tick() => {
+                    if peer.is_transport_closed() {
+                        break;
+                    }
+                }
+                changed = changes.changed() => {
+                    if changed.is_err() || peer.is_transport_closed() {
+                        break;
+                    }
+                    if peer.notify_tool_list_changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn server_instructions(mode: PermissionMode) -> String {

@@ -9,7 +9,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Mutex, RwLock},
 };
 
@@ -19,17 +19,23 @@ use extension_plugin_adapter::{
     UniversalProviderHost,
 };
 use extension_runtime::{ExtensionRuntimeCatalog, GlobalExtensionRuntimeCatalog};
+#[cfg(feature = "desktop")]
 use one_core::gpui_tokio::Tokio;
-use one_core::storage::{ConnectionRepository, GlobalStorageState};
+use one_core::storage::ConnectionRepository;
+#[cfg(feature = "desktop")]
+use one_core::storage::GlobalStorageState;
 
 /// A global wrapper that gives the service exactly one application owner.
+#[cfg(feature = "desktop")]
 #[derive(Clone)]
 pub struct GlobalUniversalPluginService {
     service: UniversalPluginService,
 }
 
+#[cfg(feature = "desktop")]
 impl gpui::Global for GlobalUniversalPluginService {}
 
+#[cfg(feature = "desktop")]
 impl GlobalUniversalPluginService {
     fn new(service: UniversalPluginService) -> Self {
         Self { service }
@@ -52,6 +58,7 @@ pub struct UniversalPluginService {
     stopped: Arc<AtomicBool>,
     retiring_extensions: Arc<RwLock<HashSet<String>>>,
     activation_lock: Arc<tokio::sync::Mutex<()>>,
+    #[cfg_attr(not(feature = "nsh-host"), allow(dead_code))]
     transient_secrets: Arc<Mutex<HashMap<(String, String), Vec<u8>>>>,
 }
 
@@ -100,7 +107,15 @@ impl UniversalPluginService {
         }
     }
 
-    #[cfg(test)]
+    /// Creates a provider runtime owner without initializing GPUI globals.
+    pub fn new_headless(
+        catalog_source: GlobalExtensionRuntimeCatalog,
+        secrets: Option<Arc<ConnectionRepository>>,
+    ) -> Self {
+        Self::from_catalog_source(catalog_source, secrets)
+    }
+
+    #[cfg(all(test, feature = "desktop"))]
     pub(crate) fn same_owner(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.manager, &other.manager) && Arc::ptr_eq(&self.monitor, &other.monitor)
     }
@@ -221,6 +236,7 @@ impl UniversalPluginService {
         }
     }
 
+    #[cfg_attr(not(feature = "nsh-host"), allow(dead_code))]
     pub(crate) async fn test_extension_connection(
         &self,
         contribution: extension_runtime::RegisteredResourceConnectionContribution,
@@ -351,8 +367,40 @@ impl UniversalPluginService {
         &self.catalog_source
     }
 
+    /// Publishes a new catalog after retiring providers affected by the edit.
+    pub async fn replace_catalog(
+        &self,
+        next: extension_runtime::ExtensionRuntimeCatalog,
+        affected_roots: &BTreeSet<PathBuf>,
+    ) {
+        let _activation_guard = self.activation_lock.lock().await;
+        self.sync_catalog();
+        let next = Arc::new(next);
+        if let Some(current) = self.catalog_source.get() {
+            let runtime_ids = current
+                .ipc_runtime_bindings()
+                .filter(|binding| {
+                    affected_roots.contains(&binding.extension_root)
+                        || next
+                            .ipc_runtime_bindings()
+                            .find(|candidate| candidate.runtime_key == binding.runtime_key)
+                            != Some(binding)
+                })
+                .map(|binding| binding.runtime_key.clone())
+                .collect::<Vec<_>>();
+            for runtime_id in runtime_ids {
+                if let Err(error) = self.manager.deactivate_runtime(&runtime_id).await {
+                    tracing::warn!(%runtime_id, %error, "failed to stop provider during catalog reload");
+                }
+                self.monitor.untrack(&runtime_id);
+            }
+        }
+        self.catalog_source.replace_arc(next);
+        self.sync_catalog();
+    }
+
     /// Gracefully stops active runtimes and then stops the monitor task.
-    pub(crate) async fn shutdown(&self) {
+    pub async fn shutdown(&self) {
         let _shutdown_guard = self.shutdown_lock.lock().await;
         if self.stopped.load(Ordering::SeqCst) {
             return;
@@ -373,7 +421,7 @@ impl UniversalPluginService {
 }
 
 impl UniversalPluginService {
-    fn start_monitor(&self) -> Result<(), extension_plugin_adapter::RuntimeMonitorError> {
+    pub fn start_monitor(&self) -> Result<(), extension_plugin_adapter::RuntimeMonitorError> {
         if self.stopped.load(Ordering::SeqCst) {
             return Err(extension_plugin_adapter::RuntimeMonitorError::AlreadyRunning);
         }
@@ -520,6 +568,7 @@ impl extension_plugin_adapter::SecretResolver for ExtensionSecretResolver {
     }
 }
 
+#[cfg_attr(not(feature = "nsh-host"), allow(dead_code))]
 struct TransientSecretGuard {
     extension_id: String,
     prefix: String,
@@ -527,6 +576,7 @@ struct TransientSecretGuard {
     store: Arc<Mutex<HashMap<(String, String), Vec<u8>>>>,
 }
 
+#[cfg_attr(not(feature = "nsh-host"), allow(dead_code))]
 impl TransientSecretGuard {
     fn new(
         extension_id: String,
@@ -583,6 +633,7 @@ impl Drop for TransientSecretGuard {
 /// `panic` is not used because the release profile is `panic = "abort"`, where
 /// `catch_unwind` cannot observe it. Callers that treat a duplicate as a bug
 /// should `expect` the returned `Option`.
+#[cfg(feature = "desktop")]
 pub(crate) fn register_application_owner(cx: &mut gpui::App) -> Option<UniversalPluginService> {
     if cx.try_global::<GlobalUniversalPluginService>().is_some() {
         return None;
@@ -601,6 +652,7 @@ pub(crate) fn register_application_owner(cx: &mut gpui::App) -> Option<Universal
     Some(service)
 }
 
+#[cfg(feature = "desktop")]
 pub fn init(cx: &mut gpui::App) {
     let service = register_application_owner(cx)
         .expect("universal plugin service must have exactly one application owner");
@@ -641,11 +693,13 @@ pub fn init(cx: &mut gpui::App) {
 /// 给 `#[gpui::test]` 用：真实 monitor 完成时会从 Tokio worker 线程唤醒
 /// GPUI background executor，让确定性测试调度器误报 non-deterministic。
 /// 注册表构建（extension_tools 等）只读 catalog 快照，不需要 monitor。
+#[cfg(feature = "desktop")]
 pub fn init_for_tests(cx: &mut gpui::App) {
     register_application_owner(cx)
         .expect("universal plugin service must have exactly one application owner");
 }
 
+#[cfg(feature = "desktop")]
 pub fn spawn_shutdown(
     cx: &gpui::App,
 ) -> Option<gpui::Task<Result<(), one_core::gpui_tokio::JoinError>>> {
@@ -653,7 +707,7 @@ pub fn spawn_shutdown(
     Some(Tokio::spawn(cx, async move { service.shutdown().await }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod tests {
     use super::*;
 
@@ -732,7 +786,7 @@ mod tests {
 ///
 /// 与 DB driver.json 走同一 `ConnectionRepository::resolve_runtime_connection`
 /// 机制;解析副本仅存内存,禁止落盘/同步/日志。仓库不可用时原样返回。
-#[cfg_attr(not(feature = "nsh-host"), allow(dead_code))]
+#[cfg(feature = "nsh-host")]
 pub(crate) fn resolve_extension_connection_for_runtime(
     connection: one_core::storage::StoredConnection,
     cx: &gpui::App,

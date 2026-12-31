@@ -7,6 +7,7 @@ use anyhow::{Result, anyhow};
 
 use crate::extension::ExtensionKind;
 
+#[cfg(feature = "desktop")]
 pub(crate) fn detect_kind_in_package(staging_dir: &Path) -> Result<ExtensionKind> {
     let root = package_root(staging_dir)?;
     direct_package_kind(&root).ok_or_else(|| unrecognized_package_kind(staging_dir))
