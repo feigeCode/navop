@@ -16,6 +16,16 @@ pub enum ToolRisk {
     Critical,
 }
 
+/// Provider 返回结果后的宿主动作。缺省只把 JSON 返回给模型。
+#[derive(Debug, Default, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolResultAction {
+    #[default]
+    Return,
+    /// 把返回值作为连接草稿，解析受限 secretRef 后打开原生连接，不写入仓库。
+    OpenConnection,
+}
+
 /// `contributes.tools[].annotations`：给宿主与模型的附加说明，全部可选。
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +68,9 @@ pub struct ToolContrib {
     /// 是否需要扩展连接；true 时执行期从 AI 会话的目标资源取连接。
     #[serde(default)]
     pub connection: bool,
+    /// 结果后处理；`openConnection` 要求 `connection = true` 和连接打开权限。
+    #[serde(default, rename = "resultAction")]
+    pub result_action: ToolResultAction,
     #[serde(default = "default_timeout_ms", rename = "timeoutMs")]
     pub timeout_ms: u64,
     #[serde(default = "default_max_result_bytes", rename = "maxResultBytes")]

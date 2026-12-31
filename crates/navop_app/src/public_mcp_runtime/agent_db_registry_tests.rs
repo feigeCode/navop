@@ -87,6 +87,21 @@ fn agent_runtime_tool_registry_uses_native_database_tools(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn agent_runtime_tool_registry_filters_disabled_database_tools(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        register_connection_repository(cx);
+        let mut settings = AppSettings::default();
+        settings.tool_exposure.agent.database = true;
+        settings.tool_exposure.disabled_tools.insert("db.exec".into());
+        cx.set_global(settings);
+
+        let registry = agent_runtime_tool_registry(cx).unwrap();
+        assert!(registry.get(&ToolName::new("db.exec")).is_none());
+        assert!(registry.get(&ToolName::new("db.query")).is_some());
+    });
+}
+
+#[gpui::test]
 fn agent_runtime_tool_registry_ignores_public_mcp_toolset_exposure(cx: &mut TestAppContext) {
     let registry = cx.update(|cx| {
         register_connection_repository(cx);

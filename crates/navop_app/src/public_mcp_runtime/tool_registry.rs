@@ -1,6 +1,6 @@
 use super::{access_guard, diagnostics, internal_functions, notes_tools, resource_pool};
 use gpui::App;
-use one_core::settings::ToolExposureToolsetSettings;
+use one_core::settings::{AppSettings, ToolExposureToolsetSettings};
 use one_core::tab_container::TabOpenMode;
 use public_mcp::tools::{
     PublicMcpToolProvider, PublicMcpToolRegistry, ToolRuntimeMcpProvider,
@@ -43,6 +43,32 @@ pub(super) fn build_agent_tool_registry(
     build_tool_registry_for_surface(cx, toolsets, ToolRegistrySurface::Agent)
 }
 
+pub(super) fn build_tool_registry_with_catalog(
+    cx: &mut App,
+    toolsets: &ToolExposureToolsetSettings,
+    catalog: &mut Vec<tool_runtime::RuntimeToolDescriptor>,
+) -> anyhow::Result<PublicMcpToolRegistry> {
+    build_tool_registry_for_surface_with_catalog(
+        cx,
+        toolsets,
+        ToolRegistrySurface::PublicMcp,
+        Some(catalog),
+    )
+}
+
+pub(super) fn build_agent_tool_registry_with_catalog(
+    cx: &mut App,
+    toolsets: &ToolExposureToolsetSettings,
+    catalog: &mut Vec<tool_runtime::RuntimeToolDescriptor>,
+) -> anyhow::Result<PublicMcpToolRegistry> {
+    build_tool_registry_for_surface_with_catalog(
+        cx,
+        toolsets,
+        ToolRegistrySurface::Agent,
+        Some(catalog),
+    )
+}
+
 #[cfg(test)]
 fn ensure_test_runtime_mcp_providers() {
     domain_api::register_runtime_mcp_provider(Arc::new(data_domain::DataRuntimeMcp));
@@ -52,6 +78,15 @@ fn build_tool_registry_for_surface(
     cx: &mut App,
     toolsets: &ToolExposureToolsetSettings,
     surface: ToolRegistrySurface,
+) -> anyhow::Result<PublicMcpToolRegistry> {
+    build_tool_registry_for_surface_with_catalog(cx, toolsets, surface, None)
+}
+
+fn build_tool_registry_for_surface_with_catalog(
+    cx: &mut App,
+    toolsets: &ToolExposureToolsetSettings,
+    surface: ToolRegistrySurface,
+    mut catalog: Option<&mut Vec<tool_runtime::RuntimeToolDescriptor>>,
 ) -> anyhow::Result<PublicMcpToolRegistry> {
     #[cfg(test)]
     ensure_test_runtime_mcp_providers();
@@ -168,20 +203,64 @@ fn build_tool_registry_for_surface(
             tracing::warn!("Public MCP database tools enabled before storage is initialized");
         }
     }
+    if let Some(output) = catalog.as_deref_mut() {
+        let adapter = match surface {
+            ToolRegistrySurface::Agent => tool_runtime::ToolAdapter::FunctionCalling,
+            ToolRegistrySurface::PublicMcp => tool_runtime::ToolAdapter::Mcp,
+        };
+        for registry in &runtime_registries {
+            output.extend(registry.list_runtime(adapter));
+        }
+    }
     if !runtime_registries.is_empty() {
         // 连接级 AI 访问策略：合并后的 registry 不继承子 registry 的 guard，这里统一挂一次。
-        let registry = tool_runtime::ToolRegistry::merge(runtime_registries)?
-            .with_optional_access_guard(access_guard::connection_ai_access_guard(cx));
+        let registry = super::retain_enabled_builtin_tools(
+            cx,
+            tool_runtime::ToolRegistry::merge(runtime_registries)?,
+        )
+        .with_optional_access_guard(access_guard::connection_ai_access_guard(cx));
         let mut provider = ToolRuntimeMcpProvider::new(registry);
         if let Some(resource_pool_provider) = resource_pool::app_resource_pool_provider(cx) {
             provider = provider.with_resource_pool_provider(resource_pool_provider);
         }
         providers.push(Arc::new(provider));
     }
+    if catalog.is_none() && surface == ToolRegistrySurface::PublicMcp && toolsets.extensions {
+        providers.extend(extension_mcp_provider(cx));
+    }
     if providers.is_empty() {
         tracing::warn!("Public MCP runtime enabled without any tool providers");
     }
-    Ok(PublicMcpToolRegistry::try_new(providers)?)
+    Ok(
+        PublicMcpToolRegistry::try_new(providers)?.with_disabled_tools(
+            cx.try_global::<AppSettings>()
+                .map(|settings| settings.tool_exposure.disabled_tools.clone())
+                .unwrap_or_default(),
+        ),
+    )
+}
+
+fn extension_mcp_provider(cx: &mut App) -> Option<Arc<dyn PublicMcpToolProvider>> {
+    use universal_plugins::extension_tools::{
+        ConnectionStore, RepositoryConnectionSource, extension_mcp_tool_source,
+    };
+
+    let service = cx
+        .try_global::<universal_plugins::GlobalUniversalPluginService>()?
+        .service();
+    let connections = super::connection_repository(cx)
+        .map(|repo| Arc::new(RepositoryConnectionSource::new(repo)) as ConnectionStore);
+    let disabled = AppSettings::current(cx)
+        .tool_exposure
+        .disabled_extension_tools;
+    let opener = super::connection_sessions::extension_connection_draft_opener(
+        cx,
+        ToolRegistrySurface::PublicMcp.connection_session_open_mode(),
+    );
+    let (registry, changes) = extension_mcp_tool_source(service, connections, disabled, opener);
+    Some(Arc::new(
+        public_mcp::tools::DynamicToolRuntimeMcpProvider::new(registry, changes),
+    ))
 }
 
 #[cfg(test)]
@@ -190,6 +269,13 @@ pub(crate) mod tests_helpers {
     /// 写入临时 extension.json 并把 catalog + UniversalPluginService
     /// 注册进 GPUI globals（扩展工具注册测试用）。
     pub(crate) fn install_extension_catalog(cx: &mut gpui::App, manifest_json: &str) {
+        replace_extension_catalog(cx, manifest_json);
+        // 避免真实 Tokio worker 唤醒 GPUI 的确定性测试调度器。
+        one_core::gpui_tokio::init(cx);
+        universal_plugins::init_for_tests(cx);
+    }
+
+    pub(crate) fn replace_extension_catalog(cx: &mut gpui::App, manifest_json: &str) {
         let directory = tempfile::tempdir().expect("temporary extension dir");
         // shellApp.entry 要求文件存在：解析前先落一个占位入口。
         let entry = directory.path().join("./app/index.html");
@@ -210,10 +296,6 @@ pub(crate) mod tests_helpers {
         global_catalog.replace(catalog);
         // tempdir 生命周期只到本函数；catalog 已经把需要的路径收进结构，安全。
         std::mem::forget(directory);
-        // universal_plugins 需要 GPUI 全局 Tokio；测试里用不起 monitor 的变体，
-        // 避免真实 Tokio worker 唤醒确定性测试调度器。
-        one_core::gpui_tokio::init(cx);
-        universal_plugins::init_for_tests(cx);
     }
 
     /// 与 tests 模块共用的连接仓库注册。
@@ -248,7 +330,7 @@ mod tests {
     use crate::public_mcp_runtime::register_internal_function;
     use gpui::TestAppContext;
     use one_core::connection_notifier::{ConnectionDataEvent, get_notifier};
-    use one_core::settings::ToolExposureToolsetSettings;
+    use one_core::settings::{AppSettings, ToolExposureToolsetSettings};
     use one_core::storage::connection::SqliteConnection;
     use one_core::storage::migration::run_migrations;
     use one_core::storage::traits::Repository;
@@ -274,6 +356,42 @@ mod tests {
     use public_mcp::tools::{InternalFunctionDefinition, PublicMcpToolContext};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
+
+    #[gpui::test]
+    fn settings_catalog_ignores_module_gates_but_runtime_honors_tool_selection(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            super::tests_helpers::register_connection_repository(cx);
+            let mut settings = AppSettings::default();
+            settings.tool_exposure.mcp.connections = true;
+            settings
+                .tool_exposure
+                .disabled_tools
+                .insert("connections.list".into());
+            cx.set_global(settings);
+
+            let registry =
+                build_tool_registry(cx, &ToolExposureToolsetSettings::public_mcp_default())
+                    .expect("runtime registry");
+            let names = registry
+                .tools()
+                .into_iter()
+                .map(|tool| tool.name.to_string())
+                .collect::<Vec<_>>();
+            assert!(!names.contains(&"connections.list".to_string()));
+            assert!(names.contains(&"connections.show".to_string()));
+
+            let catalog = crate::public_mcp_runtime::registered_builtin_tool_catalog(cx, false)
+                .expect("full settings catalog");
+            assert!(
+                catalog
+                    .iter()
+                    .any(|tool| tool.id.as_str() == "connections.list"),
+                "设置目录必须显示已禁用模块里的全部工具"
+            );
+        });
+    }
 
     #[test]
     fn registry_surface_selects_connection_session_open_mode() {

@@ -579,6 +579,23 @@ pub struct ToolExposureToolsetSettings {
 }
 
 impl ToolExposureToolsetSettings {
+    /// 设置页枚举完整工具目录使用：临时打开所有模块，不读取/修改用户开关。
+    pub fn all_enabled_for_catalog() -> Self {
+        Self {
+            terminal: true,
+            terminal_ssh_exec: true,
+            terminal_exec: true,
+            connections: true,
+            sftp: true,
+            database: true,
+            redis: true,
+            mongo: true,
+            notes: true,
+            internal_functions: true,
+            extensions: true,
+        }
+    }
+
     pub fn public_mcp_default() -> Self {
         Self {
             terminal: true,
@@ -626,7 +643,11 @@ pub struct ToolExposureSettings {
     pub mcp: ToolExposureToolsetSettings,
     #[serde(default = "ToolExposureToolsetSettings::agent_default")]
     pub agent: ToolExposureToolsetSettings,
-    /// 按扩展 id 禁用其全部工具（对 agent 与 mcp 两个面同时生效）。
+    /// 内置/领域工具按 canonical tool id 禁用；扩展工具使用下一字段。
+    #[serde(default)]
+    pub disabled_tools: std::collections::BTreeSet<String>,
+    /// 按扩展 id 禁用其全部工具，或按 `extension_id/tool_id` 禁用单个工具。
+    /// 对 agent 与 mcp 两个面同时生效。
     #[serde(default)]
     pub disabled_extension_tools: std::collections::BTreeSet<String>,
 }
@@ -636,10 +657,13 @@ impl Default for ToolExposureSettings {
         Self {
             mcp: ToolExposureToolsetSettings::public_mcp_default(),
             agent: ToolExposureToolsetSettings::agent_default(),
+            disabled_tools: std::collections::BTreeSet::new(),
             disabled_extension_tools: std::collections::BTreeSet::new(),
         }
     }
 }
+
+pub use crate::tool_exposure::{disabled_extension_tool_key, extension_tool_disabled};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpSettings {

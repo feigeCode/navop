@@ -10,7 +10,7 @@ pub type ConnectionStore = std::sync::Arc<dyn ConnectionSource + Send + Sync>;
 pub trait ConnectionSource: Send + Sync {
     fn load(&self, connection_id: i64) -> Option<StoredConnection>;
 
-    /// 按名称查找（MCP 侧 `connection` 参数接受名称；Agent 侧不用）。
+    /// 按名称查找（MCP 与 Agent 显式 `connection` 参数都接受名称）。
     fn find_by_name(&self, _name: &str) -> Option<StoredConnection> {
         None
     }

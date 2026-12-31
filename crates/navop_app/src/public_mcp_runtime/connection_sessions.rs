@@ -3,7 +3,7 @@ use domain_api::TabOpenOptions;
 use gpui::{App, AsyncApp};
 use gpui_component::WindowExt;
 use one_core::connection_notifier::{ConnectionDataEvent, get_notifier};
-use one_core::storage::StoredConnection;
+use one_core::storage::{ConnectionRepository, StoredConnection};
 use one_core::tab_container::TabOpenMode;
 use one_core::tab_source::TabSource;
 use serde_json::{Value, json};
@@ -13,6 +13,7 @@ use tool_runtime::{ToolCallContext, ToolCaller, ToolError, ToolFuture, ToolResul
 
 use navop_runtime::connections::{
     ConnectionSaveEvent, ConnectionSaveNotifier, ConnectionSaveNotifyFuture,
+    ConnectionSessionOpener, build_connection_draft, resolve_draft_secret_refs,
 };
 
 struct OpenConnectionRequest {
@@ -228,6 +229,65 @@ fn open_connection_on_navop_window(
     }))
 }
 
+/// 扩展工具 `resultAction=openConnection` 的原生实现。
+/// 在 navop_app 侧复用连接草稿构建与调用来源映射，universal-plugins 不依赖具体产品。
+#[derive(Clone)]
+struct GpuiExtensionConnectionDraftOpener {
+    repository: Arc<ConnectionRepository>,
+    session_opener: Arc<dyn ConnectionSessionOpener>,
+}
+
+pub(super) fn extension_connection_draft_opener(
+    cx: &mut App,
+    open_mode: TabOpenMode,
+) -> Option<Arc<dyn universal_plugins::extension_tools::ExtensionConnectionDraftOpener>> {
+    Some(Arc::new(GpuiExtensionConnectionDraftOpener {
+        repository: super::connection_repository(cx)?,
+        session_opener: connection_session_opener(cx, open_mode),
+    }))
+}
+
+impl universal_plugins::extension_tools::ExtensionConnectionDraftOpener
+    for GpuiExtensionConnectionDraftOpener
+{
+    fn open_draft(&self, extension_id: String, draft: Value, call: ToolCallContext) -> ToolFuture {
+        let this = self.clone();
+        Box::pin(async move {
+            let connection = build_native_draft(&this.repository, &extension_id, draft)?;
+            this.session_opener
+                .open_session_with_context(connection, call)
+                .await
+        })
+    }
+}
+
+fn build_native_draft(
+    repository: &ConnectionRepository,
+    extension_id: &str,
+    draft: Value,
+) -> Result<StoredConnection, ToolError> {
+    if draft.get("kind").and_then(Value::as_str) == Some("extension") {
+        return Err(ToolError::Failed {
+            message: "EPHEMERAL_UNSUPPORTED: save the extension connection in the editor first"
+                .into(),
+        });
+    }
+    let resolved = resolve_draft_secret_refs(&draft, &[], |reference| {
+        let key = reference
+            .strip_prefix("secret://self/")
+            .filter(|key| !key.is_empty() && !key.contains('/'))
+            .ok_or_else(|| {
+                "PERMISSION_DENIED: secretRef must use the caller's self namespace".to_string()
+            })?;
+        let bytes = repository
+            .resolve_extension_secret(extension_id, key)
+            .map_err(|_| "SECRET_RESOLUTION_FAILED".to_string())?;
+        String::from_utf8(bytes).map_err(|_| "SECRET_RESOLUTION_FAILED".to_string())
+    })
+    .map_err(|message| ToolError::Failed { message })?;
+    build_connection_draft(&resolved, None, &[]).map_err(|message| ToolError::Failed { message })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{tab_source_from_call_context, usable_source_title};
@@ -298,5 +358,69 @@ mod tests {
             .expect("startup lock guard");
         let close_dialogs = open.find("close_all_dialogs").expect("dialog replacement");
         assert!(guard < close_dialogs);
+    }
+
+    fn repository() -> one_core::storage::ConnectionRepository {
+        let connection =
+            one_core::storage::connection::SqliteConnection::open_with_pool_size(":memory:", 1)
+                .unwrap();
+        connection
+            .with_connection(|connection| one_core::storage::migration::run_migrations(connection))
+            .unwrap();
+        one_core::storage::ConnectionRepository::new(connection)
+    }
+
+    fn native_draft(password: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "ssh_sftp",
+            "values": {
+                "name": "web-01 (root)",
+                "host": "koko.example.com",
+                "port": 2222,
+                "username": "service-user",
+                "password": password.clone(),
+                "jump_server": {
+                    "host": "koko.example.com",
+                    "port": 2222,
+                    "username": "service-user",
+                    "password": password,
+                    "mode": "BastionDirect",
+                    "bastion": {
+                        "asset": "web-01-id",
+                        "account": "root",
+                        "user_format": "JumpServer"
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn extension_draft_opener_builds_native_bastion_connection_without_persisting() {
+        let connection = super::build_native_draft(
+            &repository(),
+            "com.navop.jumpserver",
+            native_draft(serde_json::json!("test-password")),
+        )
+        .unwrap();
+
+        assert!(connection.id.is_none());
+        assert!(!connection.sync_enabled);
+        assert!(connection.params.contains("BastionDirect"));
+        assert!(connection.params.contains("test-password"));
+    }
+
+    #[test]
+    fn extension_draft_opener_rejects_foreign_secret_namespace() {
+        let error = super::build_native_draft(
+            &repository(),
+            "com.navop.jumpserver",
+            native_draft(serde_json::json!({
+                "secretRef": "secret://other/42:auth.password"
+            })),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("PERMISSION_DENIED"), "{error}");
     }
 }

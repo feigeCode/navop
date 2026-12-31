@@ -558,6 +558,7 @@ impl ExtensionRuntimeCatalog {
                     risk: tool.risk,
                     annotations: tool.annotations.clone(),
                     connection: tool.connection,
+                    result_action: tool.result_action,
                     timeout_ms: tool.timeout_ms,
                     max_result_bytes: tool.max_result_bytes,
                 },

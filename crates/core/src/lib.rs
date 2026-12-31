@@ -11,13 +11,11 @@ pub mod background_task_panel;
 pub mod background_tasks;
 #[cfg(feature = "desktop")]
 pub mod cloud_sync;
-#[cfg(feature = "desktop")]
 pub mod command_registry;
 #[cfg(feature = "desktop")]
 pub mod config;
 #[cfg(feature = "desktop")]
 pub mod connection_notifier;
-#[cfg(feature = "desktop")]
 pub mod contributions;
 pub mod crypto;
 #[cfg(feature = "desktop")]
@@ -71,6 +69,7 @@ mod theme_import;
 mod theme_sources;
 #[cfg(feature = "desktop")]
 pub mod themes;
+pub mod tool_exposure;
 #[cfg(feature = "desktop")]
 pub mod utils;
 #[cfg(feature = "desktop")]

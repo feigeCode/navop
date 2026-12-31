@@ -13,10 +13,14 @@ use public_mcp::remote_ops::{
     RemoteFileWriteResult, SessionDiagnosticsRequest, SessionDiagnosticsResult,
 };
 use public_mcp::server::serve_on_stream;
-use public_mcp::tools::PublicMcpToolRegistry;
+use public_mcp::tools::{DynamicToolRuntimeMcpProvider, PublicMcpToolRegistry};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tool_runtime::{
+    ToolAdapter, ToolAnnotations, ToolContext, ToolDescriptor, ToolHandler, ToolMode, ToolRegistry,
+    ToolResult,
+};
 
 #[derive(Clone)]
 struct FakeRemoteSession {
@@ -487,9 +491,72 @@ async fn initialized_notification_does_not_produce_response() {
     assert!(client.next_response_timeout().await.is_none());
 }
 
+struct ReloadableTool(&'static str);
+
+impl ToolHandler for ReloadableTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            id: "extension.echo".into(),
+            title: "Echo".into(),
+            description: self.0.into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: json!({"type": "object"}),
+            permissions: Vec::new(),
+            mode: ToolMode::Deterministic,
+            adapters: vec![ToolAdapter::Mcp],
+            annotations: ToolAnnotations::read_only("Echo"),
+        }
+    }
+
+    fn call(&self, _input: Value, _context: ToolContext) -> tool_runtime::ToolFuture {
+        let version = self.0;
+        Box::pin(async move { Ok(ToolResult::structured(json!({"version": version}))) })
+    }
+}
+
+#[tokio::test]
+async fn connected_client_sees_installed_reloaded_and_removed_tools() {
+    let (source, catalog) = tokio::sync::watch::channel(ToolRegistry::default());
+    let (changes, subscription) = tokio::sync::watch::channel(());
+    let provider =
+        DynamicToolRuntimeMcpProvider::new(move || catalog.borrow().clone(), subscription);
+    let protocol = PublicMcpServer::with_tool_registry(
+        PublicMcpToolRegistry::new(vec![Arc::new(provider)]),
+        PermissionMode::Allow,
+    );
+    let mut client = TestClient::connect_protocol(protocol).await;
+    assert_eq!(
+        client.initialize_response["result"]["capabilities"]["tools"]["listChanged"],
+        true
+    );
+    let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+    let call = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "extension_echo"}});
+    assert_eq!(
+        client.request(list.clone()).await["result"]["tools"],
+        json!([])
+    );
+
+    for version in ["installed", "reloaded"] {
+        source.send_replace(ToolRegistry::new(vec![Arc::new(ReloadableTool(version))]));
+        changes.send_replace(());
+        client.expect_tool_list_changed().await;
+        let tools = client.request(list.clone()).await;
+        assert_eq!(tools["result"]["tools"][0]["description"], version);
+        let result = client.request(call.clone()).await;
+        assert_eq!(result["result"]["structuredContent"]["version"], version);
+    }
+
+    source.send_replace(ToolRegistry::default());
+    changes.send_replace(());
+    client.expect_tool_list_changed().await;
+    assert_eq!(client.request(list).await["result"]["tools"], json!([]));
+    assert_eq!(client.request(call).await["error"]["code"], -32602);
+}
+
 struct TestClient {
     reader: BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
     writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    initialize_response: Value,
 }
 
 impl TestClient {
@@ -526,13 +593,14 @@ impl TestClient {
         let mut client = Self {
             reader: BufReader::new(read_half),
             writer,
+            initialize_response: Value::Null,
         };
         client.initialize().await;
         client
     }
 
     async fn initialize(&mut self) {
-        let _ = self
+        self.initialize_response = self
             .request(json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -581,5 +649,14 @@ impl TestClient {
             Ok(value) => Some(value),
             Err(_) => None,
         }
+    }
+
+    async fn expect_tool_list_changed(&mut self) {
+        let notification =
+            tokio::time::timeout(std::time::Duration::from_secs(2), self.next_response())
+                .await
+                .expect("tool change notification should arrive on the existing connection");
+        assert_eq!(notification["method"], "notifications/tools/list_changed");
+        assert!(notification.get("id").is_none());
     }
 }

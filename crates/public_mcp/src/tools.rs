@@ -1,5 +1,6 @@
 #[cfg(feature = "agent-runtime")]
 mod agent_runtime_adapter;
+mod dynamic_runtime;
 mod internal;
 mod mongo;
 mod redis;
@@ -16,6 +17,7 @@ mod tool_runtime_adapter;
 
 #[cfg(feature = "agent-runtime")]
 pub use agent_runtime_adapter::agent_runtime_tool_registry;
+pub use dynamic_runtime::DynamicToolRuntimeMcpProvider;
 pub use internal::{
     InternalFunctionDefinition, InternalFunctionFuture, internal_function_tool_registry,
 };
@@ -44,7 +46,8 @@ use rmcp::{
     model::{CallToolResult, JsonObject, Tool},
 };
 use serde_json::Value;
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, sync::Arc};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 pub type PublicMcpToolFuture =
@@ -81,6 +84,15 @@ pub(crate) fn public_mcp_call_context(client_name: Option<&str>) -> tool_runtime
 
 pub trait PublicMcpToolProvider: Send + Sync + 'static {
     fn tools(&self) -> Vec<Tool>;
+
+    fn subscribe_tool_changes(&self) -> Option<watch::Receiver<()>> {
+        None
+    }
+
+    /// Pins dynamic providers to one generation for name resolution and dispatch.
+    fn snapshot(&self) -> Option<Arc<dyn PublicMcpToolProvider>> {
+        None
+    }
 
     fn call_tool(
         &self,

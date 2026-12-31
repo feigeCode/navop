@@ -621,12 +621,6 @@ where
         // 绑定优先级是「无 context 的绑定等价于最深的 context，同深度后注册者胜」；
         // 领域快捷键必须再登记一次，才能在编辑器里按得动 cmd+/（#290 反馈）。
         app_kit::refresh_domain_keybindings(cx);
-        extension_runtime::init(cx);
-        // 扩展下载跟随「关于 → 更新」里的镜像偏好；设置还没加载完时退回「自动」。
-        extension_runtime::set_extension_mirror(
-            AppSettings::current(cx).update_mirror.unwrap_or_default(),
-        );
-        universal_plugins::init(cx);
         // 扩展目录此时已经可用，恢复工具箱自定义快捷键。
         crate::home_tab::refresh_keybindings(cx);
         // 能力面（navop.db / terminal / app / ui）注册成 nsh 的 nativeModule：

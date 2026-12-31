@@ -16,7 +16,7 @@ base64.workspace = true
 db.workspace = true
 db_view.workspace = true
 domain_api.workspace = true
-extension-runtime = { workspace = true, default-features = false, features = ["database"] }
+extension-runtime = { workspace = true, default-features = false, features = ["database", "desktop"] }
 gpui-component.workspace = true
 gpui.workspace = true
 mcp_host.workspace = true

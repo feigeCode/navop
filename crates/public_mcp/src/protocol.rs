@@ -11,7 +11,7 @@ use rmcp::{
         CallToolRequestParams, CallToolResult, Implementation, ListToolsResult,
         PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool,
     },
-    service::{MaybeSendFuture, RequestContext},
+    service::{MaybeSendFuture, NotificationContext, RequestContext},
 };
 use std::{
     future,
@@ -21,6 +21,8 @@ use std::{
         atomic::{AtomicU8, Ordering},
     },
 };
+use tokio::sync::watch;
+use tokio::time::Duration;
 
 const SERVER_NAME: &str = "navop-public-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -115,11 +117,32 @@ impl PublicMcpServer {
 impl ServerHandler for PublicMcpServer {
     fn get_info(&self) -> ServerInfo {
         let permission_mode = self.permission_mode.get();
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        let capabilities = ServerCapabilities::builder().enable_tools();
+        let capabilities = if self
+            .tool_registry
+            .tool_change_subscriptions()
+            .next()
+            .is_some()
+        {
+            capabilities.enable_tool_list_changed()
+        } else {
+            capabilities
+        };
+        ServerInfo::new(capabilities.build())
             .with_server_info(
                 Implementation::new(SERVER_NAME, SERVER_VERSION).with_title("Navop Public MCP"),
             )
             .with_instructions(server_instructions(permission_mode))
+    }
+
+    fn on_initialized(
+        &self,
+        context: NotificationContext<RoleServer>,
+    ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
+        for changes in self.tool_registry.tool_change_subscriptions() {
+            spawn_tool_list_changed_forwarder(changes, context.peer.clone());
+        }
+        future::ready(())
     }
 
     fn list_tools(
@@ -146,7 +169,7 @@ impl ServerHandler for PublicMcpServer {
         request: CallToolRequestParams,
         request_context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResult, McpError>> + MaybeSendFuture + '_ {
-        let tool_registry = self.tool_registry.clone();
+        let tool_registry = self.tool_registry.snapshot();
         let client_info = request_context.peer.peer_info();
         let context = PublicMcpToolContext {
             permission_mode: self.permission_mode.get(),
@@ -159,8 +182,7 @@ impl ServerHandler for PublicMcpServer {
         };
         // 客户端用的是净化后的名字，这里翻回内部 id 再分发；无法解析时保持原样，
         // 让注册表给出统一的 unknown tool 错误。
-        let name = self
-            .tool_registry
+        let name = tool_registry
             .resolve_client_tool_name(request.name.as_ref())
             .unwrap_or_else(|| request.name.to_string());
         let arguments = request.arguments;
@@ -170,6 +192,35 @@ impl ServerHandler for PublicMcpServer {
                 .await
         }
     }
+}
+
+fn spawn_tool_list_changed_forwarder(
+    mut changes: watch::Receiver<()>,
+    peer: rmcp::service::Peer<RoleServer>,
+) {
+    tokio::spawn(async move {
+        // NotificationContext does not expose the connection cancellation token.
+        // Poll the transport as a fallback so an idle closed HTTP/stdio session
+        // does not leave its watcher alive for the lifetime of the catalog.
+        let mut closed = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = closed.tick() => {
+                    if peer.is_transport_closed() {
+                        break;
+                    }
+                }
+                changed = changes.changed() => {
+                    if changed.is_err() || peer.is_transport_closed() {
+                        break;
+                    }
+                    if peer.notify_tool_list_changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn server_instructions(mode: PermissionMode) -> String {

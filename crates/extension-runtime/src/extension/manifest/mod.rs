@@ -15,7 +15,7 @@ pub use contributes::{
     ResourceConnectionFieldType, ResourceConnectionForm, ResourceConnectionFormField,
     ResourceConnectionFormTab, ResourceConnectionSelectOption, ResourceConnectionSummary,
     ResourceConnectionTerminal, ResourceConnectionVisibilityRule, ShellAppContrib, ShellHostModule,
-    TerminalLaunchError, ToolAnnotations, ToolContrib, ToolRisk,
+    TerminalLaunchError, ToolAnnotations, ToolContrib, ToolResultAction, ToolRisk,
 };
 #[cfg(test)]
 pub use contributes::{CommandHandlerContrib, ContributesManifest, HtmlPreviewTransformContrib};

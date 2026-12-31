@@ -1130,6 +1130,12 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
     // 由各领域包自己初始化，公共壳只知道“按注册顺序调用”。
     app_kit::init_domains(cx)?;
     crate::personal_sync_runtime::init(cx);
+    // 两种 MCP 宿主构建工具表时都需要扩展服务。
+    extension_runtime::init(cx);
+    extension_runtime::set_extension_mirror(
+        AppSettings::current(cx).update_mirror.unwrap_or_default(),
+    );
+    universal_plugins::init(cx);
     // 独立产品（`navop-shell` / `navop-data`）用 `app_kit` 托管的通用 MCP 宿主
     // (`mcp_host`)；全量产品才启动自己的 `public_mcp_runtime`，否则两套 MCP
     // 会同时监听，发现文件与工具集互相覆盖。
@@ -3349,9 +3355,11 @@ mod tests {
     }
 
     #[test]
-    fn domain_init_precedes_public_mcp_init() {
+    fn domain_and_extension_init_precede_public_mcp_init() {
         let source = include_str!("navop_app.rs");
         let domains = source.find("app_kit::init_domains(cx)?;").unwrap();
+        let catalog = source.find("extension_runtime::init(cx);").unwrap();
+        let plugins = source.find("universal_plugins::init(cx);").unwrap();
         let agent_tools = source
             .find("crate::public_mcp_runtime::init_agent_tools(cx);")
             .unwrap();
@@ -3359,8 +3367,10 @@ mod tests {
 
         // 领域初始化里包含 Mongo 原生驱动工厂（`data_domain` 负责），必须早于
         // 公共 MCP 工具注册表与内置 Agent 的工具面，否则资源池会拿到内嵌驱动。
-        assert!(domains < agent_tools);
-        assert!(domains < public_mcp);
+        assert!(domains < catalog);
+        assert!(catalog < plugins);
+        assert!(plugins < agent_tools);
+        assert!(plugins < public_mcp);
     }
 
     #[test]

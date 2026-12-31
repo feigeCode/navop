@@ -33,7 +33,7 @@ smol = { workspace = true }
 db_view = { workspace = true, optional = true }
 # navop.db 能力面（nsh 宿主）需要读全局数据库状态；database feature 打开。
 db = { workspace = true, optional = true }
-extension-runtime = { workspace = true }
+extension-runtime = { workspace = true, features = ["desktop"] }
 extension-host.workspace = true
 extension-plugin-adapter.workspace = true
 extension-protocol.workspace = true

@@ -14,13 +14,13 @@ db_view = { workspace = true, optional = true }
 extension-component = { workspace = true }
 extension-protocol = { workspace = true }
 extension-wasm = { workspace = true, optional = true }
-extension_view = { workspace = true }
+extension_view = { workspace = true, optional = true }
 flate2 = "1"
 futures = { workspace = true }
-gpui = { workspace = true }
-gpui-component = { workspace = true, features = ["tree-sitter"] }
+gpui = { workspace = true, optional = true }
+gpui-component = { workspace = true, features = ["tree-sitter"], optional = true }
 html-preview.workspace = true
-one-core = { workspace = true }
+one-core = { workspace = true, default-features = false }
 remote_desktop = { workspace = true, optional = true }
 rust-i18n = { workspace = true }
 semver = { workspace = true }
@@ -43,7 +43,13 @@ smol = { workspace = true }
 security-framework = { workspace = true }
 
 [features]
-default = ["wasm-components", "database", "remote-desktop"]
+default = ["desktop", "wasm-components", "database", "remote-desktop"]
+desktop = [
+    "dep:gpui",
+    "dep:gpui-component",
+    "dep:extension_view",
+    "one-core/desktop",
+]
 github-marketplace = []
 wasm-components = ["dep:extension-wasm"]
 database = ["dep:db", "dep:db-value", "dep:db_view"]

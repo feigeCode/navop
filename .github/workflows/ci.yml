@@ -225,6 +225,7 @@ jobs:
           if grep -Ei 'lib(wayland|X11|xkbcommon|GL\.|gtk)' /tmp/navop-server.ldd; then exit 1; fi
           timeout 120 python3 -B apps/navop-server/tests/smoke.py target/debug/navop-server
           timeout 120 python3 -B apps/navop-server/tests/drivers.py target/debug/navop-server
+          timeout 120 python3 -B apps/navop-server/tests/extensions.py target/debug/navop-server
           python3 -m venv "$RUNNER_TEMP/navop-services"
           "$RUNNER_TEMP/navop-services/bin/pip" install 'asyncssh==2.24.2'
           timeout 150 "$RUNNER_TEMP/navop-services/bin/python" -B apps/navop-server/tests/services.py target/debug/navop-server

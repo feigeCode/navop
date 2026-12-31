@@ -22,6 +22,7 @@ pub struct Tools {
     pub mongo: bool,
     pub sftp: bool,
     pub ssh: bool,
+    pub extensions: bool,
 }
 
 impl Default for Tools {
@@ -32,6 +33,7 @@ impl Default for Tools {
             mongo: false,
             sftp: true,
             ssh: false,
+            extensions: true,
         }
     }
 }

@@ -8,9 +8,11 @@ publish = false
 anyhow.workspace = true
 db = { path = "../../crates/db", default-features = false }
 extension-host.workspace = true
+extension-runtime = { workspace = true, default-features = false }
 flate2 = "1"
 hex.workspace = true
 navop_runtime = { workspace = true, features = ["database", "redis", "sftp", "mongo"] }
+notify.workspace = true
 one-core = { path = "../../crates/core", default-features = false }
 public_mcp = { workspace = true, default-features = false }
 rmcp = { version = "1.7.0", features = ["server", "transport-async-rw", "transport-streamable-http-server"] }
@@ -31,7 +33,9 @@ tokio = { workspace = true, features = ["io-std", "signal"] }
 tokio-util.workspace = true
 toml.workspace = true
 tool_runtime.workspace = true
+tracing.workspace = true
 tracing-subscriber.workspace = true
+universal-plugins = { workspace = true, default-features = false }
 uuid.workspace = true
 zeroize.workspace = true
 

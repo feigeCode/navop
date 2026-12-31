@@ -5,13 +5,13 @@ use super::{
     terminal_write_command_tool_registry, terminal_write_keys_tool_registry,
 };
 use crate::registry::PublicMcpRegistry;
-use tool_runtime::{ToolName, ToolNameAllocator};
 use rmcp::{
     ErrorData as McpError,
     model::{CallToolResult, JsonObject, Tool},
 };
 use std::{collections::BTreeSet, error::Error, fmt, sync::Arc};
 use tokio_util::sync::CancellationToken;
+use tool_runtime::{ToolName, ToolNameAllocator};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicMcpToolRegistryError {
@@ -60,9 +60,31 @@ impl From<tool_runtime::ToolRegistryError> for PublicMcpToolRegistryError {
 #[derive(Clone, Default)]
 pub struct PublicMcpToolRegistry {
     providers: Arc<Vec<Arc<dyn PublicMcpToolProvider>>>,
+    /// 统一过滤所有 provider，避免新内置/领域 provider 忘记实现自己的禁用逻辑。
+    disabled_tools: Arc<BTreeSet<String>>,
 }
 
 impl PublicMcpToolRegistry {
+    pub(crate) fn tool_change_subscriptions(
+        &self,
+    ) -> impl Iterator<Item = tokio::sync::watch::Receiver<()>> + '_ {
+        self.providers
+            .iter()
+            .filter_map(|provider| provider.subscribe_tool_changes())
+    }
+
+    pub(crate) fn snapshot(&self) -> Self {
+        Self {
+            providers: Arc::new(
+                self.providers
+                    .iter()
+                    .map(|provider| provider.snapshot().unwrap_or_else(|| provider.clone()))
+                    .collect(),
+            ),
+            disabled_tools: self.disabled_tools.clone(),
+        }
+    }
+
     pub fn new(providers: Vec<Arc<dyn PublicMcpToolProvider>>) -> Self {
         Self::try_new(providers).expect("public MCP tool names must be unique")
     }
@@ -79,6 +101,7 @@ impl PublicMcpToolRegistry {
         }
         Ok(Self {
             providers: Arc::new(providers),
+            disabled_tools: Arc::new(BTreeSet::new()),
         })
     }
 
@@ -95,10 +118,16 @@ impl PublicMcpToolRegistry {
         ])
     }
 
+    pub fn with_disabled_tools(mut self, disabled_tools: BTreeSet<String>) -> Self {
+        self.disabled_tools = Arc::new(disabled_tools);
+        self
+    }
+
     pub fn tools(&self) -> Vec<Tool> {
         self.providers
             .iter()
             .flat_map(|provider| provider.tools())
+            .filter(|tool| !self.disabled_tools.contains(tool.name.as_ref()))
             .collect()
     }
 
@@ -131,13 +160,14 @@ impl PublicMcpToolRegistry {
 
     /// 按客户端工具名取工具；返回对象的 `name` 与 [`Self::client_tools`] 一致。
     pub fn client_tool(&self, name: &str) -> Option<Tool> {
-        let canonical = self.resolve_client_tool_name(name)?;
-        let client_name = self
+        let snapshot = self.snapshot();
+        let canonical = snapshot.resolve_client_tool_name(name)?;
+        let client_name = snapshot
             .client_tool_names()
             .into_iter()
             .find(|(candidate, _)| candidate == &canonical)?
             .1;
-        let mut tool = self.get_tool(&canonical)?;
+        let mut tool = snapshot.get_tool(&canonical)?;
         tool.name = client_name.as_str().to_string().into();
         Some(tool)
     }
@@ -179,6 +209,12 @@ impl PublicMcpToolRegistry {
         arguments: Option<JsonObject>,
         context: PublicMcpToolContext,
     ) -> Result<CallToolResult, McpError> {
+        if self.disabled_tools.contains(name) {
+            return Err(McpError::invalid_params(
+                format!("tool is disabled: {name}"),
+                None,
+            ));
+        }
         for provider in self.providers.iter() {
             if let Some(result) = provider.call_tool(name, arguments.clone(), context.clone()) {
                 return result.await;
@@ -197,6 +233,12 @@ impl PublicMcpToolRegistry {
         context: PublicMcpToolContext,
         cancellation: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
+        if self.disabled_tools.contains(name) {
+            return Err(McpError::invalid_params(
+                format!("tool is disabled: {name}"),
+                None,
+            ));
+        }
         for provider in self.providers.iter() {
             if let Some(result) = provider.call_tool_with_cancellation(
                 name,
@@ -381,12 +423,36 @@ mod tests {
             .expect("client name should resolve");
         assert_eq!("ssh_command_poll", tool.name);
 
-        // 内部 id 也能取到，但返回的仍是客户端侧的名字，与 tools/list 保持一致。
         let tool = registry
             .client_tool("ssh.command.poll")
             .expect("internal id should resolve");
         assert_eq!("ssh_command_poll", tool.name);
-
         assert!(registry.client_tool("ssh_command_unknown").is_none());
+    }
+
+    #[tokio::test]
+    async fn disabled_tools_are_filtered_from_listing_and_calls() {
+        let registry = PublicMcpToolRegistry::new(vec![Arc::new(StaticToolProvider::new(&[
+            "connections.list_sessions",
+            "connections.show",
+        ]))])
+        .with_disabled_tools(BTreeSet::from(["connections.list_sessions".into()]));
+        let names = client_names(&registry);
+        assert!(!names.contains(&"connections_list_sessions".to_string()));
+        assert!(names.contains(&"connections_show".to_string()));
+
+        let error = registry
+            .call_tool(
+                "connections.list_sessions",
+                None,
+                PublicMcpToolContext {
+                    permission_mode: crate::permissions::PermissionMode::Allow,
+                    approver: Default::default(),
+                    call: Default::default(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("disabled"), "{error}");
     }
 }

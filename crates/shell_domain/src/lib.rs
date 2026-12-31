@@ -117,20 +117,21 @@ fn register_mcp_toolsets() {
             };
             let service = global.service();
             let connections = mcp_host::connection_repository(cx).map(|repo| {
-                std::sync::Arc::new(
-                    universal_plugins::extension_tools::RepositoryConnectionSource::new(repo),
-                ) as universal_plugins::extension_tools::ConnectionStore
+                Arc::new(universal_plugins::extension_tools::RepositoryConnectionSource::new(repo))
+                    as universal_plugins::extension_tools::ConnectionStore
             });
             let disabled = one_core::settings::AppSettings::current(cx)
                 .tool_exposure
                 .disabled_extension_tools
                 .clone();
-            vec![mcp_host::runtime_provider(
-                universal_plugins::extension_tools::extension_mcp_tool_registry(
-                    &service,
-                    connections,
-                    &disabled,
-                ),
+            let (registry, changes) = universal_plugins::extension_tools::extension_mcp_tool_source(
+                service,
+                connections,
+                disabled,
+                universal_plugins::extension_tools::connection_session_opener(cx),
+            );
+            vec![Arc::new(
+                public_mcp::tools::DynamicToolRuntimeMcpProvider::new(registry, changes),
             )]
         }),
     );
