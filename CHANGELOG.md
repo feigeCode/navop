@@ -4,6 +4,42 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 
 <!-- NAVOP_RELEASES -->
 
+## [v0.29.0-beta.4] - 2026-12-31
+
+#### 更新内容
+
+- AI 子代理支持并行任务列表与详情面板，可查看各子代理的执行进度和详情，并完善子代理停止、工作台侧栏状态与鼠标拖拽交互。
+- `navop-server` 支持独立部署与 Docker Compose，新增复合扩展 AI 工具：按目录加载扩展并按需启动 provider，扩展安装、更新和移除可热更新，stdio 与 Streamable HTTP 会话均会收到工具列表变更通知。
+- 扩展连接支持通用打开与编辑、共享认证和来源控制；设置中的工具目录会随扩展热更新，权限、连接级访问控制及运行资源回收同步完善。
+- 快捷键设置支持多组绑定、和弦快捷键与冲突提示，覆盖笔记等使用场景。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.29.0-beta.4) 下载桌面端安装包。
+
+#### 修复与优化
+
+- 修复连接编辑及同名重建时的同步异常，以及 Oracle 外部驱动执行失败后的资源回收问题。
+- 修复 SFTP 文件管理器无法进入目录软链接的问题，并恢复 Windows 原生 MSTSC 单窗格渲染。
+- 修复终端鼠标拖拽事件上报，tmux 窗格可正常拖动调整大小。
+- 完善独立 `navop-server` 的跨平台兼容、桌面历史迁移记录兼容与发布打包检查。
+
+---
+
+#### What's New
+
+- AI subagents now have a parallel task list and detail panels for viewing progress and execution details, with improved stopping, workbench sidebar state, and mouse-drag interactions.
+- `navop-server` adds standalone deployment and Docker Compose support, plus composite extension AI tools. Extensions load from disk and start providers on demand; installs, reloads, and removals update the registry live, while stdio and Streamable HTTP sessions both receive tool-list change notifications.
+- Extension connections gain generic open and edit actions, shared authentication, and source controls. The Settings tool catalog follows extension hot reloads, with matching permission checks, connection-level access control, and runtime resource cleanup.
+- Shortcut settings now support multiple bindings, chord shortcuts, and conflict warnings, including Notes workflows.
+
+#### Fixes and Improvements
+
+- Fixed synchronization failures after editing or recreating connections with the same name, and Oracle external-driver resource cleanup after execution failures.
+- Fixed SFTP file managers failing to enter directory symlinks and restored native MSTSC single-pane rendering on Windows.
+- Fixed terminal mouse drag reporting so tmux panes can be resized by dragging.
+- Improved `navop-server` cross-platform compatibility, desktop history migration compatibility, and release packaging checks.
+
+**Full Changelog**: https://github.com/feigeCode/navop/compare/v0.29.0-beta.3...v0.29.0-beta.4
+
 ## [v0.29.0-beta.3] - 2026-12-28
 
 #### 更新内容
