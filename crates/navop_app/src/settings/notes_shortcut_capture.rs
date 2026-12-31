@@ -1,9 +1,14 @@
-use gpui::{App, Entity, FocusHandle, KeyDownEvent, Keystroke, Window};
+use gpui::{App, Entity, FocusHandle, KeyDownEvent, Window};
+use one_core::keybindings::{
+    MAX_SHORTCUT_SEQUENCE_STEPS, normalize_shortcut_spec, push_shortcut_spec, remove_shortcut_spec,
+    shortcut_spec_from_keystroke,
+};
 use one_core::settings::AppSettings;
 
 #[derive(Clone)]
 pub(super) struct NotesShortcutCaptureState {
     pub active_command_id: Option<String>,
+    pub pending_steps: Vec<String>,
     pub invalid_capture: bool,
     pub focus_handle: FocusHandle,
 }
@@ -12,6 +17,7 @@ impl NotesShortcutCaptureState {
     pub fn new(cx: &mut App) -> Self {
         Self {
             active_command_id: None,
+            pending_steps: Vec::new(),
             invalid_capture: false,
             focus_handle: cx.focus_handle(),
         }
@@ -31,19 +37,48 @@ impl NotesShortcutCapture {
     pub fn handle(&self, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
         window.prevent_default();
         cx.stop_propagation();
-        if event.keystroke.key == "escape" {
+        let keystroke = &event.keystroke;
+        let plain = !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.shift
+            && !keystroke.modifiers.platform;
+        if plain && keystroke.key == "escape" {
             clear_capture(&self.state, cx);
             return;
         }
-        let Some(spec) = shortcut_spec(&event.keystroke) else {
-            return;
-        };
-        if Keystroke::parse_with_os(&spec, one_core::keybindings::current_os()).is_err() {
-            mark_invalid(&self.state, cx);
+        if plain && keystroke.key == "enter" {
+            let steps = self.state.read(cx).pending_steps.clone();
+            if steps.is_empty() {
+                return;
+            }
+            let Some(spec) = normalize_shortcut_spec(&steps.join(" ")) else {
+                mark_invalid(&self.state, cx);
+                return;
+            };
+            save_shortcut(&self.command_id, &spec, cx);
+            clear_capture(&self.state, cx);
             return;
         }
-        save_shortcut(&self.command_id, spec, cx);
-        clear_capture(&self.state, cx);
+        if plain && keystroke.key == "backspace" && !self.state.read(cx).pending_steps.is_empty() {
+            self.state.update(cx, |state, cx| {
+                state.pending_steps.pop();
+                state.invalid_capture = false;
+                cx.notify();
+            });
+            return;
+        }
+        let Some(spec) = shortcut_spec_from_keystroke(keystroke) else {
+            return;
+        };
+        self.state.update(cx, |state, cx| {
+            if state.pending_steps.len() >= MAX_SHORTCUT_SEQUENCE_STEPS {
+                state.invalid_capture = true;
+            } else {
+                state.pending_steps.push(spec);
+                state.invalid_capture = false;
+            }
+            cx.notify();
+        });
     }
 }
 
@@ -63,21 +98,44 @@ pub(super) fn clear_shortcut(command_id: &str, cx: &mut App) {
     crate::navop_app::refresh_keybindings(cx);
 }
 
+pub(super) fn remove_shortcut(command_id: &str, spec: &str, cx: &mut App) {
+    let specs = remove_shortcut_spec(&current_specs(command_id, cx), spec);
+    AppSettings::update_and_save(cx, |settings| {
+        settings
+            .custom_keybindings
+            .insert(command_id.to_string(), specs);
+    });
+    crate::navop_app::refresh_keybindings(cx);
+}
+
 pub(super) fn clear_capture(state: &Entity<NotesShortcutCaptureState>, cx: &mut App) {
     state.update(cx, |state, cx| {
         state.active_command_id = None;
+        state.pending_steps.clear();
         state.invalid_capture = false;
         cx.notify();
     });
 }
 
-fn save_shortcut(command_id: &str, spec: String, cx: &mut App) {
+fn save_shortcut(command_id: &str, spec: &str, cx: &mut App) {
+    let specs = push_shortcut_spec(&current_specs(command_id, cx), spec);
     AppSettings::update_and_save(cx, |settings| {
         settings
             .custom_keybindings
-            .insert(command_id.to_string(), vec![spec]);
+            .insert(command_id.to_string(), specs);
     });
     crate::navop_app::refresh_keybindings(cx);
+}
+
+fn current_specs(command_id: &str, cx: &App) -> Vec<String> {
+    if let Some(specs) = AppSettings::global(cx).custom_keybindings.get(command_id) {
+        return specs.clone();
+    }
+    notes::shortcut_descriptors()
+        .into_iter()
+        .find(|descriptor| descriptor.command_id == command_id)
+        .map(|descriptor| descriptor.default_keys)
+        .unwrap_or_default()
 }
 
 fn mark_invalid(state: &Entity<NotesShortcutCaptureState>, cx: &mut App) {
@@ -85,26 +143,4 @@ fn mark_invalid(state: &Entity<NotesShortcutCaptureState>, cx: &mut App) {
         state.invalid_capture = true;
         cx.notify();
     });
-}
-
-fn shortcut_spec(keystroke: &Keystroke) -> Option<String> {
-    let key = keystroke.key.as_str();
-    if matches!(key, "ctrl" | "control" | "alt" | "shift" | "cmd" | "win") {
-        return None;
-    }
-    let mut tokens = Vec::with_capacity(5);
-    if keystroke.modifiers.control {
-        tokens.push("ctrl");
-    }
-    if keystroke.modifiers.alt {
-        tokens.push("alt");
-    }
-    if keystroke.modifiers.shift {
-        tokens.push("shift");
-    }
-    if keystroke.modifiers.platform {
-        tokens.push("cmd");
-    }
-    tokens.push(key);
-    Some(tokens.join("-"))
 }

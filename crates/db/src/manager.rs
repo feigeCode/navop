@@ -23,8 +23,7 @@ use one_core::connection_notifier::{
 };
 use one_core::gpui_tokio::Tokio;
 use one_core::storage::{
-    ConnectionRepository, DbConnectionConfig, DbCredentialPrompt,
-    DbSessionCredentials,
+    ConnectionRepository, DbConnectionConfig, DbCredentialPrompt, DbSessionCredentials,
 };
 use std::collections::HashSet;
 use std::future::Future;
@@ -224,9 +223,9 @@ struct DatabaseIdentity {
 }
 
 impl DatabaseIdentity {
-    fn from_config(config: &DbConnectionConfig) -> Self {
+    fn from_config_with_type(config: &DbConnectionConfig, database_type: DatabaseType) -> Self {
         Self {
-            database_type: config.database_type.clone(),
+            database_type,
             database: config.database.clone(),
             sid: config.sid.clone(),
             service_name: config.service_name.clone(),
@@ -275,12 +274,23 @@ pub(crate) mod network_deadline {
 }
 
 impl ConnectionSession {
+    #[cfg(test)]
     fn new(
         connection: Box<dyn DbConnection + Send + Sync>,
         session_id: String,
         close_on_release: bool,
     ) -> Self {
-        let identity = DatabaseIdentity::from_config(connection.config());
+        let identity_type = connection.config().database_type.clone();
+        Self::new_with_identity_type(connection, session_id, close_on_release, identity_type)
+    }
+
+    fn new_with_identity_type(
+        connection: Box<dyn DbConnection + Send + Sync>,
+        session_id: String,
+        close_on_release: bool,
+        identity_type: DatabaseType,
+    ) -> Self {
+        let identity = DatabaseIdentity::from_config_with_type(connection.config(), identity_type);
         let cancel_handle = connection.cancel_handle();
         let now = Instant::now();
         Self {
@@ -316,7 +326,9 @@ impl ConnectionSession {
 
     /// Refresh the cached identity from the live connection config.
     fn refresh_identity(&self, connection: &(dyn DbConnection + Send + Sync)) {
-        *self.identity() = DatabaseIdentity::from_config(connection.config());
+        let identity_type = self.identity().database_type.clone();
+        *self.identity() =
+            DatabaseIdentity::from_config_with_type(connection.config(), identity_type);
     }
 
     /// Whether the cached identity says this session can serve `config`.
@@ -598,6 +610,10 @@ impl ConnectionManager {
         let config = self.config_resolver.resolve(config)?;
         let plugin = db_manager.get_plugin(&config.database_type)?;
         let lifecycle = plugin.connection_lifecycle(&config);
+        let identity_type = plugin
+            .external_driver_manifest()
+            .and_then(|driver| driver.dialect.compatible_database_type)
+            .unwrap_or_else(|| config.database_type.clone());
         let _physical_open_guard = self
             .physical_open_guard(lifecycle.physical_open_lock_key.as_deref())
             .await;
@@ -640,8 +656,12 @@ impl ConnectionManager {
         // The matching `get_session_connection` consumes the reservation, so every
         // statement adds exactly one claim and its release brings the counter back to
         // zero, while two concurrent create_session calls never share a session.
-        let session =
-            ConnectionSession::new(connection, session_id.clone(), lifecycle.close_on_release);
+        let session = ConnectionSession::new_with_identity_type(
+            connection,
+            session_id.clone(),
+            lifecycle.close_on_release,
+            identity_type,
+        );
         session.reserve();
 
         let mut sessions = self.sessions.write().await;
@@ -2009,13 +2029,14 @@ impl GlobalDbState {
         C: AppContext,
     {
         let manager = Arc::new(self.connection_manager.clone());
-        let _ = Tokio::spawn(cx, async move {
+        Tokio::spawn(cx, async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             loop {
                 interval.tick().await;
                 manager.cleanup_expired_sessions().await;
             }
-        });
+        })
+        .detach();
     }
 
     /// Internal method for get_config
@@ -5186,6 +5207,7 @@ mod tests {
         open_started: Arc<tokio::sync::Notify>,
         created_configs: Option<Arc<StdMutex<Vec<DbConnectionConfig>>>>,
         metadata_calls: Option<Arc<StdMutex<Vec<&'static str>>>>,
+        external_manifest: Option<IpcDriverManifest>,
         /// 前 N 次 create_connection 返回本地判死的死连接。
         dead_opens: Option<Arc<AtomicUsize>>,
     }
@@ -5225,6 +5247,7 @@ mod tests {
                 open_started,
                 created_configs: None,
                 metadata_calls: None,
+                external_manifest: None,
                 dead_opens: None,
             }
         }
@@ -5300,6 +5323,10 @@ mod tests {
 
         fn connection_lifecycle(&self, _config: &DbConnectionConfig) -> ConnectionLifecycle {
             self.lifecycle.clone()
+        }
+
+        fn external_driver_manifest(&self) -> Option<IpcDriverManifest> {
+            self.external_manifest.clone()
         }
 
         async fn list_databases(
@@ -5969,6 +5996,56 @@ mod tests {
             .unwrap();
 
         assert!(plugin.capabilities().uses_schema_as_database);
+    }
+
+    #[tokio::test]
+    async fn oracle_compatible_external_driver_reuses_released_session() {
+        let created_configs = Arc::new(StdMutex::new(Vec::new()));
+        let mut plugin = SlowOpenPlugin::recording_postgres(created_configs.clone());
+        plugin.database_type = DatabaseType::external("oracle-go");
+        let mut driver = external_driver_manifest("oracle-go", "\"", true);
+        driver.dialect.compatible_database_type = Some(DatabaseType::Oracle);
+        plugin.external_manifest = Some(driver);
+
+        let mut state = GlobalDbState::new();
+        state.db_manager.external_registry_reloader = Arc::new(IpcDriverRegistry::empty);
+        state
+            .db_manager
+            .external_drivers
+            .insert("oracle-go".to_string(), Arc::new(plugin));
+
+        let mut config = test_config("oracle-go-reuse");
+        config.database_type = DatabaseType::external("oracle-go");
+        config.database = None;
+        config.service_name = Some("ORCL".to_string());
+
+        let first = state
+            .connection_manager
+            .create_session(config.clone(), &state.db_manager)
+            .await
+            .unwrap();
+        drop(
+            state
+                .connection_manager
+                .get_session_connection(&first)
+                .await
+                .unwrap(),
+        );
+        state
+            .connection_manager
+            .release_session(&first)
+            .await
+            .unwrap();
+
+        config.database = Some("APP".to_string());
+        let second = state
+            .connection_manager
+            .create_session(config, &state.db_manager)
+            .await
+            .unwrap();
+
+        assert_eq!(first, second, "schema alias must not split Oracle identity");
+        assert_eq!(1, created_configs.lock().unwrap().len());
     }
 
     #[test]

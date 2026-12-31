@@ -11,8 +11,7 @@ use crate::resource_mount::{
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext, Context, Entity, ExternalPaths, InteractiveElement, IntoElement, KeyBinding,
-    Keystroke, ParentElement, Render, StatefulInteractiveElement as _, Styled, Task, Window,
-    actions, div, px,
+    ParentElement, Render, StatefulInteractiveElement as _, Styled, Task, Window, actions, div, px,
 };
 use gpui_component::{
     WindowExt,
@@ -596,9 +595,15 @@ fn always_on_top_shortcut_label(cx: &App) -> String {
 }
 
 fn shortcut_label(shortcut: &str) -> String {
-    Keystroke::parse_with_os(shortcut, one_core::keybindings::current_os())
-        .map(|keystroke| Kbd::format(&keystroke).to_string())
-        .unwrap_or_else(|_| shortcut.to_string())
+    one_core::keybindings::parse_shortcut_sequence(shortcut)
+        .map(|steps| {
+            steps
+                .iter()
+                .map(|keystroke| Kbd::format(keystroke).to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_else(|| shortcut.to_string())
 }
 
 fn always_on_top_notification_message(enabled: bool, shortcut: &str) -> String {

@@ -116,3 +116,18 @@ fn close_session_direct_rejects_missing_tokio_runtime_before_session_lookup() {
         error.to_string()
     );
 }
+
+#[test]
+fn cleanup_task_detaches_the_gpui_handle_so_the_tokio_loop_survives() {
+    let source = include_str!("manager.rs");
+    let cleanup = source
+        .split("pub fn start_cleanup_task")
+        .nth(1)
+        .and_then(|source| source.split("\n    }").next())
+        .expect("cleanup task body should exist");
+
+    assert!(
+        cleanup.contains(".detach()"),
+        "dropping the GPUI task would abort the Tokio cleanup loop"
+    );
+}

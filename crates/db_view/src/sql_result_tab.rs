@@ -864,6 +864,20 @@ impl SqlResultTabContainer {
         });
     }
 
+    /// Release result data when the owning SQL editor is closed. Detached tasks may
+    /// still hold this container, so hiding the editor alone is not sufficient.
+    pub(crate) fn release_results(&mut self, cx: &mut App) {
+        if !self.cancel_execution(cx) {
+            self.execution_generation.fetch_add(1, Ordering::SeqCst);
+            if let Some(cancellation) = self.execution_cancellation.lock().take() {
+                cancellation.cancel();
+            }
+            self.timer_stop_flag.store(true, Ordering::SeqCst);
+        }
+        self.clear_results(cx);
+        self.hide(cx);
+    }
+
     fn update_results_batch(&self, update: ResultsBatchUpdate, cx: &mut AsyncApp) {
         cx.update(|cx| {
             if !self.is_current_execution(update.generation) {
@@ -999,8 +1013,8 @@ impl SqlResultTabContainer {
                     let connection_id = connection_id.clone();
                     let database_name = db_name.clone();
                     let table_name = table_name.clone();
-                    let data_grid = data_grid.clone();
                     let expected_generation = data_grid.read(cx).current_data_generation();
+                    let data_grid = data_grid.downgrade();
                     cx.spawn(async move |cx: &mut AsyncApp| {
                         let result = global_state
                             .list_views_view(cx, connection_id, database_name)
@@ -1020,6 +1034,9 @@ impl SqlResultTabContainer {
                             .unwrap_or(false);
                         if is_view {
                             cx.update(|cx| {
+                                let Some(data_grid) = data_grid.upgrade() else {
+                                    return;
+                                };
                                 data_grid.update(cx, |grid, cx| {
                                     if grid.is_data_generation_current(expected_generation) {
                                         grid.set_editable(false, cx);

@@ -2164,6 +2164,8 @@ impl SqlEditorTab {
         // 页签关闭时释放粘性会话：连接归还池中关闭，不再占用数据库连接。
         instance._auto_session_release =
             Some(cx.on_release(|this: &mut SqlEditorTab, cx: &mut App| {
+                this.sql_result_tab_container
+                    .update(cx, |container, cx| container.release_results(cx));
                 this.auto_session_generation.fetch_add(1, Ordering::SeqCst);
                 this.auto_session_starting = false;
                 if let Some(session) = this.auto_session.take() {

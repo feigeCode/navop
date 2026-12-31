@@ -9,6 +9,8 @@ const LEGACY_MOUSE_BUTTON_RELEASE: u8 = 3;
 const LEGACY_MOUSE_WHEEL_UP: u8 = 64;
 const LEGACY_MOUSE_WHEEL_DOWN: u8 = 65;
 const LEGACY_MOUSE_COORDINATE_OFFSET: u32 = 32;
+const SGR_MOUSE_MOTION_BIT: u8 = 32;
+const MOUSE_NO_BUTTON: u8 = 3;
 
 pub(super) fn terminal_selection_autoscroll_delta_rows(
     position_y: Pixels,
@@ -75,6 +77,33 @@ pub(super) fn mouse_button_report(
         pressed,
         mode.contains(TermMode::UTF8_MOUSE),
     )
+}
+
+/// 鼠标移动上报：按住按键拖动（1002/1003）或 1003 模式下的无按键悬停。
+/// `button_and_modifiers` 是不含移动标志的按键码与修饰键组合。
+pub(super) fn mouse_motion_report(
+    button_and_modifiers: u8,
+    col: usize,
+    row: usize,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
+    if !mouse_reporting_enabled(mode) {
+        return None;
+    }
+    let is_button_motion = (button_and_modifiers & 0b11) != MOUSE_NO_BUTTON;
+    let tracking = if is_button_motion {
+        mouse_drag_tracking_enabled(mode)
+    } else {
+        mode.contains(TermMode::MOUSE_MOTION)
+    };
+    if !tracking {
+        return None;
+    }
+    let motion = button_and_modifiers | SGR_MOUSE_MOTION_BIT;
+    if mode.contains(TermMode::SGR_MOUSE) {
+        return Some(sgr_mouse_button_report(motion, col, row, true).into_bytes());
+    }
+    legacy_mouse_button_report(motion, col, row, true, mode.contains(TermMode::UTF8_MOUSE))
 }
 
 pub(super) fn mouse_wheel_report(
@@ -176,6 +205,42 @@ pub(super) fn should_defer_sgr_left_press(
         && !modifiers.control
         && !modifiers.platform
         && sgr_mouse_mode_enabled(mode)
+        && !mouse_drag_tracking_enabled(mode)
+}
+
+/// 终端是否在追踪按键拖动或任意鼠标移动（1002/1003）。
+pub(super) fn mouse_drag_tracking_enabled(mode: TermMode) -> bool {
+    mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+}
+
+/// 把本次鼠标移动的按键与修饰键编码为 xterm 按键码（不含移动位）。
+pub(super) fn mouse_motion_button_and_modifiers(
+    pressed_button: Option<MouseButton>,
+    modifiers: Modifiers,
+) -> Option<u8> {
+    let base = match pressed_button {
+        Some(button) => mouse_button_code(button)?,
+        None => MOUSE_NO_BUTTON,
+    };
+    Some(base | encode_mouse_modifiers(modifiers))
+}
+
+/// 是否应该把这次鼠标移动上报给 TUI；Shift 保留给本地文本选区。
+pub(super) fn should_report_mouse_motion(
+    pressed_button: Option<MouseButton>,
+    modifiers: Modifiers,
+    mode: TermMode,
+) -> bool {
+    if !mouse_reporting_enabled(mode) || modifiers.shift {
+        return false;
+    }
+    if mouse_motion_button_and_modifiers(pressed_button, modifiers).is_none() {
+        return false;
+    }
+    match pressed_button {
+        Some(_) => mouse_drag_tracking_enabled(mode),
+        None => mode.contains(TermMode::MOUSE_MOTION),
+    }
 }
 
 pub(super) fn should_start_selection_from_pending_sgr_press(

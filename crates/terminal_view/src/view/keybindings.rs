@@ -63,11 +63,10 @@ pub(super) const TERMINAL_SPLIT_CLOSE_PANE_SHORTCUT: &str = "ctrl-alt-w";
 // assigned by users, but must not consume Escape by default.
 pub(super) const TERMINAL_CLEAR_SELECTION_DEFAULTS: &[&str] = &[];
 pub(super) fn terminal_shortcut_label(shortcut: &str) -> SharedString {
-    Kbd::format(
-        &Keystroke::parse_with_os(shortcut, one_core::keybindings::current_os())
-            .expect("终端快捷键定义非法"),
-    )
-    .into()
+    one_core::keybindings::parse_shortcut_sequence(shortcut)
+        .map(|steps| steps.iter().map(Kbd::format).collect::<Vec<_>>().join(" "))
+        .unwrap_or_else(|| shortcut.to_string())
+        .into()
 }
 
 /// 搜索入口展示当前生效的快捷键；用户禁用快捷键时不再展示无效提示。

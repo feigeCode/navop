@@ -29,14 +29,14 @@ use gpui::http_client::{AsyncBody, Method, Request};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, AsyncApp, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, Keystroke,
-    ParentElement, PathPromptOptions, Pixels, Render, SharedString, Styled, WeakEntity, Window,
-    div, px,
+    Focusable, FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    PathPromptOptions, Pixels, Render, SharedString, Styled, WeakEntity, Window, div, px,
 };
 use gpui_component::{
     ActiveTheme, AxisExt, Disableable, Icon, IndexPath, Selectable as _, Sizable, Size, WindowExt,
     button::{Button, ButtonVariants as _},
     clipboard::Clipboard,
+    dialog::DialogButtonProps,
     group_box::GroupBoxVariant,
     h_flex,
     input::{Input, InputState},
@@ -54,7 +54,11 @@ use one_assets::IconName;
 use one_core::cloud_sync::personal::{SyncStoreHealth, open_webdav_password, seal_webdav_password};
 use one_core::crypto;
 use one_core::gpui_tokio::Tokio;
-use one_core::keybindings::action_id;
+use one_core::keybindings::{
+    MAX_SHORTCUT_SEQUENCE_STEPS, ShortcutBinding, action_id, normalize_shortcut_spec,
+    parse_shortcut_sequence, push_shortcut_spec, remove_shortcut_spec, shortcut_conflicts,
+    shortcut_spec_from_keystroke,
+};
 use one_core::llm::manager::GlobalProviderState;
 use one_core::popup_window::{PopupWindowOptions, open_reusable_popup_window};
 pub const DEFAULT_SYSTEM_HOTKEY_MACOS: &str = "cmd-alt-m";
@@ -3817,9 +3821,18 @@ const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
     },
 ];
 
+const SYSTEM_HOTKEY_ACTION_ID: &str = "system.hotkey";
+
+/// 仍由手动按键匹配处理的动作不支持组合键序列，只允许单键。
+const SINGLE_STEP_ONLY_SHORTCUT_ACTIONS: &[&str] = &[
+    action_id::TERMINAL_HISTORY_SEARCH,
+    action_id::TERMINAL_ACCEPT_NEXT_WORD,
+];
+
 #[derive(Clone)]
 struct ShortcutCaptureState {
     active_editor_id: Option<&'static str>,
+    pending_steps: Vec<String>,
     invalid_capture: bool,
     focus_handle: FocusHandle,
 }
@@ -3843,15 +3856,38 @@ fn shortcut_specs_for_entry(entry: &ShortcutEntry, cx: &App) -> Vec<String> {
     specs.iter().map(|spec| spec.to_string()).collect()
 }
 
+fn shortcut_display_text(spec: &str) -> String {
+    parse_shortcut_sequence(spec)
+        .map(|steps| steps.iter().map(Kbd::format).collect::<Vec<_>>().join(" "))
+        .unwrap_or_else(|| spec.to_string())
+}
+
 fn render_shortcut_value(key_str: &str, cx: &App) -> gpui::AnyElement {
-    match Keystroke::parse_with_os(key_str, one_core::keybindings::current_os()) {
-        Ok(keystroke) => Kbd::new(keystroke).into_any_element(),
-        Err(_) => div()
+    let Some(steps) = parse_shortcut_sequence(key_str) else {
+        return div()
             .text_sm()
             .text_color(cx.theme().muted_foreground)
             .child(key_str.to_string())
-            .into_any_element(),
+            .into_any_element();
+    };
+    let mut children: Vec<AnyElement> = Vec::with_capacity(steps.len() * 2);
+    for (index, keystroke) in steps.into_iter().enumerate() {
+        if index > 0 {
+            children.push(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("›")
+                    .into_any_element(),
+            );
+        }
+        children.push(Kbd::new(keystroke).into_any_element());
     }
+    h_flex()
+        .gap_1()
+        .items_center()
+        .children(children)
+        .into_any_element()
 }
 
 fn render_shortcut_values(key_specs: &[String], cx: &App) -> gpui::AnyElement {
@@ -3899,11 +3935,11 @@ fn clear_entry_shortcut(entry: &ShortcutEntry, cx: &mut App) {
     }
 }
 
-fn set_custom_keybinding(action_id: &str, spec: String, cx: &mut App) {
+fn save_custom_keybinding(action_id: &str, specs: Vec<String>, cx: &mut App) {
     AppSettings::update_and_save(cx, |settings| {
         settings
             .custom_keybindings
-            .insert(action_id.to_string(), vec![spec]);
+            .insert(action_id.to_string(), specs);
     });
     crate::navop_app::refresh_keybindings(cx);
     cx.refresh_windows();
@@ -3918,86 +3954,402 @@ fn reset_custom_keybinding(action_id: &str, cx: &mut App) {
 }
 
 fn clear_custom_keybinding(action_id: &str, cx: &mut App) {
-    AppSettings::update_and_save(cx, |settings| {
-        settings
-            .custom_keybindings
-            .insert(action_id.to_string(), Vec::new());
-    });
-    crate::navop_app::refresh_keybindings(cx);
-    cx.refresh_windows();
+    save_custom_keybinding(action_id, Vec::new(), cx);
 }
 
-fn shortcut_spec_from_keystroke(keystroke: &Keystroke) -> Option<String> {
-    let key = keystroke.key.as_str();
-    if matches!(key, "ctrl" | "control" | "alt" | "shift" | "cmd" | "win") {
-        return None;
+fn add_entry_shortcut(entry: &ShortcutEntry, spec: &str, cx: &mut App) {
+    let Some(action_id) = entry.action_id else {
+        return;
+    };
+    if normalize_shortcut_spec(spec).is_none() {
+        return;
     }
+    let specs = push_shortcut_spec(&shortcut_specs_for_entry(entry, cx), spec);
+    save_custom_keybinding(action_id, specs, cx);
+}
 
-    let mut tokens: Vec<&str> = Vec::with_capacity(5);
-    if keystroke.modifiers.control {
-        tokens.push("ctrl");
+fn remove_entry_shortcut(entry: &ShortcutEntry, spec: &str, cx: &mut App) {
+    let Some(action_id) = entry.action_id else {
+        return;
+    };
+    let specs = remove_shortcut_spec(&shortcut_specs_for_entry(entry, cx), spec);
+    save_custom_keybinding(action_id, specs, cx);
+}
+
+fn shortcut_action_id(entry: &ShortcutEntry) -> Option<&'static str> {
+    if entry.system_hotkey {
+        Some(SYSTEM_HOTKEY_ACTION_ID)
+    } else {
+        entry.action_id
     }
-    if keystroke.modifiers.alt {
-        tokens.push("alt");
+}
+
+fn shortcut_label_for_action(action_id: &str) -> String {
+    if action_id == SYSTEM_HOTKEY_ACTION_ID {
+        return t!("Settings.Shortcuts.system_hotkey").to_string();
     }
-    if keystroke.modifiers.shift {
-        tokens.push("shift");
+    SHORTCUT_GROUPS
+        .iter()
+        .flat_map(|group| group.entries.iter())
+        .find(|entry| entry.action_id == Some(action_id))
+        .map(|entry| t!(entry.label_key).to_string())
+        .unwrap_or_else(|| action_id.to_string())
+}
+
+fn current_shortcut_bindings(cx: &App) -> Vec<ShortcutBinding> {
+    let mut bindings = Vec::new();
+    let system_hotkey = AppSettings::global(cx).current_system_hotkey().to_string();
+    if !system_hotkey.trim().is_empty() {
+        bindings.push(ShortcutBinding {
+            action_id: SYSTEM_HOTKEY_ACTION_ID.to_string(),
+            spec: system_hotkey,
+            scope: "global".to_string(),
+        });
     }
-    if keystroke.modifiers.platform {
-        tokens.push("cmd");
+    for group in SHORTCUT_GROUPS {
+        for entry in group.entries {
+            let Some(action_id) = entry.action_id else {
+                continue;
+            };
+            for spec in shortcut_specs_for_entry(entry, cx) {
+                if spec.trim().is_empty() {
+                    continue;
+                }
+                bindings.push(ShortcutBinding {
+                    action_id: action_id.to_string(),
+                    spec,
+                    scope: shortcut_scope(action_id).to_string(),
+                });
+            }
+        }
     }
-    tokens.push(key);
-    Some(tokens.join("-"))
+    bindings
+}
+
+fn shortcut_conflict_labels(entry: &ShortcutEntry, spec: &str, cx: &App) -> Vec<String> {
+    let Some(action_id) = shortcut_action_id(entry) else {
+        return Vec::new();
+    };
+    shortcut_conflicts(
+        action_id,
+        spec,
+        shortcut_scope(action_id),
+        &current_shortcut_bindings(cx),
+    )
+    .into_iter()
+    .map(|conflict| shortcut_label_for_action(&conflict))
+    .collect()
+}
+
+fn supports_chord_shortcuts(action_id: &str) -> bool {
+    !SINGLE_STEP_ONLY_SHORTCUT_ACTIONS.contains(&action_id)
+}
+
+/// 动作所在的前端上下文：不同上下文里相同键位不算冲突。
+fn shortcut_scope(action_id: &str) -> &'static str {
+    if action_id.starts_with("db.") {
+        "db-search"
+    } else if action_id.starts_with("sql.") {
+        "sql-editor"
+    } else if action_id.starts_with("table.") {
+        "table"
+    } else if action_id.starts_with("terminal.") {
+        "terminal"
+    } else if action_id.starts_with("remote_editor.") {
+        "remote-editor"
+    } else if action_id.starts_with("redis.") {
+        "redis-cli"
+    } else if action_id.starts_with("ai_chat.") {
+        "ai-chat"
+    } else {
+        "global"
+    }
+}
+
+fn close_shortcut_capture(state: &Entity<ShortcutCaptureState>, cx: &mut App) {
+    state.update(cx, |state, cx| {
+        state.active_editor_id = None;
+        state.pending_steps.clear();
+        state.invalid_capture = false;
+        cx.notify();
+    });
+}
+
+fn mark_invalid_shortcut_capture(state: &Entity<ShortcutCaptureState>, cx: &mut App) {
+    state.update(cx, |state, cx| {
+        state.invalid_capture = true;
+        cx.notify();
+    });
 }
 
 fn capture_shortcut(
     event: &KeyDownEvent,
-    action_id: Option<&'static str>,
-    system_hotkey: bool,
+    entry: &'static ShortcutEntry,
     state: &Entity<ShortcutCaptureState>,
     window: &mut Window,
     cx: &mut App,
 ) {
     window.prevent_default();
     cx.stop_propagation();
-
-    if event.keystroke.key == "escape" {
+    let keystroke = &event.keystroke;
+    let plain = !keystroke.modifiers.control
+        && !keystroke.modifiers.alt
+        && !keystroke.modifiers.shift
+        && !keystroke.modifiers.platform;
+    if plain && keystroke.key == "escape" {
+        close_shortcut_capture(state, cx);
+        return;
+    }
+    if !entry.system_hotkey && plain && keystroke.key == "enter" {
+        confirm_pending_action_shortcut(entry, state, window, cx);
+        return;
+    }
+    if !entry.system_hotkey
+        && plain
+        && keystroke.key == "backspace"
+        && !state.read(cx).pending_steps.is_empty()
+    {
         state.update(cx, |state, cx| {
-            state.active_editor_id = None;
+            state.pending_steps.pop();
             state.invalid_capture = false;
             cx.notify();
         });
         return;
     }
-
-    let Some(spec) = shortcut_spec_from_keystroke(&event.keystroke) else {
+    let Some(spec) = shortcut_spec_from_keystroke(keystroke) else {
         return;
     };
-
-    let is_valid = if system_hotkey {
-        is_valid_system_hotkey(&spec)
-    } else {
-        Keystroke::parse_with_os(&spec, one_core::keybindings::current_os()).is_ok()
-    };
-
-    if !is_valid {
-        state.update(cx, |state, cx| {
-            state.invalid_capture = true;
-            cx.notify();
-        });
+    if entry.system_hotkey {
+        submit_shortcut_candidate(entry, spec, state, window, cx);
         return;
     }
-
-    if system_hotkey {
-        set_current_system_hotkey(spec, cx);
-    } else if let Some(action_id) = action_id {
-        set_custom_keybinding(action_id, spec, cx);
-    }
+    let Some(action_id) = entry.action_id else {
+        return;
+    };
+    let allow_chord = supports_chord_shortcuts(action_id);
     state.update(cx, |state, cx| {
-        state.active_editor_id = None;
-        state.invalid_capture = false;
+        if state.pending_steps.len() >= MAX_SHORTCUT_SEQUENCE_STEPS
+            || (!allow_chord && !state.pending_steps.is_empty())
+        {
+            state.invalid_capture = true;
+        } else {
+            state.pending_steps.push(spec);
+            state.invalid_capture = false;
+        }
         cx.notify();
     });
+}
+
+fn confirm_pending_action_shortcut(
+    entry: &'static ShortcutEntry,
+    state: &Entity<ShortcutCaptureState>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let steps = state.read(cx).pending_steps.clone();
+    if steps.is_empty() {
+        return;
+    }
+    submit_shortcut_candidate(entry, steps.join(" "), state, window, cx);
+}
+
+fn submit_shortcut_candidate(
+    entry: &'static ShortcutEntry,
+    raw_spec: String,
+    state: &Entity<ShortcutCaptureState>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let spec = if entry.system_hotkey {
+        if !is_valid_system_hotkey(&raw_spec) {
+            mark_invalid_shortcut_capture(state, cx);
+            return;
+        }
+        raw_spec
+    } else {
+        let Some(normalized) = normalize_shortcut_spec(&raw_spec) else {
+            mark_invalid_shortcut_capture(state, cx);
+            return;
+        };
+        if let Some(action_id) = entry.action_id {
+            if !supports_chord_shortcuts(action_id) && normalized.contains(' ') {
+                mark_invalid_shortcut_capture(state, cx);
+                return;
+            }
+        }
+        normalized
+    };
+    let conflicts = shortcut_conflict_labels(entry, &spec, cx);
+    close_shortcut_capture(state, cx);
+    if conflicts.is_empty() {
+        apply_entry_shortcut(entry, spec, cx);
+        return;
+    }
+    open_shortcut_conflict_dialog(entry, spec, conflicts, window, cx);
+}
+
+fn apply_entry_shortcut(entry: &'static ShortcutEntry, spec: String, cx: &mut App) {
+    if entry.system_hotkey {
+        set_current_system_hotkey(spec, cx);
+    } else {
+        add_entry_shortcut(entry, &spec, cx);
+    }
+}
+
+fn open_shortcut_conflict_dialog(
+    entry: &'static ShortcutEntry,
+    spec: String,
+    conflicts: Vec<String>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let spec_for_dialog = spec;
+    let actions = conflicts.join(", ");
+    let message = t!(
+        "Settings.Shortcuts.conflict_message",
+        shortcut = shortcut_display_text(&spec_for_dialog),
+        actions = actions
+    )
+    .to_string();
+    window.open_dialog(cx, move |dialog, _window, _cx| {
+        let spec_for_ok = spec_for_dialog.clone();
+        dialog
+            .title(t!("Settings.Shortcuts.conflict_title").to_string())
+            .child(message.clone())
+            .confirm()
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text(t!("Settings.Shortcuts.save_anyway").to_string())
+                    .cancel_text(t!("Common.cancel").to_string()),
+            )
+            .on_ok(move |_, _window, cx: &mut App| {
+                apply_entry_shortcut(entry, spec_for_ok.clone(), cx);
+                true
+            })
+    });
+}
+
+fn render_removable_shortcut_values(
+    entry: &'static ShortcutEntry,
+    key_specs: &[String],
+    state: &Entity<ShortcutCaptureState>,
+    cx: &App,
+) -> gpui::AnyElement {
+    let editor_id = entry.label_key;
+    h_flex()
+        .gap_1()
+        .flex_wrap()
+        .justify_end()
+        .children(
+            key_specs
+                .iter()
+                .filter(|spec| !spec.trim().is_empty())
+                .enumerate()
+                .map(|(index, spec)| {
+                    let spec_for_remove = spec.clone();
+                    let focus_handle = state.read(cx).focus_handle.clone();
+                    h_flex()
+                        .gap_0p5()
+                        .items_center()
+                        .child(render_shortcut_value(spec, cx))
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "shortcut-remove-{editor_id}-{index}"
+                            )))
+                            .icon(IconName::Delete)
+                            .ghost()
+                            .xsmall()
+                            .tooltip(t!("Settings.Shortcuts.remove_shortcut").to_string())
+                            .on_click(move |_, window, cx| {
+                                remove_entry_shortcut(entry, &spec_for_remove, cx);
+                                focus_handle.focus(window, cx);
+                            }),
+                        )
+                        .into_any_element()
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_shortcut_capture_box(
+    pending_steps: &[String],
+    invalid_capture: bool,
+    cx: &App,
+) -> gpui::AnyElement {
+    let border_color = if invalid_capture {
+        cx.theme().danger
+    } else {
+        cx.theme().border
+    };
+    let content = if pending_steps.is_empty() {
+        div()
+            .text_sm()
+            .text_color(if invalid_capture {
+                cx.theme().danger
+            } else {
+                cx.theme().muted_foreground
+            })
+            .child(if invalid_capture {
+                t!("Settings.Shortcuts.invalid_hotkey").to_string()
+            } else {
+                t!("Settings.Shortcuts.capture_hint").to_string()
+            })
+            .into_any_element()
+    } else {
+        render_shortcut_value(&pending_steps.join(" "), cx)
+    };
+    div()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(border_color)
+        .child(content)
+        .into_any_element()
+}
+
+fn render_shortcut_edit_mode(
+    entry: &'static ShortcutEntry,
+    key_specs: &[String],
+    state: Entity<ShortcutCaptureState>,
+    cx: &mut App,
+) -> gpui::AnyElement {
+    let editor_id = entry.label_key;
+    let pending_steps = state.read(cx).pending_steps.clone();
+    let invalid_capture = state.read(cx).invalid_capture;
+    let focus_handle = state.read(cx).focus_handle.clone();
+    let capture_state = state.clone();
+    v_flex()
+        .gap_2()
+        .items_end()
+        .track_focus(&focus_handle)
+        .on_key_down(move |event, window, cx| {
+            capture_shortcut(event, entry, &capture_state, window, cx)
+        })
+        .child(render_removable_shortcut_values(
+            entry, key_specs, &state, cx,
+        ))
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(render_shortcut_capture_box(
+                    &pending_steps,
+                    invalid_capture,
+                    cx,
+                ))
+                .child(
+                    Button::new(SharedString::from(format!("shortcut-cancel-{editor_id}")))
+                        .label(t!("Common.cancel").to_string())
+                        .ghost()
+                        .xsmall()
+                        .on_click({
+                            let state = state.clone();
+                            move |_, _, cx| close_shortcut_capture(&state, cx)
+                        }),
+                ),
+        )
+        .into_any_element()
 }
 
 fn render_shortcut_editor(
@@ -4009,90 +4361,16 @@ fn render_shortcut_editor(
 ) -> gpui::AnyElement {
     let editor_id = entry.label_key;
     let editing = state.read(cx).active_editor_id == Some(editor_id);
-    let invalid_capture = state.read(cx).invalid_capture;
-    let focus_handle = state.read(cx).focus_handle.clone();
-
     if editing {
-        return h_flex()
-            .gap_2()
-            .items_center()
-            .track_focus(&focus_handle)
-            .on_key_down({
-                let state = state.clone();
-                move |event, window, cx| {
-                    capture_shortcut(
-                        event,
-                        entry.action_id,
-                        entry.system_hotkey,
-                        &state,
-                        window,
-                        cx,
-                    )
-                }
-            })
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(if invalid_capture {
-                        cx.theme().danger
-                    } else {
-                        cx.theme().border
-                    })
-                    .text_sm()
-                    .text_color(if invalid_capture {
-                        cx.theme().danger
-                    } else {
-                        cx.theme().muted_foreground
-                    })
-                    .child(if invalid_capture {
-                        t!("Settings.Shortcuts.invalid_hotkey").to_string()
-                    } else {
-                        t!("Settings.Shortcuts.press_shortcut").to_string()
-                    }),
-            )
-            .child(
-                Button::new(SharedString::from(format!("shortcut-cancel-{editor_id}")))
-                    .label(t!("Common.cancel").to_string())
-                    .ghost()
-                    .xsmall()
-                    .on_click({
-                        let state = state.clone();
-                        move |_, _, cx| {
-                            state.update(cx, |state, cx| {
-                                state.active_editor_id = None;
-                                state.invalid_capture = false;
-                                cx.notify();
-                            });
-                        }
-                    }),
-            )
-            .group(SharedString::from(format!("shortcut-clear-{editor_id}")))
-            .when(entry.system_hotkey || entry.action_id.is_some(), {
-                let state = state.clone();
-                move |this| {
-                    this.child(
-                        Button::new(SharedString::from(format!("shortcut-editing-clear-{editor_id}")))
-                            .label(t!("Settings.Shortcuts.clear").to_string())
-                            .ghost()
-                            .xsmall()
-                            .on_click(move |_, _, cx| {
-                                clear_entry_shortcut(entry, cx);
-                                let state = state.clone();
-                                state.update(cx, |state, cx| {
-                                    state.active_editor_id = None;
-                                    state.invalid_capture = false;
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                }
-            })
-            .into_any_element();
+        return render_shortcut_edit_mode(entry, key_specs, state, cx);
     }
-
+    let focus_handle = state.read(cx).focus_handle.clone();
+    let reset_system_hotkey = default_system_hotkey;
+    let add_tooltip_key = if entry.system_hotkey {
+        "Common.edit"
+    } else {
+        "Settings.Shortcuts.add_shortcut"
+    };
     h_flex()
         .gap_2()
         .items_center()
@@ -4101,19 +4379,26 @@ fn render_shortcut_editor(
             h_flex()
                 .gap_1()
                 .invisible()
-                .group_hover(SharedString::from(format!("shortcut-row-{editor_id}")), |this| this.visible())
+                .group_hover(
+                    SharedString::from(format!("shortcut-row-{editor_id}")),
+                    |this| this.visible(),
+                )
                 .child(
-                    Button::new(SharedString::from(format!("shortcut-edit-{editor_id}")))
-                        .icon(IconName::Edit)
+                    Button::new(SharedString::from(format!("shortcut-add-{editor_id}")))
+                        .icon(if entry.system_hotkey {
+                            IconName::Edit
+                        } else {
+                            IconName::Plus
+                        })
                         .ghost()
                         .xsmall()
-                        .tooltip(t!("Common.edit").to_string())
+                        .tooltip(t!(add_tooltip_key).to_string())
                         .on_click({
                             let state = state.clone();
-                            let focus_handle = focus_handle.clone();
                             move |_, window, cx| {
                                 state.update(cx, |state, cx| {
                                     state.active_editor_id = Some(editor_id);
+                                    state.pending_steps.clear();
                                     state.invalid_capture = false;
                                     cx.notify();
                                 });
@@ -4129,7 +4414,7 @@ fn render_shortcut_editor(
                         .tooltip(t!("Settings.Shortcuts.reset").to_string())
                         .on_click(move |_, _, cx| {
                             if entry.system_hotkey {
-                                set_current_system_hotkey(default_system_hotkey.clone(), cx);
+                                set_current_system_hotkey(reset_system_hotkey.clone(), cx);
                             } else if let Some(action_id) = entry.action_id {
                                 reset_custom_keybinding(action_id, cx);
                             }
@@ -4158,6 +4443,7 @@ fn render_shortcuts_section(
     let capture_state =
         window.use_keyed_state("system-hotkey-capture", cx, |_, cx| ShortcutCaptureState {
             active_editor_id: None,
+            pending_steps: Vec::new(),
             invalid_capture: false,
             focus_handle: cx.focus_handle(),
         });
@@ -4198,8 +4484,14 @@ fn render_shortcuts_section(
 
             list = list.child(
                 h_flex()
-                    .id(SharedString::from(format!("shortcut-row-{}", entry.label_key)))
-                    .group(SharedString::from(format!("shortcut-row-{}", entry.label_key)))
+                    .id(SharedString::from(format!(
+                        "shortcut-row-{}",
+                        entry.label_key
+                    )))
+                    .group(SharedString::from(format!(
+                        "shortcut-row-{}",
+                        entry.label_key
+                    )))
                     .items_center()
                     .justify_between()
                     .gap_3()
@@ -4464,13 +4756,57 @@ mod tests {
     }
 
     #[test]
+    fn chord_shortcuts_are_disabled_only_for_manual_match_actions() {
+        assert!(!super::supports_chord_shortcuts(
+            one_core::keybindings::action_id::TERMINAL_HISTORY_SEARCH
+        ));
+        assert!(!super::supports_chord_shortcuts(
+            one_core::keybindings::action_id::TERMINAL_ACCEPT_NEXT_WORD
+        ));
+        assert!(super::supports_chord_shortcuts(
+            one_core::keybindings::action_id::APP_QUIT
+        ));
+    }
+
+    #[test]
+    fn default_shortcuts_do_not_conflict_within_the_same_scope() {
+        use std::collections::HashMap;
+        let mut seen: HashMap<(String, String), &str> = HashMap::new();
+        for group in super::SHORTCUT_GROUPS {
+            for entry in group.entries {
+                let Some(action_id) = entry.action_id else {
+                    continue;
+                };
+                let specs = if cfg!(target_os = "macos") {
+                    entry.keys_macos
+                } else {
+                    entry.keys_other
+                };
+                for spec in specs {
+                    let Some(normalized) = one_core::keybindings::normalize_shortcut_spec(spec)
+                    else {
+                        continue;
+                    };
+                    let key = (super::shortcut_scope(action_id).to_string(), normalized);
+                    if let Some(other) = seen.get(&key) {
+                        panic!(
+                            "同一作用域内默认快捷键冲突：{action_id} 与 {other} 都使用 {}",
+                            key.1
+                        );
+                    }
+                    seen.insert(key, action_id);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shortcut_mutations_refresh_the_settings_rows_immediately() {
         let source = implementation_source();
         for (function, refresh_call) in [
             ("fn set_current_system_hotkey(", "refresh_system_hotkey(cx)"),
-            ("fn set_custom_keybinding(", "refresh_keybindings(cx)"),
+            ("fn save_custom_keybinding(", "refresh_keybindings(cx)"),
             ("fn reset_custom_keybinding(", "refresh_keybindings(cx)"),
-            ("fn clear_custom_keybinding(", "refresh_keybindings(cx)"),
         ] {
             let body = method_source(source, function);
             assert!(
