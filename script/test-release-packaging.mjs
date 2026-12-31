@@ -466,7 +466,7 @@ test("the embedded webview is an opt-in feature on every platform", () => {
   );
   assert.match(
     universalPluginsCargo,
-    /nsh-host = \[\s*"dep:nsh-platform-gpui",\s*"dep:nsh-core",\s*"dep:nsh-engine",\s*"dep:nsh-base",\s*"dep:ai_chat_view",\s*"dep:one-ui",\s*"dep:serde",\s*"dep:extension-component",\s*\]/,
+    /nsh-host = \[\s*"desktop",\s*"dep:nsh-platform-gpui",\s*"dep:nsh-core",\s*"dep:nsh-engine",\s*"dep:nsh-base",\s*"dep:ai_chat_view",\s*"dep:one-ui",\s*"dep:serde",\s*"dep:extension-component",\s*\]/,
   );
   assert.match(
     workspaceCargo,
