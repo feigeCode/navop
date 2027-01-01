@@ -4,6 +4,60 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 
 <!-- NAVOP_RELEASES -->
 
+## [v0.29.0] - 2027-01-01
+
+#### 更新内容
+
+- 新增独立无界面 MCP 服务 `navop-server`：无需桌面环境即可提供数据库、Redis、SFTP、SSH 与 MongoDB 工具，支持 stdio、带认证的本地 TCP、Streamable HTTP、Docker Compose 与扩展 AI 工具热更新。
+- 云同步支持自选数据范围，并改为变更驱动、状态可见；快捷命令、SFTP 收藏路径、已保存 SQL、笔记、LLM 提供商与设置项均可参与同步，敏感数据使用用户主密钥端到端加密。
+- 主页新增多级「分栏」连接布局；标签系统支持分组、来源标识、按来源筛选与批量关闭，并完善分组拖拽和状态持久化。
+- 远程桌面新增可嵌套分栏工作区，支持拖放分屏、调整窗格、返回标签栏，以及画布与 Windows 原生 RDP 窗格组合。
+- AI 子代理支持并行任务列表与详情面板，可查看执行进度、停止任务，并完善工作台侧栏状态与拖拽交互。
+- SQLite 支持 Navicat 兼容 HTTP 隧道；本地 Markdown 笔记新增可选加密，并接入主密钥轮换与重置流程。
+- 终端命令栏新增内置 Shell 命令补全；服务器监控支持进程筛选、自定义显示数量与虚拟滚动；本地 Shell 退出后保留真实退出码与历史输出。
+- 扩展连接支持通用打开与编辑、共享认证和来源控制；新增数据库元数据、DDL、参数化查询、游标、事务与编辑器 API，并补充网络及用户选择文件权限。
+- 快捷键设置支持多组绑定、和弦快捷键与冲突提示；SSH 连接和隧道支持自定义 Agent Socket / 管道端点。
+- SFTP 支持把远端文件拖出窗口下载；远程编辑器新增「终端优先」标签；主页分栏布局支持手动拖拽排序与分组管理。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.29.0) 下载桌面端安装包。
+
+#### 修复与优化
+
+- 修复连接编辑、同名重建及云同步并行场景下的多项可靠性问题，减少重复记录、同步水位偏差和状态不刷新。
+- 修复表格文本与日期时间编辑、文件选择路径回填、视图定义读取及终端恢复等交互问题。
+- 修复受限 SSH 设备探测无限等待、终端鼠标拖拽事件上报和 tmux 窗格调整，并完善堡垒机受控凭据及 MFA 提示处理。
+- 修复 SFTP 文件管理器无法进入目录软链接的问题，恢复 Windows 原生 MSTSC 单窗格渲染。
+- 修复 Oracle 外部驱动执行失败后的资源回收，以及 AI 工具调用与推理档位冲突时的路由兜底。
+- 完善扩展预发布版本兼容、权限校验与资源清理，以及独立 `navop-server` 的跨平台兼容、桌面历史迁移和发布打包检查。
+- 新增多语言隐私政策与独立服务器部署文档。
+
+---
+
+#### What's New
+
+- Added the standalone headless MCP server `navop-server`: database, Redis, SFTP, SSH and MongoDB tools run without a desktop environment over stdio, authenticated loopback TCP and Streamable HTTP, with Docker Compose and live extension AI tool updates.
+- Cloud sync now supports selectable data scopes, change-driven synchronization and visible status. Quick commands, SFTP favorites, saved SQL, notes, LLM providers and settings can participate, with sensitive data protected by end-to-end encryption using the user's master key.
+- Home gains a multi-level Columns connection layout. Tabs now support groups, source identities, source filtering and bulk closing, with improved drag interactions and persisted state.
+- Remote Desktop adds a nested split workspace with drag-and-drop splits, resizable panes, return-to-tab actions, and combined canvas and native Windows RDP panes.
+- AI subagents now provide parallel task lists and detail panels with progress, stopping, improved workbench sidebar state and drag interactions.
+- SQLite supports Navicat-compatible HTTP tunnels. Local Markdown notes gain optional encryption integrated with master-key rotation and reset.
+- The terminal command bar suggests built-in Shell commands. Server monitoring adds process filtering, configurable result counts and virtual scrolling, while local shells preserve their real exit code and scrollback after exit.
+- Extension connections gain generic open/edit actions, shared authentication and source controls. Extensions also gain database metadata, DDL, parameterized queries, cursors, transactions and editor APIs, plus network and user-picked-file permissions.
+- Shortcut settings support multiple bindings, chords and conflict warnings. SSH connections and tunnels can use custom Agent socket or pipe endpoints.
+- SFTP supports dragging remote files out of the window for download. The remote editor adds a Terminal-first tab, and Home column layouts support manual reordering and group management.
+
+#### Fixes and Improvements
+
+- Fixed connection editing, same-name recreation and several concurrent cloud-sync reliability issues, reducing duplicate records, watermark drift and stale state.
+- Fixed table text and date/time editing, file-picker path updates, view-definition loading and terminal restoration behavior.
+- Fixed indefinite probing of restricted SSH devices, terminal mouse-drag reporting and tmux pane resizing, and improved bastion credential prompts and MFA handling.
+- Fixed SFTP directory symlink navigation and restored native MSTSC single-pane rendering on Windows.
+- Fixed Oracle external-driver cleanup after failures and improved AI routing fallback when tool calls conflict with reasoning effort.
+- Improved extension prerelease compatibility, permission checks and resource cleanup, plus `navop-server` cross-platform support, desktop migration compatibility and release packaging checks.
+- Added multilingual privacy policies and standalone server deployment documentation.
+
+**Full Changelog**: https://github.com/feigeCode/navop/compare/v0.28.2...v0.29.0
+
 ## [v0.29.0-beta.4] - 2026-12-31
 
 #### 更新内容
