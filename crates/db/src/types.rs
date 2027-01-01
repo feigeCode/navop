@@ -1260,10 +1260,17 @@ impl TableDesign {
     }
 
     pub fn primary_key_columns(&self) -> Vec<&str> {
+        if let Some(primary) = self
+            .indexes
+            .iter()
+            .find(|index| index.is_primary && !index.columns.is_empty())
+        {
+            return primary.columns.iter().map(String::as_str).collect();
+        }
         self.columns
             .iter()
-            .filter(|c| c.is_primary_key)
-            .map(|c| c.name.as_str())
+            .filter(|column| column.is_primary_key)
+            .map(|column| column.name.as_str())
             .collect()
     }
 }

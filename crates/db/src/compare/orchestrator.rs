@@ -82,6 +82,7 @@ impl GlobalDbState {
             None,
             None,
             compare_column_order,
+            false,
             type_mapping_overrides,
         )
     }
@@ -98,6 +99,7 @@ impl GlobalDbState {
         source_database: Option<&str>,
         source_schema: Option<&str>,
         compare_column_order: bool,
+        ignore_auto_increment: bool,
         type_mapping_overrides: super::TypeMappingOverrides,
     ) -> anyhow::Result<SyncPlan> {
         if result.has_failed_tables() {
@@ -123,6 +125,7 @@ impl GlobalDbState {
                 plugin.as_ref(),
                 SchemaSyncPlanOptions {
                     compare_column_order,
+                    ignore_auto_increment,
                     type_mapping_overrides,
                 },
             ),
@@ -652,6 +655,7 @@ pub fn table_schema_from_metadata(
                 name: column.name,
                 data_type: column.data_type,
                 nullable: column.is_nullable,
+                is_auto_increment: column.is_auto_increment,
                 default_value: column.default_value,
                 comment: column.comment,
                 charset: column.charset,
@@ -713,7 +717,7 @@ mod tests {
             comment: None,
             charset: None,
             collation: None,
-            is_auto_increment: false,
+            is_auto_increment: true,
         }];
         let indexes = vec![IndexInfo {
             name: "idx_orders_id".to_string(),
@@ -738,6 +742,7 @@ mod tests {
         assert_eq!(schema.comment.as_deref(), Some("order table"));
         assert_eq!(schema.columns[0].name, "id");
         assert!(!schema.columns[0].nullable);
+        assert!(schema.columns[0].is_auto_increment);
         assert_eq!(schema.indexes[0].name, "idx_orders_id");
         assert!(schema.indexes[0].unique);
         assert!(schema.indexes.iter().any(|index| index.name == "PRIMARY"

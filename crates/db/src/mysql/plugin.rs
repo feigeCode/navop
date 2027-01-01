@@ -180,10 +180,9 @@ impl MySqlPlugin {
         }
 
         design
-            .columns
-            .iter()
-            .filter(|column| column.is_primary_key)
-            .map(|column| column.name.clone())
+            .primary_key_columns()
+            .into_iter()
+            .map(str::to_string)
             .collect()
     }
 
@@ -2678,6 +2677,25 @@ ORDER BY User, Host;"#
         ))
     }
 
+    fn format_table_reference(&self, database: &str, schema: Option<&str>, table: &str) -> String {
+        // MySQL schema 即 database。通用节点元数据里可能同时出现无实际意义的
+        // `schema=public`，因此显式 database 优先；仅在外键等调用方没有提供
+        // database 时才使用 schema 作为命名空间。
+        let database = if database.trim().is_empty() {
+            schema.unwrap_or(database)
+        } else {
+            database
+        };
+        if database.trim().is_empty() {
+            return self.quote_identifier(table);
+        }
+        format!(
+            "{}.{}",
+            self.quote_identifier(database),
+            self.quote_identifier(table)
+        )
+    }
+
     fn build_limit_clause(&self) -> String {
         " LIMIT 1".to_string()
     }
@@ -3242,12 +3260,7 @@ ORDER BY User, Host;"#
             definitions.push(format!("  {}", self.build_column_def(col)));
         }
 
-        let pk_columns: Vec<&str> = design
-            .columns
-            .iter()
-            .filter(|c| c.is_primary_key)
-            .map(|c| c.name.as_str())
-            .collect();
+        let pk_columns = design.primary_key_columns();
         if !pk_columns.is_empty() {
             let pk_cols: Vec<String> = pk_columns
                 .iter()

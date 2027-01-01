@@ -12,9 +12,9 @@
 -- 因此按「name/command/description/group/color/sort_order 配套元组 + 未置顶 + 全局 +
 -- 无快捷键」整体匹配，而不是分别对 name / command 做集合匹配。
 --
--- 注意：`execute_batch` 中 ALTER 若因列已存在报错，整批（含回填）都不会执行。
--- 迁移执行器对 "duplicate column name" 有专门的吞错路径，因此不能依赖把回填与 ALTER
--- 放同一批来保证幂等——回填语句本身用 WHERE 条件限定即可重入。
+-- 注意：迁移执行器逐条执行 SQL。ALTER 若因列已存在报错，只有确认该列确实存在于
+-- quick_commands 后才跳过这一条并继续后续回填；其他语句的重复列错误仍会使整项迁移回滚。
+-- 回填语句本身用 WHERE 条件限定，因此从「ALTER 成功、版本未登记」的状态重入是安全的。
 
 ALTER TABLE quick_commands ADD COLUMN is_builtin INTEGER NOT NULL DEFAULT 0;
 

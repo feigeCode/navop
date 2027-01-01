@@ -988,6 +988,7 @@ mod tests {
             name: "name".to_string(),
             data_type: "varchar(64)".to_string(),
             nullable: false,
+            is_auto_increment: false,
             default_value: Some("'guest'".to_string()),
             comment: Some("display name".to_string()),
             charset: Some("utf8mb4".to_string()),

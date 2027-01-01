@@ -42,10 +42,11 @@ use crate::compare::window_params::{
     data_compare_target_tables_for_selection, parse_optional_positive_limit,
 };
 use crate::compare::window_ui::{
-    CompareStep, ConnectionSelectItem, SyncSqlExecutionLogEntry, clear_sync_sql_execution_log,
-    close_button, connection_select_state, ignore_identifier_case_option, input_row,
-    register_connection_for_compare, reset_sync_sql_execution_log, selected_connection_id,
-    sql_editor_panel, start_sync_sql_execution, sync_sql_editor_state,
+    CompareStep, ConnectionSelectItem, SyncSqlExecutionLogEntry, SyncSqlRecompare,
+    clear_sync_sql_execution_log, close_button, connection_select_state,
+    ignore_identifier_case_option, input_row, register_connection_for_compare,
+    reset_sync_sql_execution_log, selected_connection_id, sql_editor_panel,
+    start_sync_sql_execution, sync_review_failure_status, sync_sql_editor_state,
     sync_sql_execution_log_panel, sync_sql_execution_options_row,
     sync_sql_execution_start_log_entries,
 };
@@ -106,6 +107,7 @@ pub struct DataCompareWindow {
     is_executing: Entity<bool>,
     compare_task: Option<Task<()>>,
     compare_generation: u64,
+    sync_review_pending: bool,
     /// 当前比较轮次的取消令牌；取消时先置位，再丢弃任务句柄。
     compare_cancellation: Option<CancellationToken>,
     focus_handle: FocusHandle,
@@ -238,6 +240,7 @@ impl DataCompareWindow {
                 is_executing: cx.new(|_| false),
                 compare_task: None,
                 compare_generation: 0,
+                sync_review_pending: false,
                 compare_cancellation: None,
                 focus_handle: cx.focus_handle(),
                 _subscriptions: Vec::new(),
@@ -372,10 +375,17 @@ impl DataCompareWindow {
     }
 
     fn start_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let review_sync = std::mem::take(&mut self.sync_review_pending);
         let params = match self.build_params(cx) {
             Ok(params) => params,
             Err(message) => {
-                self.set_status(message, cx);
+                if review_sync {
+                    self.current_step = CompareStep::SqlPreview;
+                }
+                self.set_status(
+                    sync_review_failure_status(review_sync, message.clone(), &message),
+                    cx,
+                );
                 return;
             }
         };
@@ -383,7 +393,9 @@ impl DataCompareWindow {
         let compare_generation = self.compare_generation;
         let compare_target = CompareTargetScope::from_data_params(&params);
         self.compare_cancellation = Some(params.cancellation.clone());
-        clear_sync_sql_execution_log(&self.execution_log, &self.execution_log_scroll, cx);
+        if !review_sync {
+            clear_sync_sql_execution_log(&self.execution_log, &self.execution_log_scroll, cx);
+        }
         self.clear_compare_preview(window, cx);
         register_connection_for_compare(&params.source_connection_id, cx);
         register_connection_for_compare(&params.target_connection_id, cx);
@@ -401,7 +413,14 @@ impl DataCompareWindow {
             )),
             cx,
         );
-        self.set_status(t!("Compare.comparing_data").to_string(), cx);
+        self.set_status(
+            if review_sync {
+                t!("Compare.sync_review_running").to_string()
+            } else {
+                t!("Compare.comparing_data").to_string()
+            },
+            cx,
+        );
 
         let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<CompareProgress>();
 
@@ -442,6 +461,16 @@ impl DataCompareWindow {
                         target_schema.as_deref(),
                     ) {
                         Ok(plan) => {
+                            let has_differences = result.has_failed_tables()
+                                || result.is_sync_sql_blocked()
+                                || result.has_missing_target_tables()
+                                || plan.unsupported
+                                || !plan.statements.is_empty()
+                                || result.table_results.iter().any(|table| {
+                                    !table.added.is_empty()
+                                        || !table.removed.is_empty()
+                                        || !table.modified.is_empty()
+                                });
                             let sync_sql_blocked = result.is_sync_sql_blocked();
                             let sync_sql_blocked_status =
                                 data_compare_sync_sql_blocked_status(&result);
@@ -475,8 +504,21 @@ impl DataCompareWindow {
                                 *slot = Some(compare_target);
                                 cx.notify();
                             });
-                            view.current_step = CompareStep::SqlPreview;
-                            if sync_sql_blocked {
+                            view.current_step = if review_sync && !has_differences {
+                                CompareStep::SqlExecute
+                            } else {
+                                CompareStep::SqlPreview
+                            };
+                            if review_sync {
+                                view.set_status(
+                                    if has_differences {
+                                        t!("Compare.sync_completed_with_differences").to_string()
+                                    } else {
+                                        t!("Compare.sync_review_verified").to_string()
+                                    },
+                                    cx,
+                                );
+                            } else if sync_sql_blocked {
                                 view.set_status(sync_sql_blocked_status.unwrap_or_default(), cx);
                             } else {
                                 view.set_status(
@@ -512,19 +554,32 @@ impl DataCompareWindow {
                             clear_sync_statement_list(&view.sync_statement_list, cx);
                             view.current_step = CompareStep::SqlPreview;
                             view.set_status(
-                                t!(
-                                    "Compare.data_compare_plan_failed",
-                                    error = error.to_string()
-                                )
-                                .to_string(),
+                                sync_review_failure_status(
+                                    review_sync,
+                                    t!(
+                                        "Compare.data_compare_plan_failed",
+                                        error = error.to_string()
+                                    )
+                                    .to_string(),
+                                    &error,
+                                ),
                                 cx,
                             );
                         }
                     },
-                    Err(error) => view.set_status(
-                        t!("Compare.compare_failed", error = error.to_string()).to_string(),
-                        cx,
-                    ),
+                    Err(error) => {
+                        if review_sync {
+                            view.current_step = CompareStep::SqlPreview;
+                        }
+                        view.set_status(
+                            sync_review_failure_status(
+                                review_sync,
+                                t!("Compare.compare_failed", error = error.to_string()).to_string(),
+                                &error,
+                            ),
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -956,6 +1011,13 @@ impl Focusable for DataCompareWindow {
     }
 }
 
+impl SyncSqlRecompare for DataCompareWindow {
+    fn recompare_after_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_review_pending = true;
+        self.start_compare(window, cx);
+    }
+}
+
 impl Render for DataCompareWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_running = *self.is_running.read(cx);
@@ -965,8 +1027,6 @@ impl Render for DataCompareWindow {
         let sync_sql_blocked = self.sync_sql_blocked(cx);
         let status = if sync_sql_dirty && self.current_step == CompareStep::SqlPreview {
             t!("Compare.sync_sql_modified").to_string()
-        } else if self.current_step == CompareStep::SqlExecute {
-            String::new()
         } else {
             self.status.read(cx).clone()
         };

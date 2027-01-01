@@ -45,12 +45,12 @@ use crate::compare::window_params::{
     SchemaCompareSelection, SchemaCompareSettings, schema_compare_params,
 };
 use crate::compare::window_ui::{
-    CompareStep, ConnectionSelectItem, SyncSqlExecutionLogEntry, clear_sync_sql_execution_log,
-    close_button, connection_select_state, ignore_identifier_case_option,
-    register_connection_for_compare, reset_sync_sql_execution_log, section_title,
-    selected_connection_id, sql_editor_panel, start_sync_sql_execution, sync_sql_editor_state,
-    sync_sql_execution_continue_on_error_row, sync_sql_execution_log_panel,
-    sync_sql_execution_start_log_entries,
+    CompareStep, ConnectionSelectItem, SyncSqlExecutionLogEntry, SyncSqlRecompare,
+    clear_sync_sql_execution_log, close_button, connection_select_state,
+    ignore_identifier_case_option, register_connection_for_compare, reset_sync_sql_execution_log,
+    section_title, selected_connection_id, sql_editor_panel, start_sync_sql_execution,
+    sync_review_failure_status, sync_sql_editor_state, sync_sql_execution_continue_on_error_row,
+    sync_sql_execution_log_panel, sync_sql_execution_start_log_entries,
 };
 use crate::compare::{
     CompareProgress, CompareSyncExecutionOptions, CompareTargetScope, SchemaCompareParams,
@@ -117,6 +117,7 @@ pub struct SchemaCompareWindow {
     is_executing: Entity<bool>,
     compare_task: Option<Task<()>>,
     compare_generation: u64,
+    sync_review_pending: bool,
     /// 当前比较轮次的取消令牌；取消时先置位，再丢弃任务句柄。
     compare_cancellation: Option<CancellationToken>,
     focus_handle: FocusHandle,
@@ -258,6 +259,7 @@ impl SchemaCompareWindow {
                 is_executing: cx.new(|_| false),
                 compare_task: None,
                 compare_generation: 0,
+                sync_review_pending: false,
                 compare_cancellation: None,
                 focus_handle: cx.focus_handle(),
                 _subscriptions: Vec::new(),
@@ -372,10 +374,17 @@ impl SchemaCompareWindow {
     }
 
     fn start_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let review_sync = std::mem::take(&mut self.sync_review_pending);
         let params = match self.build_params(cx) {
             Ok(params) => params,
             Err(message) => {
-                self.set_status(message, cx);
+                if review_sync {
+                    self.current_step = CompareStep::SqlPreview;
+                }
+                self.set_status(
+                    sync_review_failure_status(review_sync, message.to_string(), message),
+                    cx,
+                );
                 return;
             }
         };
@@ -383,7 +392,9 @@ impl SchemaCompareWindow {
         let compare_generation = self.compare_generation;
         let compare_target = CompareTargetScope::from_schema_params(&params);
         self.compare_cancellation = Some(params.cancellation.clone());
-        clear_sync_sql_execution_log(&self.execution_log, &self.execution_log_scroll, cx);
+        if !review_sync {
+            clear_sync_sql_execution_log(&self.execution_log, &self.execution_log_scroll, cx);
+        }
         self.clear_compare_preview(window, cx);
         register_connection_for_compare(&params.source_connection_id, cx);
         register_connection_for_compare(&params.target_connection_id, cx);
@@ -394,6 +405,7 @@ impl SchemaCompareWindow {
         let target_database = params.target_database.clone();
         let target_schema = params.target_schema.clone();
         let compare_column_order = params.compare_column_order;
+        let ignore_auto_increment = *self.ignore_auto_increment.read(cx);
         let type_mapping_overrides = params.type_mapping_overrides.clone();
         let db_state = Arc::new(cx.global::<GlobalDbState>().clone());
         self.is_running.update(cx, |running, cx| {
@@ -406,7 +418,14 @@ impl SchemaCompareWindow {
             )),
             cx,
         );
-        self.set_status(t!("Compare.comparing_schema").to_string(), cx);
+        self.set_status(
+            if review_sync {
+                t!("Compare.sync_review_running").to_string()
+            } else {
+                t!("Compare.comparing_schema").to_string()
+            },
+            cx,
+        );
 
         let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<CompareProgress>();
 
@@ -450,9 +469,14 @@ impl SchemaCompareWindow {
                             Some(&source_database),
                             source_schema.as_deref(),
                             compare_column_order,
+                            ignore_auto_increment,
                             type_mapping_overrides.clone(),
                         ) {
                             Ok(plan) => {
+                                let has_differences = result.total_diff_count() > 0
+                                    || result.has_failed_tables()
+                                    || plan.unsupported
+                                    || !plan.statements.is_empty();
                                 let selected_ids = default_selected_statement_ids(&plan);
                                 refresh_compare_issue_list(
                                     &view.failure_details_list,
@@ -477,11 +501,19 @@ impl SchemaCompareWindow {
                                     *slot = Some(compare_target);
                                     cx.notify();
                                 });
-                                view.current_step = CompareStep::SqlPreview;
-                                view.set_status(
-                                    t!("Compare.schema_compare_complete").to_string(),
-                                    cx,
-                                );
+                                view.current_step = if review_sync && !has_differences {
+                                    CompareStep::SqlExecute
+                                } else {
+                                    CompareStep::SqlPreview
+                                };
+                                let status = if review_sync && has_differences {
+                                    t!("Compare.sync_completed_with_differences").to_string()
+                                } else if review_sync {
+                                    t!("Compare.sync_review_verified").to_string()
+                                } else {
+                                    t!("Compare.schema_compare_complete").to_string()
+                                };
+                                view.set_status(status, cx);
                             }
                             Err(error) => {
                                 refresh_compare_issue_list(
@@ -509,20 +541,33 @@ impl SchemaCompareWindow {
                                 clear_sync_statement_list(&view.sync_statement_list, cx);
                                 view.current_step = CompareStep::SqlPreview;
                                 view.set_status(
-                                    t!(
-                                        "Compare.schema_compare_plan_failed",
-                                        error = error.to_string()
-                                    )
-                                    .to_string(),
+                                    sync_review_failure_status(
+                                        review_sync,
+                                        t!(
+                                            "Compare.schema_compare_plan_failed",
+                                            error = error.to_string()
+                                        )
+                                        .to_string(),
+                                        &error,
+                                    ),
                                     cx,
                                 );
                             }
                         }
                     }
-                    Err(error) => view.set_status(
-                        t!("Compare.compare_failed", error = error.to_string()).to_string(),
-                        cx,
-                    ),
+                    Err(error) => {
+                        if review_sync {
+                            view.current_step = CompareStep::SqlPreview;
+                        }
+                        view.set_status(
+                            sync_review_failure_status(
+                                review_sync,
+                                t!("Compare.compare_failed", error = error.to_string()).to_string(),
+                                &error,
+                            ),
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -1347,6 +1392,13 @@ impl Focusable for SchemaCompareWindow {
     }
 }
 
+impl SyncSqlRecompare for SchemaCompareWindow {
+    fn recompare_after_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_review_pending = true;
+        self.start_compare(window, cx);
+    }
+}
+
 impl Render for SchemaCompareWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_running = *self.is_running.read(cx);
@@ -1356,8 +1408,6 @@ impl Render for SchemaCompareWindow {
         let sync_sql_blocked = self.sync_sql_blocked(cx);
         let status = if sync_sql_dirty && self.current_step == CompareStep::SqlPreview {
             t!("Compare.sync_sql_modified").to_string()
-        } else if self.current_step == CompareStep::SqlExecute {
-            String::new()
         } else {
             self.status.read(cx).clone()
         };

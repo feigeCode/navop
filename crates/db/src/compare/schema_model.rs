@@ -21,6 +21,8 @@ pub struct ColumnSchema {
     pub name: String,
     pub data_type: String,
     pub nullable: bool,
+    #[serde(default)]
+    pub is_auto_increment: bool,
     pub default_value: Option<String>,
     pub comment: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +143,8 @@ pub struct SchemaForeignKeyEdge {
     pub table: String,
     pub constraint: String,
     pub ref_table: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_schema: Option<String>,
 }
 
 /// 结构比较中被跳过的表级对象。

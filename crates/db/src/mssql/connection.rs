@@ -126,7 +126,7 @@ impl MssqlDbConnection {
                 row.try_get::<NaiveDateTime, _>(index)
                     .ok()
                     .flatten()
-                    .map(|v| v.format("%Y-%m-%d %H:%M:%S").to_string())
+                    .map(|v| v.format("%Y-%m-%d %H:%M:%S%.f").to_string())
                     .or_else(|| {
                         row.try_get::<NaiveDate, _>(index)
                             .ok()
@@ -137,7 +137,7 @@ impl MssqlDbConnection {
                         row.try_get::<NaiveTime, _>(index)
                             .ok()
                             .flatten()
-                            .map(|v| v.format("%H:%M:%S").to_string())
+                            .map(|v| v.format("%H:%M:%S%.f").to_string())
                     })
             })
     }
@@ -342,7 +342,7 @@ impl MssqlDbConnection {
             ),
             MssqlScalarDecoder::DateTime => {
                 Self::try_cell(row.try_get::<NaiveDateTime, _>(index), column_type, |v| {
-                    let s = v.format("%Y-%m-%d %H:%M:%S").to_string();
+                    let s = v.format("%Y-%m-%d %H:%M:%S%.f").to_string();
                     (DbValue::DateTime(s.clone()), s)
                 })
             }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::{
@@ -81,6 +81,10 @@ pub(crate) fn build_keyset_where_clause(
     case_sensitive_identifiers: bool,
 ) -> anyhow::Result<Option<String>> {
     if key_columns.is_empty() || !database_supports_compare_keyset(&plugin.name()) {
+        return Ok(None);
+    }
+    if !keyset_columns_cover_primary_key(key_columns, business_columns, case_sensitive_identifiers)
+    {
         return Ok(None);
     }
 
@@ -181,6 +185,23 @@ pub(crate) fn build_keyset_where_clause(
     Ok(Some(branches.join(" OR ")))
 }
 
+fn keyset_columns_cover_primary_key(
+    key_columns: &[String],
+    business_columns: &[ColumnInfo],
+    case_sensitive_identifiers: bool,
+) -> bool {
+    let primary = business_columns
+        .iter()
+        .filter(|column| column.is_primary_key)
+        .map(|column| identifier_key(&column.name, case_sensitive_identifiers))
+        .collect::<HashSet<_>>();
+    let requested = key_columns
+        .iter()
+        .map(|column| identifier_key(column, case_sensitive_identifiers))
+        .collect::<HashSet<_>>();
+    !primary.is_empty() && requested.len() == key_columns.len() && requested == primary
+}
+
 fn database_supports_compare_keyset(database_type: &DatabaseType) -> bool {
     matches!(
         database_type,
@@ -224,7 +245,7 @@ fn compare_keyset_cell_value(value: &str, data_type: &str) -> anyhow::Result<ser
             ))
         }
         FieldType::Boolean => match parse_boolean_cell(value) {
-            serde_json::Value::Bool(value) => Ok(serde_json::Value::Bool(value)),
+            value @ (serde_json::Value::Bool(_) | serde_json::Value::Number(_)) => Ok(value),
             _ => anyhow::bail!("`{value}` is not a boolean literal"),
         },
         FieldType::Text => Ok(serde_json::Value::String(value.to_string())),
@@ -512,7 +533,22 @@ pub fn strip_internal_compare_columns(response: TableDataResponse) -> TableDataR
 
 pub fn append_table_data_page(
     accumulated: &mut Option<TableDataResponse>,
+    page: TableDataResponse,
+) -> anyhow::Result<()> {
+    append_table_data_page_impl(accumulated, page, true)
+}
+
+pub(crate) fn append_table_data_page_without_resync(
+    accumulated: &mut Option<TableDataResponse>,
+    page: TableDataResponse,
+) -> anyhow::Result<()> {
+    append_table_data_page_impl(accumulated, page, false)
+}
+
+fn append_table_data_page_impl(
+    accumulated: &mut Option<TableDataResponse>,
     mut page: TableDataResponse,
+    resync: bool,
 ) -> anyhow::Result<()> {
     page.query_result
         .typed_view()
@@ -572,8 +608,12 @@ pub fn append_table_data_page(
             .query_result
             .binary_cells
             .extend(adjusted_binary_cells);
+        if resync {
+            resync_typed_batch(&mut existing.query_result, page_has_typed_batch);
+        } else {
+            existing.query_result.invalidate_typed_batch();
+        }
         existing.duration = existing.duration.saturating_add(page.duration);
-        resync_typed_batch(&mut existing.query_result, page_has_typed_batch);
         existing
             .query_result
             .typed_view()
@@ -841,7 +881,7 @@ fn parse_boolean_cell(value: &str) -> serde_json::Value {
     match value.to_ascii_lowercase().as_str() {
         "true" | "t" | "1" | "yes" => serde_json::Value::Bool(true),
         "false" | "f" | "0" | "no" => serde_json::Value::Bool(false),
-        _ => serde_json::Value::String(value.to_string()),
+        _ => parse_integer_cell(value),
     }
 }
 
@@ -850,18 +890,43 @@ fn parse_json_cell(value: &str) -> serde_json::Value {
 }
 
 fn normalize_temporal_cell_text(value: &str, field_type: FieldType) -> String {
-    let value = value.trim();
-    if !matches!(field_type, FieldType::DateTime) {
-        return value.to_string();
+    let mut normalized = value.trim().to_string();
+    if matches!(field_type, FieldType::DateTime)
+        && normalized
+            .as_bytes()
+            .get(10)
+            .is_some_and(|separator| matches!(separator, b'T' | b't'))
+    {
+        normalized.replace_range(10..11, " ");
     }
-    let Some(separator) = value.as_bytes().get(10).copied() else {
+    if matches!(field_type, FieldType::Time | FieldType::DateTime) {
+        normalized = trim_temporal_fraction_zeros(&normalized);
+    }
+    normalized
+}
+
+fn trim_temporal_fraction_zeros(value: &str) -> String {
+    let Some(dot) = value.find('.') else {
         return value.to_string();
     };
-    if !matches!(separator, b'T' | b't') {
+    let fraction_start = dot + 1;
+    let bytes = value.as_bytes();
+    let mut fraction_end = fraction_start;
+    while fraction_end < bytes.len() && bytes[fraction_end].is_ascii_digit() {
+        fraction_end += 1;
+    }
+    if fraction_end == fraction_start {
         return value.to_string();
     }
-    let mut normalized = value.to_string();
-    normalized.replace_range(10..11, " ");
+    let fraction = value[fraction_start..fraction_end].trim_end_matches('0');
+    let mut normalized = String::with_capacity(value.len());
+    if fraction.is_empty() {
+        normalized.push_str(&value[..dot]);
+    } else {
+        normalized.push_str(&value[..fraction_start]);
+        normalized.push_str(fraction);
+    }
+    normalized.push_str(&value[fraction_end..]);
     normalized
 }
 
@@ -1213,6 +1278,35 @@ mod tests {
     }
 
     #[test]
+    fn mysql_tinyint_one_uses_authoritative_boolean_schema_semantics() {
+        let result = response(
+            vec!["enabled", "small_number"],
+            vec![
+                QueryColumnMeta::new("enabled", "tinyint"),
+                QueryColumnMeta::new("small_number", "tinyint"),
+            ],
+            vec![vec![Some("1"), Some("2")], vec![Some("2"), Some("-1")]],
+        );
+
+        let result = normalize_compare_table_data_response(
+            result,
+            None,
+            &DatabaseType::MySQL,
+            &[
+                column("enabled", "tinyint(1)"),
+                column("small_number", "tinyint(2)"),
+            ],
+        )
+        .unwrap();
+        let rows = rows_from_query_result(&result.query_result).unwrap();
+
+        assert_eq!(rows[0]["enabled"], serde_json::json!(true));
+        assert_eq!(rows[0]["small_number"], serde_json::json!(2));
+        assert_eq!(rows[1]["enabled"], serde_json::json!(2));
+        assert_eq!(rows[1]["small_number"], serde_json::json!(-1));
+    }
+
+    #[test]
     fn temporal_cells_trim_and_normalize_datetime_separator_without_changing_offsets() {
         let result = response(
             vec!["date", "time", "with_t", "with_space"],
@@ -1237,6 +1331,39 @@ mod tests {
         assert_eq!(
             rows[0]["with_t"],
             serde_json::json!("2024-01-01 00:00:00+05:30")
+        );
+    }
+
+    #[test]
+    fn temporal_fractional_seconds_ignore_trailing_zero_padding() {
+        let result = response(
+            vec!["mysql_time", "pg_time", "datetime", "whole", "with_zone"],
+            vec![
+                QueryColumnMeta::new("mysql_time", "time(6)"),
+                QueryColumnMeta::new("pg_time", "time"),
+                QueryColumnMeta::new("datetime", "datetime(6)"),
+                QueryColumnMeta::new("whole", "timestamp"),
+                QueryColumnMeta::new("with_zone", "timestamptz"),
+            ],
+            vec![vec![
+                Some("12:34:56.123000"),
+                Some("12:34:56.123"),
+                Some("2024-01-01T12:34:56.123000"),
+                Some("2024-01-01 12:34:56.000000"),
+                Some("2024-01-01 12:34:56.123000+05:30"),
+            ]],
+        );
+
+        let rows = rows_from_query_result(&result.query_result).unwrap();
+        assert_eq!(rows[0]["mysql_time"], rows[0]["pg_time"]);
+        assert_eq!(
+            rows[0]["datetime"],
+            serde_json::json!("2024-01-01 12:34:56.123")
+        );
+        assert_eq!(rows[0]["whole"], serde_json::json!("2024-01-01 12:34:56"));
+        assert_eq!(
+            rows[0]["with_zone"],
+            serde_json::json!("2024-01-01 12:34:56.123+05:30")
         );
     }
 
@@ -1382,6 +1509,57 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn keyset_falls_back_for_partial_composite_primary_key() {
+        let plugin = crate::mysql::MySqlPlugin::new();
+        let result = response(
+            vec!["tenant_id", "id"],
+            vec![
+                QueryColumnMeta::new("tenant_id", "bigint"),
+                QueryColumnMeta::new("id", "bigint"),
+            ],
+            vec![vec![Some("7"), Some("42")]],
+        );
+
+        let clause = build_keyset_where_clause(
+            &plugin,
+            &["tenant_id".to_string()],
+            &[
+                keyset_column("tenant_id", "bigint"),
+                keyset_column("id", "bigint"),
+            ],
+            &result.query_result,
+            false,
+        )
+        .unwrap();
+
+        assert!(
+            clause.is_none(),
+            "a partial primary key is not unique and must use OFFSET"
+        );
+    }
+
+    #[test]
+    fn keyset_mssql_boolean_uses_bit_literals() {
+        let plugin = crate::mssql::MsSqlPlugin::new();
+        let result = response(
+            vec!["enabled"],
+            vec![QueryColumnMeta::new("enabled", "bit")],
+            vec![vec![Some("1")]],
+        );
+
+        let clause = build_keyset_where_clause(
+            &plugin,
+            &["enabled".to_string()],
+            &[keyset_column("enabled", "bit")],
+            &result.query_result,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(clause.as_deref(), Some("([enabled] > 1)"));
     }
 
     #[test]

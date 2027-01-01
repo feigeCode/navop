@@ -146,12 +146,7 @@ impl DuckDbPlugin {
     }
 
     fn primary_key_columns(design: &TableDesign) -> Vec<&str> {
-        design
-            .columns
-            .iter()
-            .filter(|column| column.is_primary_key)
-            .map(|column| column.name.as_str())
-            .collect()
+        design.primary_key_columns()
     }
 
     fn primary_key_changed(original: &TableDesign, new: &TableDesign) -> bool {

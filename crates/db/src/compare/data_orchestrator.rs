@@ -19,9 +19,10 @@ use super::{
     DataCompareBatchWarning, DataCompareBatchWarningKind, DataCompareColumnMapping,
     DataCompareLimits, DataCompareOptions, DataComparePagingDecision, DataCompareResult,
     DataCompareTableDependency, DataCompareTableFailure, DataCompareTablePair, RowData, SyncPlan,
-    TableSchema, append_table_data_page, build_table_data_request, common_column_mappings,
-    compare_data_rows, data_compare_next_page_size, data_compare_paging_decision, identifier_key,
-    map_column_type, normalize_compare_table_data_response, resync_typed_batch,
+    TableSchema, append_table_data_page_without_resync, build_table_data_request,
+    common_column_mappings, compare_data_rows, data_compare_next_page_size,
+    data_compare_paging_decision, identifier_key, map_column_type,
+    normalize_compare_table_data_response, resync_typed_batch,
     rows_from_query_result_with_mappings, table_data_terminal_probe_required,
     table_schema_from_columns,
 };
@@ -39,6 +40,94 @@ pub struct SnapshotSessionGuard {
     session_id: String,
     transaction_begun: bool,
     live: bool,
+}
+
+struct DataCompareSnapshots {
+    source: Option<SnapshotSessionGuard>,
+    target: Option<SnapshotSessionGuard>,
+}
+
+impl DataCompareSnapshots {
+    fn source_id(&self) -> Option<&str> {
+        self.source.as_ref().map(SnapshotSessionGuard::session_id)
+    }
+
+    fn target_id(&self) -> Option<&str> {
+        self.target.as_ref().map(SnapshotSessionGuard::session_id)
+    }
+
+    async fn finish(self) -> anyhow::Result<()> {
+        let mut errors = Vec::new();
+        for snapshot in [self.source, self.target].into_iter().flatten() {
+            if let Err(error) = snapshot.finish().await {
+                errors.push(error);
+            }
+        }
+        let mut errors = errors.into_iter();
+        let Some(mut result) = errors.next() else {
+            return Ok(());
+        };
+        for error in errors {
+            result = attach_snapshot_cleanup_error(result, Some(error));
+        }
+        Err(result)
+    }
+}
+
+async fn open_data_compare_snapshots(
+    db_state: &GlobalDbState,
+    cx: &mut AsyncApp,
+    params: &super::DataCompareParams,
+) -> anyhow::Result<DataCompareSnapshots> {
+    let source = open_data_compare_snapshot_side(
+        db_state,
+        cx,
+        &params.source_connection_id,
+        &params.source_database,
+        "source",
+    )
+    .await?;
+    let target = open_data_compare_snapshot_side(
+        db_state,
+        cx,
+        &params.target_connection_id,
+        &params.target_database,
+        "target",
+    )
+    .await?;
+    Ok(DataCompareSnapshots { source, target })
+}
+
+async fn open_data_compare_snapshot_side(
+    db_state: &GlobalDbState,
+    cx: &mut AsyncApp,
+    connection_id: &str,
+    database: &str,
+    side: &str,
+) -> anyhow::Result<Option<SnapshotSessionGuard>> {
+    let config = db_state
+        .get_config(connection_id)
+        .ok_or_else(|| anyhow::anyhow!("Connection not found: {connection_id}"))?;
+    let DataCompareSnapshotStrategy::Transaction(begin_statements) =
+        data_compare_snapshot_strategy(&config.database_type)
+    else {
+        return Ok(None);
+    };
+    let session_id = db_state
+        .create_leased_session_on_runtime(cx, connection_id.to_string(), Some(database.to_string()))
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("failed to open the leased {side} snapshot session: {error:#}")
+        })?;
+    let mut guard = SnapshotSessionGuard::new(db_state.clone(), session_id);
+    if let Err(error) =
+        begin_data_compare_snapshot(db_state, cx, guard.session_id(), begin_statements).await
+    {
+        let cleanup_error = guard.finish().await.err();
+        return Err(attach_snapshot_cleanup_error(error, cleanup_error));
+    }
+    guard.mark_transaction_begun();
+    Ok(Some(guard))
 }
 
 impl SnapshotSessionGuard {
@@ -64,8 +153,11 @@ impl SnapshotSessionGuard {
 
     /// 正常结束：同步执行回滚与关闭，返回清理错误。
     pub async fn finish(mut self) -> anyhow::Result<()> {
+        let result =
+            cleanup_snapshot_session(&self.db_state, &self.session_id, self.transaction_begun)
+                .await;
         self.live = false;
-        cleanup_snapshot_session(&self.db_state, &self.session_id, self.transaction_begun).await
+        result
     }
 }
 
@@ -111,11 +203,14 @@ async fn cleanup_snapshot_session_in_runtime(
     rollback: bool,
 ) -> anyhow::Result<()> {
     let rollback_error = if rollback {
-        db_state
+        match db_state
             .execute_session(session_id.to_string(), "ROLLBACK".to_string(), None)
             .await
-            .err()
-            .map(|error| anyhow::anyhow!("failed to rollback consistent read snapshot: {error:#}"))
+        {
+            Ok(results) => validate_snapshot_statement_results(&results).err(),
+            Err(error) => Some(error),
+        }
+        .map(|error| anyhow::anyhow!("failed to rollback consistent read snapshot: {error:#}"))
     } else {
         None
     };
@@ -216,6 +311,7 @@ impl GlobalDbState {
         let mut table_results = Vec::with_capacity(total_tables);
         let mut table_failures = Vec::new();
         let mut batch_warnings = data_compare_snapshot_warnings(self, &params)?;
+        let snapshots = open_data_compare_snapshots(self, cx, &params).await?;
         for (index, pair) in params.table_pairs.iter().cloned().enumerate() {
             ensure_data_compare_not_cancelled(&params.cancellation)?;
             report(CompareTaskEvent::TableStarted {
@@ -231,7 +327,16 @@ impl GlobalDbState {
                 _ = params.cancellation.cancelled() => {
                     Err(anyhow::anyhow!(crate::executor::CANCELLED_MESSAGE))
                 }
-                result = execute_data_compare_pair(self, cx, &params, pair, &mut report) => result,
+                result = execute_data_compare_pair_with_savepoints(
+                    self,
+                    cx,
+                    &params,
+                    pair,
+                    index,
+                    snapshots.source_id(),
+                    snapshots.target_id(),
+                    &mut report,
+                ) => result,
             };
             ensure_data_compare_not_cancelled(&params.cancellation)?;
             match &result {
@@ -260,6 +365,7 @@ impl GlobalDbState {
         }
 
         ensure_data_compare_not_cancelled(&params.cancellation)?;
+        snapshots.finish().await?;
         report(CompareTaskEvent::LoadingMetadata { table: None });
         let successful_target_tables =
             successful_target_table_keys(&table_results, params.case_sensitive_identifiers);
@@ -302,11 +408,99 @@ fn ensure_data_compare_not_cancelled(cancellation: &CancellationToken) -> anyhow
     Ok(())
 }
 
+async fn execute_data_compare_pair_with_savepoints(
+    db_state: &GlobalDbState,
+    cx: &mut AsyncApp,
+    params: &super::DataCompareParams,
+    pair: DataCompareTablePair,
+    index: usize,
+    source_snapshot_session: Option<&str>,
+    target_snapshot_session: Option<&str>,
+    report: &mut impl FnMut(CompareTaskEvent),
+) -> anyhow::Result<DataCompareResult> {
+    let savepoint = format!("navop_compare_pair_{index}");
+    let sessions = [source_snapshot_session, target_snapshot_session];
+    let started = begin_pair_savepoints(db_state, cx, &sessions, &savepoint).await?;
+    let result = execute_data_compare_pair(
+        db_state,
+        cx,
+        params,
+        pair,
+        source_snapshot_session,
+        target_snapshot_session,
+        report,
+    )
+    .await;
+    let cleanup = finish_pair_savepoints(db_state, cx, &started, &savepoint, result.is_ok()).await;
+    match (result, cleanup) {
+        (Ok(result), Ok(())) => Ok(result),
+        (Ok(_), Err(error)) | (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(cleanup)) => Err(attach_snapshot_cleanup_error(error, Some(cleanup))),
+    }
+}
+
+async fn begin_pair_savepoints<'a>(
+    db_state: &GlobalDbState,
+    cx: &mut AsyncApp,
+    sessions: &[Option<&'a str>],
+    savepoint: &str,
+) -> anyhow::Result<Vec<&'a str>> {
+    let mut started = Vec::new();
+    for session_id in sessions.iter().flatten() {
+        let statement = format!("SAVEPOINT {savepoint}");
+        if let Err(error) = execute_snapshot_statement(db_state, cx, session_id, &statement).await {
+            let cleanup = finish_pair_savepoints(db_state, cx, &started, savepoint, false).await;
+            return Err(attach_snapshot_cleanup_error(error, cleanup.err()));
+        }
+        started.push(*session_id);
+    }
+    Ok(started)
+}
+
+async fn finish_pair_savepoints(
+    db_state: &GlobalDbState,
+    cx: &mut AsyncApp,
+    sessions: &[&str],
+    savepoint: &str,
+    release: bool,
+) -> anyhow::Result<()> {
+    let mut errors = Vec::new();
+    for session_id in sessions {
+        let statement = if release {
+            format!("RELEASE SAVEPOINT {savepoint}")
+        } else {
+            format!("ROLLBACK TO SAVEPOINT {savepoint}")
+        };
+        if let Err(error) = execute_snapshot_statement(db_state, cx, session_id, &statement).await {
+            errors.push(error);
+            continue;
+        }
+        if !release {
+            let statement = format!("RELEASE SAVEPOINT {savepoint}");
+            if let Err(error) =
+                execute_snapshot_statement(db_state, cx, session_id, &statement).await
+            {
+                errors.push(error);
+            }
+        }
+    }
+    let mut errors = errors.into_iter();
+    let Some(mut result) = errors.next() else {
+        return Ok(());
+    };
+    for error in errors {
+        result = attach_snapshot_cleanup_error(result, Some(error));
+    }
+    Err(result)
+}
+
 async fn execute_data_compare_pair(
     db_state: &GlobalDbState,
     cx: &mut AsyncApp,
     params: &super::DataCompareParams,
     pair: DataCompareTablePair,
+    source_snapshot_session: Option<&str>,
+    target_snapshot_session: Option<&str>,
     report: &mut impl FnMut(CompareTaskEvent),
 ) -> anyhow::Result<DataCompareResult> {
     let source_table = target_table_info(
@@ -360,6 +554,7 @@ async fn execute_data_compare_pair(
                 params,
                 pair,
                 source_columns,
+                source_snapshot_session,
                 report,
             )
             .await;
@@ -409,6 +604,7 @@ async fn execute_data_compare_pair(
         &params.source_database,
         params.source_schema.clone(),
         &pair.source_table,
+        source_snapshot_session,
         &key_columns,
         &source_columns,
         params.case_sensitive_identifiers,
@@ -429,6 +625,7 @@ async fn execute_data_compare_pair(
         &params.target_database,
         params.target_schema.clone(),
         &pair.target_table,
+        target_snapshot_session,
         &target_key_columns,
         &target_columns,
         params.case_sensitive_identifiers,
@@ -457,6 +654,7 @@ async fn execute_data_compare_missing_target_pair(
     params: &super::DataCompareParams,
     pair: DataCompareTablePair,
     source_columns: Vec<ColumnInfo>,
+    source_snapshot_session: Option<&str>,
     report: &mut impl FnMut(CompareTaskEvent),
 ) -> anyhow::Result<DataCompareResult> {
     let source_db_type = db_state
@@ -489,6 +687,7 @@ async fn execute_data_compare_missing_target_pair(
         &params.source_database,
         params.source_schema.clone(),
         &pair.source_table,
+        source_snapshot_session,
         &key_columns,
         &source_columns,
         params.case_sensitive_identifiers,
@@ -597,6 +796,7 @@ async fn load_table_data(
     database: &str,
     schema: Option<String>,
     table: &str,
+    snapshot_session: Option<&str>,
     key_columns: &[String],
     business_columns: &[ColumnInfo],
     case_sensitive_identifiers: bool,
@@ -605,6 +805,25 @@ async fn load_table_data(
     progress_table: &str,
     report: &mut impl FnMut(CompareTaskEvent),
 ) -> anyhow::Result<TableDataResponse> {
+    if snapshot_session.is_some() {
+        return load_table_data_pages(
+            db_state,
+            cx,
+            connection_id,
+            snapshot_session,
+            database,
+            schema,
+            table,
+            key_columns,
+            business_columns,
+            case_sensitive_identifiers,
+            limits,
+            side,
+            progress_table,
+            report,
+        )
+        .await;
+    }
     let config = db_state
         .get_config(connection_id)
         .ok_or_else(|| anyhow::anyhow!("Connection not found: {connection_id}"))?;
@@ -630,7 +849,7 @@ async fn load_table_data(
     };
 
     let session_id = db_state
-        .create_session(
+        .create_leased_session_on_runtime(
             cx,
             connection_id.to_string(),
             Some(database.to_string()),
@@ -658,7 +877,7 @@ async fn load_table_data(
         db_state,
         cx,
         connection_id,
-        Some(&snapshot_guard.session_id()),
+        Some(snapshot_guard.session_id()),
         database,
         schema,
         table,
@@ -701,7 +920,9 @@ async fn load_table_data_pages(
         .get_config(connection_id)
         .ok_or_else(|| anyhow::anyhow!("Connection not found: {connection_id}"))?;
     let plugin = db_state.get_plugin(&config.database_type)?;
-    let order_by_clause = quoted_order_by_clause(plugin.as_ref(), key_columns);
+    let order_columns =
+        stable_order_columns(key_columns, business_columns, case_sensitive_identifiers);
+    let order_by_clause = quoted_order_by_clause(plugin.as_ref(), &order_columns);
     let has_internal_rowid = plugin.supports_rowid();
     let internal_rowid_alias = plugin.rowid_column_alias().to_string();
     let mut page = 1usize;
@@ -744,7 +965,7 @@ async fn load_table_data_pages(
             &response.query_result,
             case_sensitive_identifiers,
         )?;
-        append_table_data_page(&mut accumulated, response)?;
+        append_table_data_page_without_resync(&mut accumulated, response)?;
         keyset_where_clause = next_keyset_where_clause;
         let accumulated_response = accumulated
             .as_ref()
@@ -799,7 +1020,7 @@ async fn load_table_data_pages(
                         &config.database_type,
                         business_columns,
                     )?;
-                    append_table_data_page(&mut accumulated, probe)?;
+                    append_table_data_page_without_resync(&mut accumulated, probe)?;
                 }
                 return Ok(accumulated.take().expect("accumulated response exists"));
             }
@@ -936,6 +1157,10 @@ async fn execute_snapshot_statement(
     let results = db_state
         .execute_session_on_runtime(cx, session_id.to_string(), statement.to_string(), None)
         .await?;
+    validate_snapshot_statement_results(&results)
+}
+
+fn validate_snapshot_statement_results(results: &[SqlResult]) -> anyhow::Result<()> {
     if results.is_empty() {
         anyhow::bail!("database returned no result");
     }
@@ -1365,24 +1590,32 @@ pub fn resolve_key_columns(
         return Ok(resolved);
     }
 
+    let source_primary = source_columns
+        .iter()
+        .filter(|column| column.is_primary_key)
+        .collect::<Vec<_>>();
+    if source_primary.is_empty() {
+        anyhow::bail!("Key columns are required when no common primary key can be inferred");
+    }
     let target_primary_names = target_columns
         .iter()
         .filter(|column| column.is_primary_key)
         .map(|column| identifier_key(&column.name, case_sensitive_identifiers))
         .collect::<HashSet<_>>();
-    let key_columns = source_columns
-        .iter()
-        .filter(|column| {
-            column.is_primary_key
-                && target_primary_names
-                    .contains(&identifier_key(&column.name, case_sensitive_identifiers))
+    if target_primary_names.len() != source_primary.len()
+        || source_primary.iter().any(|column| {
+            !target_primary_names
+                .contains(&identifier_key(&column.name, case_sensitive_identifiers))
         })
-        .map(|column| column.name.clone())
-        .collect::<Vec<_>>();
-    if key_columns.is_empty() {
-        anyhow::bail!("Key columns are required when no common primary key can be inferred");
+    {
+        anyhow::bail!(
+            "No complete common primary key can be inferred; specify a unique key explicitly"
+        );
     }
-    Ok(key_columns)
+    Ok(source_primary
+        .into_iter()
+        .map(|column| column.name.clone())
+        .collect())
 }
 
 pub fn resolve_key_columns_for_table(
@@ -1479,6 +1712,28 @@ fn validate_unique_identifier_names<'a>(
     Ok(())
 }
 
+fn stable_order_columns(
+    key_columns: &[String],
+    business_columns: &[ColumnInfo],
+    case_sensitive_identifiers: bool,
+) -> Vec<String> {
+    let mut columns = key_columns.to_vec();
+    let mut seen = columns
+        .iter()
+        .map(|column| identifier_key(column, case_sensitive_identifiers))
+        .collect::<HashSet<_>>();
+    columns.extend(
+        business_columns
+            .iter()
+            .filter(|column| {
+                column.is_primary_key
+                    && seen.insert(identifier_key(&column.name, case_sensitive_identifiers))
+            })
+            .map(|column| column.name.clone()),
+    );
+    columns
+}
+
 pub fn quoted_order_by_clause(
     plugin: &dyn DatabasePlugin,
     key_columns: &[String],
@@ -1499,25 +1754,29 @@ fn remap_data_compare_result_to_target_columns(
     mut result: DataCompareResult,
     mappings: &[DataCompareColumnMapping],
 ) -> DataCompareResult {
+    let column_map = mappings
+        .iter()
+        .map(|mapping| (mapping.source.clone(), mapping.target.clone()))
+        .collect::<HashMap<_, _>>();
     result.key_columns = result
         .key_columns
         .iter()
-        .map(|column| target_column_name(column, mappings))
+        .map(|column| target_column_name(column, &column_map))
         .collect();
     result.columns = result
         .columns
         .iter()
-        .map(|column| target_column_name(column, mappings))
+        .map(|column| target_column_name(column, &column_map))
         .collect();
     result.added = result
         .added
         .into_iter()
-        .map(|row| remap_row_to_target_columns(row, mappings))
+        .map(|row| remap_row_to_target_columns(row, &column_map))
         .collect();
     result.removed = result
         .removed
         .into_iter()
-        .map(|row| remap_row_to_target_columns(row, mappings))
+        .map(|row| remap_row_to_target_columns(row, &column_map))
         .collect();
     result.modified = result
         .modified
@@ -1526,36 +1785,30 @@ fn remap_data_compare_result_to_target_columns(
             key_values: row
                 .key_values
                 .into_iter()
-                .map(|(column, value)| (target_column_name(&column, mappings), value))
+                .map(|(column, value)| (target_column_name(&column, &column_map), value))
                 .collect(),
-            source_values: remap_row_to_target_columns(row.source_values, mappings),
-            target_values: remap_row_to_target_columns(row.target_values, mappings),
+            source_values: remap_row_to_target_columns(row.source_values, &column_map),
+            target_values: remap_row_to_target_columns(row.target_values, &column_map),
             changes: row
                 .changes
                 .into_iter()
-                .map(|(column, values)| (target_column_name(&column, mappings), values))
+                .map(|(column, values)| (target_column_name(&column, &column_map), values))
                 .collect(),
         })
         .collect();
     result
 }
 
-fn remap_row_to_target_columns(row: RowData, mappings: &[DataCompareColumnMapping]) -> RowData {
-    mappings
-        .iter()
-        .filter_map(|mapping| {
-            row.get(&mapping.source)
-                .cloned()
-                .map(|value| (mapping.target.clone(), value))
-        })
+fn remap_row_to_target_columns(row: RowData, mappings: &HashMap<String, String>) -> RowData {
+    row.into_iter()
+        .filter_map(|(source, value)| mappings.get(&source).map(|target| (target.clone(), value)))
         .collect()
 }
 
-fn target_column_name(source_column: &str, mappings: &[DataCompareColumnMapping]) -> String {
+fn target_column_name(source_column: &str, mappings: &HashMap<String, String>) -> String {
     mappings
-        .iter()
-        .find(|mapping| mapping.source == source_column)
-        .map(|mapping| mapping.target.clone())
+        .get(source_column)
+        .cloned()
         .unwrap_or_else(|| source_column.to_string())
 }
 
@@ -1609,6 +1862,74 @@ mod tests {
             charset: None,
             collation: None,
         }
+    }
+
+    fn compare_column(name: &str, primary: bool) -> ColumnInfo {
+        ColumnInfo {
+            name: name.to_string(),
+            data_type: "BIGINT".to_string(),
+            is_nullable: false,
+            is_primary_key: primary,
+            default_value: None,
+            comment: None,
+            charset: None,
+            collation: None,
+            is_auto_increment: false,
+        }
+    }
+
+    #[test]
+    fn inferred_keys_require_the_complete_common_primary_key() {
+        let source = vec![
+            compare_column("tenant_id", true),
+            compare_column("id", true),
+        ];
+        let matching_target = source.clone();
+        assert_eq!(
+            resolve_key_columns(&[], &source, &matching_target, false).unwrap(),
+            vec!["tenant_id".to_string(), "id".to_string()]
+        );
+
+        let partial_target = vec![
+            compare_column("tenant_id", true),
+            compare_column("id", false),
+        ];
+        let error = resolve_key_columns(&[], &source, &partial_target, false)
+            .expect_err("a common subset of a composite key is not unique");
+        assert!(error.to_string().contains("complete common primary key"));
+
+        assert_eq!(
+            resolve_key_columns(&["tenant_id".to_string()], &source, &source, false).unwrap(),
+            vec!["tenant_id".to_string()],
+            "explicit non-unique keys remain available for diagnostics and OFFSET pagination"
+        );
+    }
+
+    #[test]
+    fn offset_order_appends_remaining_primary_key_columns() {
+        let columns = vec![
+            compare_column("tenant_id", true),
+            compare_column("id", true),
+        ];
+        let order = stable_order_columns(&["tenant_id".to_string()], &columns, false);
+        assert_eq!(order, vec!["tenant_id".to_string(), "id".to_string()]);
+
+        let plugin = crate::mysql::MySqlPlugin::default();
+        assert_eq!(
+            quoted_order_by_clause(&plugin, &order).as_deref(),
+            Some("`tenant_id`, `id`")
+        );
+    }
+
+    #[test]
+    fn snapshot_statement_results_reject_empty_and_sql_errors() {
+        assert!(validate_snapshot_statement_results(&[]).is_err());
+        let results = [SqlResult::Error(crate::SqlErrorInfo {
+            sql: "ROLLBACK".to_string(),
+            message: "rollback failed".to_string(),
+        })];
+        let error = validate_snapshot_statement_results(&results).unwrap_err();
+        assert_eq!(error.to_string(), "rollback failed");
     }
 
     #[test]

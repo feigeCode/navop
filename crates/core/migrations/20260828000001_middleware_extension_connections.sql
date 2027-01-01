@@ -1,5 +1,3 @@
-BEGIN;
-
 -- 旧内置 MQTT/RocketMQ 连接一次性迁移为扩展连接。
 --
 -- 背景:MQTT/RocketMQ 内置实现已整体移植到 navop-extensions 扩展子模块
@@ -80,5 +78,3 @@ SET connection_type = 'Extension',
         END
     )
 WHERE connection_type = 'Rocketmq';
-
-COMMIT;

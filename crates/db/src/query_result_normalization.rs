@@ -278,6 +278,12 @@ fn apply_schema_column_metadata(query_result: &mut QueryResult, schema_columns: 
                 )
             });
             let mut metadata = QueryColumnMeta::new(&column.name, &column.data_type);
+            // MySQL reports BOOLEAN as TINYINT(1), while the protocol value is 0/1.
+            // The authoritative schema must win over the generic TINYINT classification
+            // so cross-engine comparison sees the same JSON boolean as PG BOOL/MSSQL BIT.
+            if column.data_type.trim().eq_ignore_ascii_case("tinyint(1)") {
+                metadata.field_type = FieldType::Boolean;
+            }
             metadata.nullable = column.is_nullable;
             if let Some((charset, collation, collation_id)) = result_encoding {
                 metadata.result_charset = charset;
