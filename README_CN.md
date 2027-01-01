@@ -43,6 +43,7 @@
   <p>
     <a href="README.md">English</a> ·
     <a href="https://docs.navop.dev/">使用文档</a> ·
+    <a href="PRIVACY.md">隐私政策</a> ·
     <a href="https://navop.dev/zh-CN/extensions">下载中心</a> ·
     <a href="#基于-rust--gpui-构建">Rust + GPUI</a> ·
     <a href="#navop-支持什么">能力</a> ·

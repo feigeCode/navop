@@ -11,6 +11,7 @@ type LocaleOptions = {
   quickStart: string;
   productSite: string;
   releases: string;
+  privacy: string;
   groups: [string, string, string, string, string];
   outline: string;
   lastUpdated: string;
@@ -53,6 +54,7 @@ const localeOptions: Record<string, LocaleOptions> = {
     quickStart: "快速开始",
     productSite: "产品官网",
     releases: "下载桌面端",
+    privacy: "隐私政策",
     groups: ["开始使用", "数据库与数据", "远程工作", "笔记与 AI", "团队与设置"],
     outline: "本页目录",
     lastUpdated: "最后更新",
@@ -66,6 +68,7 @@ const localeOptions: Record<string, LocaleOptions> = {
     quickStart: "快速開始",
     productSite: "產品官網",
     releases: "下載桌面端",
+    privacy: "隱私權政策",
     groups: ["開始使用", "資料庫與資料", "遠端工作", "筆記與 AI", "團隊與設定"],
     outline: "本頁目錄",
     lastUpdated: "最後更新",
@@ -79,6 +82,7 @@ const localeOptions: Record<string, LocaleOptions> = {
     quickStart: "Quick start",
     productSite: "Product website",
     releases: "Download desktop app",
+    privacy: "Privacy Policy",
     groups: ["Getting started", "Databases and data", "Remote work", "Notes and AI", "Teams and settings"],
     outline: "On this page",
     lastUpdated: "Last updated",
@@ -126,6 +130,7 @@ function localeTheme(options: LocaleOptions): DefaultTheme.LocaleConfig<DefaultT
       { text: options.quickStart, link: `${options.prefix}/guide/quick-start` },
       { text: options.productSite, link: "https://navop.dev", target: "_blank", rel: "noopener" },
       { text: options.releases, link: `https://navop.dev${options.prefix}/extensions`, target: "_blank", rel: "noopener" },
+      { text: options.privacy, link: `${options.prefix}/privacy` },
       { text: "LINUX DO", link: "https://linux.do", target: "_blank", rel: "noopener" }
     ],
     sidebar: guideItems(options),
