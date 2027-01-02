@@ -14,6 +14,7 @@ use crate::import_export::{
 };
 use crate::manifest_helpers::ssh_auth_options;
 use crate::mysql::connection::MysqlDbConnection;
+use crate::mysql::default_sql::mysql_default_sql;
 use crate::plugin::{DatabasePlugin, DatabaseUserOperationRequest, SqlCompletionInfo};
 use crate::plugin_manifest::{
     DatabaseActionDescriptor, DatabaseActionId, DatabaseActionManifest, DatabaseActionPlacement,
@@ -73,7 +74,12 @@ const MYSQL_ENGINES: &[&str] = &[
 
 static MYSQL_UI_MANIFEST: LazyLock<DatabaseUiManifest> = LazyLock::new(build_mysql_ui_manifest);
 
-fn executable_mysql_option(value: Option<&str>) -> Option<&str> {
+pub(super) fn mysql_extra_is_generated(extra: String) -> bool {
+    let extra = extra.to_lowercase();
+    extra.contains("virtual generated") || extra.contains("stored generated")
+}
+
+pub(super) fn executable_mysql_option(value: Option<&str>) -> Option<&str> {
     let value = value?.trim();
     if value.is_empty() || value.to_ascii_lowercase().starts_with("default ") {
         return None;
@@ -2495,7 +2501,7 @@ impl DatabasePlugin for MySqlPlugin {
         }
 
         if let Some(default) = &column.default_value {
-            def.push_str(&format!(" DEFAULT {}", default));
+            def.push_str(&format!(" DEFAULT {}", mysql_default_sql(default)));
         }
 
         if column.is_primary_key {
@@ -2503,7 +2509,10 @@ impl DatabasePlugin for MySqlPlugin {
         }
 
         if let Some(comment) = &column.comment {
-            def.push_str(&format!(" COMMENT '{}'", comment.replace("'", "''")));
+            def.push_str(&format!(
+                " COMMENT {}",
+                crate::sql_literal::quote_mysql_string(comment)
+            ));
         }
 
         def
@@ -2713,6 +2722,41 @@ ORDER BY User, Host;"#
             }
         }
         Ok(String::new())
+    }
+
+    async fn export_data_columns(
+        &self,
+        connection: &dyn DbConnection,
+        database: &str,
+        _schema: Option<&str>,
+        table: &str,
+        columns: Vec<ColumnInfo>,
+    ) -> Result<Vec<ColumnInfo>> {
+        let sql = format!(
+            "SELECT COLUMN_NAME, EXTRA FROM INFORMATION_SCHEMA.COLUMNS \
+             WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}'",
+            database.replace('\'', "''"),
+            table.replace('\'', "''")
+        );
+        let result = connection.query(&sql).await?;
+        let SqlResult::Query(result) = result else {
+            return Err(anyhow::anyhow!("expected generated-column metadata"));
+        };
+        let charset = mysql_metadata_charset(connection);
+        let mut generated = HashMap::new();
+        for row in 0..result.rows.len() {
+            let name = crate::metadata_read::metadata_text(&result, row, 0, charset)?;
+            let extra = crate::metadata_read::metadata_text(&result, row, 1, charset)?;
+            if extra.is_some_and(mysql_extra_is_generated) {
+                if let Some(name) = name {
+                    generated.insert(name, ());
+                }
+            }
+        }
+        Ok(columns
+            .into_iter()
+            .filter(|column| !generated.contains_key(&column.name))
+            .collect())
     }
 
     fn get_charsets(&self) -> Vec<CharsetInfo> {
@@ -3211,12 +3255,15 @@ ORDER BY User, Host;"#
 
         if let Some(default) = &col.default_value {
             if !default.is_empty() {
-                def.push_str(&format!(" DEFAULT {}", default));
+                def.push_str(&format!(" DEFAULT {}", mysql_default_sql(default)));
             }
         }
 
         if !col.comment.is_empty() {
-            def.push_str(&format!(" COMMENT '{}'", col.comment.replace("'", "''")));
+            def.push_str(&format!(
+                " COMMENT {}",
+                crate::sql_literal::quote_mysql_string(&col.comment)
+            ));
         }
 
         def
@@ -3231,78 +3278,18 @@ ORDER BY User, Host;"#
     }
 
     fn build_create_table_sql(&self, design: &TableDesign) -> String {
-        let mut sql = String::new();
-        sql.push_str("CREATE TABLE ");
-        sql.push_str(&self.quote_identifier(&design.table_name));
-        sql.push_str(" (\n");
+        super::create_table::build_create_table_sql(self, design, false)
+    }
 
-        let mut definitions: Vec<String> = Vec::new();
-
-        for col in &design.columns {
-            definitions.push(format!("  {}", self.build_column_def(col)));
-        }
-
-        let pk_columns: Vec<&str> = design
-            .columns
-            .iter()
-            .filter(|c| c.is_primary_key)
-            .map(|c| c.name.as_str())
-            .collect();
-        if !pk_columns.is_empty() {
-            let pk_cols: Vec<String> = pk_columns
-                .iter()
-                .map(|c| self.quote_identifier(c))
-                .collect();
-            definitions.push(format!("  PRIMARY KEY ({})", pk_cols.join(", ")));
-        }
-
-        for idx in &design.indexes {
-            if idx.is_primary {
-                continue;
-            }
-            let idx_cols: Vec<String> = idx
-                .columns
-                .iter()
-                .map(|c| self.quote_identifier(c))
-                .collect();
-            let idx_type = if idx.is_unique {
-                "UNIQUE INDEX"
-            } else {
-                "INDEX"
-            };
-            definitions.push(format!(
-                "  {} {} ({})",
-                idx_type,
-                self.quote_identifier(&idx.name),
-                idx_cols.join(", ")
-            ));
-        }
-
-        for foreign_key in &design.foreign_keys {
-            definitions.push(format!("  {}", self.build_foreign_key_def(foreign_key)));
-        }
-
-        sql.push_str(&definitions.join(",\n"));
-        sql.push_str("\n)");
-
-        if let Some(engine) = executable_mysql_option(design.options.engine.as_deref()) {
-            sql.push_str(&format!(" ENGINE={}", engine));
-        }
-        if let Some(charset) = executable_mysql_option(design.options.charset.as_deref()) {
-            sql.push_str(&format!(" DEFAULT CHARSET={}", charset));
-        }
-        if let Some(collation) = executable_mysql_option(design.options.collation.as_deref()) {
-            sql.push_str(&format!(" COLLATE={}", collation));
-        }
-        if !design.options.comment.is_empty() {
-            sql.push_str(&format!(
-                " COMMENT='{}'",
-                design.options.comment.replace("'", "''")
-            ));
-        }
-
-        sql.push(';');
-        sql
+    async fn build_create_table_sql_with_schema_async(
+        &self,
+        _connection: &dyn DbConnection,
+        _schema: Option<&str>,
+        design: &TableDesign,
+    ) -> Result<String> {
+        Ok(super::create_table::build_create_table_sql(
+            self, design, true,
+        ))
     }
 
     fn build_alter_table_sql(&self, original: &TableDesign, new: &TableDesign) -> String {
@@ -3582,8 +3569,8 @@ ORDER BY User, Host;"#
 
         if original.options.comment != new.options.comment {
             option_parts.push(format!(
-                "COMMENT='{}'",
-                new.options.comment.replace("'", "''")
+                "COMMENT={}",
+                crate::sql_literal::quote_mysql_string(&new.options.comment)
             ));
             options_changed = true;
         }

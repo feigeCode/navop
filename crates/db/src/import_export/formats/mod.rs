@@ -85,7 +85,7 @@ fn is_not_supported(error: &anyhow::Error) -> bool {
 /// directly, which would otherwise leave a stale [`crate::executor::QueryResult::typed_batch`]
 /// behind. Rebuilding it from the authoritative legacy projection keeps the typed
 /// cells and the legacy cells consistent without dropping the legacy path.
-pub(super) fn sync_typed_batch_from_legacy(
+pub(crate) fn sync_typed_batch_from_legacy(
     query_result: &mut crate::executor::QueryResult,
 ) -> anyhow::Result<()> {
     if query_result.typed_batch().is_none() {

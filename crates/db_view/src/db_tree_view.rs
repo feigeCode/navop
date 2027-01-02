@@ -575,6 +575,8 @@ pub enum DbTreeViewEvent {
     DumpSqlFile { node_id: String, mode: SqlDumpMode },
     /// 数据比较
     CompareData { node_id: String },
+    /// 表数据直接传输
+    TableTransfer { node_id: String },
     /// 结构比较
     CompareSchema { node_id: String },
 }

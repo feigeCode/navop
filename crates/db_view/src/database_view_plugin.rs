@@ -1139,18 +1139,14 @@ pub fn build_context_menu_for(
     node_type: DbNodeType,
     cx: &impl AppContext,
 ) -> Vec<ContextMenuItem> {
-    let plugin = manifest_plugin(database_type, cx);
+    let plugin = manifest_plugin(database_type.clone(), cx);
     let supports_view_definition = plugin.supports_view_definition;
     let mut items = plugin.build_context_menu(node_id, node_type);
-    append_view_definition_items(
-        &mut items,
-        node_id,
-        node_type,
-        supports_view_definition,
-    );
+    append_view_definition_items(&mut items, node_id, node_type, supports_view_definition);
     append_query_directory_items(&mut items, node_id, node_type);
     append_er_diagram_item(&mut items, node_id, node_type);
     append_compare_items(&mut items, node_id, node_type);
+    append_transfer_item(&mut items, node_id, node_type, database_type);
     items
 }
 
@@ -1160,12 +1156,7 @@ fn append_view_definition_items(
     node_type: DbNodeType,
     supported: bool,
 ) {
-    if !supported
-        || !matches!(
-            node_type,
-            DbNodeType::View | DbNodeType::MaterializedView
-        )
-    {
+    if !supported || !matches!(node_type, DbNodeType::View | DbNodeType::MaterializedView) {
         return;
     }
 
@@ -1181,17 +1172,15 @@ fn append_view_definition_items(
             )
         })
         .map(|index| index + 1);
-    let before_delete = items
-        .iter()
-        .position(|item| {
-            matches!(
-                item,
-                ContextMenuItem::Item {
-                    event: ContextMenuEvent::TreeEvent(DbTreeViewEvent::DeleteView { .. }),
-                    ..
-                }
-            )
-        });
+    let before_delete = items.iter().position(|item| {
+        matches!(
+            item,
+            ContextMenuItem::Item {
+                event: ContextMenuEvent::TreeEvent(DbTreeViewEvent::DeleteView { .. }),
+                ..
+            }
+        )
+    });
     let insert_at = after_open.or(before_delete).unwrap_or(items.len());
     let new_items = [
         ContextMenuItem::item(
@@ -1365,6 +1354,29 @@ fn append_compare_items(items: &mut Vec<ContextMenuItem>, node_id: &str, node_ty
             },
         ));
     }
+}
+
+fn append_transfer_item(
+    items: &mut Vec<ContextMenuItem>,
+    node_id: &str,
+    node_type: DbNodeType,
+    database_type: DatabaseType,
+) {
+    if !matches!(
+        database_type,
+        DatabaseType::PostgreSQL | DatabaseType::MySQL | DatabaseType::SQLite
+    ) || !matches!(
+        node_type,
+        DbNodeType::Database | DbNodeType::Schema | DbNodeType::Table
+    ) {
+        return;
+    }
+    items.push(ContextMenuItem::item(
+        translate("TableTransfer.menu"),
+        DbTreeViewEvent::TableTransfer {
+            node_id: node_id.to_string(),
+        },
+    ));
 }
 
 pub fn get_table_designer_capabilities_for(
@@ -2298,6 +2310,27 @@ driver:
     }
 
     #[test]
+    fn transfer_menu_is_limited_to_supported_databases() {
+        let mut table_items = Vec::new();
+        append_transfer_item(
+            &mut table_items,
+            "table-1",
+            DbNodeType::Table,
+            DatabaseType::PostgreSQL,
+        );
+        assert!(has_label(&table_items, &translate("TableTransfer.menu")));
+
+        let mut unsupported = Vec::new();
+        append_transfer_item(
+            &mut unsupported,
+            "table-1",
+            DbNodeType::Table,
+            DatabaseType::Oracle,
+        );
+        assert!(unsupported.is_empty());
+    }
+
+    #[test]
     fn mysql_database_context_menu_restores_legacy_order_and_separators() {
         let items = mysql_manifest_plugin().build_context_menu("node-1", DbNodeType::Database);
 
@@ -2365,12 +2398,7 @@ driver:
     #[test]
     fn view_definition_items_require_driver_support_and_view_nodes() {
         let mut unsupported = Vec::new();
-        append_view_definition_items(
-            &mut unsupported,
-            "view-1",
-            DbNodeType::View,
-            false,
-        );
+        append_view_definition_items(&mut unsupported, "view-1", DbNodeType::View, false);
         assert!(unsupported.is_empty());
 
         let mut table = Vec::new();
@@ -2384,9 +2412,6 @@ driver:
             DbNodeType::MaterializedView,
             true,
         );
-        assert!(has_label(
-            &materialized,
-            &translate("View.view_definition")
-        ));
+        assert!(has_label(&materialized, &translate("View.view_definition")));
     }
 }

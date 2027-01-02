@@ -20,6 +20,18 @@ required-features = ["desktop"]
 name = "real_postgres"
 required-features = ["desktop"]
 
+[[test]]
+name = "real_transfer"
+required-features = ["desktop"]
+
+[[test]]
+name = "real_transfer_safety"
+required-features = ["desktop"]
+
+[[test]]
+name = "real_transfer_preview"
+required-features = ["desktop"]
+
 [dependencies]
 db-value.workspace = true
 one-assets = { workspace = true, optional = true }

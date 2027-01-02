@@ -15,11 +15,11 @@ use gpui_component::{
 };
 use rust_i18n::t;
 
-pub(super) type TableSelectionListState = Entity<ListState<TableSelectionListDelegate>>;
+pub(crate) type TableSelectionListState = Entity<ListState<TableSelectionListDelegate>>;
 
 const TABLE_ROW_HEIGHT: f32 = 34.0;
 
-pub(super) fn table_selection_list_state<T: 'static>(
+pub(crate) fn table_selection_list_state<T: 'static>(
     selected_tables: Entity<HashSet<String>>,
     window: &mut Window,
     cx: &mut Context<T>,
@@ -31,15 +31,34 @@ pub(super) fn table_selection_list_state<T: 'static>(
     })
 }
 
-pub(super) fn refresh_table_selection_list_app(
+pub(crate) fn refresh_table_selection_list_app(
     list_state: &TableSelectionListState,
     selected_tables: &Entity<HashSet<String>>,
     tables: Vec<String>,
     preferred: String,
     cx: &mut App,
 ) {
-    let current = selected_tables.read(cx).clone();
-    let selected = selected_after_refresh(&current, &tables, &preferred);
+    let selected = selected_after_refresh(&selected_tables.read(cx).clone(), &tables, &preferred);
+    update_table_selection_list_app(list_state, selected_tables, tables, selected, cx);
+}
+
+pub(crate) fn refresh_table_selection_list_app_preserving_empty(
+    list_state: &TableSelectionListState,
+    selected_tables: &Entity<HashSet<String>>,
+    tables: Vec<String>,
+    cx: &mut App,
+) {
+    let selected = retain_selected_tables(&selected_tables.read(cx).clone(), &tables);
+    update_table_selection_list_app(list_state, selected_tables, tables, selected, cx);
+}
+
+fn update_table_selection_list_app(
+    list_state: &TableSelectionListState,
+    selected_tables: &Entity<HashSet<String>>,
+    tables: Vec<String>,
+    selected: HashSet<String>,
+    cx: &mut App,
+) {
     selected_tables.update(cx, |slot, cx| {
         *slot = selected;
         cx.notify();
@@ -50,7 +69,7 @@ pub(super) fn refresh_table_selection_list_app(
     });
 }
 
-pub(super) fn clear_table_selection_list<T: 'static>(
+pub(crate) fn clear_table_selection_list<T: 'static>(
     list_state: &TableSelectionListState,
     selected_tables: &Entity<HashSet<String>>,
     cx: &mut Context<T>,
@@ -65,7 +84,7 @@ pub(super) fn clear_table_selection_list<T: 'static>(
     });
 }
 
-pub(super) fn replace_table_selection_list<T: 'static>(
+pub(crate) fn replace_table_selection_list<T: 'static>(
     list_state: &TableSelectionListState,
     selected_tables: &Entity<HashSet<String>>,
     tables: Vec<String>,
@@ -82,28 +101,31 @@ pub(super) fn replace_table_selection_list<T: 'static>(
     });
 }
 
-pub(super) fn table_selection_list_tables(
+pub(crate) fn table_selection_list_tables(
     list_state: &TableSelectionListState,
     cx: &App,
 ) -> Vec<String> {
     list_state.read(cx).delegate().tables().to_vec()
 }
 
-pub(super) fn ordered_selected_table_names<T>(
+pub(crate) fn ordered_checked_table_names<T>(
+    list_state: &TableSelectionListState,
+    selected_tables: &Entity<HashSet<String>>,
+    cx: &Context<T>,
+) -> Vec<String> {
+    order_selected_tables(
+        list_state.read(cx).delegate().tables(),
+        &selected_tables.read(cx),
+    )
+}
+
+pub(crate) fn ordered_selected_table_names<T>(
     list_state: &TableSelectionListState,
     selected_tables: &Entity<HashSet<String>>,
     fallback: &Entity<InputState>,
     cx: &Context<T>,
 ) -> Vec<String> {
-    let selected = selected_tables.read(cx);
-    let ordered = list_state
-        .read(cx)
-        .delegate()
-        .tables()
-        .iter()
-        .filter(|table| selected.contains(*table))
-        .cloned()
-        .collect::<Vec<_>>();
+    let ordered = ordered_checked_table_names(list_state, selected_tables, cx);
     if ordered.is_empty() {
         split_table_names(&fallback.read(cx).text().to_string())
     } else {
@@ -111,7 +133,15 @@ pub(super) fn ordered_selected_table_names<T>(
     }
 }
 
-pub(super) fn table_selection_panel(
+fn order_selected_tables(tables: &[String], selected: &HashSet<String>) -> Vec<String> {
+    tables
+        .iter()
+        .filter(|table| selected.contains(*table))
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn table_selection_panel(
     title: String,
     list_state: TableSelectionListState,
     selected_tables: Entity<HashSet<String>>,
@@ -178,7 +208,7 @@ pub(super) fn table_selection_panel(
         )
 }
 
-pub(super) struct TableSelectionListDelegate {
+pub(crate) struct TableSelectionListDelegate {
     tables: Vec<String>,
     filtered_tables: Vec<String>,
     search_query: String,
@@ -324,17 +354,21 @@ fn selected_after_refresh(
     tables: &[String],
     preferred: &str,
 ) -> HashSet<String> {
-    let mut selected = tables
-        .iter()
-        .filter(|table| current.contains(*table))
-        .cloned()
-        .collect::<HashSet<_>>();
+    let mut selected = retain_selected_tables(current, tables);
     if selected.is_empty() {
         if let Some(preferred) = find_table_case_insensitive(tables, preferred) {
             selected.insert(preferred);
         }
     }
     selected
+}
+
+fn retain_selected_tables(current: &HashSet<String>, tables: &[String]) -> HashSet<String> {
+    tables
+        .iter()
+        .filter(|table| current.contains(*table))
+        .cloned()
+        .collect()
 }
 
 fn find_table_case_insensitive(tables: &[String], preferred: &str) -> Option<String> {
@@ -463,6 +497,27 @@ mod tests {
         assert_eq!(
             vec!["users".to_string(), "user_profiles".to_string()],
             visible
+        );
+    }
+
+    #[test]
+    fn transfer_table_refresh_preserves_an_explicit_empty_selection() {
+        let selected = super::retain_selected_tables(
+            &HashSet::new(),
+            &["users".to_string(), "orders".to_string()],
+        );
+
+        assert!(selected.is_empty());
+    }
+
+    #[test]
+    fn checked_table_order_does_not_synthesize_a_fallback_table() {
+        let tables = vec!["users".to_string(), "orders".to_string()];
+
+        assert!(super::order_selected_tables(&tables, &HashSet::new()).is_empty());
+        assert_eq!(
+            vec!["users".to_string()],
+            super::order_selected_tables(&tables, &HashSet::from(["users".to_string()]))
         );
     }
 }

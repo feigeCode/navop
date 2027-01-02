@@ -33,6 +33,18 @@ fn validates_numeric_literals_without_allowing_sql_fragments() {
 }
 
 #[test]
+fn mysql_export_literal_escapes_backslashes_before_sql_execution() {
+    assert_eq!(
+        escape_mysql_export_literal("'C:\\path\\'"),
+        "'C:\\\\path\\\\'"
+    );
+    assert_eq!(
+        escape_mysql_export_literal(r"'x\''; DROP TABLE users; --'"),
+        r"'x\\''; DROP TABLE users; --'"
+    );
+}
+
+#[test]
 fn formats_mysql_typed_values() {
     assert_eq!("42", format(DatabaseType::MySQL, "int unsigned", "42"));
     assert_eq!("1", format(DatabaseType::MySQL, "boolean", "true"));

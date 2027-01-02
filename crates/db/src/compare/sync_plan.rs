@@ -1263,6 +1263,8 @@ fn comment_literal(target_db_type: &DatabaseType, comment: Option<&str>) -> Stri
     let comment = comment.unwrap_or_default();
     if comment.is_empty() && is_postgres_family(target_db_type) {
         "NULL".to_string()
+    } else if is_mysql_family(target_db_type) {
+        crate::sql_literal::quote_mysql_string(comment)
     } else {
         format!("'{}'", escaped_comment(comment))
     }
@@ -1281,9 +1283,9 @@ fn raw_table_comment_sql(
     let new_comment = new_comment.unwrap_or_default();
     if is_mysql_family(target_db_type) {
         Some(format!(
-            "ALTER TABLE {} COMMENT='{}';",
+            "ALTER TABLE {} COMMENT={};",
             table_ref,
-            escaped_comment(new_comment)
+            crate::sql_literal::quote_mysql_string(new_comment)
         ))
     } else if is_sqlserver_family(target_db_type) {
         Some(mssql_comment_property_sql(
@@ -1319,10 +1321,13 @@ fn raw_column_comment_sql(
         let mut column = source_definition
             .cloned()
             .unwrap_or_else(|| column_schema_to_definition(source));
-        column.comment = new_comment.to_string();
+        column.comment.clear();
         let mut definition = dialect.build_column_def(&column);
         if !new_comment.is_empty() {
-            definition.push_str(&format!(" COMMENT '{}'", escaped_comment(new_comment)));
+            definition.push_str(&format!(
+                " COMMENT {}",
+                crate::sql_literal::quote_mysql_string(new_comment)
+            ));
         }
         Some(format!(
             "ALTER TABLE {} MODIFY COLUMN {};",
@@ -5604,6 +5609,14 @@ mod tests {
                     comment: None,
                     ..Default::default()
                 },
+                ColumnSchema {
+                    name: "token".to_string(),
+                    data_type: "varchar(36)".to_string(),
+                    nullable: false,
+                    default_value: Some("(uuid())".to_string()),
+                    comment: None,
+                    ..Default::default()
+                },
             ],
             indexes: vec![],
             foreign_keys: vec![],
@@ -5639,6 +5652,8 @@ mod tests {
 
         assert!(plan.sql_text.contains("DEFAULT 'active'"));
         assert!(!plan.sql_text.contains("DEFAULT active"));
+        assert!(plan.sql_text.contains("DEFAULT (uuid())"));
+        assert!(!plan.sql_text.contains("DEFAULT '(uuid())'"));
     }
 
     #[test]
